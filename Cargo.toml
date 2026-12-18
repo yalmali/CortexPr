@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/cli",
+    "crates/gui",
+]
+exclude = ["apps/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+description = "Local-first brain for vibe coders: persistent memory graph, context engine, truth ledger, checkpoints and a visual brain."
+
+[workspace.dependencies]
+cortex-core = { path = "crates/core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive", "env"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+blake3 = "1"
+zstd = "0.14"
+ignore = "0.4"
+walkdir = "2"
+url = "2"
+regex = "1"
+getrandom = "0.3"
+jsonc-parser = { version = "0.34", features = ["cst", "serde_json"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

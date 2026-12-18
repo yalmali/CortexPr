@@ -1,0 +1,24 @@
+[package]
+name = "cortex-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cortex desktop GUI (Tauri 2): brain map, context lab, truth ledger, checkpoints and workspace hygiene."
+
+[lib]
+name = "cortex_gui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "cortex-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+cortex-core.workspace = true

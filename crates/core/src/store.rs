@@ -1,0 +1,1591 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde_json::Value;
+
+use crate::config::{CorePaths, resolve_workspace, restrict_file};
+use crate::embed::{EMBEDDING_DIM, EMBEDDING_MODEL, cosine, decode_vec, embed_text, encode_vec};
+use crate::error::{CortexError, Result};
+use crate::ids::{full_hash, new_id, short_hash};
+use crate::model::{
+    Edge, Node, NodeKind, Project, ProjectStats, RememberInput, RememberOutcome, SearchHit,
+    SimilarNode, default_confidence, validate_relation, validate_status,
+};
+use crate::redact::redact_secrets;
+use crate::util::{collapse_ws, estimate_tokens, now_ms, short_title, truncate_chars};
+
+pub const MAX_TITLE_CHARS: usize = 300;
+pub const MAX_CONTENT_CHARS: usize = 32_000;
+pub const MAX_SUMMARY_CHARS: usize = 1_000;
+pub const MAX_QUERY_CHARS: usize = 800;
+const SEMANTIC_EDGE_THRESHOLD: f32 = 0.34;
+const SEMANTIC_MAX_EDGES: usize = 6;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    root_path TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nodes (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    summary TEXT,
+    status TEXT NOT NULL,
+    confidence REAL,
+    source_url TEXT,
+    file_path TEXT,
+    content_hash TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '[]',
+    meta TEXT NOT NULL DEFAULT '{}',
+    importance REAL NOT NULL DEFAULT 0.5,
+    access_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_nodes_project_kind ON nodes(project_id, kind);
+CREATE INDEX IF NOT EXISTS idx_nodes_hash ON nodes(project_id, content_hash);
+CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(project_id, file_path);
+CREATE VIRTUAL TABLE IF NOT EXISTS node_fts USING fts5(
+    node_id UNINDEXED, title, content, summary, tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TABLE IF NOT EXISTS checkpoint_skipped_files (
+    checkpoint_id TEXT NOT NULL REFERENCES checkpoints(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    PRIMARY KEY(checkpoint_id, rel_path)
+);
+CREATE TABLE IF NOT EXISTS embeddings (
+    node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS edges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    from_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    to_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    relation TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 1.0,
+    note TEXT,
+    created_at INTEGER NOT NULL,
+    UNIQUE(from_id, to_id, relation)
+);
+CREATE INDEX IF NOT EXISTS idx_edges_from ON edges(from_id);
+CREATE INDEX IF NOT EXISTS idx_edges_to ON edges(to_id);
+CREATE INDEX IF NOT EXISTS idx_edges_project ON edges(project_id);
+CREATE TABLE IF NOT EXISTS checkpoints (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'manual',
+    created_at INTEGER NOT NULL,
+    file_count INTEGER NOT NULL,
+    byte_count INTEGER NOT NULL,
+    meta TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS checkpoint_files (
+    checkpoint_id TEXT NOT NULL REFERENCES checkpoints(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    blob_hash TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mode INTEGER,
+    PRIMARY KEY(checkpoint_id, rel_path)
+);
+CREATE TABLE IF NOT EXISTS verifications (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    checkpoint_id TEXT,
+    name TEXT NOT NULL,
+    command TEXT,
+    result TEXT NOT NULL CHECK(result IN ('pass','fail','error')),
+    notes TEXT,
+    auto_reverted INTEGER NOT NULL DEFAULT 0,
+    rollback_summary TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS context_packs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    task TEXT NOT NULL,
+    budget_tokens INTEGER NOT NULL,
+    tokens_est INTEGER NOT NULL,
+    naive_tokens_est INTEGER NOT NULL,
+    items_count INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pack_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pack_id TEXT NOT NULL REFERENCES context_packs(id) ON DELETE CASCADE,
+    node_id TEXT,
+    section TEXT NOT NULL,
+    tokens_est INTEGER NOT NULL,
+    score REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pack_items_pack ON pack_items(pack_id);
+"#;
+
+pub struct Store {
+    pub(crate) conn: Connection,
+    pub(crate) paths: CorePaths,
+}
+
+impl Store {
+    /// Open (or create) the database under `paths`, applying pragmas + schema.
+    pub fn open(paths: &CorePaths) -> Result<Self> {
+        paths.ensure_dirs()?;
+        // Refuse symlinked database / WAL / SHM files inside the data dir.
+        for name in ["cortex.db", "cortex.db-wal", "cortex.db-shm"] {
+            let p = paths.root.join(name);
+            if let Ok(meta) = std::fs::symlink_metadata(&p)
+                && meta.file_type().is_symlink()
+            {
+                return Err(CortexError::security(format!(
+                    "refusing to open symlinked database file: {}",
+                    p.display()
+                )));
+            }
+        }
+        let conn = Connection::open(&paths.db_path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+        let store = Self {
+            conn,
+            paths: paths.clone(),
+        };
+        store.migrate()?;
+        #[cfg(unix)]
+        {
+            for name in ["cortex.db", "cortex.db-wal", "cortex.db-shm"] {
+                let p = paths.root.join(name);
+                if p.exists() {
+                    let _ = restrict_file(&p);
+                }
+            }
+        }
+        Ok(store)
+    }
+
+    pub fn paths(&self) -> &CorePaths {
+        &self.paths
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    fn migrate(&self) -> Result<()> {
+        const SCHEMA_VERSION: i64 = 2;
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        if version > SCHEMA_VERSION {
+            return Err(CortexError::Config(format!(
+                "database schema version {version} is newer than this Cortex build supports ({SCHEMA_VERSION}); upgrade Cortex"
+            )));
+        }
+        // All statements are CREATE ... IF NOT EXISTS, so running them on an
+        // existing database is safe before applying column migrations.
+        self.conn.execute_batch(SCHEMA)?;
+        if version < 2 {
+            let has_mode = {
+                let mut stmt = self.conn.prepare("PRAGMA table_info(checkpoint_files)")?;
+                let mut found = false;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                for name in rows {
+                    if name? == "mode" {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_mode {
+                self.conn
+                    .execute_batch("ALTER TABLE checkpoint_files ADD COLUMN mode INTEGER;")?;
+            }
+            self.conn
+                .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------------
+    // Projects
+    // ---------------------------------------------------------------------
+
+    pub fn ensure_project_at(&self, path: &Path) -> Result<Project> {
+        let root = resolve_workspace(path)?;
+        let root_str = root.to_string_lossy().to_string();
+        let id = format!("p_{}", short_hash(&[root_str.as_bytes()]));
+        let name = root
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "project".to_string());
+        let now = now_ms();
+        if let Some(existing) = self.project_by_id(&id)? {
+            self.conn.execute(
+                "UPDATE projects SET root_path = ?1, updated_at = ?2 WHERE id = ?3",
+                params![root_str, now, id],
+            )?;
+            return Ok(Project {
+                root_path: Some(root_str),
+                updated_at: now,
+                ..existing
+            });
+        }
+        self.conn.execute(
+            "INSERT INTO projects(id, name, root_path, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![id, name, root_str, now],
+        )?;
+        self.project_by_id(&id)?
+            .ok_or_else(|| CortexError::NotFound(format!("project {id}")))
+    }
+
+    pub fn get_or_create_default_project(&self, name: &str) -> Result<Project> {
+        let id = format!("p_{}", short_hash(&[b"default", name.as_bytes()]));
+        if let Some(p) = self.project_by_id(&id)? {
+            return Ok(p);
+        }
+        let now = now_ms();
+        self.conn.execute(
+            "INSERT INTO projects(id, name, root_path, created_at, updated_at) VALUES (?1, ?2, NULL, ?3, ?3)",
+            params![id, name, now],
+        )?;
+        self.project_by_id(&id)?
+            .ok_or_else(|| CortexError::NotFound(format!("project {id}")))
+    }
+
+    pub fn project_by_id(&self, id: &str) -> Result<Option<Project>> {
+        self.conn
+            .query_row(
+                "SELECT id, name, root_path, created_at, updated_at FROM projects WHERE id = ?1",
+                params![id],
+                row_to_project,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn require_project(&self, id: &str) -> Result<Project> {
+        self.project_by_id(id)?
+            .ok_or_else(|| CortexError::NotFound(format!("project {id}")))
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, root_path, created_at, updated_at FROM projects ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], row_to_project)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn touch_project(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+            params![now_ms(), id],
+        )?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------------
+    // Nodes
+    // ---------------------------------------------------------------------
+
+    fn row_to_node(row: &Row<'_>) -> rusqlite::Result<Node> {
+        let kind_str: String = row.get(2)?;
+        let kind = NodeKind::parse(&kind_str).unwrap_or(NodeKind::Note);
+        let tags_json: String = row.get(11)?;
+        let meta_json: String = row.get(12)?;
+        Ok(Node {
+            id: row.get(0)?,
+            project_id: row.get(1)?,
+            kind,
+            title: row.get(3)?,
+            content: row.get(4)?,
+            summary: row.get(5)?,
+            status: row.get(6)?,
+            confidence: row.get(7)?,
+            source_url: row.get(8)?,
+            file_path: row.get(9)?,
+            content_hash: row.get(10)?,
+            tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+            meta: serde_json::from_str(&meta_json).unwrap_or(Value::Null),
+            importance: row.get(13)?,
+            access_count: row.get(14)?,
+            created_at: row.get(15)?,
+            updated_at: row.get(16)?,
+        })
+    }
+
+    const NODE_COLS: &'static str = "id, project_id, kind, title, content, summary, status, confidence, source_url, file_path, content_hash, tags, meta, importance, access_count, created_at, updated_at";
+
+    pub fn get_node(&self, id: &str) -> Result<Option<Node>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {} FROM nodes WHERE id = ?1", Self::NODE_COLS),
+                params![id],
+                Self::row_to_node,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn get_node_scoped(&self, project_id: &str, id: &str) -> Result<Node> {
+        let node = self
+            .get_node(id)?
+            .ok_or_else(|| CortexError::NotFound(format!("node {id}")))?;
+        if node.project_id != project_id {
+            return Err(CortexError::NotFound(format!("node {id}")));
+        }
+        Ok(node)
+    }
+
+    pub fn all_nodes(&self, project_id: &str) -> Result<Vec<Node>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM nodes WHERE project_id = ?1 ORDER BY updated_at DESC",
+            Self::NODE_COLS
+        ))?;
+        let rows = stmt.query_map(params![project_id], Self::row_to_node)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn recent_nodes(&self, project_id: &str, limit: usize) -> Result<Vec<Node>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM nodes WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT ?2",
+            Self::NODE_COLS
+        ))?;
+        let rows = stmt.query_map(params![project_id, limit as i64], Self::row_to_node)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Store a node with validation, secret redaction, deduplication, evidence
+    /// links, embedding and automatic semantic ("similar_to") edges.
+    pub fn remember(&self, project_id: &str, input: RememberInput) -> Result<RememberOutcome> {
+        let project = self.require_project(project_id)?;
+        let kind = match input.kind.as_deref() {
+            Some(k) => NodeKind::parse(k)?,
+            None => {
+                return Err(CortexError::invalid(
+                    "kind is required (fact, decision, dead_end, file, symbol, source, claim, idea, task, note)",
+                ));
+            }
+        };
+
+        let mut title = input.title.trim().to_string();
+        let mut content = input.content.trim().to_string();
+        if title.is_empty() && content.is_empty() {
+            return Err(CortexError::invalid("title or content is required"));
+        }
+        if content.is_empty() {
+            content = title.clone();
+        }
+        if title.is_empty() {
+            title = short_title(&content, 80);
+        }
+        if title.chars().count() > MAX_TITLE_CHARS {
+            return Err(CortexError::validation(format!(
+                "title too long ({} chars, max {MAX_TITLE_CHARS}); keep titles short and put detail in content",
+                title.chars().count()
+            )));
+        }
+        if content.chars().count() > MAX_CONTENT_CHARS {
+            return Err(CortexError::validation(format!(
+                "content too long ({} chars, max {MAX_CONTENT_CHARS}); split into smaller focused nodes",
+                content.chars().count()
+            )));
+        }
+
+        let status = input
+            .status
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| kind.default_status().to_string());
+        validate_status(kind, &status)?;
+
+        let source_url = match input
+            .source_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(u) => Some(validate_source_url(u)?),
+            None => None,
+        };
+
+        let mut evidence_ids: Vec<String> = input
+            .evidence_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        evidence_ids.sort();
+        evidence_ids.dedup();
+        let mut contradicts_ids: Vec<String> = input
+            .contradicts_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        contradicts_ids.sort();
+        contradicts_ids.dedup();
+
+        if NodeKind::status_requires_evidence(&status)
+            && source_url.is_none()
+            && evidence_ids.is_empty()
+        {
+            return Err(CortexError::validation(format!(
+                "status '{status}' requires evidence: provide source_url (http/https) or evidence_ids pointing to existing nodes; otherwise use a non-verified status such as 'hypothesis' or 'unverified'"
+            )));
+        }
+
+        for eid in evidence_ids.iter().chain(contradicts_ids.iter()) {
+            self.get_node_scoped(project_id, eid).map_err(|_| {
+                CortexError::validation(format!(
+                    "referenced node '{eid}' does not exist in this project; create evidence nodes first"
+                ))
+            })?;
+        }
+        if NodeKind::status_requires_evidence(&status) {
+            for eid in &evidence_ids {
+                let ev = self.get_node_scoped(project_id, eid)?;
+                if !status_is_trusted_evidence(&ev.status) {
+                    return Err(CortexError::validation(format!(
+                        "evidence node '{}' has status '{}' and cannot support a '{status}' node; verify the evidence first (source_url or stronger evidence) or use a non-verified status",
+                        ev.id, ev.status
+                    )));
+                }
+            }
+        }
+
+        let file_path = match input
+            .file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => Some(normalize_file_path(p, project.root_path.as_deref())?),
+            None => None,
+        };
+
+        let confidence = match input.confidence {
+            Some(c) if (0.0..=1.0).contains(&c) && c.is_finite() => c,
+            Some(_) => {
+                return Err(CortexError::validation(
+                    "confidence must be a number between 0 and 1",
+                ));
+            }
+            None => default_confidence(kind, &status),
+        };
+
+        let mut tags: Vec<String> = input
+            .tags
+            .iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        tags.sort();
+        tags.dedup();
+        if tags.len() > 16 || tags.iter().any(|t| t.chars().count() > 40) {
+            return Err(CortexError::validation(
+                "at most 16 tags, each up to 40 characters",
+            ));
+        }
+
+        let summary = input
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| Some(short_title(&content, 180)));
+        if let Some(s) = &summary
+            && s.chars().count() > MAX_SUMMARY_CHARS
+        {
+            return Err(CortexError::validation(format!(
+                "summary too long (max {MAX_SUMMARY_CHARS} chars)"
+            )));
+        }
+
+        // Redact secrets from every free-text field before persisting.
+        let mut redacted = false;
+        let (title, r) = redact_secrets(&title);
+        redacted |= r;
+        let (content, r) = redact_secrets(&content);
+        redacted |= r;
+        let summary = match summary {
+            Some(s) => {
+                let (s2, r) = redact_secrets(&s);
+                redacted |= r;
+                Some(s2)
+            }
+            None => None,
+        };
+        let source_url = match source_url {
+            Some(u) => {
+                let (u2, r) = redact_secrets(&u);
+                redacted |= r;
+                Some(u2)
+            }
+            None => None,
+        };
+        let tags: Vec<String> = tags
+            .into_iter()
+            .map(|t| {
+                let (t2, r) = redact_secrets(&t);
+                redacted |= r;
+                t2
+            })
+            .collect();
+        let mut meta = input.meta.unwrap_or(Value::Object(Default::default()));
+        if !meta.is_object() {
+            return Err(CortexError::validation("meta must be a JSON object"));
+        }
+        redact_json(&mut meta, &mut redacted);
+        let meta_size = serde_json::to_vec(&meta)?.len();
+        if meta_size > 16_000 {
+            return Err(CortexError::validation("meta too large (max 16 KB)"));
+        }
+
+        let content_hash = full_hash(
+            format!(
+                "{}\n{}\n{}",
+                kind.as_str(),
+                collapse_ws(&title.to_lowercase()),
+                collapse_ws(&content.to_lowercase())
+            )
+            .as_bytes(),
+        );
+
+        // Deduplicate identical knowledge within the project.
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM nodes WHERE project_id = ?1 AND content_hash = ?2 LIMIT 1",
+                params![project_id, content_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(existing_id) = existing {
+            let existing_node = self.get_node_scoped(project_id, &existing_id)?;
+            let mut edges_added = 0usize;
+            for eid in &evidence_ids {
+                if self.insert_edge(project_id, eid, &existing_id, "supports", 1.0, None)? {
+                    edges_added += 1;
+                }
+            }
+            for cid in &contradicts_ids {
+                if self.insert_edge(
+                    project_id,
+                    &existing_id,
+                    cid,
+                    "contradicts",
+                    1.0,
+                    Some("marked by remember"),
+                )? {
+                    edges_added += 1;
+                }
+            }
+            // A deduplicated re-remember is how an existing hypothesis/claim gets
+            // promoted once evidence arrives. Only change lifecycle fields when the
+            // caller explicitly supplied them, so re-saving without a status never
+            // silently downgrades a verified node.
+            let explicit_status = input
+                .status
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let status_changed = explicit_status
+                .as_deref()
+                .map(|s| s != existing_node.status)
+                .unwrap_or(false);
+            let new_status = explicit_status.unwrap_or_else(|| existing_node.status.clone());
+            let new_confidence = match input.confidence {
+                Some(c) => c,
+                None if status_changed => default_confidence(kind, &new_status),
+                None => existing_node.confidence.unwrap_or(0.5),
+            };
+            let new_source = source_url.clone().or(existing_node.source_url.clone());
+            let mut new_tags = existing_node.tags.clone();
+            for t in &tags {
+                if !new_tags.contains(t) && new_tags.len() < 16 {
+                    new_tags.push(t.clone());
+                }
+            }
+            new_tags.sort();
+            new_tags.dedup();
+            let now = now_ms();
+            self.conn.execute(
+                "UPDATE nodes SET status = ?1, confidence = ?2, source_url = ?3, tags = ?4, updated_at = ?5, access_count = access_count + 1 WHERE id = ?6",
+                params![
+                    new_status,
+                    new_confidence,
+                    new_source,
+                    serde_json::to_string(&new_tags)?,
+                    now,
+                    existing_id
+                ],
+            )?;
+            let node = self
+                .get_node(&existing_id)?
+                .ok_or_else(|| CortexError::NotFound(existing_id.clone()))?;
+            return Ok(RememberOutcome {
+                node,
+                deduped: true,
+                redacted,
+                edges_added,
+                similar: Vec::new(),
+            });
+        }
+
+        let id = new_id("n")?;
+        let now = now_ms();
+        let importance = default_importance(kind, &status);
+        let tags_json = serde_json::to_string(&tags)?;
+        let meta_json = serde_json::to_string(&meta)?;
+        let embed_input = format!(
+            "{title}\n{}\n{}\n{}",
+            summary.clone().unwrap_or_default(),
+            content,
+            tags.join(" ")
+        );
+        let embed_input: String = embed_input.chars().take(12_000).collect();
+        let vector = embed_text(&embed_input);
+
+        // Find nearest neighbours before inserting so we can add semantic edges.
+        let existing_embeddings = self.load_embeddings(project_id)?;
+        let mut scored: Vec<(String, f32)> = existing_embeddings
+            .iter()
+            .map(|(nid, v)| (nid.clone(), cosine(&vector, v)))
+            .filter(|(_, s)| *s >= SEMANTIC_EDGE_THRESHOLD)
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(SEMANTIC_MAX_EDGES);
+        let mut similar = Vec::new();
+        for (nid, score) in &scored {
+            if let Some(node) = self.get_node(nid)? {
+                similar.push(SimilarNode {
+                    id: node.id,
+                    title: node.title,
+                    kind: node.kind.as_str().to_string(),
+                    score: *score,
+                });
+            }
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO nodes(id, project_id, kind, title, content, summary, status, confidence, source_url, file_path, content_hash, tags, meta, importance, access_count, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?15)",
+            params![
+                id, project_id, kind.as_str(), title, content, summary, status, confidence,
+                source_url, file_path, content_hash, tags_json, meta_json, importance, now
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO node_fts(node_id, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
+            params![id, title, content, summary.as_deref().unwrap_or("")],
+        )?;
+        tx.execute(
+            "INSERT INTO embeddings(node_id, model, dim, vector, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, EMBEDDING_MODEL, EMBEDDING_DIM as i64, encode_vec(&vector), now],
+        )?;
+        // Node, FTS row, embedding and all evidence/contradiction/similarity edges
+        // commit atomically: a verified node can never exist without its support edges.
+        let edge_sql = "INSERT INTO edges(project_id, from_id, to_id, relation, weight, note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(from_id, to_id, relation) DO UPDATE SET weight = excluded.weight, note = COALESCE(excluded.note, edges.note)";
+        let mut edges_added = 0usize;
+        for eid in &evidence_ids {
+            edges_added += tx.execute(
+                edge_sql,
+                params![
+                    project_id,
+                    eid,
+                    &id,
+                    "supports",
+                    1.0,
+                    Option::<String>::None,
+                    now
+                ],
+            )?;
+        }
+        for cid in &contradicts_ids {
+            edges_added += tx.execute(
+                edge_sql,
+                params![
+                    project_id,
+                    &id,
+                    cid,
+                    "contradicts",
+                    1.0,
+                    Some("marked by remember"),
+                    now
+                ],
+            )?;
+        }
+        for (nid, score) in &scored {
+            let (a, b) = if &id < nid {
+                (id.as_str(), nid.as_str())
+            } else {
+                (nid.as_str(), id.as_str())
+            };
+            edges_added += tx.execute(
+                edge_sql,
+                params![
+                    project_id,
+                    a,
+                    b,
+                    "similar_to",
+                    *score as f64,
+                    Option::<String>::None,
+                    now
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+            params![now, project_id],
+        )?;
+        tx.commit()?;
+
+        let node = self
+            .get_node(&id)?
+            .ok_or_else(|| CortexError::NotFound(id.clone()))?;
+        Ok(RememberOutcome {
+            node,
+            deduped: false,
+            redacted,
+            edges_added,
+            similar,
+        })
+    }
+
+    pub fn insert_edge(
+        &self,
+        project_id: &str,
+        from_id: &str,
+        to_id: &str,
+        relation: &str,
+        weight: f64,
+        note: Option<&str>,
+    ) -> Result<bool> {
+        validate_relation(relation)?;
+        let relation = relation.trim().to_ascii_lowercase();
+        if from_id == to_id {
+            return Err(CortexError::invalid("cannot link a node to itself"));
+        }
+        self.get_node_scoped(project_id, from_id)?;
+        self.get_node_scoped(project_id, to_id)?;
+        let note_clean = note.map(|n| {
+            let (s, _) = redact_secrets(n.trim());
+            truncate_chars(&s, 500)
+        });
+        let now = now_ms();
+        let changed = self.conn.execute(
+            "INSERT INTO edges(project_id, from_id, to_id, relation, weight, note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(from_id, to_id, relation) DO UPDATE SET weight = excluded.weight, note = COALESCE(excluded.note, edges.note)",
+            params![project_id, from_id, to_id, relation, weight.clamp(0.0, 1.0), note_clean, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn link(
+        &self,
+        project_id: &str,
+        from_id: &str,
+        to_id: &str,
+        relation: &str,
+        note: Option<&str>,
+    ) -> Result<Edge> {
+        validate_relation(relation)?;
+        let relation = relation.trim().to_ascii_lowercase();
+        self.insert_edge(project_id, from_id, to_id, &relation, 1.0, note)?;
+        let edge = self.conn.query_row(
+            "SELECT id, project_id, from_id, to_id, relation, weight, note, created_at FROM edges
+             WHERE from_id = ?1 AND to_id = ?2 AND relation = ?3",
+            params![from_id, to_id, relation],
+            row_to_edge,
+        )?;
+        self.touch_project(project_id)?;
+        Ok(edge)
+    }
+
+    pub fn all_edges(&self, project_id: &str) -> Result<Vec<Edge>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, from_id, to_id, relation, weight, note, created_at
+             FROM edges WHERE project_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![project_id], row_to_edge)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn node_edges(&self, project_id: &str, node_id: &str) -> Result<Vec<Edge>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, from_id, to_id, relation, weight, note, created_at
+             FROM edges WHERE project_id = ?1 AND (from_id = ?2 OR to_id = ?2) ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![project_id, node_id], row_to_edge)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Delete a node and its edges/FTS row. Snapshot blobs and checkpoints stay.
+    pub fn delete_node(&self, project_id: &str, node_id: &str) -> Result<()> {
+        self.get_node_scoped(project_id, node_id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM node_fts WHERE node_id = ?1", params![node_id])?;
+        tx.execute(
+            "DELETE FROM nodes WHERE id = ?1 AND project_id = ?2",
+            params![node_id, project_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Update a node's mutable curatorial fields (GUI inspector).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_node(
+        &self,
+        project_id: &str,
+        node_id: &str,
+        title: Option<&str>,
+        content: Option<&str>,
+        status: Option<&str>,
+        confidence: Option<f64>,
+        tags: Option<Vec<String>>,
+    ) -> Result<Node> {
+        let node = self.get_node_scoped(project_id, node_id)?;
+        let title = title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let content = content
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let status = status
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let status_final = status.clone().unwrap_or_else(|| node.status.clone());
+        validate_status(node.kind, &status_final)?;
+        let mut has_trusted_support = false;
+        for edge in self.node_edges(project_id, node_id)? {
+            if edge.to_id == node_id && edge.relation == "supports" {
+                let from = self.get_node_scoped(project_id, &edge.from_id)?;
+                if status_is_trusted_evidence(&from.status) {
+                    has_trusted_support = true;
+                    break;
+                }
+            }
+        }
+        let has_evidence = node.source_url.is_some() || has_trusted_support;
+        if NodeKind::status_requires_evidence(&status_final) && !has_evidence {
+            return Err(CortexError::validation(format!(
+                "status '{status_final}' requires trusted evidence; add a source or link a verified/retrieved/current node first"
+            )));
+        }
+        if let Some(c) = confidence
+            && (!(0.0..=1.0).contains(&c) || !c.is_finite())
+        {
+            return Err(CortexError::validation(
+                "confidence must be between 0 and 1",
+            ));
+        }
+        let mut redacted = false;
+        let (title_final, r) = match title {
+            Some(t) => {
+                if t.chars().count() > MAX_TITLE_CHARS {
+                    return Err(CortexError::validation("title too long"));
+                }
+                let (s, r) = redact_secrets(&t);
+                (s, r)
+            }
+            None => (node.title.clone(), false),
+        };
+        redacted |= r;
+        let (content_final, r) = match content {
+            Some(c) => {
+                if c.chars().count() > MAX_CONTENT_CHARS {
+                    return Err(CortexError::validation("content too long"));
+                }
+                let (s, r) = redact_secrets(&c);
+                (s, r)
+            }
+            None => (node.content.clone(), false),
+        };
+        redacted |= r;
+        let tags_final: Vec<String> = match tags {
+            Some(t) => t
+                .into_iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .take(16)
+                .collect(),
+            None => node.tags.clone(),
+        };
+        let text_changed = title_final != node.title || content_final != node.content;
+        if text_changed && NodeKind::status_requires_evidence(&status_final) {
+            return Err(CortexError::validation(format!(
+                "changing title/content of a '{status_final}' node is not allowed in place with old evidence: first change status to a non-verified value (e.g. 'hypothesis' or 'unverified'), edit, then re-verify with fresh evidence — or record a new node with the new evidence"
+            )));
+        }
+        let summary_text = short_title(&content_final, 180);
+        let content_hash = full_hash(
+            format!(
+                "{}\n{}\n{}",
+                node.kind.as_str(),
+                collapse_ws(&title_final.to_lowercase()),
+                collapse_ws(&content_final.to_lowercase())
+            )
+            .as_bytes(),
+        );
+        let now = now_ms();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE nodes SET title = ?1, content = ?2, summary = ?3, status = ?4, confidence = ?5, tags = ?6, updated_at = ?7, content_hash = ?8 WHERE id = ?9 AND project_id = ?10",
+            params![
+                title_final, content_final, summary_text, status_final,
+                confidence.unwrap_or(node.confidence.unwrap_or(0.5)),
+                serde_json::to_string(&tags_final)?, now, content_hash, node_id, project_id
+            ],
+        )?;
+        tx.execute("DELETE FROM node_fts WHERE node_id = ?1", params![node_id])?;
+        tx.execute(
+            "INSERT INTO node_fts(node_id, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
+            params![node_id, title_final, content_final, summary_text],
+        )?;
+        // Re-embed updated text.
+        let embed_input: String = format!(
+            "{title_final}\n{summary_text}\n{content_final}\n{}",
+            tags_final.join(" ")
+        )
+        .chars()
+        .take(12_000)
+        .collect();
+        let vector = embed_text(&embed_input);
+        tx.execute(
+            "INSERT INTO embeddings(node_id, model, dim, vector, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(node_id) DO UPDATE SET model = excluded.model, dim = excluded.dim, vector = excluded.vector, created_at = excluded.created_at",
+            params![node_id, EMBEDDING_MODEL, EMBEDDING_DIM as i64, encode_vec(&vector), now],
+        )?;
+        tx.commit()?;
+        let _ = redacted;
+        self.get_node_scoped(project_id, node_id)
+    }
+
+    // ---------------------------------------------------------------------
+    // Search / retrieval
+    // ---------------------------------------------------------------------
+
+    pub fn load_embeddings(&self, project_id: &str) -> Result<HashMap<String, Vec<f32>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.node_id, e.dim, e.vector FROM embeddings e
+             JOIN nodes n ON n.id = e.node_id WHERE n.project_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            let id: String = row.get(0)?;
+            let dim: i64 = row.get(1)?;
+            let bytes: Vec<u8> = row.get(2)?;
+            Ok((id, dim as usize, bytes))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (id, dim, bytes) = r?;
+            if let Ok(v) = decode_vec(&bytes, dim) {
+                out.insert(id, v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// FTS5 BM25 search. Returns node ids ordered best-first. Query tokens are
+    /// sanitized and OR-ed so natural-language questions still retrieve.
+    pub fn fts_candidates(&self, project_id: &str, query: &str, limit: usize) -> Vec<String> {
+        let tokens = query_tokens(query);
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let match_expr = tokens
+            .iter()
+            .map(|t| format!("\"{}\"", t.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let mut stmt = match self.conn.prepare(
+            "SELECT node_fts.node_id FROM node_fts JOIN nodes ON nodes.id = node_fts.node_id
+             WHERE node_fts MATCH ?1 AND nodes.project_id = ?2
+             ORDER BY bm25(node_fts) LIMIT ?3",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map(params![match_expr, project_id, limit as i64], |r| {
+            r.get::<_, String>(0)
+        });
+        match rows {
+            Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn hybrid_search(
+        &self,
+        project_id: &str,
+        query: &str,
+        kind: Option<NodeKind>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.require_project(project_id)?;
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(CortexError::invalid("query must not be empty"));
+        }
+        if query.chars().count() > MAX_QUERY_CHARS {
+            return Err(CortexError::invalid(format!(
+                "query too long (max {MAX_QUERY_CHARS} chars)"
+            )));
+        }
+        let limit = limit.clamp(1, 50);
+        let nodes = self.all_nodes(project_id)?;
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let by_id: HashMap<&str, &Node> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let fts_ids = self.fts_candidates(project_id, query, 200);
+        let fts_ranked: Vec<&str> = fts_ids
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|id| by_id.contains_key(id))
+            .collect();
+        let fts_len = fts_ranked.len();
+        let mut lexical: HashMap<&str, f32> = HashMap::new();
+        for (idx, id) in fts_ranked.iter().enumerate() {
+            let score = if fts_len <= 1 {
+                1.0
+            } else {
+                1.0 - (idx as f32 / (fts_len - 1) as f32) * 0.7
+            };
+            lexical.insert(*id, score);
+        }
+        let qvec = embed_text(query);
+        let embeddings = self.load_embeddings(project_id)?;
+        let mut hits: Vec<SearchHit> = Vec::new();
+        for node in &nodes {
+            if let Some(k) = kind
+                && node.kind != k
+            {
+                continue;
+            }
+            let sem = embeddings
+                .get(&node.id)
+                .map(|v| cosine(&qvec, v).clamp(-1.0, 1.0).max(0.0))
+                .unwrap_or(0.0);
+            let lex = *lexical.get(node.id.as_str()).unwrap_or(&0.0);
+            if lex <= 0.0 && sem < 0.12 {
+                continue;
+            }
+            let score = (0.45 * lex + 0.55 * sem).clamp(0.0, 1.0);
+            hits.push(SearchHit {
+                node: node.clone(),
+                score,
+                lexical: lex,
+                semantic: sem,
+            });
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    /// Record a context pack for savings analytics. Returns generated id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_context_pack(
+        &self,
+        project_id: &str,
+        id: &str,
+        task: &str,
+        budget_tokens: usize,
+        tokens_est: usize,
+        naive_tokens_est: usize,
+        items: &[(Option<String>, String, usize, f64)],
+    ) -> Result<()> {
+        let (task_clean, _) = redact_secrets(task);
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO context_packs(id, project_id, task, budget_tokens, tokens_est, naive_tokens_est, items_count, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                project_id,
+                truncate_chars(&task_clean, 500),
+                budget_tokens as i64,
+                tokens_est as i64,
+                naive_tokens_est as i64,
+                items.len() as i64,
+                now_ms()
+            ],
+        )?;
+        for (node_id, section, tokens, score) in items {
+            tx.execute(
+                "INSERT INTO pack_items(pack_id, node_id, section, tokens_est, score) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, node_id, section, *tokens as i64, *score],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_context_packs(&self, project_id: &str, limit: usize) -> Result<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, task, budget_tokens, tokens_est, naive_tokens_est, items_count, created_at
+             FROM context_packs WHERE project_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project_id, limit as i64], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "task": r.get::<_, String>(1)?,
+                "budgetTokens": r.get::<_, i64>(2)?,
+                "tokensEst": r.get::<_, i64>(3)?,
+                "naiveTokensEst": r.get::<_, i64>(4)?,
+                "itemsCount": r.get::<_, i64>(5)?,
+                "createdAt": r.get::<_, i64>(6)?,
+            }))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ---------------------------------------------------------------------
+    // Stats
+    // ---------------------------------------------------------------------
+
+    pub fn stats(&self, project_id: &str) -> Result<ProjectStats> {
+        self.require_project(project_id)?;
+        let total_nodes: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+        let total_edges: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM edges WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+
+        let mut by_kind = BTreeMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT kind, COUNT(*) FROM nodes WHERE project_id = ?1 GROUP BY kind ORDER BY kind",
+            )?;
+            let rows = stmt.query_map(params![project_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for r in rows {
+                let (k, v) = r?;
+                by_kind.insert(k, v);
+            }
+        }
+        let mut by_status = BTreeMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT status, COUNT(*) FROM nodes WHERE project_id = ?1 GROUP BY status ORDER BY status",
+            )?;
+            let rows = stmt.query_map(params![project_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for r in rows {
+                let (k, v) = r?;
+                by_status.insert(k, v);
+            }
+        }
+        let claims_total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1 AND kind IN ('claim','fact')",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+        let claims_verified: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1 AND kind IN ('claim','fact') AND status = 'verified'",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+        let (context_packs, context_tokens_served, context_tokens_naive): (i64, i64, i64) =
+            self.conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(tokens_est),0), COALESCE(SUM(naive_tokens_est),0)
+                 FROM context_packs WHERE project_id = ?1",
+                params![project_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        let checkpoints: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM checkpoints WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+        let (verifications, verifications_failed): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN result != 'pass' THEN 1 ELSE 0 END),0)
+             FROM verifications WHERE project_id = ?1",
+            params![project_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let db_bytes = std::fs::metadata(&self.paths.db_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        Ok(ProjectStats {
+            project_id: project_id.to_string(),
+            total_nodes,
+            total_edges,
+            by_kind,
+            by_status,
+            claims_total,
+            claims_verified,
+            context_packs,
+            context_tokens_served,
+            context_tokens_naive,
+            checkpoints,
+            verifications,
+            verifications_failed,
+            db_bytes,
+        })
+    }
+}
+
+fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        root_path: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+    })
+}
+
+fn row_to_edge(row: &Row<'_>) -> rusqlite::Result<Edge> {
+    Ok(Edge {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        from_id: row.get(2)?,
+        to_id: row.get(3)?,
+        relation: row.get(4)?,
+        weight: row.get(5)?,
+        note: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
+/// Status of a node that may serve as trusted evidence for a verified/derived
+/// claim. Hypotheses, unverified notes, refuted/rejected items and stale or
+/// suspicious sources cannot verify another claim.
+pub fn status_is_trusted_evidence(status: &str) -> bool {
+    matches!(
+        status,
+        "verified" | "derived" | "accepted" | "confirmed" | "retrieved" | "current"
+    )
+}
+
+pub fn validate_source_url(raw: &str) -> Result<String> {
+    if raw.chars().count() > 2048 {
+        return Err(CortexError::validation(
+            "source_url too long (max 2048 chars)",
+        ));
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| {
+        CortexError::validation("source_url must be a valid absolute http/https URL")
+    })?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return Err(CortexError::validation("source_url must use http or https")),
+    }
+    if parsed.host_str().unwrap_or("").is_empty() {
+        return Err(CortexError::validation("source_url must include a host"));
+    }
+    Ok(parsed.to_string())
+}
+
+pub fn normalize_file_path(raw: &str, project_root: Option<&str>) -> Result<String> {
+    if raw.contains('\0') {
+        return Err(CortexError::invalid("file_path contains NUL byte"));
+    }
+    if raw.chars().count() > 1024 {
+        return Err(CortexError::invalid("file_path too long (max 1024 chars)"));
+    }
+    let path = raw.trim().replace('\\', "/");
+    let is_abs = path.starts_with('/')
+        || (path.len() >= 2
+            && path.as_bytes()[0].is_ascii_alphabetic()
+            && path.as_bytes()[1] == b':');
+    let rel: String = if let Some(root) = project_root {
+        let root_norm = root.replace('\\', "/");
+        let root_trim = root_norm.trim_end_matches('/');
+        // Case-insensitive comparison with identical byte length on Windows; exact elsewhere.
+        let path_cmp = if cfg!(windows) {
+            path.to_ascii_lowercase()
+        } else {
+            path.clone()
+        };
+        let root_cmp = if cfg!(windows) {
+            root_trim.to_ascii_lowercase()
+        } else {
+            root_trim.to_string()
+        };
+        if path_cmp == root_cmp {
+            return Err(CortexError::validation(
+                "file_path must point to a file, not the project root",
+            ));
+        }
+        if root_trim.is_empty() && path.starts_with('/') {
+            path.trim_start_matches('/').to_string()
+        } else if path_cmp.starts_with(&(root_cmp + "/")) {
+            // Byte length is preserved by the normalisation above, so slicing the
+            // original path keeps its original casing.
+            let start = root_trim.len() + 1;
+            if start <= path.len() {
+                path[start..].to_string()
+            } else {
+                return Err(CortexError::validation(
+                    "file_path must point to a file inside the project workspace",
+                ));
+            }
+        } else if is_abs {
+            return Err(CortexError::validation(
+                "absolute file_path must be inside the project workspace",
+            ));
+        } else {
+            path.clone()
+        }
+    } else {
+        if is_abs {
+            return Err(CortexError::validation(
+                "file_path must be relative to the project workspace",
+            ));
+        }
+        path.clone()
+    };
+    if rel.starts_with('/')
+        || (rel.len() >= 2 && rel.as_bytes()[0].is_ascii_alphabetic() && rel.as_bytes()[1] == b':')
+    {
+        return Err(CortexError::validation(
+            "file_path must be relative to the project workspace",
+        ));
+    }
+    let mut parts = Vec::new();
+    for comp in rel.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            return Err(CortexError::security(format!(
+                "file_path must not contain '..': {raw}"
+            )));
+        }
+        if comp.contains('\0') {
+            return Err(CortexError::invalid("file_path contains NUL byte"));
+        }
+        if cfg!(windows) {
+            if comp.contains(':') {
+                return Err(CortexError::security(
+                    "file_path contains ':' which is not allowed on Windows",
+                ));
+            }
+            let stem = comp.split('.').next().unwrap_or("").to_ascii_uppercase();
+            let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                || (stem.len() == 4
+                    && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                    && stem.as_bytes()[3].is_ascii_digit());
+            if reserved {
+                return Err(CortexError::security(
+                    "file_path contains a reserved Windows device name",
+                ));
+            }
+        }
+        parts.push(comp);
+    }
+    if parts.is_empty() {
+        return Err(CortexError::validation("file_path is empty"));
+    }
+    Ok(parts.join("/"))
+}
+
+fn default_importance(kind: NodeKind, status: &str) -> f64 {
+    let base: f64 = match kind {
+        NodeKind::Decision => 0.75,
+        NodeKind::DeadEnd => 0.8,
+        NodeKind::Claim | NodeKind::Fact => 0.65,
+        NodeKind::Source => 0.6,
+        NodeKind::Task => 0.65,
+        NodeKind::Idea => 0.55,
+        NodeKind::File | NodeKind::Symbol => 0.55,
+        NodeKind::Note => 0.45,
+    };
+    if matches!(status, "verified" | "confirmed" | "accepted") {
+        (base + 0.05).min(1.0)
+    } else {
+        base
+    }
+}
+
+fn redact_json(value: &mut Value, changed: &mut bool) {
+    match value {
+        Value::String(s) => {
+            let (clean, r) = redact_secrets(s);
+            if r {
+                *s = clean;
+                *changed = true;
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                redact_json(v, changed);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                redact_json(v, changed);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn query_tokens(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in query.to_lowercase().chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            current.push(ch);
+        } else if !current.is_empty() {
+            push_token(&mut current, &mut tokens);
+        }
+    }
+    push_token(&mut current, &mut tokens);
+    tokens.truncate(24);
+    tokens
+}
+
+fn push_token(current: &mut String, tokens: &mut Vec<String>) {
+    let tok = std::mem::take(current);
+    if tok.chars().count() >= 2 && !is_stopword(&tok) && !tokens.contains(&tok) {
+        tokens.push(tok);
+    }
+}
+
+fn is_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "are"
+            | "was"
+            | "were"
+            | "have"
+            | "has"
+            | "had"
+            | "not"
+            | "but"
+            | "you"
+            | "your"
+            | "our"
+            | "its"
+            | "into"
+            | "than"
+            | "then"
+            | "there"
+            | "here"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "who"
+            | "how"
+            | "why"
+            | "will"
+            | "would"
+            | "could"
+            | "should"
+            | "can"
+            | "may"
+            | "might"
+            | "must"
+            | "about"
+            | "over"
+            | "under"
+            | "between"
+            | "through"
+            | "without"
+            | "within"
+            | "using"
+            | "used"
+            | "use"
+            | "is"
+            | "be"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "by"
+            | "as"
+            | "an"
+            | "a"
+            | "or"
+            | "if"
+            | "we"
+            | "they"
+            | "them"
+            | "their"
+            | "i"
+            | "me"
+            | "my"
+            | "it"
+    )
+}
+
+/// Estimate tokens for a node's full content (used for naive baseline).
+pub fn node_tokens(node: &Node) -> usize {
+    estimate_tokens(&node.title) + estimate_tokens(&node.content)
+}

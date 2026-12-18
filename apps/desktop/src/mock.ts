@@ -1,0 +1,1814 @@
+// Believable in-browser fallback for plain `npm run dev` and screenshots.
+// It mirrors the Rust core's DTO shapes and validation rules closely enough
+// that every screen is fully interactive without the Tauri runtime. It is
+// NEVER used when `__TAURI_INTERNALS__` is present (see api.ts).
+
+import type {
+  ApplyOutcome,
+  CheckpointInfo,
+  CleanOutcome,
+  ContextHistoryItem,
+  ContextItem,
+  ContextPack,
+  ContextSection,
+  Edge,
+  GraphData,
+  GraphEdge,
+  GraphNode,
+  HygieneIssue,
+  HygieneReport,
+  IntegrationInfo,
+  IntegrationPreview,
+  JsonValue,
+  LinkView,
+  Node,
+  NodeDetail,
+  NodeKind,
+  NodeLite,
+  Overview,
+  Project,
+  ProjectStats,
+  Region,
+  RegionCount,
+  RememberInput,
+  RememberOutcome,
+  RollbackOutcome,
+  SearchLite,
+  Verification,
+} from './types';
+import {
+  KIND_REGION,
+  KIND_STATUSES,
+  KINDS,
+  REGIONS,
+  defaultConfidence,
+} from './theme';
+import { formatRelative, shortId, truncate } from './utils';
+
+// ---------------------------------------------------------------------------
+// Small deterministic helpers
+// ---------------------------------------------------------------------------
+
+function hashBytes(input: string): Uint8Array {
+  // xmur3-style 32-bit hashes -> 16 bytes, good enough for stable mock ids/positions.
+  let h1 = 1779033703 ^ input.length;
+  for (let i = 0; i < input.length; i++) {
+    h1 = Math.imul(h1 ^ input.charCodeAt(i), 3432918353);
+    h1 = (h1 << 13) | (h1 >>> 19);
+  }
+  const out = new Uint8Array(16);
+  let state = h1 >>> 0;
+  for (let round = 0; round < 4; round++) {
+    state = Math.imul(state ^ (state >>> 16), 2246822507);
+    state = Math.imul(state ^ (state >>> 13), 3266489909);
+    state = (state ^ (state >>> 16)) >>> 0;
+    out[round * 4] = state & 0xff;
+    out[round * 4 + 1] = (state >>> 8) & 0xff;
+    out[round * 4 + 2] = (state >>> 16) & 0xff;
+    out[round * 4 + 3] = (state >>> 24) & 0xff;
+  }
+  return out;
+}
+
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function makeId(prefix: string, seed: string): string {
+  return `${prefix}_${hex(hashBytes(seed)).slice(0, 16)}`;
+}
+
+const REGION_POS: Record<Region, [number, number, number, number, number, number]> = {
+  prefrontal: [0.26, 0.38, 0.66, 0.17, 0.15, 0.15],
+  frontal: [0.55, 0.28, 0.42, 0.14, 0.17, 0.17],
+  temporal: [0.55, -0.1, 0.08, 0.13, 0.17, 0.25],
+  parietal: [0.5, 0.46, -0.26, 0.15, 0.15, 0.21],
+  occipital: [0.3, 0.16, -0.7, 0.15, 0.19, 0.14],
+  limbic: [0.2, -0.02, 0.0, 0.1, 0.13, 0.19],
+  cerebellum: [0.22, -0.58, -0.62, 0.15, 0.11, 0.15],
+};
+
+/** Mirrors `cortex_core::api::brain_position`. */
+function brainPosition(id: string, kind: NodeKind): [number, number, number] {
+  const region = KIND_REGION[kind];
+  const b = hashBytes(`cortex-pos-v1|${kind}|${id}`);
+  const side = b[0] & 1 ? -1 : 1;
+  const [ax, ay, az, sx, sy, sz] = REGION_POS[region];
+  const u = b[2] / 255;
+  const theta = ((b[3] * 256 + b[4]) / 65535) * Math.PI * 2;
+  const phiCos = ((b[5] * 256 + b[6]) / 65535) * 2 - 1;
+  const phiSin = Math.sqrt(Math.max(0, 1 - phiCos * phiCos));
+  const r = Math.cbrt(u) * 0.92;
+  const dx = phiSin * Math.cos(theta) * r;
+  const dy = phiSin * Math.sin(theta) * r;
+  const dz = phiCos * r;
+  const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+  return [
+    clamp(ax * side + dx * sx, -1.05, 1.05),
+    clamp(ay + dy * sy, -0.92, 0.96),
+    clamp(az + dz * sz, -1.08, 1.08),
+  ];
+}
+
+function now(): number {
+  return Date.now();
+}
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+const BASE_TIME = now();
+
+function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+function collapseWs(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+const STOP_WORDS = new Set([
+  'the', 'a', 'an', 'in', 'of', 'to', 'and', 'or', 'for', 'with', 'on', 'is', 'are', 'be', 'how',
+  'does', 'do', 'this', 'that', 'it', 'as', 'by', 'from', 'at', 'into', 'your', 'you', 'we',
+  'can', 'should', 'not', 'no', 'if', 'then', 'than', 'so', 'but', 'was', 'were', 'has', 'have',
+]);
+
+function tokenize(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/)
+    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
+}
+
+// ---------------------------------------------------------------------------
+// Mock state
+// ---------------------------------------------------------------------------
+
+interface MockEdge {
+  id: number;
+  projectId: string;
+  fromId: string;
+  toId: string;
+  relation: string;
+  weight: number;
+  note: string | null;
+  createdAt: number;
+}
+
+interface MockPack extends ContextHistoryItem {
+  projectId: string;
+}
+
+interface MockHygiene {
+  scannedFiles: number;
+  issues: HygieneIssue[];
+  scannedAt: number;
+}
+
+interface MockDb {
+  projects: Project[];
+  nodes: Node[];
+  edges: MockEdge[];
+  packs: MockPack[];
+  checkpoints: CheckpointInfo[];
+  verifications: Verification[];
+  hygiene: Map<string, MockHygiene>;
+  nextEdgeId: number;
+  seq: number;
+  opencode: { configured: boolean; skillInstalled: boolean };
+}
+
+let db: MockDb | null = null;
+
+const DEMO_PROJECT_ID = 'p_c0de0000demo0001';
+const SECOND_PROJECT_ID = 'p_c0de0000pulse002';
+const MOCK_HOME = '/home/demo';
+const OPENCODE_CONFIG = `${MOCK_HOME}/.config/opencode/opencode.jsonc`;
+const OPENCODE_SKILL = `${MOCK_HOME}/.config/opencode/skills/cortex/SKILL.md`;
+
+interface NodeSeed {
+  key: string;
+  kind: NodeKind;
+  title: string;
+  content: string;
+  status?: string;
+  confidence?: number;
+  sourceUrl?: string;
+  filePath?: string;
+  tags: string[];
+  meta?: JsonValue;
+  evidence?: string[];
+  contradicts?: string[];
+  importance?: number;
+  accessCount?: number;
+  updatedH: number;
+}
+
+const DEMO_SEEDS: NodeSeed[] = [
+  // ---- sources
+  {
+    key: 's_wal', kind: 'source', title: 'SQLite WAL documentation',
+    content: 'Official SQLite write-ahead logging documentation. WAL mode enables concurrent readers with one writer and requires shared-memory files on a local filesystem. busy_timeout absorbs writer contention.',
+    status: 'retrieved', confidence: 0.95, sourceUrl: 'https://sqlite.org/wal.html',
+    tags: ['sqlite', 'docs', 'wal'], importance: 0.78, accessCount: 9, updatedH: 72,
+  },
+  {
+    key: 's_fts5', kind: 'source', title: 'SQLite FTS5 documentation',
+    content: 'FTS5 full-text search: BM25 ranking, unicode61 tokenizer, external content tables and prefix queries. Bundled with rusqlite, so no extension loading is required.',
+    status: 'retrieved', confidence: 0.95, sourceUrl: 'https://sqlite.org/fts5.html',
+    tags: ['sqlite', 'search', 'docs'], importance: 0.7, accessCount: 5, updatedH: 96,
+  },
+  {
+    key: 's_mcp', kind: 'source', title: 'MCP specification (2025-06-18)',
+    content: 'Model Context Protocol stdio transport: newline-delimited JSON-RPC 2.0 messages over stdin/stdout, initialize lifecycle, tools/list schemas and tools/call results.',
+    status: 'retrieved', confidence: 0.95, sourceUrl: 'https://modelcontextprotocol.io/specification/2025-06-18',
+    tags: ['mcp', 'spec', 'protocol'], importance: 0.72, accessCount: 6, updatedH: 80,
+  },
+  {
+    key: 's_opencode', kind: 'source', title: 'OpenCode MCP servers documentation',
+    content: 'OpenCode V2 configures local MCP servers under mcp.servers with type="local" and a command array; Code Mode keeps MCP tools in a compact catalog.',
+    status: 'retrieved', confidence: 0.9, sourceUrl: 'https://opencode.ai/docs/mcp-servers/',
+    tags: ['opencode', 'mcp', 'docs'], importance: 0.68, accessCount: 4, updatedH: 60,
+  },
+  {
+    key: 's_context', kind: 'source', title: 'Anthropic: effective context engineering for AI agents',
+    content: 'Context is a finite resource. Use just-in-time retrieval, compaction, structured notes and subagent isolation to keep the smallest high-signal token set.',
+    status: 'retrieved', confidence: 0.9,
+    sourceUrl: 'https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents',
+    tags: ['context', 'research', 'tokens'], importance: 0.7, accessCount: 7, updatedH: 54,
+  },
+  {
+    key: 's_tauri', kind: 'source', title: 'Tauri 2 security documentation',
+    content: 'Tauri capabilities restrict which commands a webview may call. Keep IPC commands narrow, validate inputs and never expose arbitrary shell execution.',
+    status: 'retrieved', confidence: 0.9, sourceUrl: 'https://v2.tauri.app/security/',
+    tags: ['tauri', 'security', 'docs'], importance: 0.62, accessCount: 3, updatedH: 110,
+  },
+
+  // ---- verified facts
+  {
+    key: 'f_wal', kind: 'fact', title: 'WAL enables concurrent readers with one writer',
+    content: 'In WAL mode readers do not block the writer and the writer does not block readers. Set busy_timeout to absorb bursts of concurrent writers. WAL needs shared memory, so keep the database on a local filesystem.',
+    status: 'verified', confidence: 0.95, sourceUrl: 'https://sqlite.org/wal.html',
+    tags: ['sqlite', 'wal', 'architecture'], evidence: ['s_wal'], importance: 0.9, accessCount: 12, updatedH: 0.4,
+  },
+  {
+    key: 'f_fts', kind: 'fact', title: 'FTS5 BM25 ranks lexical matches',
+    content: "SQLite FTS5 exposes bm25() for ranking and a unicode61 tokenizer with diacritic removal. It ships inside rusqlite's bundled SQLite, so no extension is required.",
+    status: 'verified', confidence: 0.92, sourceUrl: 'https://sqlite.org/fts5.html',
+    tags: ['sqlite', 'search', 'fts5'], evidence: ['s_fts5'], importance: 0.74, accessCount: 6, updatedH: 78,
+  },
+  {
+    key: 'f_mcp_stdio', kind: 'fact', title: 'MCP stdio is newline-delimited JSON-RPC 2.0',
+    content: 'Each JSON-RPC message is one line on stdin/stdout. Notifications have no id and receive no reply. Logs must go to stderr so stdout stays valid protocol traffic.',
+    status: 'verified', confidence: 0.95, sourceUrl: 'https://modelcontextprotocol.io/specification/2025-06-18',
+    tags: ['mcp', 'protocol', 'stdio'], evidence: ['s_mcp'], importance: 0.76, accessCount: 5, updatedH: 70,
+  },
+  {
+    key: 'f_opencode_mcp', kind: 'fact', title: 'OpenCode V2 configures local MCP servers in mcp.servers',
+    content: 'The V2 entry shape is type:"local" plus command:[...], with optional environment, cwd and disabled. A project-level server with the same name replaces the global entry entirely.',
+    status: 'verified', confidence: 0.93, sourceUrl: 'https://opencode.ai/docs/mcp-servers/',
+    tags: ['opencode', 'mcp', 'config'], evidence: ['s_opencode'], importance: 0.72, accessCount: 8, updatedH: 40,
+  },
+  {
+    key: 'f_tauri', kind: 'fact', title: 'Tauri IPC commands are the GUI attack surface',
+    content: 'The webview can only call commands allowed by capabilities. Every command must validate inputs, avoid path escapes and never expose arbitrary shell execution or secrets.',
+    status: 'verified', confidence: 0.9, sourceUrl: 'https://v2.tauri.app/security/',
+    tags: ['tauri', 'security', 'ipc'], evidence: ['s_tauri'], importance: 0.68, accessCount: 2, updatedH: 100,
+  },
+  {
+    key: 'f_context', kind: 'fact', title: 'Small high-signal context beats dumping history',
+    content: 'Context engineering guidance favours just-in-time retrieval, compaction and structured scratchpads over loading full conversation history or every available document.',
+    status: 'verified', confidence: 0.88,
+    sourceUrl: 'https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents',
+    tags: ['context', 'tokens', 'research'], evidence: ['s_context'], importance: 0.8, accessCount: 9, updatedH: 36,
+  },
+
+  // ---- claims & hypotheses
+  {
+    key: 'c_wal', kind: 'claim', title: 'WAL readers never block the single writer',
+    content: 'Verified against SQLite documentation: readers and writer do not block each other in WAL mode, provided shared memory is available. busy_timeout handles writer-writer contention at commit time.',
+    status: 'verified', confidence: 0.95, sourceUrl: 'https://sqlite.org/wal.html',
+    tags: ['sqlite', 'wal', 'concurrency'], evidence: ['s_wal', 'f_wal'], importance: 0.84, accessCount: 7, updatedH: 2.3,
+  },
+  {
+    key: 'c_pack_saves', kind: 'claim', title: 'Context packs reduce tokens versus dumping all memory',
+    content: 'Derived from context-engineering guidance and pack logs: packs include only ranked, budgeted nodes with truncated snippets, while the naive baseline loads every stored title and content. Expected savings grow with memory size.',
+    status: 'derived', confidence: 0.72,
+    tags: ['context', 'tokens', 'measurement'], evidence: ['s_context', 'f_context'],
+    meta: { measure: 'compare pack tokens_est with naive_tokens_est per task' }, importance: 0.8, accessCount: 6, updatedH: 4.5,
+  },
+  {
+    key: 'c_rollback', kind: 'claim', title: 'Auto-rollback stops compounding failed edits',
+    content: 'Hypothesis to validate with A/B runs: restoring the checkpoint and removing files created during a failed attempt prevents the next attempt from building on broken state. The recovery snapshot keeps rollback itself reversible.',
+    status: 'hypothesis', confidence: 0.62,
+    tags: ['safety', 'checkpoints', 'rollback'], importance: 0.7, accessCount: 3, updatedH: 18,
+  },
+  {
+    key: 'c_hash_risk', kind: 'claim', title: 'Hash embeddings may miss paraphrase recall',
+    content: 'Signed feature hashing captures lexical overlap and character 4-grams but not deep paraphrase. Hybrid BM25 plus graph expansion mitigates this; a small local ONNX embedder is a candidate upgrade.',
+    status: 'hypothesis', confidence: 0.48,
+    tags: ['embeddings', 'search', 'recall'], importance: 0.56, accessCount: 2, updatedH: 30,
+  },
+  {
+    key: 'c_hash_ok', kind: 'claim', title: 'Hash embeddings are sufficient for v0.1 recall',
+    content: "Hypothesis: zero-download deterministic embeddings are fast and private, and hybrid lexical scores cover most recall needs for a single developer's project memory. Validate with a labelled retrieval set before switching models.",
+    status: 'hypothesis', confidence: 0.45,
+    tags: ['embeddings', 'search', 'recall'], contradicts: ['c_hash_risk'], importance: 0.5, accessCount: 1, updatedH: 32,
+  },
+  {
+    key: 'c_caveman', kind: 'claim', title: 'Long style prompts always save tokens',
+    content: 'Refuted: long brevity manuals add input tokens on every request while independent A/B evidence shows only modest output reductions. A ~60-token conciseness rule plus deterministic output trimming is cheaper.',
+    status: 'refuted', confidence: 0.82,
+    tags: ['tokens', 'prompting', 'style'], importance: 0.48, accessCount: 4, updatedH: 140,
+  },
+
+  // ---- decisions
+  {
+    key: 'd_sqlite', kind: 'decision', title: 'Use SQLite WAL + content-addressed blobs for the core',
+    content: "Accepted: a single bundled SQLite file gives zero-config local-first storage, FTS5 search and multi-process access from MCP children plus the GUI. Checkpoints store zstd-compressed blobs keyed by BLAKE3 hash; no junk files are written into the user's repo.",
+    status: 'accepted', confidence: 0.9, tags: ['architecture', 'sqlite', 'safety'],
+    evidence: ['s_wal'], importance: 0.94, accessCount: 11, updatedH: 3.1,
+  },
+  {
+    key: 'd_tools', kind: 'decision', title: 'Expose seven compact MCP tools instead of dozens',
+    content: 'Accepted: context_pack, remember, search, link, checkpoint, verify and hygiene cover the whole workflow. Terse descriptions keep the Code Mode catalog small; the protocol details live in one lazily-loaded skill.',
+    status: 'accepted', confidence: 0.88, tags: ['mcp', 'tokens', 'design'],
+    evidence: ['f_mcp_stdio'], importance: 0.86, accessCount: 8, updatedH: 22,
+  },
+  {
+    key: 'd_truth', kind: 'decision', title: 'Enforce truth by construction in remember',
+    content: 'Accepted: verified or derived requires a source_url or evidence_ids; otherwise the write is rejected with an actionable error. Claims default to hypothesis, facts to unverified, and contradictions are explicit edges.',
+    status: 'accepted', confidence: 0.92, tags: ['truth', 'memory', 'design'], importance: 0.88, accessCount: 9, updatedH: 28,
+  },
+  {
+    key: 'd_embed', kind: 'decision', title: 'Start with local hash embeddings, keep a provider seam',
+    content: 'Accepted: 384-dimensional signed feature hashing of words and character 4-grams is deterministic, offline and fast enough for brute-force cosine over personal memory graphs. A remote or ONNX provider can implement the same interface later.',
+    status: 'accepted', confidence: 0.8, tags: ['embeddings', 'privacy', 'design'],
+    evidence: ['f_fts'], importance: 0.76, accessCount: 5, updatedH: 44,
+  },
+  {
+    key: 'd_gui', kind: 'decision', title: 'Build the GUI with Tauri 2 + React + Three.js',
+    content: 'Accepted: Tauri keeps the shell small and Rust-native, exposes only narrow validated commands, and lets the webview render a modern 3D brain with instanced neurons, additive synapses and bloom.',
+    status: 'accepted', confidence: 0.86, tags: ['gui', 'tauri', 'ux'],
+    evidence: ['f_tauri'], importance: 0.8, accessCount: 6, updatedH: 34,
+  },
+  {
+    key: 'd_data_dir', kind: 'decision', title: 'Keep Cortex data outside project folders',
+    content: 'Accepted: the database, blobs and skill files live under the OS data/config directory. Projects stay clean, snapshots never pollute git status, and backups are a single directory copy.',
+    status: 'accepted', confidence: 0.82, tags: ['architecture', 'privacy', 'data'], importance: 0.72, accessCount: 4, updatedH: 50,
+  },
+
+  // ---- dead ends
+  {
+    key: 'x_llm_pack', kind: 'dead_end', title: 'Do not call an LLM inside context_pack',
+    content: 'Tried during design: a summarizer model inside the pack builder duplicates the host model, adds latency and cost, and creates a second source of hallucination. Deterministic ranking with explicit node content is predictable and auditable.',
+    status: 'confirmed', confidence: 0.9, tags: ['context', 'cost', 'design'], importance: 0.82, accessCount: 7, updatedH: 5,
+  },
+  {
+    key: 'x_delete', kind: 'dead_end', title: 'Do not delete workspace files without a recovery snapshot',
+    content: 'Tried rollback without a pre-rollback snapshot in a prototype: a mistaken target destroyed new work with no undo. Always snapshot current state first; new files removed by rollback remain recoverable from the recovery checkpoint.',
+    status: 'confirmed', confidence: 0.93, tags: ['safety', 'checkpoints', 'rollback'], importance: 0.84, accessCount: 5, updatedH: 42,
+  },
+  {
+    key: 'x_lexical', kind: 'dead_end', title: 'Do not rely on lexical-only search',
+    content: 'Pure BM25 missed paraphrased memories and dead ends phrased with different words. Hybrid lexical plus signed-hash cosine, with graph expansion in context packs, fixed recall without an external service.',
+    status: 'confirmed', confidence: 0.86, tags: ['search', 'embeddings', 'recall'], evidence: ['f_fts'], importance: 0.7, accessCount: 3, updatedH: 66,
+  },
+  {
+    key: 'x_raw_outputs', kind: 'dead_end', title: 'Do not store raw tool outputs as memory nodes',
+    content: 'Confirmed: dumping logs and command output into the graph bloats search, leaks secrets and buries durable facts. Store concise summaries with file paths or source URLs; file state belongs in checkpoints.',
+    status: 'confirmed', confidence: 0.88, tags: ['memory', 'tokens', 'design'], importance: 0.74, accessCount: 4, updatedH: 58,
+  },
+
+  // ---- files & symbols
+  {
+    key: 'file_store', kind: 'file', title: 'store.rs — SQLite memory store',
+    content: 'Owns schema migration, projects, remember validation, secret redaction, deduplication, FTS5 + vector search and pack logging. Database opens with WAL, busy_timeout 5s, foreign keys ON and prepared statements only.',
+    status: 'current', confidence: 0.85, filePath: 'crates/core/src/store.rs', tags: ['code', 'sqlite', 'wal'],
+    meta: { language: 'rust', lines: '~1100' }, importance: 0.82, accessCount: 10, updatedH: 1.1,
+  },
+  {
+    key: 'file_context', kind: 'file', title: 'context.rs — Context Pack Builder',
+    content: 'Ranks project nodes with hybrid lexical + semantic signals, kind and status priors and focus-file boosts, then fills six budgeted sections (facts, decisions, dead ends, files, claims, ideas) with provenance and truth warnings.',
+    status: 'current', confidence: 0.85, filePath: 'crates/core/src/context.rs', tags: ['code', 'context', 'tokens'],
+    meta: { language: 'rust' }, importance: 0.78, accessCount: 6, updatedH: 12,
+  },
+  {
+    key: 'file_checkpoint', kind: 'file', title: 'checkpoint.rs — snapshots and rollback',
+    content: 'Walks the workspace ignoring VCS/build dirs and symlinks, stores zstd blobs by hash, writes a recovery snapshot before rollback, restores modified/deleted files and removes files created after the checkpoint.',
+    status: 'current', confidence: 0.88, filePath: 'crates/core/src/checkpoint.rs', tags: ['code', 'safety', 'checkpoints'],
+    meta: { language: 'rust' }, importance: 0.8, accessCount: 7, updatedH: 8,
+  },
+  {
+    key: 'file_redact', kind: 'file', title: 'redact.rs — secret redaction',
+    content: 'Redacts private key blocks, sk-/ghp_/AWS/Slack/Google tokens, bearer tokens and generic credential assignments before persisting memory or printing scan previews; keeps obvious placeholders untouched.',
+    status: 'current', confidence: 0.9, filePath: 'crates/core/src/redact.rs', tags: ['code', 'security', 'secrets'],
+    meta: { language: 'rust' }, importance: 0.68, accessCount: 2, updatedH: 48,
+  },
+  {
+    key: 'file_mcp', kind: 'file', title: 'mcp.rs — seven-tool MCP stdio server',
+    content: 'Implements newline-delimited JSON-RPC 2.0 for initialize, ping, tools/list, tools/call, resources and prompts; advertises terse tool schemas and never writes logs to stdout.',
+    status: 'current', confidence: 0.86, filePath: 'crates/core/src/mcp.rs', tags: ['code', 'mcp', 'protocol'],
+    meta: { language: 'rust' }, importance: 0.76, accessCount: 5, updatedH: 20,
+  },
+  {
+    key: 'file_workspace', kind: 'file', title: 'src/lib.rs — demo workspace token helper',
+    content: 'Sample source file in the demo workspace. Shown in the brain map so file nodes, checkpoints and hygiene results have a concrete workspace to reference.',
+    status: 'current', confidence: 0.8, filePath: 'src/lib.rs', tags: ['demo', 'code', 'tokens'],
+    meta: { language: 'rust' }, importance: 0.46, accessCount: 1, updatedH: 7,
+  },
+
+  // ---- ideas
+  {
+    key: 'idea_read_gate', kind: 'idea', title: 'Read-gate plugin for OpenCode',
+    content: 'Intercept broad read calls in a plugin: serve a cached file summary plus hashes and line hints unless the file changed, and nudge the agent to call context_pack first. This is the most direct way to prevent redundant reads.',
+    status: 'exploring', confidence: 0.65, tags: ['plugin', 'opencode', 'context'],
+    meta: { novelty: 0.76, impact: 0.9, feasibility: 0.65, effort: 'M' }, importance: 0.74, accessCount: 4, updatedH: 12,
+  },
+  {
+    key: 'idea_packs', kind: 'idea', title: 'Speculative context packs per subagent role',
+    content: 'Precompute small role-specific packs (explorer, reviewer, tester) so parallel subagents start with 400–600 token packs instead of exploring the same files independently.',
+    status: 'proposed', confidence: 0.5, tags: ['context', 'subagents', 'tokens'],
+    meta: { novelty: 0.66, impact: 0.72, feasibility: 0.58, effort: 'M' }, importance: 0.6, accessCount: 2, updatedH: 52,
+  },
+  {
+    key: 'idea_contradiction', kind: 'idea', title: 'Contradiction radar on new claims',
+    content: 'When a new claim is stored, automatically surface high-similarity existing claims with opposing status or refuting evidence and suggest a contradiction link for the agent to resolve.',
+    status: 'proposed', confidence: 0.55, tags: ['truth', 'memory', 'claims'],
+    meta: { novelty: 0.72, impact: 0.8, feasibility: 0.76, effort: 'S' }, importance: 0.64, accessCount: 3, updatedH: 56,
+  },
+  {
+    key: 'idea_tour', kind: 'idea', title: 'Guided brain-region onboarding tour',
+    content: 'An optional 20-second camera tour explaining each brain region and colour, with a skip button, so first-time vibe coders understand the graph without reading documentation.',
+    status: 'proposed', confidence: 0.6, tags: ['gui', 'onboarding', 'ux'],
+    meta: { novelty: 0.48, impact: 0.62, feasibility: 0.9, effort: 'S' }, importance: 0.5, accessCount: 1, updatedH: 64,
+  },
+  {
+    key: 'idea_bench', kind: 'idea', title: 'Shareable anonymized pack benchmarks',
+    content: 'Export only aggregate token and success metrics from context packs and checkpoint runs so users can compare configurations without sharing code or memory content.',
+    status: 'parked', confidence: 0.4, tags: ['benchmark', 'privacy', 'tokens'],
+    meta: { novelty: 0.8, impact: 0.58, feasibility: 0.32, effort: 'L' }, importance: 0.42, accessCount: 1, updatedH: 90,
+  },
+
+  // ---- tasks & notes
+  {
+    key: 'task_ab', kind: 'task', title: 'Design A/B test: context packs vs baseline',
+    content: "Pick 8–12 representative tasks from the user's own session log, run each with and without context packs, and compare tokens per successful task, repeated reads, time and quality score.",
+    status: 'in_progress', confidence: 0.7, tags: ['experiment', 'tokens', 'context'], importance: 0.68, accessCount: 3, updatedH: 26,
+  },
+  {
+    key: 'task_plugin', kind: 'task', title: 'Prototype OpenCode read-gate plugin',
+    content: 'Use V2 plugin hooks to observe read calls and store file summaries; keep the plugin opt-in and fail-open so it never blocks the host agent.',
+    status: 'open', confidence: 0.6, tags: ['plugin', 'opencode', 'context'], importance: 0.58, accessCount: 2, updatedH: 46,
+  },
+  {
+    key: 'task_threat', kind: 'task', title: 'Threat-model MCP server and Tauri IPC',
+    content: 'Review path traversal, symlink swaps, secret leakage, prompt injection through stored content, dependency supply chain and config merge safety; record findings in docs/SECURITY.md.',
+    status: 'open', confidence: 0.65, tags: ['security', 'mcp', 'tauri'], importance: 0.66, accessCount: 2, updatedH: 38,
+  },
+  {
+    key: 'note_budget', kind: 'note', title: 'Default pack budget 1200 tokens works for focused tasks',
+    content: 'Observation from manual runs: 600–1200 tokens covers a focused bug fix with facts, one or two decisions, dead ends and the relevant file summaries. Reserve 2500–4000 for architecture work across several modules.',
+    status: 'unverified', confidence: 0.55, tags: ['context', 'tokens', 'budget'], importance: 0.52, accessCount: 2, updatedH: 30,
+  },
+  {
+    key: 'note_skill', kind: 'note', title: 'One lazily-loaded skill keeps prefix overhead tiny',
+    content: 'OpenCode lists skills in the system prefix but only loads SKILL.md when invoked. Keeping one cortex skill (~35-token description) and moving details into tool descriptions keeps the always-on cost low.',
+    status: 'unverified', confidence: 0.6, tags: ['opencode', 'tokens', 'skill'], importance: 0.5, accessCount: 6, updatedH: 62,
+  },
+];
+
+const DEMO_LINKS: Array<[string, string, string, string | null, number]> = [
+  ['x_llm_pack', 'd_tools', 'dead_end_for', 'Pack building stays deterministic', 0.9],
+  ['x_delete', 'd_sqlite', 'dead_end_for', 'Recovery snapshot is mandatory', 0.9],
+  ['x_raw_outputs', 'd_truth', 'dead_end_for', 'Store facts, not logs', 0.9],
+  ['x_lexical', 'd_embed', 'dead_end_for', 'Hybrid retrieval avoids the lexical-only trap', 0.9],
+  ['c_pack_saves', 'd_tools', 'relates_to', 'Pack savings motivate the context_pack tool', 0.72],
+  ['c_rollback', 'file_checkpoint', 'derived_from', 'Auto-rollback is implemented by verify + checkpoint', 0.82],
+  ['c_rollback', 'task_ab', 'relates_to', 'Needs A/B evidence', 0.68],
+  ['idea_read_gate', 'task_plugin', 'part_of', 'First plugin prototype', 0.86],
+  ['idea_packs', 'task_ab', 'relates_to', null, 0.7],
+  ['idea_contradiction', 'd_truth', 'relates_to', null, 0.74],
+  ['idea_bench', 'c_pack_saves', 'relates_to', 'Measurement depends on pack metrics', 0.66],
+  ['file_store', 'd_sqlite', 'part_of', null, 0.85],
+  ['file_context', 'd_tools', 'part_of', null, 0.82],
+  ['file_checkpoint', 'd_sqlite', 'part_of', 'Content-addressed blobs live beside the DB', 0.84],
+  ['file_redact', 'd_truth', 'part_of', null, 0.78],
+  ['file_mcp', 'd_tools', 'part_of', null, 0.86],
+  ['task_threat', 'd_gui', 'relates_to', 'Audit the GUI IPC surface', 0.7],
+  ['note_budget', 'file_context', 'relates_to', null, 0.64],
+  ['note_skill', 'd_tools', 'relates_to', null, 0.68],
+  ['f_context', 'c_pack_saves', 'supports', 'Just-in-time context supports pack design', 0.92],
+  ['f_mcp_stdio', 'd_tools', 'supports', null, 0.9],
+  ['f_wal', 'd_sqlite', 'supports', null, 0.92],
+  ['f_tauri', 'd_gui', 'supports', null, 0.9],
+  ['task_plugin', 'idea_read_gate', 'relates_to', null, 0.72],
+  ['file_workspace', 'file_store', 'part_of', 'Demo token helper mirrors the estimate_tokens convention', 0.6],
+];
+
+const SECOND_SEEDS: NodeSeed[] = [
+  {
+    key: 'p_fact1', kind: 'fact', title: 'Stripe webhook signatures use HMAC-SHA256',
+    content: 'Stripe signs every webhook with your endpoint secret. Verify the raw request body against the stripe-signature header within the 5 minute tolerance window.',
+    status: 'verified', confidence: 0.94, sourceUrl: 'https://docs.stripe.com/webhooks#verify-manually',
+    tags: ['stripe', 'webhooks', 'billing'], importance: 0.8, accessCount: 5, updatedH: 3,
+  },
+  {
+    key: 'p_src1', kind: 'source', title: 'Stripe webhooks: verify manually',
+    content: 'Official Stripe guide for verifying webhook signatures manually, including timestamp tolerance and raw body handling.',
+    status: 'retrieved', confidence: 0.95, sourceUrl: 'https://docs.stripe.com/webhooks#verify-manually',
+    tags: ['stripe', 'webhooks', 'docs'], importance: 0.66, accessCount: 3, updatedH: 26,
+  },
+  {
+    key: 'p_dec1', kind: 'decision', title: 'Use raw body parser only on /api/webhooks/stripe',
+    content: 'Accepted: mount express.raw({ type: "application/json" }) before the JSON parser for the webhook route so signature verification sees the exact bytes Stripe signed.',
+    status: 'accepted', confidence: 0.88, tags: ['stripe', 'webhooks', 'api'], importance: 0.84, accessCount: 6, updatedH: 4,
+  },
+  {
+    key: 'p_file1', kind: 'file', title: 'route.ts — Stripe webhook handler',
+    content: 'Verifies the signature, deduplicates events by event.id in Postgres, then dispatches invoice.paid and customer.subscription.updated to the billing service.',
+    status: 'current', confidence: 0.86, filePath: 'app/api/webhooks/stripe/route.ts', tags: ['code', 'stripe', 'webhooks'],
+    importance: 0.78, accessCount: 8, updatedH: 2,
+  },
+  {
+    key: 'p_dead1', kind: 'dead_end', title: 'Do not call the Stripe API inside the webhook before returning 200',
+    content: 'Confirmed: slow Stripe API calls inside the handler made retries pile up and duplicated invoices. Return 200 immediately, enqueue the event, and process it asynchronously.',
+    status: 'confirmed', confidence: 0.9, tags: ['stripe', 'webhooks', 'reliability'], importance: 0.74, accessCount: 4, updatedH: 30,
+  },
+  {
+    key: 'p_claim1', kind: 'claim', title: 'Duplicate webhook deliveries are harmless once events are idempotent',
+    content: 'Hypothesis: storing processed event.id values with a unique constraint makes retries safe. Needs a replay test against the staging endpoint before relying on it.',
+    status: 'hypothesis', confidence: 0.5, tags: ['stripe', 'webhooks', 'idempotency'], importance: 0.55, accessCount: 1, updatedH: 20,
+  },
+  {
+    key: 'p_task1', kind: 'task', title: 'Add replay test for duplicate invoice.paid events',
+    content: 'Send the same signed event twice with the Stripe CLI and assert only one invoice email is queued. Record the outcome as a verification.',
+    status: 'open', confidence: 0.6, tags: ['testing', 'stripe', 'webhooks'], importance: 0.6, accessCount: 2, updatedH: 8,
+  },
+  {
+    key: 'p_note1', kind: 'note', title: 'Stripe CLI listen secret rotates every session',
+    content: 'The whsec_ value printed by `stripe listen` changes each time you restart the forwarder; update .env.local before testing locally.',
+    status: 'unverified', confidence: 0.55, tags: ['stripe', 'local-dev', 'webhooks'], importance: 0.45, accessCount: 2, updatedH: 14,
+  },
+];
+
+const SECOND_LINKS: Array<[string, string, string, string | null, number]> = [
+  ['p_src1', 'p_fact1', 'supports', 'Signature scheme documented by Stripe', 0.95],
+  ['p_dec1', 'p_fact1', 'derived_from', null, 0.82],
+  ['p_file1', 'p_dec1', 'part_of', null, 0.86],
+  ['p_dead1', 'p_file1', 'dead_end_for', 'Keep the handler fast', 0.9],
+  ['p_claim1', 'p_file1', 'relates_to', null, 0.66],
+  ['p_task1', 'p_claim1', 'relates_to', 'Validate idempotency hypothesis', 0.74],
+  ['p_note1', 'p_file1', 'touches', null, 0.58],
+];
+
+// ---------------------------------------------------------------------------
+// Similarity + seeding
+// ---------------------------------------------------------------------------
+
+function nodeText(n: Node): string {
+  return `${n.title} ${n.content} ${n.tags.join(' ')}`.toLowerCase();
+}
+
+function similarity(a: Node, b: Node): number {
+  const tagsA = new Set(a.tags);
+  const tagsB = new Set(b.tags);
+  let sharedTags = 0;
+  for (const t of tagsA) if (tagsB.has(t)) sharedTags++;
+  const tagScore = sharedTags / Math.max(1, Math.min(tagsA.size, tagsB.size));
+  const tokensA = new Set(tokenize(nodeText(a)));
+  const tokensB = new Set(tokenize(nodeText(b)));
+  let sharedTokens = 0;
+  for (const t of tokensA) if (tokensB.has(t)) sharedTokens++;
+  const tokScore = sharedTokens / Math.max(1, Math.min(tokensA.size, tokensB.size));
+  return Math.min(1, 0.62 * tagScore + 0.5 * tokScore);
+}
+
+function addSemanticEdges(state: MockDb, projectId: string, node: Node, maxNew = 4): number {
+  const candidates = state.nodes
+    .filter((n) => n.projectId === projectId && n.id !== node.id)
+    .map((n) => ({ n, score: similarity(node, n) }))
+    .filter((c) => c.score >= 0.34)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, maxNew);
+  let added = 0;
+  for (const { n, score } of candidates) {
+    const [from, to] = node.id < n.id ? [node.id, n.id] : [n.id, node.id];
+    const exists = state.edges.some(
+      (e) => e.projectId === projectId && e.fromId === from && e.toId === to && e.relation === 'similar_to',
+    );
+    if (exists) continue;
+    state.edges.push({
+      id: state.nextEdgeId++,
+      projectId,
+      fromId: from,
+      toId: to,
+      relation: 'similar_to',
+      weight: Number(score.toFixed(3)),
+      note: null,
+      createdAt: Math.max(node.createdAt, n.createdAt),
+    });
+    added++;
+  }
+  return added;
+}
+
+function seedProjectNodes(state: MockDb, projectId: string, seeds: NodeSeed[], links: typeof DEMO_LINKS): Map<string, string> {
+  const ids = new Map<string, string>();
+  const made: Node[] = [];
+  for (const seed of seeds) {
+    const id = makeId('n', `${projectId}:${seed.key}`);
+    ids.set(seed.key, id);
+    const updatedAt = BASE_TIME - seed.updatedH * HOUR;
+    const createdAt = updatedAt - (6 + (seed.updatedH % 9)) * DAY;
+    const node: Node = {
+      id,
+      projectId,
+      kind: seed.kind,
+      title: seed.title,
+      content: seed.content,
+      summary: null,
+      status: seed.status ?? KIND_STATUSES[seed.kind][0],
+      confidence: seed.confidence ?? defaultConfidence(seed.kind, seed.status ?? KIND_STATUSES[seed.kind][0]),
+      sourceUrl: seed.sourceUrl ?? null,
+      filePath: seed.filePath ?? null,
+      contentHash: hex(hashBytes(seed.title + seed.content)),
+      tags: seed.tags,
+      meta: seed.meta ?? null,
+      importance: seed.importance ?? 0.5,
+      accessCount: seed.accessCount ?? 0,
+      createdAt,
+      updatedAt,
+    };
+    state.nodes.push(node);
+    made.push(node);
+  }
+  // Evidence / contradiction edges (keyed by seed keys).
+  seeds.forEach((seed, idx) => {
+    const node = made[idx];
+    for (const ev of seed.evidence ?? []) {
+      const target = ids.get(ev);
+      if (target) {
+        state.edges.push({
+          id: state.nextEdgeId++, projectId, fromId: target, toId: node.id,
+          relation: 'supports', weight: 0.95, note: null, createdAt: node.createdAt,
+        });
+      }
+    }
+    for (const con of seed.contradicts ?? []) {
+      const target = ids.get(con);
+      if (target) {
+        state.edges.push({
+          id: state.nextEdgeId++, projectId, fromId: node.id, toId: target,
+          relation: 'contradicts', weight: 1.0, note: 'marked by remember', createdAt: node.createdAt,
+        });
+      }
+    }
+  });
+  // Explicit links.
+  for (const [fromKey, toKey, relation, note, weight] of links) {
+    const fromId = ids.get(fromKey);
+    const toId = ids.get(toKey);
+    if (!fromId || !toId) continue;
+    state.edges.push({
+      id: state.nextEdgeId++, projectId, fromId, toId, relation, weight, note,
+      createdAt: BASE_TIME - 3 * DAY,
+    });
+  }
+  // Semantic edges, generated in seed order with an even spread.
+  for (const node of made) addSemanticEdges(state, projectId, node, 3);
+  return ids;
+}
+
+function createInitialDb(): MockDb {
+  const state: MockDb = {
+    projects: [],
+    nodes: [],
+    edges: [],
+    packs: [],
+    checkpoints: [],
+    verifications: [],
+    hygiene: new Map(),
+    nextEdgeId: 1,
+    seq: 1,
+    opencode: { configured: false, skillInstalled: false },
+  };
+
+  const demo: Project = {
+    id: DEMO_PROJECT_ID,
+    name: 'Cortex Demo',
+    rootPath: `${MOCK_HOME}/.local/share/cortex/demo-workspace`,
+    createdAt: BASE_TIME - 12 * DAY,
+    updatedAt: BASE_TIME - 0.2 * HOUR,
+  };
+  const second: Project = {
+    id: SECOND_PROJECT_ID,
+    name: 'pulse-billing',
+    rootPath: `${MOCK_HOME}/projects/pulse-billing`,
+    createdAt: BASE_TIME - 4 * DAY,
+    updatedAt: BASE_TIME - 1 * HOUR,
+  };
+  state.projects.push(demo, second);
+
+  seedProjectNodes(state, demo.id, DEMO_SEEDS, DEMO_LINKS);
+  seedProjectNodes(state, second.id, SECOND_SEEDS, SECOND_LINKS);
+
+  // Context history for the demo project.
+  const demoPacks: Array<[string, number, number, number, number, number]> = [
+    ['Fix SQLite WAL busy timeout in crates/core/src/store.rs', 1200, 1042, 3396, 11, 1.2],
+    ['Add a new MCP tool with validation and tests', 1200, 968, 3412, 9, 21],
+    ['Design checkpoint rollback for failed edits', 800, 742, 3396, 7, 47],
+  ];
+  demoPacks.forEach(([task, budget, tokens, naive, items, hoursAgo], idx) => {
+    state.packs.push({
+      projectId: demo.id,
+      id: makeId('k', `seed-pack-${idx}`),
+      task,
+      budgetTokens: budget,
+      tokensEst: tokens,
+      naiveTokensEst: naive,
+      itemsCount: items,
+      createdAt: BASE_TIME - hoursAgo * HOUR,
+    });
+  });
+
+  // Checkpoints + verifications for the demo project.
+  const cpBaselineId = makeId('c', 'demo-baseline');
+  const cpLatestId = makeId('c', 'before-wal-timeout');
+  const cpRecoveryId = makeId('c', 'recovery-wal-timeout');
+  state.checkpoints.push(
+    {
+      id: cpRecoveryId, projectId: demo.id, label: 'before rollback demo baseline', kind: 'rollback-recovery',
+      createdAt: BASE_TIME - 25 * HOUR + 4 * 60_000, fileCount: 6, byteCount: 19244, meta: { skippedLarge: 0, truncated: false },
+    },
+    {
+      id: cpLatestId, projectId: demo.id, label: 'before WAL timeout fix', kind: 'manual',
+      createdAt: BASE_TIME - 3 * HOUR, fileCount: 6, byteCount: 19180, meta: { skippedLarge: 0, truncated: false },
+    },
+    {
+      id: cpBaselineId, projectId: demo.id, label: 'demo baseline', kind: 'manual',
+      createdAt: BASE_TIME - 25 * HOUR, fileCount: 4, byteCount: 14820, meta: { skippedLarge: 0, truncated: false },
+    },
+  );
+  state.verifications.push(
+    {
+      id: makeId('v', 'demo-check'), projectId: demo.id, checkpointId: cpBaselineId,
+      name: 'Demo check: unit tests', command: 'cargo test', result: 'pass',
+      notes: 'Sample verification record to preview the checkpoints view.',
+      autoReverted: false, rollbackSummary: null, createdAt: BASE_TIME - 25 * HOUR + 10 * 60_000,
+    },
+    {
+      id: makeId('v', 'wal-test'), projectId: demo.id, checkpointId: cpLatestId,
+      name: 'cargo test after WAL timeout edit', command: 'cargo test -p cortex-core store::tests', result: 'fail',
+      notes: '3 tests failed: lock contention in concurrent_writes. The busy_timeout patch was reverted automatically.',
+      autoReverted: true,
+      rollbackSummary: `auto-rolled back ${cpLatestId}: restored 2, removed 1 new file(s); recovery ${cpRecoveryId}`,
+      createdAt: BASE_TIME - 2.6 * HOUR,
+    },
+    {
+      id: makeId('v', 'clippy'), projectId: demo.id, checkpointId: null,
+      name: 'clippy --all-targets', command: 'cargo clippy --all-targets -- -D warnings', result: 'pass',
+      notes: null, autoReverted: false, rollbackSummary: null, createdAt: BASE_TIME - 20 * HOUR,
+    },
+  );
+
+  // Hygiene findings for the demo workspace.
+  state.hygiene.set(demo.id, {
+    scannedFiles: 48,
+    scannedAt: BASE_TIME - 0.1 * HOUR,
+    issues: [
+      {
+        path: '.env', kind: 'sensitive_file', severity: 'high',
+        detail: 'sensitive file is not ignored; ensure it is git-ignored and never committed', cleanable: false,
+      },
+      {
+        path: 'src/integrations/opencode.ts', kind: 'secret', severity: 'high',
+        detail: 'line 42: suspected API secret key: const apiKey = "sk-live-••••••••••••"', cleanable: false,
+      },
+      {
+        path: '.github/workflows/release.yml', kind: 'secret', severity: 'high',
+        detail: 'line 28: suspected GitHub token: GH_TOKEN: ghp_••••••••••••••••', cleanable: false,
+      },
+      {
+        path: 'config/dev.json', kind: 'secret', severity: 'high',
+        detail: 'line 7: suspected hardcoded credential: "client_secret": "••••••••••••"', cleanable: false,
+      },
+      { path: '.DS_Store', kind: 'junk', severity: 'medium', detail: 'OS metadata file', cleanable: true },
+      { path: 'crates/gui/.DS_Store', kind: 'junk', severity: 'medium', detail: 'OS metadata file', cleanable: true },
+      { path: 'notes.tmp', kind: 'junk', severity: 'medium', detail: 'temporary file', cleanable: true },
+      { path: 'crates/core/src/store.rs.swp', kind: 'junk', severity: 'medium', detail: 'editor swap file', cleanable: true },
+      { path: 'README.md~', kind: 'junk', severity: 'medium', detail: 'editor backup file', cleanable: true },
+      { path: 'patches/wal-timeout.rej', kind: 'junk', severity: 'medium', detail: 'patch reject/backup file', cleanable: true },
+      { path: 'docs/draft-notes.md', kind: 'untracked', severity: 'low', detail: 'untracked file: review, commit, or remove', cleanable: false },
+      { path: 'scripts/bench_packs.sh', kind: 'untracked', severity: 'low', detail: 'untracked file: review, commit, or remove', cleanable: false },
+    ],
+  });
+
+  return state;
+}
+
+function getDb(): MockDb {
+  if (!db) db = createInitialDb();
+  return db;
+}
+
+function requireProject(state: MockDb, projectId: string): Project {
+  const p = state.projects.find((x) => x.id === projectId);
+  if (!p) throw new Error(`project ${projectId} not found`);
+  return p;
+}
+
+function requireRoot(project: Project): string {
+  if (!project.rootPath) {
+    throw new Error(
+      'project has no workspace root; run `cortex init` inside your project directory or open a project folder in the GUI',
+    );
+  }
+  return project.rootPath;
+}
+
+// ---------------------------------------------------------------------------
+// DTO mappers
+// ---------------------------------------------------------------------------
+
+function nodeLite(n: Node): NodeLite {
+  return {
+    id: n.id,
+    kind: n.kind,
+    title: n.title,
+    status: n.status,
+    confidence: n.confidence ?? 0.5,
+    region: KIND_REGION[n.kind],
+    summary: n.summary ?? truncate(collapseWs(n.content), 160),
+    filePath: n.filePath,
+    sourceUrl: n.sourceUrl,
+    updatedAt: n.updatedAt,
+  };
+}
+
+function edgeDto(e: MockEdge): Edge {
+  return {
+    id: e.id, projectId: e.projectId, fromId: e.fromId, toId: e.toId, relation: e.relation,
+    weight: e.weight, note: e.note, createdAt: e.createdAt,
+  };
+}
+
+function projectNodes(state: MockDb, projectId: string): Node[] {
+  return state.nodes.filter((n) => n.projectId === projectId);
+}
+
+function projectEdges(state: MockDb, projectId: string): MockEdge[] {
+  return state.edges.filter((e) => e.projectId === projectId);
+}
+
+// ---------------------------------------------------------------------------
+// Command implementations
+// ---------------------------------------------------------------------------
+
+function mockBootstrap() {
+  const state = getDb();
+  return {
+    version: '0.1.0',
+    dataDir: `${MOCK_HOME}/.local/share/cortex`,
+    dbBytes: 286720 + state.nodes.length * 4096 + state.packs.length * 2048,
+    embeddingModel: 'cortex-hash-v1',
+    embeddingDim: 384,
+    projects: [...state.projects].sort((a, b) => b.updatedAt - a.updatedAt),
+    mcpToolCount: 7,
+    mcpToolTokens: 1043,
+  };
+}
+
+function mockOpenProject(path: string): Project {
+  const state = getDb();
+  const trimmed = path.trim();
+  if (!trimmed) throw new Error('Please enter a folder path.');
+  const normalized = trimmed.startsWith('~/') ? `${MOCK_HOME}/${trimmed.slice(2)}` : trimmed.replace(/\/+$/, '');
+  const existing = state.projects.find((p) => p.rootPath === normalized);
+  if (existing) {
+    existing.updatedAt = now();
+    return existing;
+  }
+  const segments = normalized.split('/').filter(Boolean);
+  const rawName = segments[segments.length - 1] ?? 'untitled';
+  const name = rawName.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  const project: Project = {
+    id: makeId('p', `${normalized}:${state.seq++}`),
+    name,
+    rootPath: normalized,
+    createdAt: now(),
+    updatedAt: now(),
+  };
+  state.projects.push(project);
+  state.hygiene.set(project.id, { scannedFiles: 0, issues: [], scannedAt: now() });
+  return project;
+}
+
+function mockSeedDemo(): Project {
+  const state = getDb();
+  const existing = state.projects.find((p) => p.id === DEMO_PROJECT_ID);
+  if (existing) {
+    existing.updatedAt = now();
+    return existing;
+  }
+  db = createInitialDb();
+  return requireProject(getDb(), DEMO_PROJECT_ID);
+}
+
+function mockGraph(projectId: string): GraphData {
+  const state = getDb();
+  requireProject(state, projectId);
+  const nodes = projectNodes(state, projectId);
+  const edges = projectEdges(state, projectId);
+  const degree = new Map<string, number>();
+  for (const e of edges) {
+    degree.set(e.fromId, (degree.get(e.fromId) ?? 0) + 1);
+    degree.set(e.toId, (degree.get(e.toId) ?? 0) + 1);
+  }
+  const graphNodes: GraphNode[] = nodes.map((n) => ({
+    id: n.id,
+    kind: n.kind,
+    title: n.title,
+    summary: n.summary ?? truncate(collapseWs(n.content), 180),
+    status: n.status,
+    confidence: n.confidence ?? 0.5,
+    region: KIND_REGION[n.kind],
+    pos: brainPosition(n.id, n.kind),
+    importance: n.importance,
+    degree: degree.get(n.id) ?? 0,
+    tags: n.tags,
+    filePath: n.filePath,
+    sourceUrl: n.sourceUrl,
+    createdAt: n.createdAt,
+    updatedAt: n.updatedAt,
+    accessCount: n.accessCount,
+  }));
+  // Keep strongest edges if a mock project grows huge (mirrors core limit).
+  let graphEdges: GraphEdge[] = edges.map((e) => ({
+    id: e.id, source: e.fromId, target: e.toId, relation: e.relation, weight: e.weight,
+    semantic: e.relation === 'similar_to', note: e.note,
+  }));
+  if (graphEdges.length > 12000) {
+    graphEdges = graphEdges
+      .sort((a, b) => Number(a.semantic) - Number(b.semantic) || b.weight - a.weight)
+      .slice(0, 12000);
+  }
+  return { nodes: graphNodes, edges: graphEdges };
+}
+
+function mockOverview(projectId: string): Overview {
+  const state = getDb();
+  requireProject(state, projectId);
+  const nodes = projectNodes(state, projectId);
+  const edges = projectEdges(state, projectId);
+  const byKind: Record<string, number> = {};
+  const byStatus: Record<string, number> = {};
+  for (const n of nodes) {
+    byKind[n.kind] = (byKind[n.kind] ?? 0) + 1;
+    byStatus[n.status] = (byStatus[n.status] ?? 0) + 1;
+  }
+  const packs = state.packs.filter((p) => p.projectId === projectId);
+  const cps = state.checkpoints.filter((c) => c.projectId === projectId);
+  const vers = state.verifications.filter((v) => v.projectId === projectId);
+  const claims = nodes.filter((n) => n.kind === 'claim' || n.kind === 'fact');
+  const claimsVerified = claims.filter((n) => n.status === 'verified').length;
+  const served = packs.reduce((s, p) => s + p.tokensEst, 0);
+  const naive = packs.reduce((s, p) => s + p.naiveTokensEst, 0);
+  const stats: ProjectStats = {
+    projectId,
+    totalNodes: nodes.length,
+    totalEdges: edges.length,
+    byKind,
+    byStatus,
+    claimsTotal: claims.length,
+    claimsVerified,
+    contextPacks: packs.length,
+    contextTokensServed: served,
+    contextTokensNaive: naive,
+    checkpoints: cps.length,
+    verifications: vers.length,
+    verificationsFailed: vers.filter((v) => v.result !== 'pass').length,
+    dbBytes: 286720 + state.nodes.length * 4096,
+  };
+  const regions: RegionCount[] = REGIONS.map((region) => ({
+    region,
+    count: nodes.filter((n) => KIND_REGION[n.kind] === region).length,
+  }));
+  const recent = [...nodes]
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, 8)
+    .map(nodeLite);
+  return {
+    stats,
+    recent,
+    regions,
+    verifiedRatio: claims.length > 0 ? claimsVerified / claims.length : 0,
+    tokensSaved: Math.max(0, naive - served),
+  };
+}
+
+function mockNodeDetail(projectId: string, id: string): NodeDetail {
+  const state = getDb();
+  requireProject(state, projectId);
+  const node = state.nodes.find((n) => n.projectId === projectId && n.id === id);
+  if (!node) throw new Error(`node ${id} not found`);
+  const edges = projectEdges(state, projectId).filter((e) => e.fromId === id || e.toId === id);
+  let evidenceCount = 0;
+  let contradictionCount = 0;
+  const links: LinkView[] = [];
+  for (const e of edges) {
+    const otherId = e.fromId === id ? e.toId : e.fromId;
+    if (e.relation === 'supports' && e.toId === id) evidenceCount++;
+    if (e.relation === 'contradicts') contradictionCount++;
+    const other = state.nodes.find((n) => n.projectId === projectId && n.id === otherId);
+    if (other) {
+      links.push({
+        edge: edgeDto(e),
+        other: nodeLite(other),
+        direction: e.fromId === id ? 'out' : 'in',
+      });
+    }
+  }
+  links.sort((a, b) => b.edge.weight - a.edge.weight);
+  return { node, links, evidenceCount, contradictionCount };
+}
+
+function scoreNodeForQuery(node: Node, tokens: string[], rawQuery: string): { score: number; lexical: number; semantic: number } {
+  if (tokens.length === 0) return { score: 0, lexical: 0, semantic: 0 };
+  const title = node.title.toLowerCase();
+  const tags = node.tags.join(' ').toLowerCase();
+  const body = `${node.content} ${node.summary ?? ''}`.toLowerCase();
+  let hits = 0;
+  for (const tk of tokens) {
+    let w = 0;
+    if (title.includes(tk)) w = 3;
+    else if (tags.includes(tk)) w = 2.2;
+    else if (body.includes(tk)) w = 1.2;
+    else if (node.kind === tk || node.status === tk) w = 1.5;
+    hits += w;
+  }
+  const lexical = Math.min(1, hits / (tokens.length * 3));
+  // Character-bigram Dice overlap as a lightweight semantic proxy.
+  const a = rawQuery.toLowerCase().replace(/\s+/g, '');
+  const b = `${title} ${tags}`.replace(/\s+/g, '');
+  const grams = new Map<string, number>();
+  for (let i = 0; i < a.length - 1; i++) grams.set(a.slice(i, i + 2), (grams.get(a.slice(i, i + 2)) ?? 0) + 1);
+  let overlap = 0;
+  for (let i = 0; i < b.length - 1; i++) {
+    const g = b.slice(i, i + 2);
+    const count = grams.get(g) ?? 0;
+    if (count > 0) {
+      overlap++;
+      grams.set(g, count - 1);
+    }
+  }
+  const semantic = Math.min(1, (2 * overlap) / Math.max(1, a.length + b.length - 2)) * 2.2;
+  const score = Math.min(1, 0.62 * lexical + 0.38 * Math.min(1, semantic));
+  return { score, lexical, semantic: Math.min(1, semantic) };
+}
+
+function mockSearch(projectId: string, query: string, kind?: string | null, limit?: number | null): SearchLite[] {
+  const state = getDb();
+  requireProject(state, projectId);
+  const tokens = tokenize(query);
+  if (tokens.length === 0) return [];
+  const max = Math.min(30, Math.max(1, limit ?? 10));
+  return projectNodes(state, projectId)
+    .filter((n) => !kind || n.kind === kind)
+    .map((n) => ({ n, ...scoreNodeForQuery(n, tokens, query) }))
+    .filter((r) => r.score > 0.04)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, max)
+    .map((r) => ({ node: nodeLite(r.n), score: r.score, lexical: r.lexical, semantic: r.semantic }));
+}
+
+function mockRemember(projectId: string, input: RememberInput): RememberOutcome {
+  const state = getDb();
+  const project = requireProject(state, projectId);
+  const kind = input.kind;
+  if (!KINDS.includes(kind)) throw new Error(`unknown kind '${String(kind)}'`);
+  const title = (input.title ?? '').trim();
+  const content = (input.content ?? '').trim();
+  if (!title) throw new Error('title must not be empty');
+  if (!content) throw new Error('content must not be empty');
+  const status = (input.status ?? KIND_STATUSES[kind][0]).trim();
+  if (!KIND_STATUSES[kind].includes(status)) {
+    throw new Error(`invalid status '${status}' for kind '${kind}'; allowed: ${KIND_STATUSES[kind].join(', ')}`);
+  }
+  const sourceUrl = (input.sourceUrl ?? '').trim() || null;
+  if (sourceUrl && !/^https?:\/\//i.test(sourceUrl)) {
+    throw new Error('source_url must be an http or https URL');
+  }
+  const evidenceIds = (input.evidenceIds ?? []).filter((id) => state.nodes.some((n) => n.projectId === projectId && n.id === id));
+  const contradictsIds = (input.contradictsIds ?? []).filter((id) => state.nodes.some((n) => n.projectId === projectId && n.id === id));
+  if ((status === 'verified' || status === 'derived') && !sourceUrl && evidenceIds.length === 0) {
+    throw new Error(
+      `status '${status}' requires evidence: provide source_url (http/https) or evidence_ids pointing to existing nodes; otherwise use a non-verified status such as 'hypothesis' or 'unverified'`,
+    );
+  }
+  const dedupeKey = `${kind}|${title.toLowerCase()}`;
+  const existing = projectNodes(state, projectId).find(
+    (n) => `${n.kind}|${n.title.toLowerCase()}` === dedupeKey,
+  );
+  if (existing) {
+    existing.content = content;
+    existing.status = status;
+    existing.confidence = input.confidence ?? existing.confidence;
+    existing.sourceUrl = sourceUrl ?? existing.sourceUrl;
+    existing.filePath = (input.filePath ?? '').trim() || existing.filePath;
+    existing.tags = Array.from(new Set([...existing.tags, ...(input.tags ?? [])]));
+    if (input.meta !== undefined) existing.meta = input.meta;
+    existing.updatedAt = now();
+    existing.accessCount += 1;
+    const edgesAdded = addSemanticEdges(state, projectId, existing, 4);
+    return { node: existing, deduped: true, redacted: false, edgesAdded, similar: [] };
+  }
+  const id = makeId('n', `${projectId}:${dedupeKey}:${state.seq++}`);
+  const statusConfidence = input.confidence ?? defaultConfidence(kind, status);
+  const node: Node = {
+    id,
+    projectId,
+    kind,
+    title: truncate(title, 300),
+    content,
+    summary: input.summary?.trim() || null,
+    status,
+    confidence: statusConfidence,
+    sourceUrl,
+    filePath: (input.filePath ?? '').trim() || null,
+    contentHash: hex(hashBytes(title + content)),
+    tags: (input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean),
+    meta: input.meta ?? null,
+    importance: status === 'verified' ? 0.72 : 0.5,
+    accessCount: 0,
+    createdAt: now(),
+    updatedAt: now(),
+  };
+  state.nodes.push(node);
+  let edgesAdded = 0;
+  for (const eid of evidenceIds) {
+    state.edges.push({
+      id: state.nextEdgeId++, projectId, fromId: eid, toId: id, relation: 'supports', weight: 1.0, note: null, createdAt: now(),
+    });
+    edgesAdded++;
+  }
+  for (const cid of contradictsIds) {
+    state.edges.push({
+      id: state.nextEdgeId++, projectId, fromId: id, toId: cid, relation: 'contradicts', weight: 1.0, note: 'marked by remember', createdAt: now(),
+    });
+    edgesAdded++;
+  }
+  edgesAdded += addSemanticEdges(state, projectId, node, 4);
+  project.updatedAt = now();
+  const similar = state.edges
+    .filter((e) => e.relation === 'similar_to' && (e.fromId === id || e.toId === id))
+    .map((e) => {
+      const otherId = e.fromId === id ? e.toId : e.fromId;
+      const other = state.nodes.find((n) => n.id === otherId);
+      return other ? { id: other.id, title: other.title, kind: other.kind, score: e.weight } : null;
+    })
+    .filter((x): x is { id: string; title: string; kind: NodeKind; score: number } => x !== null);
+  return { node, deduped: false, redacted: false, edgesAdded, similar };
+}
+
+// ---- context packs ---------------------------------------------------------
+
+const SECTION_SPECS = [
+  { key: 'facts', title: 'Facts & Verified Claims', weight: 0.24, maxChars: 460 },
+  { key: 'decisions', title: 'Decisions', weight: 0.16, maxChars: 320 },
+  { key: 'dead_ends', title: 'Dead Ends (do not retry without new evidence)', weight: 0.18, maxChars: 260 },
+  { key: 'files', title: 'Relevant Files & Symbols (open only needed lines)', weight: 0.16, maxChars: 240 },
+  { key: 'claims', title: 'Claims & Hypotheses', weight: 0.13, maxChars: 260 },
+  { key: 'ideas', title: 'Ideas, Tasks & Notes', weight: 0.13, maxChars: 220 },
+] as const;
+
+function sectionIndex(kind: NodeKind, status: string): number {
+  switch (kind) {
+    case 'fact':
+      return 0;
+    case 'claim':
+      return status === 'verified' || status === 'derived' ? 0 : 4;
+    case 'decision':
+      return 1;
+    case 'dead_end':
+      return 2;
+    case 'file':
+    case 'symbol':
+      return 3;
+    default:
+      return 5;
+  }
+}
+
+const PACK_FOOTER =
+  '\nRules: cite [id] for reused knowledge; UNVERIFIED/HYPOTHESIS items are unproven; never retry a confirmed dead end; open only needed file ranges. Save durable discoveries with `remember`.\n';
+
+function mockContextPreview(projectId: string, taskRaw: string, budgetRaw: number, files?: string[] | null): ContextPack {
+  const state = getDb();
+  requireProject(state, projectId);
+  const task = collapseWs((taskRaw ?? '').trim());
+  if (!task) throw new Error('task must not be empty');
+  if (task.length > 1000) throw new Error('task too long (max 1000 chars)');
+  const budget = budgetRaw === 0 ? 1200 : Math.min(8000, Math.max(200, Math.round(budgetRaw)));
+  const focusFiles = (files ?? []).map((f) => f.trim().replace(/\\/g, '/').toLowerCase()).filter(Boolean);
+  const nodes = projectNodes(state, projectId);
+  const naive = nodes.reduce((sum, n) => sum + estimateTokens(n.title) + estimateTokens(n.content), 0);
+  const createdAt = now();
+  const packId = makeId('k', `pack-${projectId}-${state.seq++}-${createdAt}`);
+  const taskLower = task.toLowerCase();
+
+  if (nodes.length === 0) {
+    const text = `# Cortex Context Pack — ${truncate(task, 120)}\n(no memories saved yet; budget ${budget} tok, used ~0)\n\nNo relevant knowledge yet. Save durable facts, decisions and dead ends with the \`remember\` tool so future tasks start informed.\n`;
+    const tokensEst = estimateTokens(text);
+    state.packs.push({
+      projectId, id: packId, task, budgetTokens: budget, tokensEst, naiveTokensEst: naive, itemsCount: 0, createdAt,
+    });
+    return {
+      id: packId, projectId, task, budgetTokens: budget, tokensEst, naiveTokensEst: naive, itemsCount: 0,
+      omittedCount: 0, text, sections: [], createdAt,
+    };
+  }
+
+  const tokens = tokenize(`${task} ${focusFiles.join(' ')}`);
+  const scored: Array<{ node: Node; score: number }> = [];
+  for (const node of nodes) {
+    if (node.kind === 'task' && (node.status === 'done' || node.status === 'blocked')) continue;
+    const { lexical, semantic } = scoreNodeForQuery(node, tokens, `${task} ${focusFiles.join(' ')}`);
+    let score = 0.42 * lexical + 0.58 * semantic;
+    if (node.kind === 'dead_end') score += 0.12;
+    else if (node.kind === 'decision') score += 0.055;
+    else if (node.kind === 'claim') score += 0.035;
+    else if (node.kind === 'fact') score += 0.03;
+    else if (node.kind === 'task') score += 0.02;
+    else if (node.kind === 'file' || node.kind === 'symbol') score += 0.015;
+    if (['verified', 'confirmed', 'accepted'].includes(node.status)) score += 0.035;
+    if (node.kind === 'dead_end') score += 0.02;
+    if (node.filePath) {
+      const fp = node.filePath.toLowerCase();
+      const base = fp.split('/').pop() ?? '';
+      const focusHit = focusFiles.some((f) => f === fp || f === base || fp.endsWith(f));
+      const taskHit = taskLower.includes(fp) || (base.length >= 4 && taskLower.includes(base));
+      if (focusHit) score += 0.22;
+      else if (taskHit) score += 0.14;
+    }
+    score += node.importance * 0.025;
+    score = Math.min(1.5, Math.max(0, score));
+    if (score >= 0.06) scored.push({ node, score });
+  }
+  scored.sort((a, b) => b.score - a.score || a.node.id.localeCompare(b.node.id));
+  scored.splice(60);
+
+  const headerEst = estimateTokens(`# Cortex Context Pack — ${truncate(task, 120)} (budget ${budget} tok)\n## Facts & Verified Claims\n`) + 20;
+  const footerEst = estimateTokens(PACK_FOOTER) + 30;
+  let remaining = Math.max(80, budget - headerEst - footerEst);
+
+  interface Chosen {
+    node: Node;
+    score: number;
+    section: number;
+    line: string;
+    tokens: number;
+  }
+  const chosen: Chosen[] = [];
+  for (const { node, score } of scored) {
+    const idx = sectionIndex(node.kind, node.status);
+    const spec = SECTION_SPECS[idx];
+    const snippet = truncate(collapseWs(node.content), spec.maxChars);
+    const warning =
+      node.status === 'unverified' ? 'UNVERIFIED — treat as unproven: '
+        : node.status === 'hypothesis' || node.status === 'suspected' ? 'HYPOTHESIS — not established: '
+        : node.status === 'refuted' ? 'REFUTED — do not rely on: '
+        : '';
+    const meta = [node.status, `conf ${(node.confidence ?? 0.5).toFixed(2)}`];
+    if (node.sourceUrl) meta.push(`source: ${truncate(node.sourceUrl, 96)}`);
+    if (node.filePath) meta.push(`file: ${truncate(node.filePath, 80)}`);
+    const line = `- [${node.id}] ${truncate(node.title, 100)} — ${warning}${snippet} (${meta.join('; ')})`;
+    const tokensEstItem = estimateTokens(line) + 1;
+    if (remaining < tokensEstItem) continue;
+    remaining -= tokensEstItem;
+    chosen.push({ node, score, section: idx, line, tokens: tokensEstItem });
+  }
+  const omitted = Math.max(0, scored.length - chosen.length);
+
+  let text = `# Cortex Context Pack — ${truncate(task, 120)}\n`;
+  const sections: ContextSection[] = [];
+  if (chosen.length === 0) {
+    text += 'No stored memory matched this task. Save durable facts, decisions and dead ends with `remember` as you work.\n';
+  } else {
+    text += `# budget ${budget} tok (est) | ${chosen.length} items | ${omitted} low-relevance nodes omitted\n`;
+    for (let s = 0; s < SECTION_SPECS.length; s++) {
+      const spec = SECTION_SPECS[s];
+      const items = chosen.filter((c) => c.section === s);
+      if (items.length === 0) continue;
+      text += `## ${spec.title}\n`;
+      let sectionTokens = estimateTokens(spec.title) + 4;
+      const ctxItems: ContextItem[] = [];
+      for (const c of items) {
+        text += `${c.line}\n`;
+        sectionTokens += c.tokens;
+        ctxItems.push({
+          nodeId: c.node.id,
+          kind: c.node.kind,
+          title: c.node.title,
+          status: c.node.status,
+          confidence: c.node.confidence ?? 0.5,
+          score: c.score,
+          tokensEst: c.tokens,
+          snippet: truncate(collapseWs(c.node.content), spec.maxChars),
+          sourceUrl: c.node.sourceUrl,
+          filePath: c.node.filePath,
+        });
+      }
+      sections.push({ name: spec.key, title: spec.title, tokensEst: sectionTokens, items: ctxItems });
+    }
+    text += PACK_FOOTER;
+  }
+  if (chosen.length === 0) text += PACK_FOOTER;
+  const tokensEst = estimateTokens(text);
+  state.packs.push({
+    projectId, id: packId, task, budgetTokens: budget, tokensEst, naiveTokensEst: naive,
+    itemsCount: chosen.length, createdAt,
+  });
+  return {
+    id: packId, projectId, task, budgetTokens: budget, tokensEst, naiveTokensEst: naive,
+    itemsCount: chosen.length, omittedCount: omitted, text, sections, createdAt,
+  };
+}
+
+function mockContextHistory(projectId: string, limit?: number | null): ContextHistoryItem[] {
+  const state = getDb();
+  requireProject(state, projectId);
+  return state.packs
+    .filter((p) => p.projectId === projectId)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, Math.min(50, Math.max(1, limit ?? 8)))
+    .map(({ projectId: _pid, ...item }) => item);
+}
+
+// ---- checkpoints & verifications -------------------------------------------
+
+function mockCheckpoints(projectId: string, limit?: number | null): CheckpointInfo[] {
+  const state = getDb();
+  requireProject(state, projectId);
+  return state.checkpoints
+    .filter((c) => c.projectId === projectId)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, Math.min(100, Math.max(1, limit ?? 20)));
+}
+
+function mockCreateCheckpoint(projectId: string, label?: string | null): CheckpointInfo {
+  const state = getDb();
+  const project = requireProject(state, projectId);
+  requireRoot(project);
+  const cleanLabel = (label ?? '').trim().slice(0, 120) || 'checkpoint';
+  const count = state.checkpoints.filter((c) => c.projectId === projectId).length;
+  const cp: CheckpointInfo = {
+    id: makeId('c', `${projectId}:cp:${state.seq++}:${now()}`),
+    projectId,
+    label: cleanLabel,
+    kind: 'manual',
+    createdAt: now(),
+    fileCount: 6 + ((count * 2) % 5),
+    byteCount: 19180 + count * 1337,
+    meta: { skippedLarge: count === 3 ? 1 : 0, truncated: false },
+  };
+  state.checkpoints.push(cp);
+  project.updatedAt = now();
+  return cp;
+}
+
+function mockRollback(projectId: string, checkpointId: string, removeCreated?: boolean | null): RollbackOutcome {
+  const state = getDb();
+  const project = requireProject(state, projectId);
+  requireRoot(project);
+  const target = state.checkpoints.find((c) => c.id === checkpointId && c.projectId === projectId);
+  if (!target) throw new Error(`checkpoint ${checkpointId} not found`);
+  const recoveryId = makeId('c', `${projectId}:recovery:${state.seq++}:${now()}`);
+  const recovery: CheckpointInfo = {
+    id: recoveryId,
+    projectId,
+    label: `before rollback ${shortId(checkpointId)}`,
+    kind: 'rollback-recovery',
+    createdAt: now(),
+    fileCount: target.fileCount + 1,
+    byteCount: target.byteCount + 1024,
+    meta: { skippedLarge: 0, truncated: false },
+  };
+  state.checkpoints.push(recovery);
+  const remove = removeCreated ?? true;
+  const createdPaths = ['src/experiments/wal_retry.rs', 'notes.tmp'];
+  const restoredCount = Math.min(3, Math.max(1, target.fileCount - 2));
+  const skippedCount = target.fileCount > 8 ? 1 : 0;
+  project.updatedAt = now();
+  return {
+    checkpointId,
+    recoveryCheckpointId: recoveryId,
+    restoredCount,
+    unchangedCount: Math.max(0, target.fileCount - restoredCount - skippedCount),
+    removedCreatedCount: remove ? createdPaths.length : 0,
+    removedCreatedPaths: remove ? createdPaths : [],
+    skippedCount,
+    errors: [],
+  };
+}
+
+function mockVerifications(projectId: string, limit?: number | null): Verification[] {
+  const state = getDb();
+  requireProject(state, projectId);
+  return state.verifications
+    .filter((v) => v.projectId === projectId)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, Math.min(100, Math.max(1, limit ?? 20)));
+}
+
+// ---- hygiene ----------------------------------------------------------------
+
+function mockHygieneScan(projectId: string): HygieneReport {
+  const state = getDb();
+  const project = requireProject(state, projectId);
+  const root = requireRoot(project);
+  const h = state.hygiene.get(projectId) ?? { scannedFiles: 0, issues: [], scannedAt: now() };
+  const issues = [...h.issues].sort((a, b) => {
+    const rank = (s: string) => (s === 'high' ? 3 : s === 'medium' ? 2 : s === 'low' ? 1 : 0);
+    return rank(b.severity) - rank(a.severity) || a.path.localeCompare(b.path);
+  });
+  h.scannedAt = now();
+  h.scannedFiles = projectId === DEMO_PROJECT_ID ? Math.max(0, 48 - removedJunkCount(state, projectId)) : 0;
+  state.hygiene.set(projectId, h);
+  return {
+    projectId,
+    root,
+    scannedFiles: h.scannedFiles,
+    issues,
+    junkCount: issues.filter((i) => i.kind === 'junk').length,
+    secretCount: issues.filter((i) => i.kind === 'secret' || i.kind === 'sensitive_file').length,
+    untrackedCount: issues.filter((i) => i.kind === 'untracked').length,
+    cleanableCount: issues.filter((i) => i.cleanable).length,
+    truncated: false,
+    scannedAt: h.scannedAt,
+  };
+}
+
+function removedJunkCount(state: MockDb, projectId: string): number {
+  // Demo starts with 6 junk files; anything removed is tracked in the hygiene map.
+  if (projectId !== DEMO_PROJECT_ID) return 0;
+  const h = state.hygiene.get(projectId);
+  if (!h) return 0;
+  return Math.max(0, 6 - h.issues.filter((i) => i.kind === 'junk').length);
+}
+
+function mockHygieneClean(projectId: string): CleanOutcome {
+  const state = getDb();
+  const project = requireProject(state, projectId);
+  requireRoot(project);
+  const h = state.hygiene.get(projectId);
+  if (!h) return { removedCount: 0, removed: [], failed: [] };
+  const junk = h.issues.filter((i) => i.cleanable && i.kind === 'junk');
+  h.issues = h.issues.filter((i) => !(i.cleanable && i.kind === 'junk'));
+  h.scannedAt = now();
+  project.updatedAt = now();
+  return { removedCount: junk.length, removed: junk.map((i) => i.path), failed: [] };
+}
+
+// ---- integrations -----------------------------------------------------------
+
+function mergedOpencodeConfig(configText: string): string {
+  // Insert the cortex entry just before the closing brace of mcp.servers.
+  const marker = /("servers"\s*:\s*\{)/;
+  const cortexEntry = '\n      "cortex": { "type": "local", "command": ["cortex", "mcp"] },';
+  if (marker.test(configText)) {
+    return configText.replace(marker, `$1${cortexEntry}`);
+  }
+  return configText.replace(/\}\s*$/, `,\n  "mcp": { "servers": { "cortex": { "type": "local", "command": ["cortex", "mcp"] } } }\n}\n`);
+}
+
+const OPENCODE_BASE_CONFIG = `{
+  // Your OpenCode settings — comments and formatting are preserved
+  "$schema": "https://opencode.ai/config.json",
+  "model": "anthropic/claude-sonnet-4-5",
+  "theme": "tokyonight",
+  "mcp": {
+    "servers": {
+      "headroom": { "type": "local", "command": ["headroom", "mcp", "serve"] }
+    }
+  }
+}
+`;
+
+function mockIntegrations(): IntegrationInfo[] {
+  const state = getDb();
+  return [
+    {
+      target: 'opencode',
+      name: 'OpenCode',
+      detected: true,
+      configPath: OPENCODE_CONFIG,
+      configExists: true,
+      configured: state.opencode.configured,
+      skillPath: OPENCODE_SKILL,
+      skillInstalled: state.opencode.skillInstalled,
+      canApply: true,
+      instructions:
+        'Adds the local `cortex` MCP server (Code Mode friendly) and the compact `cortex` skill to your OpenCode config. Creates a backup before editing; comments and other settings are preserved.',
+      snippet: JSON.stringify(
+        { mcp: { servers: { cortex: { type: 'local', command: ['cortex', 'mcp'] } } } },
+        null,
+        2,
+      ),
+      preview: null,
+      applyHint: 'One-click apply writes the entry and skill (with backup).',
+    },
+    {
+      target: 'claude-code',
+      name: 'Claude Code',
+      detected: true,
+      configPath: `${MOCK_HOME}/.claude.json`,
+      configExists: true,
+      configured: false,
+      skillPath: `${MOCK_HOME}/.claude/skills/cortex/SKILL.md`,
+      skillInstalled: false,
+      canApply: false,
+      instructions: `Run the command below, then install the skill if you want the Cortex protocol: mkdir -p ${MOCK_HOME}/.claude/skills/cortex && cortex skill export --target claude-code`,
+      snippet: `claude mcp add --scope user cortex -- cortex mcp`,
+      preview: 'Command (global scope):',
+      applyHint: `Or add this JSON to ${MOCK_HOME}/.claude.json under mcpServers:\n${JSON.stringify({ mcpServers: { cortex: { command: 'cortex', args: ['mcp'] } } }, null, 2)}`,
+    },
+    {
+      target: 'cursor',
+      name: 'Cursor',
+      detected: true,
+      configPath: `${MOCK_HOME}/.cursor/mcp.json`,
+      configExists: false,
+      configured: false,
+      skillPath: null,
+      skillInstalled: false,
+      canApply: false,
+      instructions: `Add the \`cortex\` entry under mcpServers in ${MOCK_HOME}/.cursor/mcp.json (or merge the snippet). Cursor will start \`cortex mcp\` in the project workspace.`,
+      snippet: JSON.stringify({ mcpServers: { cortex: { command: 'cortex', args: ['mcp'] } } }, null, 2),
+      preview: 'MCP config:',
+      applyHint: null,
+    },
+    {
+      target: 'codex',
+      name: 'Codex CLI',
+      detected: false,
+      configPath: `${MOCK_HOME}/.codex/config.toml`,
+      configExists: false,
+      configured: false,
+      skillPath: null,
+      skillInstalled: false,
+      canApply: false,
+      instructions: `Append the TOML snippet to ${MOCK_HOME}/.codex/config.toml (Codex supports stdio MCP servers).`,
+      snippet: '[mcp_servers.cortex]\ncommand = "cortex"\nargs = ["mcp"]\n',
+      preview: 'TOML config:',
+      applyHint: null,
+    },
+  ];
+}
+
+function mockIntegrationPreview(target: string): IntegrationPreview {
+  const state = getDb();
+  if (target === 'opencode') {
+    const configured = state.opencode.configured;
+    const skillInstalled = state.opencode.skillInstalled;
+    const diffSummary: string[] = [];
+    if (!configured) diffSummary.push(`Add mcp.servers.cortex to ${OPENCODE_CONFIG}`);
+    else diffSummary.push('mcp.servers.cortex already up to date');
+    if (skillInstalled) diffSummary.push('cortex skill already installed (will be refreshed)');
+    else diffSummary.push('Install cortex skill');
+    const diffPreview = configured
+      ? '(no changes)'
+      : '+       "cortex": { "type": "local", "command": ["cortex", "mcp"] },';
+    return {
+      target: 'opencode',
+      configPath: OPENCODE_CONFIG,
+      configExists: true,
+      alreadyConfigured: configured,
+      skillPath: OPENCODE_SKILL,
+      skillInstalled,
+      snippet: JSON.stringify(
+        { mcp: { servers: { cortex: { type: 'local', command: ['cortex', 'mcp'] } } } },
+        null,
+        2,
+      ),
+      diffSummary,
+      resultingConfig: configured ? OPENCODE_BASE_CONFIG : mergedOpencodeConfig(OPENCODE_BASE_CONFIG),
+      diffPreview,
+      backupWillBeCreated: true,
+    };
+  }
+  const info = mockIntegrations().find((i) => i.target === target);
+  if (!info) throw new Error(`unknown integration '${target}'; valid: opencode, claude-code, cursor, codex`);
+  return {
+    target: info.target,
+    configPath: info.configPath,
+    configExists: info.configExists,
+    alreadyConfigured: info.configured,
+    skillPath: info.skillPath,
+    skillInstalled: info.skillInstalled,
+    snippet: info.snippet,
+    diffSummary: [info.instructions],
+    resultingConfig: null,
+    diffPreview: info.applyHint,
+    backupWillBeCreated: false,
+  };
+}
+
+function mockIntegrationApply(target: string): ApplyOutcome {
+  const state = getDb();
+  if (target !== 'opencode') {
+    const preview = mockIntegrationPreview(target);
+    return {
+      target,
+      applied: false,
+      configPath: preview.configPath,
+      backupPath: null,
+      skillPath: preview.skillPath,
+      message: `Auto-apply is only implemented for OpenCode. Follow the shown snippet/command:\n${preview.snippet}`,
+      changed: false,
+      diffSummary: [preview.diffSummary.join('; ')],
+    };
+  }
+  const changed = !state.opencode.configured;
+  state.opencode.configured = true;
+  state.opencode.skillInstalled = true;
+  return {
+    target: 'opencode',
+    applied: true,
+    configPath: OPENCODE_CONFIG,
+    backupPath: `${MOCK_HOME}/.config/opencode/opencode.jsonc.bak-cortex-202612180930`,
+    skillPath: OPENCODE_SKILL,
+    message: 'OpenCode connected to Cortex. Restart OpenCode or open a new session to load the MCP server and skill.',
+    changed,
+    diffSummary: [
+      changed
+        ? `Updated mcp.servers.cortex in ${OPENCODE_CONFIG}`
+        : `No MCP config changes needed in ${OPENCODE_CONFIG}`,
+      `Skill written to ${OPENCODE_SKILL}`,
+    ],
+  };
+}
+
+function mockIntegrationRevoke(target: string): ApplyOutcome {
+  const state = getDb();
+  if (target !== 'opencode') throw new Error('Revoke currently supports only OpenCode.');
+  const changed = state.opencode.configured;
+  const skillRemoved = state.opencode.skillInstalled;
+  state.opencode.configured = false;
+  state.opencode.skillInstalled = false;
+  return {
+    target: 'opencode',
+    applied: true,
+    configPath: OPENCODE_CONFIG,
+    backupPath: null,
+    skillPath: OPENCODE_SKILL,
+    message: 'Removed Cortex MCP entry and skill from OpenCode.',
+    changed: changed || skillRemoved,
+    diffSummary: [`config changed: ${changed}, skill removed: ${skillRemoved}`],
+  };
+}
+
+const MOCK_SKILL = `---
+name: cortex
+description: Local project memory, context packs, truth ledger, checkpoints and hygiene. Use at the start of coding/research tasks, before retrying failed approaches, or when knowledge must persist across sessions.
+---
+
+# Cortex protocol
+
+Cortex is a local MCP server exposing seven tools: \`context_pack\`, \`remember\`, \`search\`, \`link\`, \`checkpoint\`, \`verify\`, \`hygiene\`. Everything stays on this machine.
+
+## 1. Start with a context pack
+- Before exploring, call \`context_pack(task="<one-line goal + relevant files>", budget_tokens=1200)\`. Read only what it returns.
+- Cite node ids like \`[n_…]\` when you reuse stored knowledge.
+- Use \`search(query=...)\` for a single lookup instead of reading whole directories.
+
+## 2. Truth rules (no hallucination)
+- Never present \`UNVERIFIED\`, \`HYPOTHESIS\` or \`suspected\` nodes as facts.
+- \`verified\` / \`derived\` requires evidence: pass \`source_url\` (http/https) or \`evidence_ids\`.
+- When new evidence contradicts an old node, record it with \`contradicts\` instead of silently overwriting.
+
+## 3. Remember once, never repeat work
+- After a durable discovery, call \`remember\` with the right kind: \`fact\`, \`decision\`, \`dead_end\`, \`file\`, \`source\`, \`claim\`, \`idea\`, \`task\`, \`note\`.
+- Check dead ends before retrying an approach. Never store secrets.
+
+## 4. Safe changes: checkpoint → change → verify → keep or rollback
+- Before a risky edit, call \`checkpoint(action="create", label="fix <short name>")\`.
+- After checks call \`verify(name=..., result="pass"|"fail"|"error", checkpoint_id=..., command=..., notes=...)\`.
+- On \`fail\` or \`error\` with a checkpoint id, Cortex auto-rolls back.
+
+## 5. Research and ideation
+- Research: store each source first (\`kind="source"\` with URL + excerpt), then claims linked via \`evidence_ids\`.
+- Ideation: search decisions and dead ends first, score ideas in \`meta\`, mark rejected ideas with the reason.
+
+## Budgets
+- Default \`context_pack\` budget 1200 tokens; use 600–1500 for focused tasks, up to 4000 for broad architecture work.
+`;
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+type Args = Record<string, unknown> | undefined;
+
+function str(args: Args, key: string): string {
+  const v = args?.[key];
+  return typeof v === 'string' ? v : '';
+}
+
+function optStr(args: Args, key: string): string | null {
+  const v = args?.[key];
+  return typeof v === 'string' ? v : null;
+}
+
+function num(args: Args, key: string): number {
+  const v = args?.[key];
+  return typeof v === 'number' ? v : 0;
+}
+
+function optNum(args: Args, key: string): number | null {
+  const v = args?.[key];
+  return typeof v === 'number' ? v : null;
+}
+
+export async function mockInvoke<T>(cmd: string, args?: Args): Promise<T> {
+  // Clone args/result boundaries so callers cannot mutate mock state by reference.
+  let result: unknown;
+  switch (cmd) {
+    case 'bootstrap':
+      result = mockBootstrap();
+      break;
+    case 'open_project':
+      result = mockOpenProject(str(args, 'path'));
+      break;
+    case 'seed_demo':
+      result = mockSeedDemo();
+      break;
+    case 'overview':
+      result = mockOverview(str(args, 'project'));
+      break;
+    case 'graph':
+      result = mockGraph(str(args, 'project'));
+      break;
+    case 'node_detail':
+      result = mockNodeDetail(str(args, 'project'), str(args, 'id'));
+      break;
+    case 'search':
+      result = mockSearch(str(args, 'project'), str(args, 'query'), optStr(args, 'kind'), optNum(args, 'limit'));
+      break;
+    case 'remember':
+      result = mockRemember(str(args, 'project'), args?.input as RememberInput);
+      break;
+    case 'context_preview':
+      result = mockContextPreview(
+        str(args, 'project'), str(args, 'task'), num(args, 'budget'),
+        Array.isArray(args?.files) ? (args.files as string[]) : [],
+      );
+      break;
+    case 'context_history':
+      result = mockContextHistory(str(args, 'project'), optNum(args, 'limit'));
+      break;
+    case 'checkpoints':
+      result = mockCheckpoints(str(args, 'project'), optNum(args, 'limit'));
+      break;
+    case 'create_checkpoint':
+      result = mockCreateCheckpoint(str(args, 'project'), optStr(args, 'label'));
+      break;
+    case 'rollback_checkpoint':
+      result = mockRollback(
+        str(args, 'project'), str(args, 'checkpoint_id'),
+        typeof args?.remove_created === 'boolean' ? args.remove_created : null,
+      );
+      break;
+    case 'verifications':
+      result = mockVerifications(str(args, 'project'), optNum(args, 'limit'));
+      break;
+    case 'hygiene_scan':
+      result = mockHygieneScan(str(args, 'project'));
+      break;
+    case 'hygiene_clean':
+      result = mockHygieneClean(str(args, 'project'));
+      break;
+    case 'integrations':
+      result = mockIntegrations();
+      break;
+    case 'integration_preview':
+      result = mockIntegrationPreview(str(args, 'target'));
+      break;
+    case 'integration_apply':
+      result = mockIntegrationApply(str(args, 'target'));
+      break;
+    case 'integration_revoke':
+      result = mockIntegrationRevoke(str(args, 'target'));
+      break;
+    case 'skill_text':
+      result = MOCK_SKILL;
+      break;
+    default:
+      throw new Error(`mock: unknown command '${cmd}'`);
+  }
+  return JSON.parse(JSON.stringify(result)) as T;
+}
+
+/** Used only by the UI to label time consistently in demo descriptions. */
+export function mockRelative(ts: number, lang: string): string {
+  return formatRelative(ts, lang);
+}

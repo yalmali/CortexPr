@@ -1,0 +1,15 @@
+/target
+**/node_modules/
+**/dist/
+**/.vite/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

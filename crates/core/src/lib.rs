@@ -1,0 +1,28 @@
+//! Cortex core: local-first memory graph, context engine, truth ledger,
+//! checkpoints and workspace hygiene for AI coding agents.
+//!
+//! The crate is transport-agnostic: the CLI, the MCP server and the desktop GUI
+//! all call into [`Store`]. Data lives in a single SQLite database (WAL) plus a
+//! content-addressed blob directory under the Cortex data directory.
+
+pub mod api;
+pub mod checkpoint;
+pub mod config;
+pub mod context;
+pub mod demo;
+pub mod embed;
+pub mod error;
+pub mod eval;
+pub mod hygiene;
+pub mod ids;
+pub mod integrations;
+pub mod mcp;
+pub mod model;
+pub mod redact;
+pub mod store;
+pub mod util;
+
+pub use config::CorePaths;
+pub use error::{CortexError, Result};
+pub use model::*;
+pub use store::Store;
