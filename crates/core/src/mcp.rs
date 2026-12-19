@@ -274,6 +274,8 @@ struct SkillArgs {
     id: Option<String>,
     #[serde(default)]
     limit: Option<u32>,
+    #[serde(default)]
+    verify: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -292,6 +294,26 @@ struct ExtArgs {
     action: String,
     #[serde(default)]
     id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RollArgs {
+    action: String,
+    #[serde(default)]
+    stream: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    chunks: Vec<crate::rolling::RollChunkInput>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    keep_recent_tokens: Option<u32>,
+    #[serde(default)]
+    block_seq: Option<i64>,
 }
 
 /// Every tool the server can expose. `tool_definitions_for` filters this by
@@ -333,9 +355,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "evidence_ids": { "type": "array", "items": { "type": "string" }, "description": "Supporting node ids." },
                     "contradicts_ids": { "type": "array", "items": { "type": "string" }, "description": "Contradicted node ids." },
                     "meta": { "type": "object", "description": "Structured extras, e.g. idea scores." },
-                    "items": { "type": "array", "maxItems": 50, "description": "Batch: array of objects with the same fields (kind+content required).",
-                        "items": { "type": "object", "properties": { "kind": { "type": "string" }, "title": { "type": "string" }, "content": { "type": "string" }, "summary": { "type": "string" }, "status": { "type": "string" }, "confidence": { "type": "number" }, "source_url": { "type": "string" }, "file_path": { "type": "string" }, "tags": { "type": "array", "items": { "type": "string" } }, "evidence_ids": { "type": "array", "items": { "type": "string" } }, "contradicts_ids": { "type": "array", "items": { "type": "string" } }, "meta": { "type": "object" } }, "required": ["kind", "content"], "additionalProperties": false }
-                    }
+                    "items": { "type": "array", "maxItems": 50, "description": "Batch: objects using the same field names as top-level (kind+content required, e.g. {\"kind\":\"fact\",\"title\":\"...\",\"content\":\"...\"}).", "items": { "type": "object", "additionalProperties": true } }
                 },
                 "additionalProperties": false
             },
@@ -422,13 +442,13 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "code",
-            "description": "Unified code brain: index|stats|search|read|outline|refs|edit. Search returns symbol ids, ranges and file sha for safe edits.",
+            "description": "Unified code brain: index|stats|search|read|outline|refs|edit. Search returns symbol ids, ranges and file sha. read/search/outline/refs/stats are read-only; edit is sha-guarded and creates a recovery checkpoint.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["index","stats","search","read","outline","refs","edit"] },
                     "query": { "type": "string" },
-                    "id": { "type": "string", "description": "Symbol id or name." },
+                    "id": { "type": "string", "description": "Symbol id from search/outline (a unique symbol name also resolves; ambiguous names error)." },
                     "file": { "type": "string", "description": "Workspace-relative path." },
                     "start_line": { "type": "integer", "minimum": 1 },
                     "end_line": { "type": "integer", "minimum": 1 },
@@ -449,7 +469,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "skill",
-            "description": "Skill router: search|tree|list|load|stats|sync. Only compact cards are listed; load a body only when useful.",
+            "description": "Skill router: search|tree|list|load|stats|sync. Only compact cards are listed; load a body only when useful (provenance marks project/custom skills untrusted).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -457,7 +477,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "query": { "type": "string" },
                     "category": { "type": "string", "description": "Category path prefix, e.g. coding/backend." },
                     "id": { "type": "string", "description": "Skill id or name for load." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 },
+                    "verify": { "type": "boolean", "description": "For sync: re-read/hash every skill file even when stat data is unchanged." }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -493,6 +514,26 @@ pub fn tool_definitions() -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false }
         }),
+        json!({
+            "name": "roll",
+            "description": "Rolling context: append|compact|render|status|rebase|list|expand. Compact only the tail into an immutable block (earlier blocks stay stable; raw archived, expand). Rebase merges blocks and invalidates prefix.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["append","compact","render","status","rebase","list","expand"] },
+                    "stream": { "type": "string", "description": "Stream slug (default: default)." },
+                    "chunks": { "type": "array", "maxItems": 100, "items": { "type": "object", "properties": { "kind": { "type": "string" }, "text": { "type": "string" } }, "required": ["text"], "additionalProperties": false } },
+                    "text": { "type": "string", "description": "Single chunk text for append (alternative to chunks[])." },
+                    "kind": { "type": "string", "description": "Chunk kind for single append (text, tool, code, note...)." },
+                    "summary": { "type": "string", "description": "For compact/rebase: your compact summary of ONLY the uncompacted tail (or of all blocks for rebase). Raw chunks are archived, not lost. Omit for deterministic extractive compaction (default compacts the whole tail when it fits the keep budget)." },
+                    "keep_recent_tokens": { "type": "integer", "minimum": 0, "maximum": 32000, "description": "Extractive compact only: keep newest raw tail chunks up to this token budget. Explicit values >= tail tokens fail; omitted compacts all when small." },
+                    "block_seq": { "type": "integer", "minimum": 1, "description": "For expand: block sequence number (default: latest block)." }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        }),
     ]
 }
 
@@ -506,11 +547,13 @@ pub fn tool_definitions_for(store: &Store) -> Vec<Value> {
     let show_code = store.setting_bool("code.enabled");
     let show_skill = store.setting_bool("skills.enabled");
     let show_ext = store.setting_bool("extensions.enabled");
+    let show_roll = store.setting_bool("rolling.enabled");
     all.into_iter()
         .filter(|t| match t.get("name").and_then(|n| n.as_str()) {
             Some("code") => show_code,
             Some("skill") => show_skill,
             Some("ext") => show_ext,
+            Some("roll") => show_roll,
             _ => true,
         })
         .collect()
@@ -518,7 +561,7 @@ pub fn tool_definitions_for(store: &Store) -> Vec<Value> {
 
 /// Number of tools when every feature module is enabled.
 pub fn all_tool_count() -> usize {
-    11
+    12
 }
 
 /// Token estimate of the full catalog (all feature modules).
@@ -551,7 +594,17 @@ fn tool_error(msg: impl AsRef<str>) -> Value {
 
 fn parse_args<T: for<'de> Deserialize<'de>>(args: Option<Value>) -> std::result::Result<T, String> {
     let value = args.unwrap_or_else(|| json!({}));
-    serde_json::from_value::<T>(value).map_err(|e| format!("invalid arguments: {e}"))
+    serde_json::from_value::<T>(value).map_err(|e| {
+        let msg = truncate_chars(&e.to_string(), 200);
+        let (safe, _) = sanitize_untrusted(&msg);
+        format!("invalid arguments: {safe}")
+    })
+}
+
+/// Bounded, sanitised echo for attacker-controlled names/actions in errors.
+fn safe_echo(raw: &str, max_chars: usize) -> String {
+    let (safe, _) = sanitize_untrusted(raw);
+    truncate_chars(&safe, max_chars)
 }
 
 fn require_checkpoint_id(args: &CheckpointArgs) -> std::result::Result<String, String> {
@@ -998,7 +1051,8 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         Ok(out)
                     }
                     other => Err(CortexError::invalid(format!(
-                        "unknown code action '{other}'; use index, stats, search, read, outline, refs or edit"
+                        "unknown code action '{}'; use index, stats, search, read, outline, refs or edit",
+                        safe_echo(other, 60)
                     ))),
                 }
             }),
@@ -1053,14 +1107,17 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     }
                     "sync" => {
                         let root = store.require_project(project_id)?.root_path.map(std::path::PathBuf::from);
-                        let rep = store.sync_skills(root.as_deref())?;
+                        let verify = a.verify.unwrap_or(false);
+                        let rep = store.sync_skills_with_options(root.as_deref(), verify)?;
                         Ok(format!(
-                            "skills synced: {} roots, {} files scanned, +{} added, {} updated, -{} removed, {} skipped ({} ms)",
-                            rep.roots, rep.scanned_files, rep.added, rep.updated, rep.removed, rep.skipped, rep.duration_ms
+                            "skills synced{}: {} roots, {} files scanned, +{} added, {} updated, {} unchanged, -{} removed, {} skipped ({} ms)",
+                            if verify { " (verified)" } else { "" },
+                            rep.roots, rep.scanned_files, rep.added, rep.updated, rep.unchanged, rep.removed, rep.skipped, rep.duration_ms
                         ))
                     }
                     other => Err(CortexError::invalid(format!(
-                        "unknown skill action '{other}'; use search, tree, list, load, stats or sync"
+                        "unknown skill action '{}'; use search, tree, list, load, stats or sync",
+                        safe_echo(other, 60)
                     ))),
                 }
             }),
@@ -1134,7 +1191,182 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         store.format_extension_detail(id)
                     }
                     other => Err(CortexError::invalid(format!(
-                        "unknown ext action '{other}'; use list or describe"
+                        "unknown ext action '{}'; use list or describe",
+                        safe_echo(other, 60)
+                    ))),
+                }
+            }),
+        "roll" => parse_args::<RollArgs>(args)
+            .map_err(CortexError::invalid)
+            .and_then(|a| {
+                if !store.setting_bool("rolling.enabled") {
+                    return Err(CortexError::validation(
+                        "rolling context is disabled in settings (rolling.enabled=false)",
+                    ));
+                }
+                let stream = a.stream.as_deref().unwrap_or("default");
+                match a.action.trim().to_ascii_lowercase().as_str() {
+                    "append" => {
+                        let mut chunks = a.chunks;
+                        if chunks.is_empty()
+                            && let Some(text) = a.text
+                        {
+                            chunks.push(crate::rolling::RollChunkInput {
+                                kind: a.kind,
+                                text,
+                            });
+                        }
+                        let rep = store.roll_append(project_id, stream, &chunks)?;
+                        let mut out = format!(
+                            "appended {} chunk(s) seq {}-{} to stream '{}' (redacted {}{}); tail {} chunk(s) ~{} tok{}; max tail {} tok",
+                            rep.appended,
+                            rep.first_seq,
+                            rep.last_seq,
+                            rep.stream,
+                            rep.redacted,
+                            if rep.flagged > 0 { format!(", flagged {}", rep.flagged) } else { String::new() },
+                            rep.tail_chunks,
+                            rep.tail_tokens,
+                            if rep.compact_recommended {
+                                "; compaction recommended (call compact with a summary of the uncompacted tail)"
+                            } else {
+                                ""
+                            },
+                            rep.max_tail_tokens
+                        );
+                        out.push_str(&format!(
+                            "\nnext: roll action=compact stream={} summary=\"<compact summary of ONLY these tail chunks>\" (earlier blocks stay unchanged)",
+                            rep.stream
+                        ));
+                        Ok(out)
+                    }
+                    "compact" => {
+                        let rep = store.roll_compact(
+                            project_id,
+                            stream,
+                            a.summary.as_deref(),
+                            a.keep_recent_tokens.map(|v| v as usize),
+                        )?;
+                        let mut out = format!(
+                            "compacted {} chunk(s) (seq {}-{}) into block #{} [{}] {} -> {} tok (saved ~{}); blocks={} tail={} chunk(s)/{} tok; prefix_hash={}",
+                            rep.chunks_compacted,
+                            rep.covers_from,
+                            rep.covers_to,
+                            rep.block_seq,
+                            rep.mode,
+                            rep.source_tokens,
+                            rep.summary_tokens,
+                            rep.saved_tokens,
+                            rep.blocks,
+                            rep.tail_chunks,
+                            rep.tail_tokens,
+                            &rep.block_hash[..12.min(rep.block_hash.len())]
+                        );
+                        if rep.flagged > 0 {
+                            out.push_str(&format!("; flagged {}", rep.flagged));
+                        }
+                        out.push_str(&format!("\n{}\n{}", rep.cache_note, rep.archive_note));
+                        if rep.rebase_suggested {
+                            out.push_str("\nrebase suggested: many blocks; an explicit rebase merges the chain but invalidates the cached prefix once.");
+                        }
+                        Ok(out)
+                    }
+                    "render" => {
+                        let rep = store.roll_render(project_id, stream)?;
+                        Ok(format!(
+                            "{}\n<!-- roll stream={} blocks={} tail_chunks={} prefix_tokens~{} tail_tokens~{} tokens~{} prefix_hash={} hash_verified={} rebase_suggested={} -->",
+                            rep.text.trim_end(),
+                            rep.stream,
+                            rep.blocks,
+                            rep.tail_chunks,
+                            rep.prefix_tokens,
+                            rep.tail_tokens,
+                            rep.tokens,
+                            if rep.prefix_hash.is_empty() { "-" } else { &rep.prefix_hash[..12] },
+                            rep.hash_verified,
+                            rep.rebase_suggested
+                        ))
+                    }
+                    "status" => {
+                        let st = store.roll_status(project_id, stream)?;
+                        Ok(format!(
+                            "stream '{}' [{}]: blocks={} tail={} chunk(s) ~{} tok; raw compacted ~{} tok -> ~{} tok (potential saved ~{}, requires host prefix reuse); archived raw chunks={} ~{} tok; prefix_hash={}; rebase_suggested={}",
+                            st.stream,
+                            if store.setting_bool("rolling.enabled") { "enabled" } else { "disabled" },
+                            st.blocks,
+                            st.tail_chunks,
+                            st.tail_tokens,
+                            st.compacted_source_tokens,
+                            st.compacted_tokens,
+                            st.saved_tokens,
+                            st.archived_chunks,
+                            st.archived_tokens,
+                            if st.prefix_hash.is_empty() { "-" } else { &st.prefix_hash[..12] },
+                            st.rebase_suggested
+                        ))
+                    }
+                    "rebase" => {
+                        let rep = store.roll_rebase(project_id, stream, a.summary.as_deref())?;
+                        Ok(format!(
+                            "rebased {} block(s) (~{} raw tok) into block #{} (~{} tok); prefix_hash={}; tail={} chunk(s)/{} tok; cache_invalidated=true{}\n{}",
+                            rep.blocks_merged,
+                            rep.source_tokens,
+                            rep.block_seq,
+                            rep.summary_tokens,
+                            &rep.block_hash[..12.min(rep.block_hash.len())],
+                            rep.tail_chunks,
+                            rep.tail_tokens,
+                            if rep.flagged > 0 { format!("; flagged {}", rep.flagged) } else { String::new() },
+                            rep.note
+                        ))
+                    }
+                    "list" => {
+                        let list = store.roll_list(project_id)?;
+                        if list.is_empty() {
+                            Ok("no rolling context streams".into())
+                        } else {
+                            Ok(list
+                                .into_iter()
+                                .map(|s| {
+                                    format!(
+                                        "{}: {} block(s), {} tail chunk(s) ~{} tok, compacted ~{}/~{} tok, saved ~{} tok, rebase_suggested={}",
+                                        s.stream,
+                                        s.blocks,
+                                        s.tail_chunks,
+                                        s.tail_tokens,
+                                        s.compacted_tokens,
+                                        s.compacted_source_tokens,
+                                        s.saved_tokens,
+                                        s.rebase_suggested
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"))
+                        }
+                    }
+                    "expand" => {
+                        let rep = store.roll_expand(project_id, stream, a.block_seq)?;
+                        let mut out = format!(
+                            "archived raw chunks for stream '{}' block #{} (seq {}-{}, {} chunk(s) ~{} tok): {}",
+                            rep.stream,
+                            rep.block_seq,
+                            rep.covers_from,
+                            rep.covers_to,
+                            rep.chunks.len(),
+                            rep.tokens,
+                            rep.note
+                        );
+                        for c in &rep.chunks {
+                            out.push_str(&format!(
+                                "\n- [seq {} · {} · ~{} tok]\n{}",
+                                c.seq, c.kind, c.tokens, c.text
+                            ));
+                        }
+                        Ok(out)
+                    }
+                    other => Err(CortexError::invalid(format!(
+                        "unknown roll action '{}'; use append, compact, render, status, rebase, list or expand",
+                        safe_echo(other, 60)
                     ))),
                 }
             }),
@@ -1367,7 +1599,9 @@ pub fn serve_stdio(
         && let Ok(project) = store.require_project(&project_id)
     {
         let root = project.root_path.as_deref().map(std::path::PathBuf::from);
-        let _ = store.sync_skills(root.as_deref());
+        if let Err(e) = store.sync_skills(root.as_deref()) {
+            eprintln!("cortex: skill auto-scan failed: {e}");
+        }
     }
     // Local-only cache prewarm (SQLite pages, embeddings, FTS). No network.
     if store.setting_bool("cache.local_prewarm") {
@@ -1437,8 +1671,8 @@ mod tests {
     #[test]
     fn tool_list_is_compact_seven_tools() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 11);
-        assert_eq!(all_tool_count(), 11);
+        assert_eq!(tools.len(), 12);
+        assert_eq!(all_tool_count(), 12);
         for t in &tools {
             let desc = t["description"].as_str().unwrap();
             assert!(desc.len() < 220, "tool description too long: {desc}");
@@ -1524,7 +1758,7 @@ mod tests {
         let first: Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(first["id"], 1);
         let second: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(second["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(second["result"]["tools"].as_array().unwrap().len(), 12);
     }
 
     #[test]
@@ -1553,7 +1787,7 @@ mod tests {
         let input = RememberInput {
             kind: Some("fact".into()),
             title: "Key".into(),
-            content: "token sk-abcdef1234567890abcd".into(),
+            content: format!("token sk-{}", "abcdef1234567890abcd"),
             ..Default::default()
         };
         let out = store.remember(&pid, input.clone()).unwrap();

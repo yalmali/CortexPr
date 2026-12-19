@@ -352,7 +352,7 @@ export function OverviewView({
                 </div>
                 <div className="p3-savings-cell">
                   <span className="p3-savings-num-sm">~{formatCompact(savings.savedTokens, lang)}</span>
-                  <span className="p3-savings-cap">{t('p3.savings.grossSaved')}</span>
+                  <span className="p3-savings-cap">{t('p3.savings.grossSaved')} · {t('p3.savings.overhead')} ~{formatCompact(savings.overheadTokens, lang)}</span>
                 </div>
                 <div className="p3-savings-cell">
                   <span className="p3-savings-num-sm">{formatNumber(savings.events, lang)}</span>
@@ -398,11 +398,14 @@ export function OverviewView({
                       <li key={event.id}>
                         <span className="p3-savings-cat">{opLabel(event.category)}</span>
                         <span className="p3-muted">{formatRelative(event.createdAt, lang)}</span>
-                        <span className="p3-savings-val">~{formatCompact(Math.max(0, event.netSavedTokens), lang)}</span>
+                        <span className="p3-savings-val">~{formatCompact(event.netSavedTokens, lang)}</span>
                       </li>
                     ))}
                   </ul>
                 </div>
+              )}
+              {savings.byCategory.some((c) => c.category === 'context_roll') && (
+                <p className="p3-note">{t('p3.savings.potentialNote')}</p>
               )}
               <p className="p3-note">{t('p3.savings.disclaimer')} · {t('p3.savings.estimator')}</p>
             </section>

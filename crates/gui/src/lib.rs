@@ -28,6 +28,10 @@ use cortex_core::integrations::{
     integration_preview as core_integration_preview, integration_revoke_opencode,
 };
 use cortex_core::model::{Node, NodeKind, Project, RememberInput, RememberOutcome, SearchHit};
+use cortex_core::rolling::{
+    RollAppendReport, RollChunkInput, RollCompactReport, RollExpandReport, RollRebaseReport,
+    RollRenderReport, RollResetReport, RollStreamSummary,
+};
 use cortex_core::savings::SavingsSummary;
 use cortex_core::settings::SettingItem;
 use cortex_core::skills::{
@@ -797,6 +801,134 @@ async fn extension_unintegrate(
     .await
 }
 
+// ---------------------------------------------------------------------
+// Rolling context (append-only incremental compaction)
+// ---------------------------------------------------------------------
+
+#[tauri::command]
+async fn roll_list(
+    state: State<'_, AppState>,
+    project: String,
+) -> Result<Vec<RollStreamSummary>, String> {
+    run_store(state, move |store| {
+        store.roll_list(&project).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn roll_status(
+    state: State<'_, AppState>,
+    project: String,
+    stream: String,
+) -> Result<RollStreamSummary, String> {
+    run_store(state, move |store| {
+        store
+            .roll_status(&project, &stream)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn roll_render(
+    state: State<'_, AppState>,
+    project: String,
+    stream: String,
+) -> Result<RollRenderReport, String> {
+    run_store(state, move |store| {
+        store
+            .roll_render(&project, &stream)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn roll_append(
+    state: State<'_, AppState>,
+    project: String,
+    stream: String,
+    text: String,
+    kind: Option<String>,
+) -> Result<RollAppendReport, String> {
+    run_store(state, move |store| {
+        store
+            .roll_append(&project, &stream, &[RollChunkInput { kind, text }])
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn roll_compact(
+    state: State<'_, AppState>,
+    project: String,
+    stream: String,
+    summary: Option<String>,
+    keep_recent_tokens: Option<u32>,
+) -> Result<RollCompactReport, String> {
+    run_store(state, move |store| {
+        store
+            .roll_compact(
+                &project,
+                &stream,
+                summary.as_deref().filter(|s| !s.trim().is_empty()),
+                keep_recent_tokens.map(|v| v as usize),
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn roll_rebase(
+    state: State<'_, AppState>,
+    project: String,
+    stream: String,
+    summary: Option<String>,
+) -> Result<RollRebaseReport, String> {
+    run_store(state, move |store| {
+        store
+            .roll_rebase(
+                &project,
+                &stream,
+                summary.as_deref().filter(|s| !s.trim().is_empty()),
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn roll_expand(
+    state: State<'_, AppState>,
+    project: String,
+    stream: String,
+    block_seq: Option<i64>,
+) -> Result<RollExpandReport, String> {
+    run_store(state, move |store| {
+        store
+            .roll_expand(&project, &stream, block_seq)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn roll_reset(
+    state: State<'_, AppState>,
+    project: String,
+    stream: String,
+) -> Result<RollResetReport, String> {
+    run_store(state, move |store| {
+        store
+            .roll_reset(&project, &stream)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
 #[tauri::command]
 async fn optimize_storage(state: State<'_, AppState>) -> Result<StorageOptimizeReport, String> {
     run_store(state, |store| {
@@ -852,6 +984,14 @@ pub fn run() {
             integration_revoke,
             skill_text,
             optimize_storage,
+            roll_list,
+            roll_status,
+            roll_render,
+            roll_append,
+            roll_compact,
+            roll_rebase,
+            roll_expand,
+            roll_reset,
             settings_list,
             settings_set,
             settings_reset,

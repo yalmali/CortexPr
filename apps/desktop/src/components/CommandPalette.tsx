@@ -40,7 +40,7 @@ const NAV_ITEMS: NavItem[] = [
   { view: 'settings', labelKey: 'nav.settings', icon: Settings },
 ];
 
-type SettingsTabId = 'general' | 'features' | 'skills' | 'code' | 'extensions';
+type SettingsTabId = 'general' | 'features' | 'skills' | 'code' | 'extensions' | 'rolling';
 
 const SETTINGS_COMMANDS: Array<{
   tab: SettingsTabId;
@@ -52,6 +52,7 @@ const SETTINGS_COMMANDS: Array<{
   { tab: 'skills', labelKey: 'palette.settingsSkills', icon: Library },
   { tab: 'code', labelKey: 'palette.settingsCode', icon: Code2 },
   { tab: 'extensions', labelKey: 'palette.settingsExtensions', icon: Boxes },
+  { tab: 'rolling', labelKey: 'palette.settingsRolling', icon: Layers },
 ];
 
 type PaletteItem =

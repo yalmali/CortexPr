@@ -21,6 +21,7 @@ pub mod integrations;
 pub mod mcp;
 pub mod model;
 pub mod redact;
+pub mod rolling;
 pub mod savings;
 pub mod settings;
 pub mod skills;

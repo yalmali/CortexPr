@@ -6,6 +6,8 @@
 
 Cortex stores project knowledge in a local SQLite graph with offline embeddings, builds token-budgeted **context packs** for each task, enforces **truth by construction** (a `verified` claim needs evidence), snapshots the workspace with a **checkpoint** before risky edits and **auto-rolls back** failed steps, and keeps an eye on junk files and leaked secrets. No cloud account, no telemetry, no daemon to babysit.
 
+**Phase 4 working tree (19 Dec 2026):** adds **rolling context** — append-only streams where `roll compact` compresses only the new uncompacted tail into an immutable block while earlier blocks stay byte-identical as a cacheable prefix (explicit rebase merges the chain and invalidates the prefix once). Raw chunks are sanitized/escaped, wrapped in a per-stream nonce envelope, kept in a bounded local archive (`roll expand`), and the block hash chain is verified on render. Also: performance and security hardening round after three independent audits (incremental skill sync with ctime/inode + load-time hash verification, raw-blob vector scoring, auto-refresh throttling, rolling aggregates, cheap prewarm, lazy-loaded BrainMap: initial JS ~1.10 MB → 495 kB), 13 adversarial security tests + `scripts/security-check.sh`, and schema v5. See [`STATUS.md`](STATUS.md) and research note R28 in `28-context-rolling-ve-artimli-sikistirma.md`.
+
 **Phase 3 working tree (19 Dec 2026, unreleased):** Cortex is also an **orchestrator brain** — it indexes installed skills into nested categories with a hidden vault and compact suggestions, indexes source code into a symbol/block graph for low-token reads and hash-guarded edits, records every token-saving operation against a documented baseline, hides disabled feature tools from MCP, compacts its own storage (int8 embeddings), and adds an Extension Hub with a guided, user-confirmed, checksum-verified **DeskDive** install and one-click OpenCode entry integration. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#phase-3--orchestrator-brain-working-tree-19-dec-2026), [`docs/MEASUREMENTS.md`](docs/MEASUREMENTS.md), and [`STATUS.md`](STATUS.md).
 
 <p align="center">
@@ -27,6 +29,8 @@ Cortex stores project knowledge in a local SQLite graph with offline embeddings,
 | ![Features](docs/screenshots/p3-settings-features.png) | ![Skills](docs/screenshots/p3-settings-skills.png) |
 | **Settings → Code Brain** | **Settings → Extensions** |
 | ![Code Brain](docs/screenshots/p3-settings-code.png) | ![Extensions](docs/screenshots/p3-ext-integrated.png) |
+| **Settings → Rolling Context** | **Overview savings** |
+| ![Rolling Context](docs/screenshots/p3-settings-rolling.png) | ![Savings](docs/screenshots/p3-overview-savings.png) |
 
 *Captured from the desktop frontend's browser-development mode with the built-in demo workspace (mock bridge); the same views call the local Rust core inside Tauri. Phase 3 saves the new Settings tabs, Overview Token savings card and extension screenshots as `p3-*.png`.*
 
@@ -34,7 +38,7 @@ Cortex stores project knowledge in a local SQLite graph with offline embeddings,
 
 ## Why Cortex?
 
-AI coding agents forget what they learned yesterday, re-read the same files, confidently assert unverified things, pile fixes on top of broken attempts and leave junk behind. Existing skills often try to fix one symptom with a long prompt that costs tokens on every request. Cortex takes the opposite approach: **a small local engine + up to eleven terse tools (disabled modules are hidden) + one lazily-loaded skill**.
+AI coding agents forget what they learned yesterday, re-read the same files, confidently assert unverified things, pile fixes on top of broken attempts and leave junk behind. Existing skills often try to fix one symptom with a long prompt that costs tokens on every request. Cortex takes the opposite approach: **a small local engine + up to twelve terse tools (disabled modules are hidden) + one lazily-loaded skill**.
 
 | Problem | What Cortex does |
 |---|---|
@@ -43,12 +47,13 @@ AI coding agents forget what they learned yesterday, re-read the same files, con
 | Hallucinations presented as facts | Truth by construction: `verified` / `derived` nodes require a `source_url` or `evidence_ids`; the write is rejected otherwise. Claims default to `hypothesis`; unverified items are labelled in packs; contradictions are explicit edges. |
 | Failed attempts compound | `checkpoint` snapshots the workspace into zstd-compressed, content-addressed blobs under the app data dir (nothing is written into your repo). `verify` records checks and, on `fail`/`error` with a `checkpoint_id`, **auto-restores** the checkpoint and removes files created after it. Rollback itself creates a recovery snapshot first, so it is reversible. |
 | Junk files & leaked secrets | `hygiene` scans for swap/temp/OS-metadata files, suspected secrets, sensitive files that are not git-ignored and untracked files. `clean` deletes only high-confidence junk files. Secrets are redacted before anything is stored. |
-| Token-heavy skills and tool catalogs | Up to 11 compact MCP tools: 7 core + optional `code`, `skill`, `ext` + always-available read-only `settings`; disabled modules are hidden from `tools/list` (default 11-tool payload = 7,785 bytes JSON ≈1,947 chars/4 tokens; disabling code/skills/extensions gives 8 tools ≈1,326 tokens). In OpenCode Code Mode the marginal per-request cost is a tiny namespace row (~2–9 tokens for the 7-tool v0.1 catalog per independent R17). |
+| Token-heavy skills and tool catalogs | Up to 12 compact MCP tools: 7 core + optional `code`, `skill`, `ext`, `roll` + always-available read-only `settings`; disabled modules are hidden from `tools/list` (default 12-tool payload = 9,265 bytes JSON ≈2,316 chars/4 tokens; `roll` off = 11 tools / 7,676 bytes; disabling code/skills/extensions/rolling gives 8 tools = 4,865 bytes ≈1,216 tokens). In OpenCode Code Mode the marginal per-request cost is a tiny namespace row (~2–9 tokens for the 7-tool v0.1 catalog per independent R17). |
 | Hundreds of skills crowding the host prefix | **Skill router & vault:** scans OpenCode / Claude Code / Agent Skills folders read-only, classifies skills into nested categories (`coding/backend`, `coding/security`, `research/web`, …), suggests ≤3 compact cards inside `context_pack`, and loads bodies only when useful via the `skill` tool. Optional **Adopt to vault** moves skills out of the host prefix into `CORTEX_HOME/skills/` with reversible restore. |
 | Agents reading whole files | **Code brain:** tree-sitter index for Rust, TypeScript/TSX, JavaScript and Python; `code search` returns symbol cards `[id] file:range (sha …)`, `code read` loads one block, `code edit` is hash-guarded with an automatic checkpoint. `context_pack` includes budgeted code snippets for focus files/task terms. On this repo: 61 files → 1,000 symbols / 6,712 edges in 242 ms. |
 | Unclear token savings | **Savings ledger:** every pack, code search/read, skill card and batch remember records baseline vs used with labels (`estimated` / `measured_counterfactual`), overhead and net; `cortex savings` and GUI Overview show estimates with disclaimer. `context_pack(preview=true)` never logs. |
 | Tool sprawl and one-off integrations | **Extension hub + Settings:** feature toggles in GUI/CLI change real core/MCP behaviour; optional **DeskDive v0.4.0** install is pinned to the official GitHub release, verifies size + SHA-256, extracts privately and probes `--version`; **Integrate in OpenCode** then merges one `mcp.servers.deskdive` entry (backup, no-clobber, no shell script). Custom MCP entries can be registered the same way. |
-| GUI hunting | The desktop app puts the brain map first, with global search, click-to-explain inspector, context lab, truth ledger, one-click OpenCode connect, and Settings tabs for Features, Skills, Code Brain and Extensions. |
+| Context compaction rewrites / invalidates the cache every time | **Rolling context (`roll` tool + CLI + Settings → Rolling Context):** append raw chunks to a stream; `compact` summarizes **only the uncompacted tail** into a new immutable block while earlier blocks stay byte-identical (stable prefix cache). Deterministic extractive fallback keeps recent tokens raw; `rebase` is explicit and reports `cache_invalidated=true`. No hidden LLM call in the core. Evidence and caveats: R28 (`APEC/CompactionBench`, OpenCode compaction, Better Compact, billion-context, Union-Find, context-mode). |
+| GUI hunting | The desktop app puts the brain map first, with global search, click-to-explain inspector, context lab, truth ledger, one-click OpenCode connect, and Settings tabs for Features, Skills, Code Brain, Extensions and Rolling Context (gated by `rolling.enabled`). Rolling streams can be appended, compacted, expanded back to archived raw chunks, rebased or reset, with clear potential-vs-real savings caveats. Three.js/BrainMap is lazy-loaded so other views start on a ~495 kB initial JS chunk. |
 
 ---
 
@@ -127,7 +132,7 @@ Set `CORTEX_HOME` before launching the GUI if you use a custom data directory, s
 
 ---
 
-## MCP tools (up to 11, terse on purpose; optional tools hidden when disabled)
+## MCP tools (up to 12, terse on purpose; optional tools hidden when disabled)
 
 | Tool | Purpose |
 |---|---|
@@ -142,6 +147,7 @@ Set `CORTEX_HOME` before launching the GUI if you use a custom data directory, s
 | `skill` | Hierarchical skill router: `search`, `tree`, `list`, `load` (body on demand), `stats`, `sync`. Adopt/restore/category/enable/disable are CLI/GUI only. Hidden when `skills.enabled=false`. |
 | `settings` | Read-only flags/settings: `list`, `get`. Changes happen in GUI/CLI. |
 | `ext` | Read-only extension hub: `list`, `describe`. Install/integrate/remove happen only in GUI/CLI after explicit user confirmation. Hidden when `extensions.enabled=false`. |
+| `roll` | Append-only rolling context: `append` raw chunks, `compact` only the uncompacted tail (caller summary of that tail, or deterministic extractive), `render` stable prefix + tail, `status`, `rebase` (explicit cache-invalidating block merge), `list`. Hidden when `rolling.enabled=false`; reset is CLI/GUI-only. |
 
 The full agent protocol ships as a lazily-loaded skill (`skills/cortex/SKILL.md`) and is also available as an MCP resource at `cortex://protocol`.
 
@@ -193,6 +199,14 @@ cortex ext integrate deskdive             # merge mcp.servers.deskdive into Open
 cortex ext unintegrate deskdive           # remove that entry only
 cortex ext add --id my-mcp --name "My MCP" --entry '{"type":"local","command":["my-mcp","serve"]}'
 cortex optimize                           # requantize legacy embeddings + VACUUM, report bytes before/after
+
+# Phase 4 — rolling context (append-only incremental compaction)
+cortex roll append main --kind tool --text "cargo test output ..."
+cortex roll compact main --summary "Only the uncompacted tail: tests fail at parser.rs:44 ..."
+cortex roll render main                   # stable prefix blocks + raw tail
+cortex roll status main | list            # counts, saved tokens, prefix hash, rebase hint
+cortex roll rebase main --summary "Merged summary"   # explicit; invalidates cached prefix once
+cortex roll reset main --yes              # destructive stream reset
 ```
 Global flags: `--data-dir <dir>` (or `CORTEX_HOME`), `--project-dir <dir>` (or `CORTEX_PROJECT_DIR`). Some commands accept `--json`.
 
@@ -216,15 +230,17 @@ See [`docs/SECURITY.md`](docs/SECURITY.md) for the full threat model and hardeni
 
 | Metric | Result |
 |---|---|
-| MCP `tools/list` payload | Default 11 tools = 7,785 bytes JSON (~1,947 chars/4 est.); with code/skills/extensions disabled 8 tools = 5,301 bytes (~1,326 est.). v0.1's 7 tools were 4,170 bytes (~952 o200k). |
+| MCP `tools/list` payload | Default 12 tools = 9,265 bytes JSON (~2,316 chars/4 est.); `rolling.enabled=false` 11 tools = 7,676 bytes; code/skills/extensions/rolling disabled 8 tools = 4,865 bytes (~1,216 est.). v0.1's 7 tools were 4,170 bytes (~952 o200k). |
 | Phase 2 v0.1 smoke checks | `initialize` ~3.4 ms; warm `remember` ~1 ms; `context_pack` ~1.3 ms on small DB; checkpoint create <1 ms for demo files; failed `verify` auto-rolled back and removed new files |
 | Skill scan (this machine, temp DB) | 54 `SKILL.md` files, 16 categories, ~4,366 catalog tokens, ~105,705 body tokens, 14–103 ms; 0 files modified |
 | Code index (this repo) | 61 files, 36,553 lines, ~336,350 full-file baseline tokens, 1,000 symbols, 6,712 edges, 242 ms |
 | Context pack + savings (demo DB) | budget 1200 pack: 4,406 bytes / 4,370 chars ≈1,093 tokens vs ~2,575 naive memory baseline → ~1,482 estimated tokens saved for the call; labelled estimate |
 | Storage optimizer | int8 embedding blob 389 vs 1,536 bytes (−74.7%); test with 120 legacy embeddings reclaimed >50 KB after requantize + VACUUM |
+| Rolling context | Prefix bytes verified byte-identical across append + compact of the new increment; summary compaction 405 → 12 tok in CLI demo; rebase reports `cache_invalidated=true` |
 | Demo graph | 44 nodes, 66 edges across 7 brain regions, 1 checkpoint; demo seeding remains idempotent (existing demo assertions pass) |
-| Rust tests | **81 tests** (45 core unit + 27 integration + 2 API/demo + 7 Phase 3) pass; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo audit`: 0 known vulnerabilities (8 transitive warnings) |
-| Desktop GUI | `npm run build` clean: JS 1,087.69 kB (gzip 286.90 kB), CSS 93.79 kB (gzip 17.72 kB); Tauri release binary **17,093,864 bytes** (v0.1 11 MB; +5.95 MB for tree-sitter grammars/sha2/commands); temp demo profile stayed alive 8 s with no output; Playwright walkthrough of all new Settings tabs + EN/TR with **0 console/page errors** |
+| Rust tests | **104 tests** (55 core unit + 27 integration + 2 API/demo + 7 Phase 3 + 13 security/fuzz) pass; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo audit`: 0 known vulnerabilities (8 transitive warnings); `npm audit --omit=dev`: 0; `scripts/security-check.sh`: PASS |
+| Desktop GUI | `npm run build` clean: initial JS **495.26 kB** (gzip 140.58 kB) + lazy BrainMap chunk 618.93 kB (gzip 153.55 kB), CSS 94.78 kB (gzip 17.89 kB); Tauri release binary **17,514,856 bytes** (CLI `cortex` 13,998,568 bytes); Playwright walkthrough of 6 Settings tabs incl. Rolling Context gate/archive/extract/expand/reset + lazy BrainMap load, 0 console errors |
+| Performance pass | 400 synthetic skills: first sync 27.7 ms (reported 22 ms), incremental sync 6.9 ms (reported 4 ms), MCP start+init 5.9 ms, skill search median 2.0 ms; repo `context_pack` 3.8 ms (auto-index overhead 0.2 ms), code search 0.5 ms; 4,000-node synthetic `search` 14.3 ms / `context_pack` 19.8 ms (still O(N) scan); rolling render 0.18 ms / compact 0.36 ms; initial JS bundle 1,103 → 495 kB after lazy BrainMap |
 
 Larger-scale benchmarks and the user's OpenCode A/B plan are tracked in the research folder and `docs/MEASUREMENTS.md`.
 
@@ -236,7 +252,8 @@ Larger-scale benchmarks and the user's OpenCode A/B plan are tracked in the rese
 cortex/
 ├─ crates/core/        cortex-core: SQLite graph, int8 embeddings, context packs, truth ledger,
 │                      checkpoints, hygiene, integrations, MCP stdio, skills router/vault,
-│                      tree-sitter code brain, savings ledger, extension hub, settings, demo seed
+│                      tree-sitter code brain, savings ledger, extension hub, settings,
+│                      rolling context, demo seed
 ├─ crates/cli/         `cortex` binary (init, integrate, mcp, remember, pack, checkpoint, verify, hygiene, doctor, settings, skills, code, savings, ext, optimize)
 ├─ crates/gui/         Tauri 2 backend (thin validated commands over cortex-core)
 ├─ apps/desktop/       React 19 + TypeScript + Three.js frontend
@@ -254,6 +271,7 @@ Research notes, audits and design studies live outside the app repo in `` and ``
 
 - **v0.1 (tag/commit `28745e0`)**: core + CLI + MCP server + skill + OpenCode one-click connect + Tauri brain GUI + truth ledger + checkpoints/auto-rollback + hygiene.
 - **Phase 3 (working tree, unreleased)**: feature flags + dynamic tool catalog, skill router/vault, tree-sitter code brain, token savings ledger, Extension Hub with checksum-verified DeskDive, int8 storage optimizer, local-only prewarm (no provider cache ping), GUI Settings tabs + savings card. See [`STATUS.md`](STATUS.md).
+- **Phase 4 (working tree, 19 Dec 2026)**: rolling context (append-only incremental compaction, sanitized nonce envelope, hash verification, raw archive + expand, per-project quotas), schema v5, skill sync with ctime/inode + BLAKE3 load verification + `--verify`, raw-blob vector scoring, auto-refresh throttling, rolling aggregates, cheap prewarm, lazy BrainMap, reconciled savings ledger, adversarial security suite + `scripts/security-check.sh`. Independent P4-A/B/C audits completed; remaining roadmap items (host hook/A-B cache measurement, MCP 2026-07-28 dual-stack, ANN search) are listed in `STATUS.md`/`docs/ROADMAP.md`. See [`STATUS.md`](STATUS.md).
 - **v0.2**: optional OpenCode plugin for automatic read ledger/checkpoints, embedding-provider setting (local ONNX / OpenAI-compatible), export/import & encrypted backup, cost/token receipt dashboard from OpenCode's local usage DB (read-only), richer ideation/research flows, 2D accessibility graph fallback, more tests/fuzzing/Kani on path logic.
 - **v0.5**: team/audit mode (independent review boards, handoff packs), CI truth bot, plugin/MCP packaging, cross-platform installers, signed auto-updates.
 - **v1.0**: stable MCP tool contract + DB migrations, community skill/plugin registry with signing, optional team sync via git (no mandatory cloud).

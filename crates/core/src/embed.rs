@@ -132,6 +132,35 @@ pub fn encode_vec_quantized(v: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Dot-product cosine of a query vector against an *encoded* stored blob
+/// without allocating/decoding a Vec<f32> for the stored vector. Works for both
+/// legacy f32 and compact int8 blobs; returns None for corrupt/unsupported data.
+pub fn cosine_query_blob(query: &[f32], bytes: &[u8], dim: usize) -> Option<f32> {
+    if query.len() != dim || bytes.is_empty() {
+        return None;
+    }
+    if bytes.len() == dim * 4 {
+        let mut dot = 0.0f32;
+        for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            dot += query[i] * v;
+        }
+        return Some(dot);
+    }
+    if bytes.len() == dim + 5 && bytes[0] == QUANT_VERSION {
+        let scale = f32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        if !scale.is_finite() || scale < 0.0 {
+            return None;
+        }
+        let mut dot = 0.0f32;
+        for (i, &b) in bytes[5..].iter().enumerate() {
+            dot += query[i] * ((b as i8) as f32) * scale;
+        }
+        return Some(dot);
+    }
+    None
+}
+
 pub fn decode_vec(bytes: &[u8], dim: usize) -> Result<Vec<f32>> {
     // Legacy f32 format.
     if bytes.len() == dim * 4 {
@@ -233,5 +262,13 @@ mod quant_tests {
         assert!(cosine(&a, &b) > 0.999);
         // Garbage is rejected.
         assert!(decode_vec(&[9u8; 10], EMBEDDING_DIM).is_err());
+        // Fast blob cosine matches decoded cosine for quantized blobs.
+        let q = embed_text("sqlite wal concurrent readers writer");
+        let blob =
+            encode_vec_quantized(&embed_text("enable sqlite WAL mode for concurrent readers"));
+        let fast = cosine_query_blob(&q, &blob, EMBEDDING_DIM).unwrap();
+        let slow = cosine(&q, &decode_vec(&blob, EMBEDDING_DIM).unwrap());
+        assert!((fast - slow).abs() < 1e-4, "fast={fast} slow={slow}");
+        assert!(cosine_query_blob(&q, &[9u8; 10], EMBEDDING_DIM).is_none());
     }
 }

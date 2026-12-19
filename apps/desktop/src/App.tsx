@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   History,
   Layers,
@@ -21,7 +21,7 @@ import { useI18n, type TKey } from './i18n';
 import { useToast } from './toast';
 import type { BootState, Project, ViewId } from './types';
 import { cx, normalizeError } from './utils';
-import { BrainMapView, type BrainSelection } from './views/BrainMap';
+import type { BrainSelection } from './views/BrainMap';
 import { CheckpointsView } from './views/Checkpoints';
 import { ConnectView } from './views/Connect';
 import { ContextLabView } from './views/ContextLab';
@@ -39,6 +39,12 @@ const NAV_MAIN: Array<{ view: ViewId; labelKey: TKey; icon: LucideIcon }> = [
   { view: 'checkpoints', labelKey: 'nav.checkpoints', icon: History },
   { view: 'workspace', labelKey: 'nav.workspace', icon: ScanLine },
 ];
+
+// Three.js is only needed on the Brain Map; keeping it out of the initial
+// chunk cuts startup parse/eval work for every other view (including boot).
+const BrainMapView = lazy(() =>
+  import('./views/BrainMap').then((m) => ({ default: m.BrainMapView })),
+);
 
 const LAST_PROJECT_KEY = 'cortex.lastProject';
 
@@ -294,14 +300,24 @@ export default function App() {
         );
       case 'brain':
         return (
-          <BrainMapView
-            project={activeProject}
-            selection={selection}
-            refreshKey={refreshKey}
-            onAddMemory={handleAddMemory}
-            onSeedDemo={handleSeedDemo}
-            onNavigate={handleNavigate}
-          />
+          <Suspense
+            fallback={
+              <div className="view">
+                <div className="glass panel-card p3-loading">
+                  <Spinner size={18} /> {t('common.loading')}
+                </div>
+              </div>
+            }
+          >
+            <BrainMapView
+              project={activeProject}
+              selection={selection}
+              refreshKey={refreshKey}
+              onAddMemory={handleAddMemory}
+              onSeedDemo={handleSeedDemo}
+              onNavigate={handleNavigate}
+            />
+          </Suspense>
         );
       case 'context':
         return <ContextLabView project={activeProject} refreshKey={refreshKey} onRefresh={handleRefresh} />;

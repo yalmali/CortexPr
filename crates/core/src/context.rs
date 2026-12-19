@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::embed::{cosine, embed_text};
+use crate::embed::{cosine_query_blob, embed_text};
 use crate::error::{CortexError, Result};
 use crate::ids::new_id;
 use crate::model::{Node, NodeKind};
@@ -287,15 +287,27 @@ impl Store {
                 estimate_tokens(&code_text) + 2
             };
 
-        let nodes = self.all_nodes(project_id)?;
-        let naive_tokens_est: usize = nodes
-            .iter()
-            .map(|n| estimate_tokens(&n.title) + estimate_tokens(&n.content))
-            .sum();
+        let node_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1",
+            rusqlite::params![project_id],
+            |r| r.get(0),
+        )?;
+        let naive_tokens_est: usize = if node_count == 0 {
+            0
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT COALESCE(SUM((LENGTH(title) + 3) / 4 + (LENGTH(content) + 3) / 4), 0) FROM nodes WHERE project_id = ?1",
+                    rusqlite::params![project_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as usize
+        };
         let pack_id = new_id("k")?;
         let created_at = now_ms();
 
-        if nodes.is_empty() {
+        if node_count == 0 {
             let mut text = format!(
                 "# Cortex Context Pack — {}\n(no memories saved yet; budget {} tok)\n\nNo stored memory matched this task. Save durable facts, decisions and dead ends as you work.\n",
                 truncate_words(&task, 120),
@@ -342,46 +354,90 @@ impl Store {
 
         let query = format!("{} {}", task, focus_files.join(" "));
         let qvec = embed_text(&query);
-        let embeddings = self.load_embeddings(project_id)?;
         let fts_ids = self.fts_candidates(project_id, &query, 250);
-        let node_ids: HashMap<&str, &Node> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-        let fts_ranked: Vec<&str> = fts_ids
-            .iter()
-            .map(|s| s.as_str())
-            .filter(|id| node_ids.contains_key(id))
-            .collect();
-        let fts_len = fts_ranked.len();
-        let mut lexical: HashMap<&str, f32> = HashMap::new();
-        for (idx, id) in fts_ranked.iter().enumerate() {
+        let fts_len = fts_ids.len();
+        let mut lexical: HashMap<String, f32> = HashMap::new();
+        for (idx, id) in fts_ids.iter().enumerate() {
             let score = if fts_len <= 1 {
                 1.0
             } else {
                 1.0 - (idx as f32 / (fts_len - 1) as f32) * 0.7
             };
-            lexical.insert(*id, score);
+            lexical.insert(id.clone(), score);
         }
+        struct LiteNode {
+            id: String,
+            kind: NodeKind,
+            title: Option<String>,
+            status: String,
+            file_path: Option<String>,
+            importance: f64,
+            lex: f32,
+            sem: f32,
+        }
+        // Score lightweight rows + raw embedding blobs; full nodes are fetched
+        // only for the final candidate set (<= 68), never for all memories.
+        let mut lite: Vec<LiteNode> = Vec::with_capacity(node_count.max(0) as usize);
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT n.id, n.kind,
+                        CASE WHEN n.kind = 'task' THEN n.title ELSE NULL END,
+                        n.status, n.file_path, n.importance, e.dim, e.vector
+                 FROM nodes n LEFT JOIN embeddings e ON e.node_id = n.id
+                 WHERE n.project_id = ?1",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![project_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, f64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<Vec<u8>>>(7)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, kind_str, title, status, file_path, importance, dim, blob) = row?;
+                let kind = NodeKind::parse(&kind_str).unwrap_or(NodeKind::Note);
+                let sem = match (dim, blob.as_deref()) {
+                    (Some(d), Some(b)) if d > 0 => cosine_query_blob(&qvec, b, d as usize)
+                        .map(|v| v.clamp(-1.0, 1.0).max(0.0))
+                        .unwrap_or(0.0),
+                    _ => 0.0,
+                };
+                let lex = lexical.get(&id).copied().unwrap_or(0.0);
+                lite.push(LiteNode {
+                    id,
+                    kind,
+                    title,
+                    status,
+                    file_path,
+                    importance,
+                    lex,
+                    sem,
+                });
+            }
+        }
+
         let task_lower = task.to_lowercase();
         let focus_lower: Vec<String> = focus_files.iter().map(|f| normalize_lower(f)).collect();
         let query_tokens = query_tokens(&query);
 
-        let mut scored: Vec<(Node, f32)> = Vec::new(); // node, score
-        for node in &nodes {
-            if node.kind == NodeKind::Task && matches!(node.status.as_str(), "done" | "blocked") {
-                // Completed tasks are only useful if explicitly relevant; skip to keep
-                // the pack focused. (They remain searchable via `search`.)
-                if !query_tokens.is_empty()
-                    && !query_tokens
-                        .iter()
-                        .any(|t| node.title.to_lowercase().contains(t))
-                {
+        let mut scored: Vec<(usize, f32)> = Vec::new();
+        for (i, node) in lite.iter().enumerate() {
+            if node.kind == NodeKind::Task
+                && matches!(node.status.as_str(), "done" | "blocked")
+                && !query_tokens.is_empty()
+            {
+                let title_l = node.title.as_deref().unwrap_or("").to_lowercase();
+                if !query_tokens.iter().any(|t| title_l.contains(t)) {
                     continue;
                 }
             }
-            let sem = embeddings
-                .get(&node.id)
-                .map(|v| cosine(&qvec, v).clamp(-1.0, 1.0).max(0.0))
-                .unwrap_or(0.0);
-            let lex = *lexical.get(node.id.as_str()).unwrap_or(&0.0);
+            let sem = node.sem;
+            let lex = node.lex;
             let mut score = 0.42 * lex + 0.58 * sem;
             score += match node.kind {
                 NodeKind::DeadEnd => 0.12,
@@ -430,27 +486,27 @@ impl Store {
                         })
                         .unwrap_or(false));
             if relevant {
-                scored.push((node.clone(), score));
+                scored.push((i, score));
             }
         }
         scored.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.id.cmp(&b.0.id))
+                .then_with(|| lite[a.0].id.cmp(&lite[b.0].id))
         });
         // Keep the best 60 candidates, but never let the global cut silently drop
         // all dead ends: up to 8 relevant dead ends are carried into the candidate
         // pool even if they rank beyond the top 60.
         if scored.len() > 60 {
-            let mut kept: Vec<(Node, f32)> = scored.iter().take(60).cloned().collect();
+            let mut kept: Vec<(usize, f32)> = scored.iter().take(60).copied().collect();
             let mut dead_in_kept = kept
                 .iter()
-                .filter(|(n, _)| n.kind == NodeKind::DeadEnd)
+                .filter(|(i, _)| lite[*i].kind == NodeKind::DeadEnd)
                 .count();
             if dead_in_kept < 8 {
-                for item in scored.iter().skip(60) {
-                    if item.0.kind == NodeKind::DeadEnd {
-                        kept.push(item.clone());
+                for &(i, score) in scored.iter().skip(60) {
+                    if lite[i].kind == NodeKind::DeadEnd {
+                        kept.push((i, score));
                         dead_in_kept += 1;
                         if dead_in_kept >= 8 || kept.len() >= 68 {
                             break;
@@ -469,8 +525,11 @@ impl Store {
             line: String,
             tokens: usize,
         }
-        let mut candidates: Vec<Candidate> = Vec::new();
-        for (node, score) in scored {
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(scored.len());
+        for (i, score) in scored {
+            let Ok(node) = self.get_node_scoped(project_id, &lite[i].id) else {
+                continue;
+            };
             let idx = section_index(node.kind, &node.status);
             let spec = &SECTIONS[idx];
             let line = render_item_line(&node, spec.max_chars);

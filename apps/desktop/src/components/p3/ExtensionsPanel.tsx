@@ -14,7 +14,7 @@ import { useToast } from '../../toast';
 import type { ExtensionActionReport, ExtensionInfo, JsonValue } from '../../types';
 import { cx, normalizeError } from '../../utils';
 import { ConfirmModal, } from '../ConfirmModal';
-import { InlineError, Spinner, Switch } from '../ui';
+import { ExternalLink as UiExternalLink, InlineError, Spinner, Switch } from '../ui';
 
 const ENTRY_TEMPLATE = '{\n  "type": "local",\n  "command": ["my-mcp-server", "serve"]\n}';
 
@@ -264,10 +264,10 @@ export function ExtensionsPanel() {
             <p className="p3-skill-desc">{ext.description}</p>
             <div className="p3-skill-meta">
               {ext.sourceUrl && (
-                <a className="p3-link" href={ext.sourceUrl} target="_blank" rel="noreferrer noopener">
+                <UiExternalLink url={ext.sourceUrl}>
                   <ExternalLink size={12} aria-hidden="true" />
                   {t('p3.ext.source')}
-                </a>
+                </UiExternalLink>
               )}
               {ext.binaryPath && <span className="p3-mono-ellipsis">{ext.binaryPath}</span>}
               {ext.detail && <span>{ext.detail}</span>}

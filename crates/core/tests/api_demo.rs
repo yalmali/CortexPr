@@ -80,7 +80,7 @@ fn demo_seeds_rich_graph_and_is_idempotent() {
     // Boot payload
     let b = boot(&store, "0.1.0").unwrap();
     assert_eq!(b.projects.len(), 1);
-    assert_eq!(b.mcp_tool_count, 11);
+    assert_eq!(b.mcp_tool_count, 12);
     assert!(
         b.mcp_tool_tokens < 3200,
         "tool catalog too heavy: {} tokens",

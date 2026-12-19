@@ -188,6 +188,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Append-only rolling context: append chunks, compact only the uncompacted tail, render stable prefix + tail
+    Roll {
+        #[command(subcommand)]
+        action: RollAction,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -309,6 +314,9 @@ enum SettingsAction {
 enum SkillsAction {
     /// Scan host skill folders (OpenCode, Claude Code, Agent Skills) into the registry
     Scan {
+        /// Re-read and hash every skill file even when mtime/size/ctime/inode are unchanged
+        #[arg(long)]
+        verify: bool,
         #[arg(long)]
         json: bool,
     },
@@ -529,6 +537,80 @@ enum ExtAction {
     },
     Disable {
         id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum RollAction {
+    /// Append one raw chunk from --text or --file
+    Append {
+        stream: String,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long, default_value = "text")]
+        kind: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compact the uncompacted tail into a new immutable block (earlier blocks stay unchanged)
+    Compact {
+        stream: String,
+        /// Compact summary of ONLY the uncompacted tail (omit for deterministic extractive compaction)
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        summary_file: Option<PathBuf>,
+        /// Extractive mode only: keep newest raw tail chunks up to this token budget
+        #[arg(long)]
+        keep_recent: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Merge the whole compacted block chain into one block (invalidates cached prefix once)
+    Rebase {
+        stream: String,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        summary_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print stable prefix (blocks) + uncompacted tail
+    Render {
+        stream: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show block/tail counts, prefix hash and rebase hint
+    Status {
+        stream: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List rolling streams in this project
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Expand a compacted block back to its archived raw chunks (read-only)
+    Expand {
+        stream: String,
+        /// Block sequence number (default: latest block)
+        #[arg(long)]
+        block: Option<i64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a stream, its blocks, chunks and archived raw chunks (requires --yes)
+    Reset {
+        stream: String,
+        #[arg(long)]
+        yes: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1136,19 +1218,21 @@ fn run(cli: Cli) -> AnyResult<()> {
             }
         },
         Command::Skills { action } => match action {
-            SkillsAction::Scan { json } => {
+            SkillsAction::Scan { verify, json } => {
                 let project = resolve_project(&store, cli.project_dir.clone())?;
                 let root = project.root_path.map(PathBuf::from);
-                let rep = store.sync_skills(root.as_deref())?;
+                let rep = store.sync_skills_with_options(root.as_deref(), verify)?;
                 if json {
                     print_json(&serde_json::to_value(&rep)?)?;
                 } else {
                     println!(
-                        "skills synced: {} roots, {} files scanned, +{} added, {} updated, -{} removed, {} skipped ({} ms)",
+                        "skills synced{}: {} roots, {} files scanned, +{} added, {} updated, {} unchanged, -{} removed, {} skipped ({} ms)",
+                        if verify { " (verified)" } else { "" },
                         rep.roots,
                         rep.scanned_files,
                         rep.added,
                         rep.updated,
+                        rep.unchanged,
                         rep.removed,
                         rep.skipped,
                         rep.duration_ms
@@ -1414,6 +1498,11 @@ fn run(cli: Cli) -> AnyResult<()> {
                         serde_json::from_str(&raw)
                             .context("invalid --edits-json (expected a JSON array)")?
                     } else {
+                        if id.is_some() && sha.is_some() {
+                            bail!(
+                                "--sha applies to --file range edits; --id symbol edits use the indexed file sha"
+                            );
+                        }
                         let text = match (new_text, text_file) {
                             (Some(t), None) => t,
                             (None, Some(p)) => std::fs::read_to_string(&p)
@@ -1467,21 +1556,32 @@ fn run(cli: Cli) -> AnyResult<()> {
                     println!("Cortex token savings — {} ({})", project.name, project.id);
                     println!("  events            : {}", s.events);
                     println!(
-                        "  baseline → used   : ~{} → ~{} tokens (gross saved ~{}, net ~{})",
-                        s.baseline_tokens, s.used_tokens, s.saved_tokens, s.net_saved_tokens
+                        "  baseline → used   : ~{} → ~{} tokens (+overhead ~{}; saved ~{}, net ~{})",
+                        s.baseline_tokens,
+                        s.used_tokens,
+                        s.overhead_tokens,
+                        s.saved_tokens,
+                        s.net_saved_tokens
                     );
                     println!("  estimator         : {}", s.token_estimator);
                     if !s.by_category.is_empty() {
                         println!("  by category:");
                         for c in &s.by_category {
                             println!(
-                                "   - {:16} [{}] {} events: ~{} → ~{} (net ~{})",
+                                "   - {:16} [{}] {} events: ~{} → ~{} (+overhead ~{}; saved ~{}, net ~{})",
                                 c.category,
                                 c.label,
                                 c.events,
                                 c.baseline_tokens,
                                 c.used_tokens,
+                                c.overhead_tokens,
+                                c.saved_tokens,
                                 c.net_saved_tokens
+                            );
+                        }
+                        if s.by_category.iter().any(|c| c.category == "context_roll") {
+                            println!(
+                                "   note: context_roll saved tokens are potential and require the host to prune/reuse the stable prefix; provider cache effects are not measured."
                             );
                         }
                     }
@@ -1507,16 +1607,25 @@ fn run(cli: Cli) -> AnyResult<()> {
                         print_json(&serde_json::to_value(&list)?)?;
                     } else {
                         for e in &list {
+                            let safe_name = cortex_core::redact::strip_control_chars(&e.name);
+                            let (safe_name, _) =
+                                cortex_core::redact::sanitize_untrusted(&safe_name);
                             println!(
                                 "[{}] {} · {} · {} · {}",
                                 e.id,
-                                e.name,
+                                safe_name,
                                 e.status,
                                 if e.enabled { "enabled" } else { "disabled" },
                                 if e.builtin { "builtin" } else { "custom" }
                             );
                             if !e.description.is_empty() {
-                                println!("  {}", e.description);
+                                let safe_desc =
+                                    cortex_core::redact::strip_control_chars(&e.description);
+                                let (safe_desc, _) =
+                                    cortex_core::redact::sanitize_untrusted(&safe_desc);
+                                let (safe_desc, _) =
+                                    cortex_core::redact::redact_secrets(&safe_desc);
+                                println!("  {}", safe_desc);
                             }
                             if let Some(p) = &e.binary_path {
                                 println!("  binary: {p}");
@@ -1617,6 +1726,232 @@ fn run(cli: Cli) -> AnyResult<()> {
                     rep.db_bytes_after,
                     rep.saved_bytes
                 );
+            }
+        }
+        Command::Roll { action } => {
+            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let pid = &project.id;
+            let read_side_text =
+                |inline: Option<String>, file: Option<PathBuf>| -> AnyResult<Option<String>> {
+                    match (inline, file) {
+                        (Some(t), None) => Ok(Some(t)),
+                        (None, Some(p)) => {
+                            let meta = std::fs::metadata(&p)
+                                .with_context(|| format!("cannot stat {}", p.display()))?;
+                            if meta.len() > 512 * 1024 {
+                                bail!("input file too large (max 512 KB)");
+                            }
+                            Ok(Some(
+                                std::fs::read_to_string(&p)
+                                    .with_context(|| format!("cannot read {}", p.display()))?,
+                            ))
+                        }
+                        (Some(_), Some(_)) => bail!(
+                            "provide either the inline text or --file/--summary-file, not both"
+                        ),
+                        (None, None) => Ok(None),
+                    }
+                };
+            match action {
+                RollAction::Append {
+                    stream,
+                    text,
+                    file,
+                    kind,
+                    json,
+                } => {
+                    let text = read_side_text(text, file)?
+                        .ok_or_else(|| anyhow::anyhow!("provide --text or --file"))?;
+                    let rep = store.roll_append(
+                        pid,
+                        &stream,
+                        &[cortex_core::rolling::RollChunkInput {
+                            kind: Some(kind),
+                            text,
+                        }],
+                    )?;
+                    if json {
+                        print_json(&serde_json::to_value(&rep)?)?;
+                    } else {
+                        println!(
+                            "appended {} chunk(s) seq {}-{} to '{}' (redacted {}{}); tail {} chunk(s) ~{} tok{}",
+                            rep.appended,
+                            rep.first_seq,
+                            rep.last_seq,
+                            rep.stream,
+                            rep.redacted,
+                            if rep.flagged > 0 {
+                                format!(", flagged {}", rep.flagged)
+                            } else {
+                                String::new()
+                            },
+                            rep.tail_chunks,
+                            rep.tail_tokens,
+                            if rep.compact_recommended {
+                                " — compaction recommended"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                }
+                RollAction::Compact {
+                    stream,
+                    summary,
+                    summary_file,
+                    keep_recent,
+                    json,
+                } => {
+                    let summary = read_side_text(summary, summary_file)?;
+                    let rep = store.roll_compact(pid, &stream, summary.as_deref(), keep_recent)?;
+                    if json {
+                        print_json(&serde_json::to_value(&rep)?)?;
+                    } else {
+                        println!(
+                            "compacted {} chunk(s) (seq {}-{}) into block #{} [{}]: {} -> {} tok (saved ~{}); blocks={} tail={} chunk(s) ~{} tok",
+                            rep.chunks_compacted,
+                            rep.covers_from,
+                            rep.covers_to,
+                            rep.block_seq,
+                            rep.mode,
+                            rep.source_tokens,
+                            rep.summary_tokens,
+                            rep.saved_tokens,
+                            rep.blocks,
+                            rep.tail_chunks,
+                            rep.tail_tokens
+                        );
+                        println!("{}", rep.cache_note);
+                        println!("{}", rep.archive_note);
+                        if rep.rebase_suggested {
+                            println!(
+                                "note: rebase suggested (merges blocks once; invalidates cached prefix)"
+                            );
+                        }
+                    }
+                }
+                RollAction::Rebase {
+                    stream,
+                    summary,
+                    summary_file,
+                    json,
+                } => {
+                    let summary = read_side_text(summary, summary_file)?;
+                    let rep = store.roll_rebase(pid, &stream, summary.as_deref())?;
+                    if json {
+                        print_json(&serde_json::to_value(&rep)?)?;
+                    } else {
+                        println!(
+                            "rebased {} block(s) into block #{} (~{} tok); prefix={} cache_invalidated={}",
+                            rep.blocks_merged,
+                            rep.block_seq,
+                            rep.summary_tokens,
+                            &rep.block_hash[..12.min(rep.block_hash.len())],
+                            rep.cache_invalidated
+                        );
+                        println!("{}", rep.note);
+                    }
+                }
+                RollAction::Render { stream, json } => {
+                    let rep = store.roll_render(pid, &stream)?;
+                    if json {
+                        print_json(&serde_json::to_value(&rep)?)?;
+                    } else {
+                        print!("{}", rep.text);
+                    }
+                }
+                RollAction::Status { stream, json } => {
+                    let st = store.roll_status(pid, &stream)?;
+                    if json {
+                        print_json(&serde_json::to_value(&st)?)?;
+                    } else {
+                        println!(
+                            "stream '{}': blocks={} tail={} chunk(s) ~{} tok; compacted ~{} -> ~{} tok (potential saved ~{}, requires host prefix reuse); archived raw chunks={} ~{} tok; prefix_hash={} rebase_suggested={}",
+                            st.stream,
+                            st.blocks,
+                            st.tail_chunks,
+                            st.tail_tokens,
+                            st.compacted_source_tokens,
+                            st.compacted_tokens,
+                            st.saved_tokens,
+                            st.archived_chunks,
+                            st.archived_tokens,
+                            if st.prefix_hash.is_empty() {
+                                "-".into()
+                            } else {
+                                st.prefix_hash[..12].to_string()
+                            },
+                            st.rebase_suggested
+                        );
+                    }
+                }
+                RollAction::List { json } => {
+                    let list = store.roll_list(pid)?;
+                    if json {
+                        print_json(&serde_json::to_value(&list)?)?;
+                    } else if list.is_empty() {
+                        println!("no rolling context streams");
+                    } else {
+                        for st in &list {
+                            println!(
+                                "{}: blocks={} tail={} chunk(s) ~{} tok saved ~{} prefix_hash={} rebase_suggested={}",
+                                st.stream,
+                                st.blocks,
+                                st.tail_chunks,
+                                st.tail_tokens,
+                                st.saved_tokens,
+                                if st.prefix_hash.is_empty() {
+                                    "-".into()
+                                } else {
+                                    st.prefix_hash[..12].to_string()
+                                },
+                                st.rebase_suggested
+                            );
+                        }
+                    }
+                }
+                RollAction::Expand {
+                    stream,
+                    block,
+                    json,
+                } => {
+                    let rep = store.roll_expand(pid, &stream, block)?;
+                    if json {
+                        print_json(&serde_json::to_value(&rep)?)?;
+                    } else {
+                        println!(
+                            "archived raw chunks for '{}' block #{} (seq {}-{}, {} chunk(s) ~{} tok): {}",
+                            rep.stream,
+                            rep.block_seq,
+                            rep.covers_from,
+                            rep.covers_to,
+                            rep.chunks.len(),
+                            rep.tokens,
+                            rep.note
+                        );
+                        for c in &rep.chunks {
+                            println!("- [seq {} · {} · ~{} tok]", c.seq, c.kind, c.tokens);
+                            println!("{}", c.text);
+                        }
+                    }
+                }
+                RollAction::Reset { stream, yes, json } => {
+                    if !yes {
+                        bail!("refusing to reset rolling stream without --yes");
+                    }
+                    let rep = store.roll_reset(pid, &stream)?;
+                    if json {
+                        print_json(&serde_json::to_value(&rep)?)?;
+                    } else {
+                        println!(
+                            "reset stream '{}' ({} blocks, {} tail chunks, {} archived chunks removed)",
+                            rep.stream,
+                            rep.removed_blocks,
+                            rep.removed_chunks,
+                            rep.removed_archived
+                        );
+                    }
+                }
             }
         }
         Command::Doctor { json } => {

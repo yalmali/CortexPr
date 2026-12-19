@@ -144,6 +144,13 @@ pub const SETTINGS: &[SettingDef] = &[
         true
     ),
     bool_setting!(
+        "skills.include_project",
+        "skills",
+        "Include project skills (untrusted)",
+        "Index skills from project folders (.opencode/.claude/.agents skills) in the current workspace. Off by default: repository-controlled skills are untrusted instructions and opt-in only.",
+        false
+    ),
+    bool_setting!(
         "skills.suggest",
         "skills",
         "Suggest skills in context packs",
@@ -184,8 +191,42 @@ pub const SETTINGS: &[SettingDef] = &[
         "tools.dynamic_catalog",
         "tools",
         "Hide disabled tools from MCP catalog",
-        "Only advertise tools whose feature module is enabled (code brain, skill router, extension hub), reducing tool-schema tokens.",
+        "Only advertise tools whose feature module is enabled (code brain, skill router, extension hub, rolling context), reducing tool-schema tokens.",
         true
+    ),
+    bool_setting!(
+        "rolling.enabled",
+        "rolling",
+        "Rolling context",
+        "Enable append-only rolling context streams and the roll MCP tool (compact only uncompacted tail chunks, never rewrite earlier compacted blocks).",
+        true
+    ),
+    int_setting!(
+        "rolling.keep_tail_tokens",
+        "rolling",
+        "Raw tail kept by extractive compaction",
+        "When compacting without a caller summary, newest uncompacted chunks up to this token budget stay raw.",
+        1500,
+        0,
+        16000
+    ),
+    int_setting!(
+        "rolling.max_summary_tokens",
+        "rolling",
+        "Max compact summary tokens",
+        "Upper bound for one compacted block summary (caller-provided or deterministic extractive).",
+        800,
+        64,
+        4000
+    ),
+    int_setting!(
+        "rolling.rebase_after_blocks",
+        "rolling",
+        "Suggest rebase after N blocks",
+        "After this many immutable compacted blocks, status/render suggest an explicit rebase (which invalidates the cached prefix once).",
+        8,
+        2,
+        32
     ),
 ];
 

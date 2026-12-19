@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use regex::Regex;
 use rusqlite::{OptionalExtension, params};
@@ -753,14 +753,22 @@ impl Store {
             indexed_files += 1;
             total_symbols += symbol_count;
         }
-        // Resolve lexical call/import edges to symbol ids where names are unique-ish.
-        self.conn.execute(
-            "UPDATE code_edges SET to_symbol = (
-                SELECT id FROM code_symbols WHERE code_symbols.project_id = code_edges.project_id
-                AND code_symbols.name = code_edges.to_name LIMIT 1
-             ) WHERE project_id = ?1 AND to_symbol IS NULL",
-            params![project_id],
-        )?;
+        // Resolve lexical call/import edges to symbol ids only when the
+        // workspace changed; skip the whole rewrite on unchanged refreshes
+        // (avoids rewriting thousands of unresolved edge rows per read).
+        if indexed_files > 0 || removed_files > 0 {
+            self.conn.execute(
+                "UPDATE code_edges SET to_symbol = (
+                    SELECT id FROM code_symbols WHERE code_symbols.project_id = code_edges.project_id
+                    AND code_symbols.name = code_edges.to_name LIMIT 1
+                 ) WHERE project_id = ?1 AND to_symbol IS NULL
+                   AND EXISTS (
+                     SELECT 1 FROM code_symbols s
+                     WHERE s.project_id = code_edges.project_id AND s.name = code_edges.to_name
+                   )",
+                params![project_id],
+            )?;
+        }
         let edges_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM code_edges WHERE project_id = ?1",
             params![project_id],
@@ -788,19 +796,11 @@ impl Store {
 
     fn delete_code_file(&self, project_id: &str, rel_path: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        let ids: Vec<String> = {
-            let mut stmt =
-                tx.prepare("SELECT id FROM code_symbols WHERE project_id = ?1 AND file_path = ?2")?;
-            let rows = stmt.query_map(params![project_id, rel_path], |r| r.get::<_, String>(0))?;
-            let mut v = Vec::new();
-            for r in rows {
-                v.push(r?);
-            }
-            v
-        };
-        for id in ids {
-            tx.execute("DELETE FROM code_fts WHERE symbol_id = ?1", params![id])?;
-        }
+        // Delete FTS rows for the file in one statement (rowid = code_symbols.rowid).
+        tx.execute(
+            "DELETE FROM code_fts WHERE rowid IN (SELECT rowid FROM code_symbols WHERE project_id = ?1 AND file_path = ?2)",
+            params![project_id, rel_path],
+        )?;
         tx.execute(
             "DELETE FROM code_edges WHERE project_id = ?1 AND file_path = ?2",
             params![project_id, rel_path],
@@ -829,20 +829,11 @@ impl Store {
     ) -> Result<usize> {
         let now = now_ms();
         let tx = self.conn.unchecked_transaction()?;
-        // Remove previous rows for this file.
-        let old_ids: Vec<String> = {
-            let mut stmt =
-                tx.prepare("SELECT id FROM code_symbols WHERE project_id = ?1 AND file_path = ?2")?;
-            let rows = stmt.query_map(params![project_id, rel_path], |r| r.get::<_, String>(0))?;
-            let mut v = Vec::new();
-            for r in rows {
-                v.push(r?);
-            }
-            v
-        };
-        for id in &old_ids {
-            tx.execute("DELETE FROM code_fts WHERE symbol_id = ?1", params![id])?;
-        }
+        // Remove previous FTS rows for this file in one statement.
+        tx.execute(
+            "DELETE FROM code_fts WHERE rowid IN (SELECT rowid FROM code_symbols WHERE project_id = ?1 AND file_path = ?2)",
+            params![project_id, rel_path],
+        )?;
         tx.execute(
             "DELETE FROM code_edges WHERE project_id = ?1 AND file_path = ?2",
             params![project_id, rel_path],
@@ -863,7 +854,7 @@ impl Store {
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             )?;
             let mut fts_stmt = tx.prepare(
-                "INSERT INTO code_fts(symbol_id, name, signature, preview, file_path) VALUES (?1,?2,?3,?4,?5)",
+                "INSERT INTO code_fts(rowid, symbol_id, name, signature, preview, file_path) VALUES (?1,?2,?3,?4,?5,?6)",
             )?;
             for s in symbols {
                 sym_stmt.execute(params![
@@ -882,7 +873,10 @@ impl Store {
                     s.snippet_hash,
                     s.tokens
                 ])?;
-                fts_stmt.execute(params![s.id, s.name, s.signature, s.preview, rel_path])?;
+                // Use the code_symbols rowid as the FTS rowid so per-file
+                // deletes can target it directly instead of scanning FTS.
+                let rid = tx.last_insert_rowid();
+                fts_stmt.execute(params![rid, s.id, s.name, s.signature, s.preview, rel_path])?;
             }
         }
         {
@@ -915,9 +909,34 @@ impl Store {
         if project.root_path.is_none() {
             return Ok(None);
         }
-        let started = Instant::now();
-        let _ = started;
-        Ok(Some(self.index_code(project_id)?))
+        // Throttle implicit refreshes per project (default 2 s) so hot read
+        // paths (context_pack, code search/outline/refs) don't walk the whole
+        // workspace on every tool call. Explicit `code index` is never throttled.
+        {
+            let mut map = self
+                .auto_refresh
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(last) = map.get(project_id)
+                && last.elapsed() < Duration::from_millis(2_000)
+            {
+                return Ok(None);
+            }
+            if map.len() > 128 {
+                map.clear();
+            }
+            map.insert(project_id.to_string(), Instant::now());
+        }
+        match self.index_code(project_id) {
+            Ok(rep) => Ok(Some(rep)),
+            Err(e) => {
+                self.auto_refresh
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(project_id);
+                Err(e)
+            }
+        }
     }
 
     pub fn code_stats(&self, project_id: &str) -> Result<CodeIndexStats> {
@@ -1006,7 +1025,7 @@ impl Store {
                 .join(" OR ");
             let sql = "SELECT s.id, s.file_path, s.name, s.kind, s.parent, s.start_line, s.end_line, s.signature, s.tokens, s.snippet_hash,
                               f.sha, f.tokens, bm25(code_fts)
-                       FROM code_fts JOIN code_symbols s ON s.id = code_fts.symbol_id
+                       FROM code_fts JOIN code_symbols s ON s.rowid = code_fts.rowid
                        JOIN code_files f ON f.project_id = s.project_id AND f.path = s.file_path
                        WHERE code_fts MATCH ?1 AND s.project_id = ?2
                        ORDER BY bm25(code_fts) LIMIT 80";
@@ -1128,10 +1147,60 @@ impl Store {
         Ok(out)
     }
 
+    /// Resolve a symbol identifier: accepts an exact id (`s_...`) or a unique
+    /// symbol name (ambiguous names are rejected with candidates).
+    pub fn resolve_code_symbol_id(&self, project_id: &str, ident: &str) -> Result<String> {
+        let ident = ident.trim();
+        if ident.is_empty() {
+            return Err(CortexError::invalid("symbol id or name is required"));
+        }
+        let by_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM code_symbols WHERE project_id = ?1 AND id = ?2",
+                params![project_id, ident],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = by_id {
+            return Ok(id);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_path, start_line FROM code_symbols
+             WHERE project_id = ?1 AND name = ?2 ORDER BY file_path, start_line LIMIT 8",
+        )?;
+        let rows = stmt.query_map(params![project_id, ident], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut found = Vec::new();
+        for r in rows {
+            found.push(r?);
+        }
+        match found.len() {
+            0 => Err(CortexError::NotFound(format!("code symbol {ident}"))),
+            1 => Ok(found.remove(0).0),
+            n => {
+                let opts = found
+                    .iter()
+                    .map(|(id, path, line)| format!("{id} ({path}:{line})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(CortexError::validation(format!(
+                    "symbol name '{ident}' is ambiguous ({n} matches: {opts}); use a symbol id"
+                )))
+            }
+        }
+    }
+
     /// Read exactly one indexed symbol block from the current file on disk.
     pub fn read_code_symbol(&self, project_id: &str, symbol_id: &str) -> Result<CodeBlock> {
         let project = self.require_project(project_id)?;
         let root = project_root(&project)?;
+        let symbol_id = self.resolve_code_symbol_id(project_id, symbol_id)?;
         let row = self
             .conn
             .query_row(
@@ -1139,7 +1208,7 @@ impl Store {
                         f.sha, f.tokens
                  FROM code_symbols s JOIN code_files f ON f.project_id = s.project_id AND f.path = s.file_path
                  WHERE s.project_id = ?1 AND s.id = ?2",
-                params![project_id, symbol_id],
+                params![project_id, &symbol_id],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -1485,7 +1554,11 @@ impl Store {
                 )));
             }
             let id_opt = e.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-            let (file, start, end, expected_sha) = if let Some(id) = id_opt {
+            let resolved_id = match id_opt {
+                Some(id) => Some(self.resolve_code_symbol_id(project_id, id)?),
+                None => None,
+            };
+            let (file, start, end, expected_sha) = if let Some(id) = resolved_id.as_deref() {
                 let row: Option<(String, i64, i64, String)> = self
                     .conn
                     .query_row(

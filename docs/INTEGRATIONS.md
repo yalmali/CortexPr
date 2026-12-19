@@ -2,7 +2,7 @@
 
 Cortex speaks two universal languages: **MCP (stdio)** and **Agent Skills** (`SKILL.md`), plus `AGENTS.md` as an optional pointer for hosts that read it. OpenCode gets a one-command apply because it is the primary target; Claude Code, Cursor and Codex CLI receive copy-ready commands/snippets.
 
-> **Version note:** everything above the "Phase 3 — MCP surface changes & Extension Hub" section describes v0.1 (7 tools, 24 Tauri commands, 49 tests). Phase 3 supersedes the tool count (up to 11 tools, optional modules hidden from `tools/list`), the Tauri backend (54 commands), validation/tests (79) and adds the Extension Hub; use the Phase 3 section and `ARCHITECTURE.md` for current behaviour.
+> **Version note:** sections above the "Phase 3 — MCP surface changes & Extension Hub" section describe v0.1 (7 tools, 24 Tauri commands, 49 tests). Phase 3 added the dynamic 11-tool catalog, Extension Hub and 79 tests; Phase 4 adds `roll` (up to 12 tools), rolling context/CLI/GUI, schema v5, 104 tests and the security gate (13 adversarial security tests). Use the Phase 4 section and `ARCHITECTURE.md` for current behaviour.
 
 ## How Cortex attaches to a host
 
@@ -148,13 +148,17 @@ Configure a local stdio server named `cortex` with command `cortex`, args `["mcp
 
 ### MCP tool catalog
 
-Cortex now serves up to **11 tools**, still terse: the seven core tools plus `code`, `skill`, `ext` and read-only `settings`. With default settings, `code`, `skill` and `ext` are visible when their modules are enabled (all three default on); disabling `code.enabled`, `skills.enabled` or `extensions.enabled` removes the corresponding tool from `tools/list` and makes `tools/call` return JSON-RPC `-32602 "tool not available in current settings"`. Set `tools.dynamic_catalog=false` to always advertise all 11 tools. In OpenCode Code Mode the marginal per-request cost of Cortex remains tiny; direct-mode hosts pay for the visible schemas only.
+Cortex Phase 3 served up to **11 tools** (the seven core tools plus `code`, `skill`, `ext` and read-only `settings`); **Phase 4 adds optional `roll`, so the current default is up to 12 tools** (see the Phase 4 section below). With default settings, `code`, `skill` and `ext` are visible when their modules are enabled (all three default on); disabling `code.enabled`, `skills.enabled` or `extensions.enabled` removes the corresponding tool from `tools/list` and makes `tools/call` return JSON-RPC `-32602 "tool not available in current settings"`. Set `tools.dynamic_catalog=false` to always advertise all 12 tools (disabled-module calls still fail validation). In OpenCode Code Mode the marginal per-request cost of Cortex remains tiny; direct-mode hosts pay for the visible schemas only.
 
 - `context_pack` accepts `preview` (no analytics/savings rows). With default flags it also returns budgeted `## Suggested Skills` cards (≤3) and `## Code Snippets` blocks from focus files / lexical hits; disable with `context.include_skills` / `context.include_code` or module flags.
 - `remember` accepts `items[]` (up to 50) for one-call batch saves.
-- `code` = index/stats/search/read/outline/refs/edit; `skill` = search/tree/list/load/stats/sync; `settings` = list/get (read-only); `ext` = list/describe (read-only).
+- `code` = index/stats/search/read/outline/refs/edit (symbol ids or unique names); `skill` = search/tree/list/load/stats/sync (`load` returns provenance; project/custom scopes marked untrusted); `settings` = list/get (read-only); `ext` = list/describe (read-only); `roll` = append/compact/render/status/rebase/list/expand (raw archived chunks expandable; compact/rebase never lose raw chunks; reset is CLI/GUI only).
 - New CLI commands: `settings`, `skills`, `code`, `savings`, `ext`, `optimize` (see `cortex <command> --help`).
 - MCP start (best effort): scans host skill folders read-only when `skills.auto_scan` is on; warms local SQLite/FTS/embeddings when `cache.local_prewarm` is on. No network calls and no provider cache pings.
+
+### Rolling context MCP surface (Phase 4, audit-hardened)
+
+`roll` is advertised only when `rolling.enabled` is true (and hidden with `-32602` when disabled/dynamic catalog). Callers append raw chunks, compact **only** the uncompacted tail into an immutable nonce-fenced block (earlier blocks stay byte-identical), render `prefix + tail`, and can `expand` any block to retrieve its archived raw chunks. `rebase` merges the block chain into one block and intentionally invalidates the cached prefix. Summaries and chunks are sanitized/escaped and secret-redacted; storage is bounded per project (32 streams, 32 blocks/stream, 8 MiB text) and render is capped at 120,000 chars. Saved-token numbers are **potential** estimates: real provider cache savings require the host to place the stable prefix at a fixed prompt position and prune old turns (host hook/A-B measurement is roadmap, not claimed).
 
 ### Extension Hub (Settings → Extensions)
 
@@ -168,3 +172,14 @@ Built-in **DeskDive** integration:
 - **Platforms with pinned hashes in this build:** Linux x86_64, macOS arm64, Windows x86_64. Other platforms get manual instructions (`cargo install ...`), never an unverified download.
 - **Health notes from R25:** DeskDive's MCP surface is 6 tools (~3,266 o200k tokens, 75% in `desktop_act`); it exposes no MCP tool annotations and uses initialize-based handshake only. Treat its output as untrusted data. Upstream binaries are not code-signed/notarized; future releases need new pinned hashes. Crystal clear destructive clicks use DeskDive's local physical Confirm gate; Cortex never bypasses it.
 - **Custom extensions:** Settings → Extensions → **Add custom MCP** (or `cortex ext add --id ... --entry '<json>'`). Stored entries are validated (local command array or https remote URL) and never executed by Cortex; clicking **Integrate in OpenCode** only merges that entry into `mcp.servers.<id>` with backup. Removing a custom extension requires removing its integration first. Other hosts (Claude Code, Cursor, Codex) are not auto-written yet — copy the merged entry from the extension card.
+
+---
+
+## Phase 4 — Rolling context tool & host usage
+
+Cortex now exposes up to **12 MCP tools** by default: the previous 11 plus `roll` (hidden when `rolling.enabled=false`; hiding removes its ~1,275 bytes from `tools/list`).
+
+- `roll` actions: `append` (chunks[] or single text+kind), `compact` (optional `summary` of ONLY the uncompacted tail; omit for deterministic extractive compaction with `keep_recent_tokens`), `render` (stable prefix + raw tail), `status`, `rebase` (explicit, invalidates prefix once), `list`.
+- Intended host loop: append raw tool output/notes during a long session → when tail grows, ask the model to summarize only those tail chunks → `roll compact` with that summary → `roll render` supplies the stable prefix (earlier blocks unchanged) + new tail. This keeps the prefix cacheable across requests. Use `rebase` only if block count grows past `rolling.rebase_after_blocks` (default 8), accepting one cache invalidation.
+- CLI equivalents: `cortex roll append|compact|render|status|list|rebase|reset`. GUI: Settings → **Rolling Context** (same flow, mock/dev preview and real Tauri backend).
+- Safety: calls never invoke an LLM, secrets in chunks/summaries are redacted, sizes are bounded, streams are project-scoped, reset is CLI/GUI-only. See `docs/ARCHITECTURE.md` Phase 4 and research note R28 for evidence/caveats.

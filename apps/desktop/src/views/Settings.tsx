@@ -11,6 +11,7 @@ import {
   Info,
   Keyboard,
   Library,
+  Layers,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
@@ -22,12 +23,13 @@ import { CodePanel } from '../components/p3/CodePanel';
 import { ExtensionsPanel } from '../components/p3/ExtensionsPanel';
 import { FeaturesPanel } from '../components/p3/FeaturesPanel';
 import { SkillsPanel } from '../components/p3/SkillsPanel';
+import { RollingPanel } from '../components/p3/RollingPanel';
 import { useI18n, type Lang } from '../i18n';
 import { useToast } from '../toast';
 import type { Boot, Project, StorageOptimizeReport } from '../types';
 import { cx, formatBytes, formatNumber } from '../utils';
 
-export type SettingsTab = 'general' | 'features' | 'skills' | 'code' | 'extensions';
+export type SettingsTab = 'general' | 'features' | 'skills' | 'code' | 'extensions' | 'rolling';
 const SETTINGS_TAB_KEY = 'cortex.settingsTab';
 
 const LANG_OPTIONS: Array<{ id: Lang; label: string; code: string }> = [
@@ -271,15 +273,16 @@ function GeneralPanel({
     </>
   );
 }
-const TABS: Array<{ id: SettingsTab; icon: typeof SlidersHorizontal; labelKey: 'p3.tab.general' | 'p3.tab.features' | 'p3.tab.skills' | 'p3.tab.code' | 'p3.tab.extensions' }> = [
+const TABS: Array<{ id: SettingsTab; icon: typeof SlidersHorizontal; labelKey: 'p3.tab.general' | 'p3.tab.features' | 'p3.tab.skills' | 'p3.tab.code' | 'p3.tab.extensions' | 'p3.tab.rolling' }> = [
   { id: 'general', icon: Globe, labelKey: 'p3.tab.general' },
   { id: 'features', icon: SlidersHorizontal, labelKey: 'p3.tab.features' },
   { id: 'skills', icon: Library, labelKey: 'p3.tab.skills' },
   { id: 'code', icon: Code2, labelKey: 'p3.tab.code' },
   { id: 'extensions', icon: Boxes, labelKey: 'p3.tab.extensions' },
+  { id: 'rolling', icon: Layers, labelKey: 'p3.tab.rolling' },
 ];
 
-const TAB_IDS: SettingsTab[] = ['general', 'features', 'skills', 'code', 'extensions'];
+const TAB_IDS: SettingsTab[] = ['general', 'features', 'skills', 'code', 'extensions', 'rolling'];
 
 function readStoredTab(): SettingsTab {
   try {
@@ -384,6 +387,7 @@ export function SettingsView({
         {tab === 'skills' && <SkillsPanel project={project} />}
         {tab === 'code' && <CodePanel project={project} />}
         {tab === 'extensions' && <ExtensionsPanel />}
+        {tab === 'rolling' && <RollingPanel project={project} />}
       </div>
     </div>
   );

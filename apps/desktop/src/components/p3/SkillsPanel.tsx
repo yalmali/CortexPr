@@ -81,6 +81,7 @@ export function SkillsPanel({ project }: { project: Project | null }) {
         scanned: rep.scannedFiles,
         added: rep.added,
         updated: rep.updated,
+        unchanged: rep.unchanged,
         removed: rep.removed,
         ms: rep.durationMs,
       });

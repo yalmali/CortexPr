@@ -2,7 +2,7 @@
 
 All numbers below were measured in this workspace on **18 December 2026** on Linux (14 GiB RAM, Rust 1.100.1, debug builds unless noted). They are engineering sanity checks on the prototype, not independent production benchmarks. Token figures are estimates (`ceil(chars/4)`) unless stated otherwise. Re-run with your own data before making cost decisions.
 
-**Historical sections 1–7 below describe v0.1 (7 tools, 49 tests, f32 embeddings).** Phase 3 measurements (19 December 2026, release binary) are in the **P3-1 … P3-7** sections at the end of this file.
+**Historical sections 1–7 describe v0.1 (7 tools, 49 tests, f32 embeddings).** Phase 3 measurements are in **P3-1 … P3-7**; Phase 4 measurements (rolling context, optimization, security gate) are in **P4-1 … P4-5** at the end of this file.
 
 ## 1. MCP server end-to-end (debug binary, temp data dir)
 
@@ -151,3 +151,72 @@ CORTEX_HOME=<temp> ./target/release/cortex skills scan && ./target/release/corte
 ./target/release/cortex --data-dir <temp> savings
 ./target/release/cortex --data-dir <temp> optimize
 ```
+
+---
+
+# Phase 4 measurements — rolling context, audit hardening & security gate (19 December 2026, final working tree)
+
+Release binaries built from this tree; measurements on Linux with isolated temp `HOME`/`XDG_*`/`CORTEX_HOME` profiles. Token figures are `chars/4` estimates unless noted. These are engineering checks, not independent benchmarks; external research evidence lives in `P4-*.md` and R28.
+
+## P4-1. Rolling context correctness, archive & quotas
+
+- **Byte-identical prefix** verified across append + incremental compact in unit tests, MCP flow and CLI: old block bytes are preserved; `prefix_hash` stays identical until explicit `rebase` (`cache_invalidated=true`; `rebase` response `prefixHash == blockHash == next status prefixHash`, regression test).
+- **Envelope integrity:** per-stream nonce fences (`<<<ROLL:<nonce>:BLOCK N BEGIN/END>>>`, `TAIL BEGIN/END`); injection-like text becomes `[blocked-instruction]`; forged `### Block`, `## Tail`, `<<<ROLL` lines are escaped with `> `; control/bidi chars stripped; `hash_verified` recomputes the `prev_hash → hash` chain (tampered block test flips false).
+- **Raw retention:** compacted chunks move to `roll_archive`; `roll expand` returns them (single block or merged chunk range after rebase); reset removes blocks/tail/archive. Default extractive compaction works on ~19-token tails (stub bounded by `(source_tokens − 1) × 4` chars); explicit `keep_recent_tokens >= tail` fails.
+- **Quotas:** 100 chunks/append, 16,000 chars/chunk, 32,000 tail tokens, 120,000 render chars, 32 streams/project, 32 blocks/stream, 8 MiB rolling text/project; render budget checked before append/compact. Unit test fills all 32 streams/blocks then verifies clear quota errors, rebase reset, expand and reset gating.
+- MCP/CLI MCP flow on 6 rounds (~900-char chunks): prefix bytes preserved across rounds; 14-stream `roll list` 0.35 ms (aggregates, no text load).
+
+## P4-2. MCP catalog (final, after schema/description updates)
+
+| Settings state | Tools | Raw wire JSON bytes | chars/4 tokens (est.) |
+|---|---:|---:|---:|
+| Default (all feature modules on) | 12 | 9,265 | 2,316 |
+| `rolling.enabled=false` | 11 | 7,676 | 1,919 |
+| cumulative `+code.enabled=false` | 10 | 6,027 | 1,507 |
+| cumulative `+skills.enabled=false` | 9 | 5,232 | 1,308 |
+| cumulative `+extensions.enabled=false` | 8 | 4,865 | 1,216 |
+
+Per-tool bytes (default): context_pack 681, remember 1,407 (nested `items[]` schema deduped from 1,799), search 470, link 514, checkpoint 559, verify 508, hygiene 339, code 1,648, skill 794, settings 378, ext 366, roll 1,588. All rows measured directly from `tools/list` on a fresh temp profile.
+
+## P4-3. Performance (release, isolated temp profiles)
+
+**Skills (synthetic `SKILL.md` sets, 8 topics, ~900-char bodies):**
+
+| Skills | First sync | Incremental sync | MCP start+init | Skill search (80 calls) |
+|---:|---:|---:|---:|---:|
+| 200 | 16.8 ms (reported 12) | 4.6 ms (reported 2) | 4.07 ms | median 1.11 ms (p95 1.40) |
+| 400 | 27.7 ms (reported 22) | 6.9 ms (reported 4) | 5.92 ms | median 2.04 ms (p95 2.23) |
+| 500 | 33.6 ms (reported 28) | 7.9 ms (reported 5) | 8.19 ms | median 2.53 ms (p95 2.83) |
+
+Pre-hardening 400-skill values were first 58 ms / incremental 15 ms / MCP start+init 14 ms / search 2.7 ms. Same-size + restored-mtime PoC now reports `updated=1` (ctime/inode) at all sizes; `load` verifies BLAKE3 and refreshes stale rows; `scan --verify` forces re-read.
+
+**Code brain / MCP on this repo (64 indexed files, 1,138 symbols, 7,861 edges, 42,526 lines, 397,801 tokens):**
+- First index 303 ms; unchanged reindex 4.16 ms (reported 1 ms); code stats 2.65 ms.
+- `context_pack` (auto-index ON): **3.82 ms** median (p95 4.49); OFF 3.61 ms → auto-refresh overhead **0.21 ms** (was +6.0 ms / 11.63 ms total). `code search`: **0.50 ms** (was 7.40 ms). `settings get` 0.115 ms; `roll list` empty 0.20 ms; unknown-tool call 0.049 ms.
+
+**Rolling actions (6-block stream; release):**
+- `render` 0.181 ms median (p95 0.27), `status` 0.228 ms, `append` 0.282 ms, `compact` 0.359 ms, `list` (14 streams) 0.352 ms; extractive compact of 20 chunks / 11,580 tok → 763 tok in 0.72 ms; render 1.25 ms.
+
+**4,000-node synthetic graph (`search`/`context_pack` via MCP):**
+- `search`: **14.25 ms** median (p95 14.47; was 34.18 ms median / 58.7 p95).
+- `context_pack`: **19.75 ms** median (p95 20.71; was 36.03 ms / 41.9 p95).
+- MCP spawn+initialize with `cache.local_prewarm` ON 2.44 ms vs OFF 1.78 ms (+0.66 ms; was +1.63 ms / 3.84 total). Still O(N) vector scan over all nodes; ANN/prefilter remains roadmap.
+
+**CLI startup:** `--version` 1.17 ms; `status` 2.33 ms; fresh `init` 4.75 ms.
+
+**Frontend bundle (Vite production):** initial JS **495.26 kB** (gzip 140.58 kB) + lazy BrainMap chunk **618.93 kB** (gzip 153.55 kB); CSS 94.78 kB (gzip 17.89 kB). Before lazy split initial JS was 1,103.28 kB. (Growth from 486 kB is RollingPanel archive/expand/gating, Features localization and savings reconciliation.)
+
+## P4-4. Security gate (`scripts/security-check.sh`)
+
+Result: **PASS**.
+- `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- `cargo audit`: 0 vulnerabilities; 8 inherited transitive warnings (`chrono`, `proc-macro-error`, `unic-*`, `glib`) documented.
+- `npm audit --omit=dev`: 0 vulnerabilities.
+- `crates/core/tests/security.rs`: **13/13 pass** — 500 randomized MCP tool calls + 120 random stdio lines; bounded/sanitized error echoes (50k payloads); path/symlink/data-root traversal; injection/secret/XSS neutralization across pack/search/roll/ext/savings; rolling sanitization/escape/hash tamper; rolling quotas/archive/expand/gating/isolation; SQL/FTS payloads with `integrity_check=ok`; v3→v5 migration + backfill; 8-thread parallel first-open migration; skill cache same-size/mtime swap + load hash + verify + provenance/opt-in; `code_fts` FK cascade trigger cleanup; custom extension control chars; 3-connection concurrent WAL writers.
+- Frontend dangerous-sink scan clean; Tauri CSP strict (inline styles only) + `core:default` capability on main window; tracked-file secret scan clean.
+
+## P4-5. Test/build totals & GUI walkthrough
+
+- `cargo test --workspace`: **104 tests** (55 core unit + 2 API/demo + 27 integration + 7 Phase 3 + 13 security), all pass.
+- Release binaries: `cortex` **13,998,568 bytes**; `cortex-desktop` **17,514,856 bytes**.
+- Playwright dev-mock walkthrough (final): Rolling tab extractive compact on a small tail succeeds; archive chip + View raw chunks shows archived raw text; bad stream name error is "Append to tail failed: …" (not "Could not load"); reset auto-selects `default`; Features order `Context | Code brain | Skills | Savings | Tools | Extensions | Rolling context | Cache`; disabling `rolling.enabled` disables dependent sliders and shows a disabled Rolling tab notice; TR labels (`Rolling bağlam`, localized labels/descriptions) verified; 0 console errors. Screenshots: `docs/screenshots/p4-rolling-archive-expand.png`, `docs/screenshots/p4-rolling-disabled.png`, `docs/screenshots/p4-brainmap-lazy.png`.

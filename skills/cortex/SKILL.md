@@ -5,7 +5,7 @@ description: Local project memory, context packs, skills, code brain, truth ledg
 
 # Cortex protocol
 
-Cortex is a local MCP server. Core tools: `context_pack`, `remember`, `search`, `link`, `checkpoint`, `verify`, `hygiene`; `settings` is always available read-only. Feature tools appear only when enabled in Settings: `code` (symbol graph, block search/read, safe edits), `skill` (hierarchical skill router) and `ext` (extension hub, read-only). Everything stays on this machine (the only network action is a user-confirmed extension install in the GUI/CLI, never an agent tool).
+Cortex is a local MCP server. Core tools: `context_pack`, `remember`, `search`, `link`, `checkpoint`, `verify`, `hygiene`; `settings` is always available read-only. Feature tools appear only when enabled in Settings: `code` (symbol graph, block search/read, safe edits), `skill` (hierarchical skill router), `ext` (extension hub, read-only) and `roll` (append-only rolling context). Everything stays on this machine (the only network action is a user-confirmed extension install in the GUI/CLI, never an agent tool).
 
 ## 1. Start with one context pack
 - Before exploring, call `context_pack(task="<one-line goal + relevant files>", budget_tokens=1200, focus_files=[...])`. It already includes relevant memories, dead ends, budgeted code snippets from the local index and compact suggested-skill cards. Read only what it returns.
@@ -34,7 +34,14 @@ Cortex is a local MCP server. Core tools: `context_pack`, `remember`, `search`, 
 - After checks call `verify(name=..., result="pass"|"fail"|"error", checkpoint_id=..., command=..., notes=...)`. On `fail` or `error` with a checkpoint id, Cortex **auto-rolls back**. Never continue on a failed step; retry from the rolled-back state.
 - On success record the outcome and continue. When finished call `hygiene(action="scan")`; use `hygiene(action="clean")` only for high-confidence junk files.
 
-## 6. Research, ideation and boundaries
+## 6. Rolling context (`roll` tool, when enabled)
+- For long sessions, keep history in an append-only stream: append raw tool output/notes with `roll(action="append", stream=..., text=...)` (≤100 chunks/call, ≤16K chars each, ≤32K-token tail). Chunks are redacted/sanitized and structural markers are escaped.
+- When the tail grows, write a short summary that covers **only the uncompacted tail** and call `roll(action="compact", stream=..., summary="...")` (≤ `rolling.max_summary_tokens`, default 800). Earlier compacted blocks are never rewritten — the rendered prefix stays byte-identical (nonce-fenced) so a host that keeps it at a stable prompt position can reuse prefix caches. Omitting `summary` does deterministic extractive compaction: small tails compact whole; otherwise newest chunks up to the keep budget stay raw (explicit `keep_recent_tokens` ≥ tail fails). Raw chunks are **archived, not lost** — use `roll(action="expand", stream=..., block_seq=...)` (default latest block) to retrieve them; reset is CLI/GUI only.
+- Use `roll(action="render", stream=...)` to get the stable prefix plus the raw tail; `status`/`list` show counts, archived raw chunks, token estimates and prefix hash; `hash_verified` should be true. Quotas: 32 streams/project, 32 blocks/stream, 8 MiB/project, 120K-char render.
+- Only when many blocks accumulate, `roll(action="rebase", summary=...)` merges them into one block; it intentionally invalidates the cached prefix once. Keep summaries short and factual; never re-summarize old blocks with the new tail.
+- **When NOT to use `roll`:** short sessions, or hosts that do not prune old turns / cannot place the rendered prefix at a fixed position. Saved-token numbers are potential estimates until the host actually prunes/reuses the prefix (provider billing is not measured). For normal tasks prefer `context_pack` + targeted reads.
+
+## 7. Research, ideation and boundaries
 - Research: store sources first (`kind="source"`), then claims linked via `evidence_ids`; cross-check sources and mark uncertainty.
 - Ideation: search decisions/dead ends first, generate diverse options, score novelty/impact/feasibility in `meta`.
 - Subagents: build a narrow `context_pack` for each and hand over the pack instead of the whole conversation.
@@ -42,4 +49,4 @@ Cortex is a local MCP server. Core tools: `context_pack`, `remember`, `search`, 
 
 ## Budgets
 - Default `context_pack` budget 1200 tokens; 600–1500 for focused tasks, up to 4000 only for broad architecture. Prefer narrow packs over one huge pack.
-- Aim for ≤2–3 Cortex calls per task: one pack, one targeted code read/search, one batch remember/verify.
+- Aim for ≤2–3 Cortex calls per task: one pack, one targeted code read/search, one batch remember/verify. For long sessions, compact rolling streams once per task phase, not every turn.

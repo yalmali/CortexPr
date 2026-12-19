@@ -37,6 +37,13 @@ import type {
   SkillStats,
   SkillSyncReport,
   StorageOptimizeReport,
+  RollAppendReport,
+  RollCompactReport,
+  RollExpandReport,
+  RollRebaseReport,
+  RollRenderReport,
+  RollResetReport,
+  RollStreamSummary,
 } from './types';
 
 /**
@@ -109,6 +116,36 @@ export const api = {
 
   // Phase 3: settings, skills, code brain, savings, extensions
   optimizeStorage: () => call<StorageOptimizeReport>('optimize_storage'),
+  rollList: (project: string) => call<RollStreamSummary[]>('roll_list', { project }),
+  rollStatus: (project: string, stream: string) =>
+    call<RollStreamSummary>('roll_status', { project, stream }),
+  rollRender: (project: string, stream: string) =>
+    call<RollRenderReport>('roll_render', { project, stream }),
+  rollAppend: (project: string, stream: string, text: string, kind = 'text') =>
+    call<RollAppendReport>('roll_append', { project, stream, text, kind }),
+  // rename_all = "snake_case" on the Rust command.
+  rollCompact: (
+    project: string,
+    stream: string,
+    summary?: string,
+    keepRecentTokens?: number,
+  ) =>
+    call<RollCompactReport>('roll_compact', {
+      project,
+      stream,
+      summary,
+      keep_recent_tokens: keepRecentTokens,
+    }),
+  rollRebase: (project: string, stream: string, summary?: string) =>
+    call<RollRebaseReport>('roll_rebase', { project, stream, summary }),
+  rollExpand: (project: string, stream: string, blockSeq?: number) =>
+    call<RollExpandReport>('roll_expand', {
+      project,
+      stream,
+      block_seq: blockSeq,
+    }),
+  rollReset: (project: string, stream: string) =>
+    call<RollResetReport>('roll_reset', { project, stream }),
   settingsList: () => call<SettingItem[]>('settings_list'),
   settingsSet: (key: string, value: JsonValue) =>
     call<SettingItem[]>('settings_set', { key, value }),

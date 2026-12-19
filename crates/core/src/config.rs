@@ -56,16 +56,41 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
             {
                 std::fs::create_dir_all(parent)?;
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut builder = std::fs::DirBuilder::new();
-                builder.mode(0o700);
-                builder.create(path)?;
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::create_dir(path)?;
+            let created = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    builder.create(path)
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir(path)
+                }
+            };
+            match created {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    // Another Cortex process/thread created it concurrently.
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(CortexError::security(format!(
+                                "Cortex data directory must not be a symlink: {}",
+                                path.display()
+                            )));
+                        }
+                        Ok(meta) if !meta.is_dir() => {
+                            return Err(CortexError::Config(format!(
+                                "Cortex data path exists but is not a directory: {}",
+                                path.display()
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(e) => return Err(e.into()),
             }
             restrict_dir(path)
         }

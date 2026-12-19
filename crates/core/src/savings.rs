@@ -40,6 +40,7 @@ pub struct SavingsCategory {
     pub events: i64,
     pub baseline_tokens: i64,
     pub used_tokens: i64,
+    pub overhead_tokens: i64,
     pub saved_tokens: i64,
     pub net_saved_tokens: i64,
 }
@@ -65,6 +66,7 @@ pub struct SavingsSummary {
     pub events: i64,
     pub baseline_tokens: i64,
     pub used_tokens: i64,
+    pub overhead_tokens: i64,
     pub saved_tokens: i64,
     pub net_saved_tokens: i64,
     pub by_category: Vec<SavingsCategory>,
@@ -82,6 +84,7 @@ fn counterfactual_for(category: &str) -> &'static str {
         "skill_route" => "full_skill_bodies",
         "remember_batch" => "per_item_calls",
         "tool_hide" => "all_tools_catalog",
+        "context_roll" => "uncompacted_tail_tokens",
         _ => "naive_baseline",
     }
 }
@@ -134,9 +137,11 @@ impl Store {
         let baseline = baseline_tokens as i64;
         let used = used_tokens as i64;
         let overhead = overhead_tokens as i64;
+        // Signed accounting so baseline - used == saved and saved - overhead == net;
+        // negative-value events stay visible instead of being clamped to zero.
         let gross = baseline - used;
-        let saved = gross.max(0);
-        let net = (gross - overhead).max(0);
+        let saved = gross;
+        let net = gross - overhead;
         let delivered = if net > 0 { 1 } else { 0 };
         let detail = truncate_chars(&crate::redact::redact_secrets(detail).0, 240);
         let _ = self.conn.execute(
@@ -168,18 +173,32 @@ impl Store {
     pub fn savings_summary(&self, project_id: &str, recent_limit: usize) -> Result<SavingsSummary> {
         self.require_project(project_id)?;
         let enabled = self.setting_bool("savings.enabled");
-        let (events, baseline, used, saved, net): (i64, i64, i64, i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(baseline_tokens),0), COALESCE(SUM(used_tokens),0),
-                    COALESCE(SUM(saved_tokens),0), COALESCE(SUM(net_saved_tokens),0)
-             FROM savings_events WHERE project_id = ?1",
-            params![project_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+        let (events, baseline, used, saved, net, overhead): (i64, i64, i64, i64, i64, i64) =
+            self.conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(baseline_tokens),0), COALESCE(SUM(used_tokens),0),
+                        COALESCE(SUM(baseline_tokens - used_tokens),0),
+                        COALESCE(SUM(baseline_tokens - used_tokens - overhead_tokens),0),
+                        COALESCE(SUM(overhead_tokens),0)
+                 FROM savings_events WHERE project_id = ?1",
+                params![project_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )?;
         let mut stmt = self.conn.prepare(
             "SELECT category, label, COUNT(*), COALESCE(SUM(baseline_tokens),0), COALESCE(SUM(used_tokens),0),
-                    COALESCE(SUM(saved_tokens),0), COALESCE(SUM(net_saved_tokens),0)
+                    COALESCE(SUM(overhead_tokens),0),
+                    COALESCE(SUM(baseline_tokens - used_tokens),0),
+                    COALESCE(SUM(baseline_tokens - used_tokens - overhead_tokens),0)
              FROM savings_events WHERE project_id = ?1
-             GROUP BY category, label ORDER BY SUM(net_saved_tokens) DESC, category",
+             GROUP BY category, label ORDER BY SUM(baseline_tokens - used_tokens - overhead_tokens) DESC, category",
         )?;
         let rows = stmt.query_map(params![project_id], |r| {
             Ok(SavingsCategory {
@@ -188,8 +207,9 @@ impl Store {
                 events: r.get(2)?,
                 baseline_tokens: r.get(3)?,
                 used_tokens: r.get(4)?,
-                saved_tokens: r.get(5)?,
-                net_saved_tokens: r.get(6)?,
+                overhead_tokens: r.get(5)?,
+                saved_tokens: r.get(6)?,
+                net_saved_tokens: r.get(7)?,
             })
         })?;
         let mut by_category = Vec::new();
@@ -198,8 +218,12 @@ impl Store {
         }
 
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, category, label, counterfactual, baseline_tokens, used_tokens, saved_tokens,
-                    overhead_tokens, net_saved_tokens, value_delivered, detail, created_at
+            "SELECT id, project_id, category, label, counterfactual, baseline_tokens, used_tokens,
+                    baseline_tokens - used_tokens,
+                    overhead_tokens,
+                    baseline_tokens - used_tokens - overhead_tokens,
+                    (baseline_tokens - used_tokens - overhead_tokens) > 0,
+                    detail, created_at
              FROM savings_events WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![project_id, recent_limit.clamp(1, 50) as i64], |r| {
@@ -268,13 +292,14 @@ impl Store {
             events,
             baseline_tokens: baseline,
             used_tokens: used,
+            overhead_tokens: overhead,
             saved_tokens: saved,
             net_saved_tokens: net,
             by_category,
             recent,
             computed,
             token_estimator: "chars/4 (estimate; not a model tokenizer)".into(),
-            disclaimer: "Estimated from local text sizes; cache effects and real provider billing are not included.".into(),
+            disclaimer: "Estimated from local text sizes (signed: saved = baseline - used; net = saved - overhead); cache effects and real provider billing are not included. context_roll values are potential savings that require a host to prune/reuse the stable prefix.".into(),
         })
     }
 
@@ -323,9 +348,20 @@ mod tests {
             .unwrap();
         let s = store.savings_summary(&p.id, 10).unwrap();
         assert_eq!(s.events, 4);
-        // saved = gross (750 + 500 + 0 + 750); net = (750-0)+(500)+(0)+(750-100)=1900
-        assert_eq!(s.saved_tokens, 2000);
-        assert_eq!(s.net_saved_tokens, 1900);
+        // Signed accounting reconciles: baseline 3000 - used 1100 = 1900 saved
+        // (negative event -100 included), minus overhead 100 = 1800 net.
+        assert_eq!(s.baseline_tokens, 3000);
+        assert_eq!(s.used_tokens, 1100);
+        assert_eq!(s.saved_tokens, 1900);
+        assert_eq!(s.overhead_tokens, 100);
+        assert_eq!(s.net_saved_tokens, 1800);
+        let cp = s
+            .by_category
+            .iter()
+            .find(|c| c.category == "context_pack")
+            .unwrap();
+        assert_eq!(cp.baseline_tokens - cp.used_tokens, cp.saved_tokens);
+        assert_eq!(cp.saved_tokens - cp.overhead_tokens, cp.net_saved_tokens);
         assert!(
             s.by_category
                 .iter()

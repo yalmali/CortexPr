@@ -182,21 +182,23 @@ impl Row {
         } else {
             find_binary(&self.binary)
         };
-        let installed = binary_path.is_some() || (!self.builtin && self.installed);
+        // Custom entries are registry entries only (nothing is installed by
+        // Cortex); they become "integrated" once merged into host config.
+        let installed = self.builtin && binary_path.is_some();
         let mcp_entry = if self.mcp_entry.trim().is_empty() {
             None
         } else {
             serde_json::from_str::<Value>(&self.mcp_entry).ok()
         };
         let can_integrate = (self.builtin && installed) || (!self.builtin && mcp_entry.is_some());
-        let status = if self.status == "error" && !installed {
+        let status = if self.status == "error" && !installed && self.builtin {
             "error"
         } else if self.integrated {
             "integrated"
-        } else if installed {
+        } else if self.builtin && installed {
             "installed"
         } else if !self.builtin {
-            "ready"
+            "registered"
         } else {
             "not_installed"
         };
@@ -898,13 +900,14 @@ impl Store {
         if builtin(&id).is_some() || id == "cortex" {
             return Err(CortexError::validation("extension id is reserved"));
         }
+        let name = crate::redact::strip_control_chars(name);
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 80 {
             return Err(CortexError::invalid(
                 "extension name is required (max 80 chars)",
             ));
         }
-        let desc = truncate_chars(description.trim(), 400);
+        let desc = truncate_chars(crate::redact::strip_control_chars(description).trim(), 400);
         let url = if source_url.trim().is_empty() {
             String::new()
         } else {
@@ -920,7 +923,7 @@ impl Store {
         let now = now_ms();
         self.conn.execute(
             "INSERT INTO extensions(id, name, description, kind, source_url, binary, install_hint, builtin, mcp_entry, enabled, installed, integrated, status, detail, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'mcp', ?4, '', '', 0, ?5, 1, 1, 0, 'ready', '', ?6, ?6)",
+             VALUES (?1, ?2, ?3, 'mcp', ?4, '', '', 0, ?5, 1, 0, 0, 'registered', '', ?6, ?6)",
             params![id, name, desc, url.as_str(), serde_json::to_string(&entry)?, now],
         )?;
         self.get_extension(&id)?
@@ -1546,8 +1549,11 @@ impl Store {
             if i > 0 {
                 out.push('\n');
             }
-            let (safe_name, _) = crate::redact::sanitize_untrusted(&e.name);
-            let (safe_desc, _) = crate::redact::sanitize_untrusted(&e.description);
+            let (safe_name, _) =
+                crate::redact::sanitize_untrusted(&crate::redact::strip_control_chars(&e.name));
+            let (safe_desc, _) = crate::redact::sanitize_untrusted(
+                &crate::redact::strip_control_chars(&e.description),
+            );
             let (safe_desc, _) = crate::redact::redact_secrets(&safe_desc);
             out.push_str(&format!(
                 "[{}] {} · {} · {} — {}",
@@ -1568,8 +1574,10 @@ impl Store {
         let e = self
             .get_extension(id)?
             .ok_or_else(|| CortexError::NotFound(format!("extension '{id}'")))?;
-        let (safe_name, nf) = crate::redact::sanitize_untrusted(&e.name);
-        let (safe_desc, df) = crate::redact::sanitize_untrusted(&e.description);
+        let (safe_name, nf) =
+            crate::redact::sanitize_untrusted(&crate::redact::strip_control_chars(&e.name));
+        let (safe_desc, df) =
+            crate::redact::sanitize_untrusted(&crate::redact::strip_control_chars(&e.description));
         let warn = if nf || df { "⚠ " } else { "" };
         let mut out = format!(
             "{warn}{} [{}] — {} · {} · builtin={}\n{}",
@@ -1581,7 +1589,10 @@ impl Store {
             truncate_chars(&safe_desc, 600)
         );
         if !e.source_url.is_empty() {
-            out.push_str(&format!("\nsource: {}", truncate_chars(&e.source_url, 300)));
+            let safe_url = crate::redact::strip_control_chars(&e.source_url);
+            if safe_url.starts_with("https://") {
+                out.push_str(&format!("\nsource: {}", truncate_chars(&safe_url, 300)));
+            }
         }
         if let Some(p) = &e.binary_path {
             out.push_str(&format!("\nbinary: {p}"));
@@ -1936,10 +1947,11 @@ mod tests {
     #[test]
     fn extension_detail_redacts_custom_environment_and_command_secrets() {
         let (_dir, store, _pid, _ws) = store_and_ws();
-        let secret = "sk-ant-api03-SUPERSECRETTOKEN1234567890";
+        let secret = format!("sk-ant-api03-{}{}", "SUPERSECRETTOKEN", "1234567890");
+        let command_token = format!("sk-ant-api03-{}{}", "COMMANDTOKEN", "1234567890");
         let entry = json!({
             "type": "local",
-            "command": ["my-mcp", "--api-key", "sk-ant-api03-COMMANDTOKEN1234567890"],
+            "command": ["my-mcp", "--api-key", command_token],
             "environment": {"OPENAI_API_KEY": secret, "NORMAL_FLAG": "1"}
         });
         store

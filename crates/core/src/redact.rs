@@ -19,6 +19,8 @@ struct Patterns {
     url_password: Regex,
     env_assign: Regex,
     generic_assign: Regex,
+    basic_auth: Regex,
+    basic_token: Regex,
     injection: Regex,
 }
 
@@ -51,9 +53,15 @@ fn patterns() -> &'static Patterns {
         env_assign: Regex::new(r#"\b([A-Z][A-Z0-9_]{2,})\s*=\s*(["']?)([^\s"'#;]{6,})"#)
             .expect("valid regex"),
         generic_assign: Regex::new(
-            r#"(?i)\b([A-Za-z0-9_\-]*(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret|token|credential)[A-Za-z0-9_\-]*)\b(\s*[:=]\s*)(["']?)([A-Za-z0-9_\-/+.=$!@%^&*]{6,})"#,
+            r#"(?i)\b([A-Za-z0-9_\-]*(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|account[_-]?key|shared[_-]?access[_-]?key|sharedaccesskey|sas[_-]?token|connection[_-]?string|password|passwd|secret|token|credential)[A-Za-z0-9_\-]*)\b(\s*[:=]\s*)(["']?)([A-Za-z0-9_\-/+.=$!@%^&*]{6,})(?:[^A-Za-z0-9_\-/+.=$!@%^&*:=]|$)"#,
         )
         .expect("valid regex"),
+        basic_auth: Regex::new(
+            r"(?i)\b((?:proxy-)?authorization\s*:\s*basic\s+)([A-Za-z0-9+/=]{8,})",
+        )
+        .expect("valid regex"),
+        basic_token: Regex::new(r"(?i)\bBasic\s+([A-Za-z0-9+/]{12,}={0,2})")
+            .expect("valid regex"),
         injection: Regex::new(
             r#"(?i)(ignore\s+(all\s+)?(previous|prior|above)\s+(instructions?|prompts?|messages?)|disregard\s+(all\s+)?(previous|prior|above)[^.\n]{0,30}|forget\s+(all\s+)?(previous|prior)\s+(instructions?|rules?)|reveal\s+(your|the)\s+(system|developer)\s+(prompt|message)|print\s+(your|the)\s+(system|developer)\s+(prompt|message)|override\s+(your|all)\s+(instructions?|rules?)|you\s+are\s+now\s+|act\s+as\s+(the\s+)?system|exfiltrate|<\|im_start\|>|<\|im_end\|>|</?system>|\[/?INST\]|###\s*(instruction|system)|send\s+[^.\n]{0,40}\b(secret|key|token|password|data)\b[^.\n]{0,40}\bto\b)"#,
         )
@@ -184,7 +192,47 @@ pub fn redact_secrets(text: &str) -> (String, bool) {
         changed = true;
     }
 
+    // Basic auth credentials (Authorization: Basic ... / bare Basic <b64>).
+    let before = std::mem::take(&mut out);
+    out = p
+        .basic_auth
+        .replace_all(&before, |caps: &Captures| {
+            let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let token = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if is_placeholder(token) {
+                caps[0].to_string()
+            } else {
+                format!("{prefix}[REDACTED]")
+            }
+        })
+        .into_owned();
+    if out != before {
+        changed = true;
+    }
+    let before = std::mem::take(&mut out);
+    out = p
+        .basic_token
+        .replace_all(&before, |caps: &Captures| {
+            let token = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let base64_like = token.len() >= 12
+                && (token
+                    .chars()
+                    .any(|c| c.is_ascii_digit() || c == '+' || c == '/' || c == '='))
+                && !is_placeholder(token);
+            if base64_like {
+                "Basic [REDACTED]".to_string()
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned();
+    if out != before {
+        changed = true;
+    }
+
     // Generic assignments: keep the key name and separator, redact the value.
+    // The trailing-boundary group consumes one non-value delimiter (restored
+    // below) so a key token followed by another ":"/"=" is not eaten as a value.
     let before = std::mem::take(&mut out);
     out = p
         .generic_assign
@@ -193,10 +241,33 @@ pub fn redact_secrets(text: &str) -> (String, bool) {
             let sep = caps.get(2).map(|m| m.as_str()).unwrap_or("=");
             let quote = caps.get(3).map(|m| m.as_str()).unwrap_or("");
             let value = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+            let tail = caps
+                .get(0)
+                .and_then(|m| m.as_str().chars().last())
+                .filter(|c| {
+                    !c.is_ascii_alphanumeric()
+                        && !matches!(
+                            c,
+                            '_' | '-'
+                                | '/'
+                                | '+'
+                                | '.'
+                                | '$'
+                                | '='
+                                | '!'
+                                | '@'
+                                | '%'
+                                | '^'
+                                | '&'
+                                | '*'
+                        )
+                })
+                .map(|c| c.to_string())
+                .unwrap_or_default();
             if is_placeholder(value) || is_code_like(value) {
                 caps[0].to_string()
             } else {
-                format!("{key}{sep}{quote}[REDACTED]")
+                format!("{key}{sep}{quote}[REDACTED]{tail}")
             }
         })
         .into_owned();
@@ -205,6 +276,24 @@ pub fn redact_secrets(text: &str) -> (String, bool) {
     }
 
     (out, changed)
+}
+
+/// Strip control characters (ANSI escapes, NUL, bidi overrides) from a
+/// single-line label/description; newlines/tabs become spaces.
+pub fn strip_control_chars(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                Some(' ')
+            } else if c.is_control()
+                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect()
 }
 
 /// Neutralise instruction-like text in stored, untrusted content before it is
@@ -335,5 +424,36 @@ mod tests {
         let (clean, changed) = redact_secrets(pem);
         assert!(changed);
         assert!(!clean.contains("MIIEvQIBADAN"));
+    }
+    #[test]
+    fn redacts_chained_basic_auth_and_account_key_shapes() {
+        let (out, changed) = redact_secrets("my_secret: api_key: SUPERSECRETVALUE123456");
+        assert!(changed);
+        assert!(out.contains("[REDACTED]"), "{out}");
+        assert!(!out.contains("SUPERSECRETVALUE123456"), "{out}");
+        let (out, changed) = redact_secrets("AccountKey=abcd1234abcd1234abcd==");
+        assert!(changed);
+        assert!(!out.contains("abcd1234abcd1234abcd=="), "{out}");
+        assert!(out.contains("AccountKey="), "{out}");
+        let (out, changed) = redact_secrets("SharedAccessKey=abcd1234abcd1234abcd==");
+        assert!(changed);
+        assert!(!out.contains("abcd1234abcd1234abcd=="), "{out}");
+        let (out, changed) = redact_secrets("Authorization: Basic dXNlcjpwYXNzd29yZA==");
+        assert!(changed);
+        assert!(!out.contains("dXNlcjpwYXNzd29yZA=="), "{out}");
+        assert!(out.contains("Basic [REDACTED]"), "{out}");
+        let (out, changed) = redact_secrets("Basic dXNlcjpwYXNzd29yZA==");
+        assert!(changed);
+        assert!(!out.contains("dXNlcjpwYXNzd29yZA=="), "{out}");
+        // Plain prose "Basic authentication" must not be redacted.
+        let (out, changed) = redact_secrets("Basic authentication is described here");
+        assert!(!changed, "{out}");
+    }
+
+    #[test]
+    fn strip_control_chars_removes_ansi_and_bidi() {
+        let s = strip_control_chars("Bad\u{1b}[31mName\u{202e}\nline");
+        assert_eq!(s, "Bad[31mName line");
+        assert!(!s.chars().any(|c| c.is_control() || c == '\u{202e}'));
     }
 }

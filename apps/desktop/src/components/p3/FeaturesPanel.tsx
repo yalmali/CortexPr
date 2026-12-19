@@ -7,7 +7,7 @@ import type { SettingItem } from '../../types';
 import { cx, formatNumber, normalizeError } from '../../utils';
 import { InlineError, Spinner, Switch } from '../ui';
 
-const CATEGORY_ORDER = ['context', 'code', 'skills', 'savings', 'tools', 'extensions', 'cache'];
+const CATEGORY_ORDER = ['context', 'code', 'skills', 'savings', 'tools', 'extensions', 'rolling', 'cache'];
 
 const CATEGORY_KEYS: Record<string, TKey> = {
   context: 'p3.cat.context',
@@ -16,7 +16,16 @@ const CATEGORY_KEYS: Record<string, TKey> = {
   savings: 'p3.cat.savings',
   tools: 'p3.cat.tools',
   extensions: 'p3.cat.extensions',
+  rolling: 'p3.cat.rolling',
   cache: 'p3.cat.cache',
+};
+
+const SETTING_TEXT: Record<string, { label: TKey; desc: TKey }> = {
+  'rolling.enabled': { label: 'p3.setting.rolling.enabled.label', desc: 'p3.setting.rolling.enabled.desc' },
+  'rolling.keep_tail_tokens': { label: 'p3.setting.rolling.keep_tail_tokens.label', desc: 'p3.setting.rolling.keep_tail_tokens.desc' },
+  'rolling.max_summary_tokens': { label: 'p3.setting.rolling.max_summary_tokens.label', desc: 'p3.setting.rolling.max_summary_tokens.desc' },
+  'rolling.rebase_after_blocks': { label: 'p3.setting.rolling.rebase_after_blocks.label', desc: 'p3.setting.rolling.rebase_after_blocks.desc' },
+  'skills.include_project': { label: 'p3.setting.skills.include_project.label', desc: 'p3.setting.skills.include_project.desc' },
 };
 
 function dependencyOf(key: string): string | null {
@@ -30,7 +39,12 @@ function dependencyOf(key: string): string | null {
     case 'skills.suggest':
     case 'skills.max_suggestions':
     case 'skills.auto_scan':
+    case 'skills.include_project':
       return 'skills.enabled';
+    case 'rolling.keep_tail_tokens':
+    case 'rolling.max_summary_tokens':
+    case 'rolling.rebase_after_blocks':
+      return 'rolling.enabled';
     default:
       return null;
   }
@@ -160,14 +174,17 @@ export function FeaturesPanel() {
                 const disabled = busy || depOff;
                 const draft = drafts[item.key];
                 const rangeValue = draft ?? Number(item.value ?? item.defaultInt ?? 0);
+                const textKeys = SETTING_TEXT[item.key];
+                const label = textKeys ? t(textKeys.label) : item.label;
+                const description = textKeys ? t(textKeys.desc) : item.description;
                 return (
                   <div key={item.key} className={cx('p3-setting-row', depOff && 'is-disabled')}>
                     <div className="p3-setting-info">
                       <div className="p3-setting-title">
-                        <span>{item.label}</span>
+                        <span>{label}</span>
                         <code className="p3-key">{item.key}</code>
                       </div>
-                      <p className="p3-setting-desc">{item.description}</p>
+                      <p className="p3-setting-desc">{description}</p>
                       {depOff && depKey && (
                         <p className="p3-dep-note">{t('p3.features.depends', { key: depKey })}</p>
                       )}
@@ -177,7 +194,7 @@ export function FeaturesPanel() {
                         <Switch
                           checked={Boolean(item.value)}
                           disabled={disabled}
-                          ariaLabel={item.label}
+                          ariaLabel={label}
                           onChange={(next) => void commit(item, next)}
                         />
                       )}
@@ -191,7 +208,7 @@ export function FeaturesPanel() {
                             step={1}
                             value={rangeValue}
                             disabled={disabled}
-                            aria-label={item.label}
+                            aria-label={label}
                             onChange={(e) =>
                               setDrafts((prev) => ({ ...prev, [item.key]: Number(e.target.value) }))
                             }
@@ -220,7 +237,7 @@ export function FeaturesPanel() {
                           disabled={disabled}
                           onClick={() => void resetOne(item)}
                           title={t('p3.features.resetOne')}
-                          aria-label={`${t('p3.features.resetOne')}: ${item.label}`}
+                          aria-label={`${t('p3.features.resetOne')}: ${label}`}
                         >
                           <RotateCcw size={13} aria-hidden="true" />
                         </button>

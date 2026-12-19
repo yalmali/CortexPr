@@ -439,6 +439,7 @@ export interface SkillSyncReport {
   scannedFiles: number;
   added: number;
   updated: number;
+  unchanged: number;
   removed: number;
   skipped: number;
   durationMs: number;
@@ -551,6 +552,7 @@ export interface SavingsCategory {
   events: number;
   baselineTokens: number;
   usedTokens: number;
+  overheadTokens: number;
   savedTokens: number;
   netSavedTokens: number;
 }
@@ -570,6 +572,7 @@ export interface SavingsSummary {
   events: number;
   baselineTokens: number;
   usedTokens: number;
+  overheadTokens: number;
   savedTokens: number;
   netSavedTokens: number;
   byCategory: SavingsCategory[];
@@ -621,4 +624,104 @@ export interface StorageOptimizeReport {
   savedBytes: number;
   vacuumed: boolean;
   walTruncated: boolean;
+}
+
+// ---------------------------------------------------------------- Phase 4: rolling context
+export interface RollChunkInput {
+  kind?: string | null;
+  text: string;
+}
+
+export interface RollStreamSummary {
+  stream: string;
+  blocks: number;
+  tailChunks: number;
+  tailTokens: number;
+  archivedChunks: number;
+  archivedTokens: number;
+  compactedSourceTokens: number;
+  compactedTokens: number;
+  savedTokens: number;
+  prefixHash: string;
+  rebaseSuggested: boolean;
+  updatedAt: number;
+}
+
+export interface RollAppendReport {
+  stream: string;
+  appended: number;
+  firstSeq: number;
+  lastSeq: number;
+  redacted: number;
+  flagged: number;
+  tailChunks: number;
+  tailTokens: number;
+  maxTailTokens: number;
+  compactRecommended: boolean;
+}
+
+export interface RollCompactReport {
+  stream: string;
+  blockSeq: number;
+  blockHash: string;
+  mode: string;
+  chunksCompacted: number;
+  coversFrom: number;
+  coversTo: number;
+  sourceTokens: number;
+  summaryTokens: number;
+  savedTokens: number;
+  blocks: number;
+  tailChunks: number;
+  tailTokens: number;
+  prefixHash: string;
+  rebaseSuggested: boolean;
+  flagged: number;
+  cacheNote: string;
+  archiveNote: string;
+}
+
+export interface RollRenderReport {
+  stream: string;
+  text: string;
+  tokens: number;
+  prefixHash: string;
+  prefixTokens: number;
+  tailTokens: number;
+  blocks: number;
+  tailChunks: number;
+  rebaseSuggested: boolean;
+  hashVerified: boolean;
+}
+
+export interface RollRebaseReport {
+  stream: string;
+  blockSeq: number;
+  blockHash: string;
+  blocksMerged: number;
+  sourceTokens: number;
+  summaryTokens: number;
+  prefixHash: string;
+  tailChunks: number;
+  tailTokens: number;
+  cacheInvalidated: boolean;
+  flagged: number;
+  note: string;
+}
+
+export interface RollExpandReport {
+  stream: string;
+  blockSeq: number;
+  coversFrom: number;
+  coversTo: number;
+  chunks: Array<{ seq: number; kind: string; text: string; tokens: number }>;
+  tokens: number;
+  note: string;
+}
+
+export interface RollResetReport {
+  stream: string;
+  removedBlocks: number;
+  removedChunks: number;
+  removedArchived: number;
 }

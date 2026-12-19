@@ -3,11 +3,13 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::config::{CorePaths, resolve_workspace, restrict_file};
 use crate::embed::{
-    EMBEDDING_DIM, EMBEDDING_MODEL, cosine, decode_vec, embed_text, encode_vec_quantized,
+    EMBEDDING_DIM, EMBEDDING_MODEL, cosine, cosine_query_blob, decode_vec, embed_text,
+    encode_vec_quantized,
 };
 use crate::error::{CortexError, Result};
 use crate::ids::{full_hash, new_id, short_hash};
@@ -201,9 +203,64 @@ CREATE TABLE IF NOT EXISTS skills (
     use_count INTEGER NOT NULL DEFAULT 0,
     last_used_at INTEGER,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    embedding BLOB,
+    embedding_model TEXT,
+    source_mtime INTEGER NOT NULL DEFAULT 0,
+    source_size INTEGER NOT NULL DEFAULT 0,
+    source_ctime INTEGER NOT NULL DEFAULT 0,
+    source_ino INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_skills_category ON skills(category_path);
+CREATE TABLE IF NOT EXISTS roll_streams (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    stream TEXT NOT NULL,
+    nonce TEXT NOT NULL DEFAULT '',
+    next_chunk_seq INTEGER NOT NULL DEFAULT 1,
+    next_block_seq INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(project_id, stream)
+);
+CREATE TABLE IF NOT EXISTS roll_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'text',
+    text TEXT NOT NULL,
+    tokens INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(project_id, stream, seq),
+    FOREIGN KEY(project_id, stream) REFERENCES roll_streams(project_id, stream) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS roll_blocks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    prev_hash TEXT NOT NULL DEFAULT '',
+    hash TEXT NOT NULL,
+    text TEXT NOT NULL,
+    tokens INTEGER NOT NULL,
+    covers_from INTEGER NOT NULL,
+    covers_to INTEGER NOT NULL,
+    source_tokens INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'extractive',
+    created_at INTEGER NOT NULL,
+    UNIQUE(project_id, stream, seq),
+    FOREIGN KEY(project_id, stream) REFERENCES roll_streams(project_id, stream) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS roll_archive (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    stream TEXT NOT NULL,
+    chunk_seq INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'text',
+    text TEXT NOT NULL,
+    tokens INTEGER NOT NULL,
+    archived_at INTEGER NOT NULL,
+    PRIMARY KEY(project_id, stream, chunk_seq)
+);
 CREATE INDEX IF NOT EXISTS idx_skills_name ON skills(name);
 CREATE TABLE IF NOT EXISTS code_files (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -241,6 +298,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS code_fts USING fts5(
     symbol_id UNINDEXED, name, signature, preview, file_path,
     tokenize='unicode61 remove_diacritics 2'
 );
+CREATE TRIGGER IF NOT EXISTS code_symbols_fts_delete AFTER DELETE ON code_symbols BEGIN
+    DELETE FROM code_fts WHERE rowid = old.rowid;
+END;
 CREATE TABLE IF NOT EXISTS code_edges (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     file_path TEXT NOT NULL,
@@ -254,9 +314,37 @@ CREATE TABLE IF NOT EXISTS code_edges (
 CREATE INDEX IF NOT EXISTS idx_code_edges_target ON code_edges(project_id, to_name);
 "#;
 
+pub(crate) fn is_busy_db_error(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(ae, _)
+            if matches!(
+                ae.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn sleep_db_backoff(attempt: u32) {
+    std::thread::sleep(Duration::from_millis(15 + (attempt.min(20) as u64) * 10));
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for name in rows {
+        if name? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub struct Store {
     pub(crate) conn: Connection,
     pub(crate) paths: CorePaths,
+    /// Per-process throttle for implicit code re-indexing (path -> last scan).
+    pub(crate) auto_refresh: Mutex<HashMap<String, Instant>>,
 }
 
 impl Store {
@@ -276,16 +364,39 @@ impl Store {
             }
         }
         let conn = Connection::open(&paths.db_path)?;
-        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+        conn.busy_timeout(Duration::from_millis(5_000))?;
+        // Concurrent first-open (desktop GUI + agent MCP process) can race on
+        // journal_mode/pragma setup; retry those transient busy/locked errors.
+        let pragma_sql = "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA temp_store = MEMORY;",
-        )?;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -4000;
+             PRAGMA journal_size_limit = 67108864;";
+        let mut pragma_ok = false;
+        let mut last_err: Option<rusqlite::Error> = None;
+        for attempt in 0..40u32 {
+            match conn.execute_batch(pragma_sql) {
+                Ok(()) => {
+                    pragma_ok = true;
+                    break;
+                }
+                Err(e) if is_busy_db_error(&e) => {
+                    last_err = Some(e);
+                    sleep_db_backoff(attempt);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !pragma_ok {
+            return Err(last_err.map(CortexError::from).unwrap_or_else(|| {
+                CortexError::Config("could not configure SQLite pragmas".into())
+            }));
+        }
         let store = Self {
             conn,
             paths: paths.clone(),
+            auto_refresh: Mutex::new(HashMap::new()),
         };
         store.migrate()?;
         #[cfg(unix)]
@@ -308,75 +419,173 @@ impl Store {
         &self.conn
     }
 
-    fn migrate(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 3;
-        let version: i64 = self
+    fn read_user_version(&self) -> Result<i64> {
+        Ok(self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .optional()?
-            .unwrap_or(0);
+            .unwrap_or(0))
+    }
+
+    fn migrate(&self) -> Result<()> {
+        const SCHEMA_VERSION: i64 = 5;
+        let initial = self.read_user_version()?;
+        if initial > SCHEMA_VERSION {
+            return Err(CortexError::Config(format!(
+                "database schema version {initial} is newer than this Cortex build supports ({SCHEMA_VERSION}); upgrade Cortex"
+            )));
+        }
+        // Fast path: already current. No write lock / schema batch on every open.
+        if initial == SCHEMA_VERSION {
+            return Ok(());
+        }
+        // Serialize migrations across processes with BEGIN IMMEDIATE + retry.
+        let mut acquired = false;
+        for attempt in 0..60u32 {
+            match self.conn.execute_batch("BEGIN IMMEDIATE;") {
+                Ok(()) => {
+                    acquired = true;
+                    break;
+                }
+                Err(e) if is_busy_db_error(&e) => sleep_db_backoff(attempt),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !acquired {
+            return Err(CortexError::Config(
+                "timed out waiting for the database migration lock; another Cortex process may be upgrading it"
+                    .into(),
+            ));
+        }
+        let result = self.migrate_locked();
+        match result {
+            Ok(old_version) => {
+                if let Err(e) = self.conn.execute_batch("COMMIT;") {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    return Err(e.into());
+                }
+                if old_version > 0 && old_version < 3 {
+                    // VACUUM cannot run inside a transaction; best-effort after commit.
+                    let _ = self
+                        .conn
+                        .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    /// Runs inside an open IMMEDIATE transaction; returns the pre-migration version.
+    fn migrate_locked(&self) -> Result<i64> {
+        const SCHEMA_VERSION: i64 = 5;
+        let version = self.read_user_version()?;
         if version > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
                 "database schema version {version} is newer than this Cortex build supports ({SCHEMA_VERSION}); upgrade Cortex"
             )));
         }
-        // All statements are CREATE ... IF NOT EXISTS, so running them on an
-        // existing database is safe before applying column migrations.
+        if version == SCHEMA_VERSION {
+            return Ok(version);
+        }
+        // All statements are CREATE ... IF NOT EXISTS, safe on existing DBs.
         self.conn.execute_batch(SCHEMA)?;
         if version < 2 {
-            let has_mode = {
-                let mut stmt = self.conn.prepare("PRAGMA table_info(checkpoint_files)")?;
-                let mut found = false;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-                for name in rows {
-                    if name? == "mode" {
-                        found = true;
-                        break;
-                    }
-                }
-                found
-            };
+            let has_mode = table_has_column(&self.conn, "checkpoint_files", "mode")?;
             if !has_mode {
                 self.conn
                     .execute_batch("ALTER TABLE checkpoint_files ADD COLUMN mode INTEGER;")?;
             }
         }
-        // Phase 3 storage optimizer: one-time migration from legacy f32
-        // embeddings to int8 quantization for existing databases.
+        // Phase 3: one-time requantization of legacy f32 embeddings.
         if version > 0 && version < 3 {
-            // Propagate requantization failure so the version bump is not
-            // recorded and the migration is retried next open. VACUUM is
-            // best-effort (space reclamation can be retried via optimize).
             self.requantize_embeddings()?;
-            let _ = self
-                .conn
-                .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
         }
-
-        // Dev builds of the unreleased v3 schema may predate the `owned` column.
-        {
-            let has_owned = {
-                let mut stmt = self.conn.prepare("PRAGMA table_info(extensions)")?;
-                let mut found = false;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-                for name in rows {
-                    if name? == "owned" {
-                        found = true;
-                        break;
-                    }
-                }
-                found
-            };
-            if !has_owned {
-                self.conn.execute_batch(
-                    "ALTER TABLE extensions ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;",
-                )?;
+        // Dev builds of the unreleased v3 schema may predate `owned`.
+        if !table_has_column(&self.conn, "extensions", "owned")? {
+            self.conn.execute_batch(
+                "ALTER TABLE extensions ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        // v4/v5 skill cache columns.
+        for (col, ddl) in [
+            ("embedding", "ALTER TABLE skills ADD COLUMN embedding BLOB;"),
+            (
+                "embedding_model",
+                "ALTER TABLE skills ADD COLUMN embedding_model TEXT;",
+            ),
+            (
+                "source_mtime",
+                "ALTER TABLE skills ADD COLUMN source_mtime INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "source_size",
+                "ALTER TABLE skills ADD COLUMN source_size INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "source_ctime",
+                "ALTER TABLE skills ADD COLUMN source_ctime INTEGER NOT NULL DEFAULT 0;",
+            ),
+            (
+                "source_ino",
+                "ALTER TABLE skills ADD COLUMN source_ino INTEGER NOT NULL DEFAULT 0;",
+            ),
+        ] {
+            if !table_has_column(&self.conn, "skills", col)? {
+                self.conn.execute_batch(ddl)?;
             }
         }
-        if version != SCHEMA_VERSION {
-            self.conn
-                .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        if version < 5 {
+            // Drop duplicate indexes superseded by UNIQUE(project_id, stream, seq).
+            self.conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_roll_chunks_stream;
+                 DROP INDEX IF EXISTS idx_roll_blocks_stream;",
+            )?;
+            if !table_has_column(&self.conn, "roll_streams", "nonce")? {
+                self.conn.execute_batch(
+                    "ALTER TABLE roll_streams ADD COLUMN nonce TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
+            // Give every existing stream a stable per-stream envelope nonce.
+            let missing: Vec<(String, String)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT project_id, stream FROM roll_streams WHERE nonce IS NULL OR nonce = ''",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r?);
+                }
+                v
+            };
+            for (pid, stream) in missing {
+                let nonce = new_id("ns")?;
+                self.conn.execute(
+                    "UPDATE roll_streams SET nonce = ?1 WHERE project_id = ?2 AND stream = ?3",
+                    params![nonce, pid, stream],
+                )?;
+            }
+            // Rebuild code_fts once so rowids always align with code_symbols
+            // and any orphans left by earlier FK cascades disappear.
+            self.rebuild_code_fts()?;
         }
+        if version > 0 && version < 5 {
+            self.backfill_skill_embeddings()?;
+        }
+        self.conn
+            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        Ok(version)
+    }
+
+    fn rebuild_code_fts(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "DELETE FROM code_fts;
+             INSERT INTO code_fts(rowid, symbol_id, name, signature, preview, file_path)
+             SELECT rowid, id, name, signature, preview, file_path FROM code_symbols;",
+        )?;
         Ok(())
     }
 
@@ -1236,58 +1445,99 @@ impl Store {
             )));
         }
         let limit = limit.clamp(1, 50);
-        let nodes = self.all_nodes(project_id)?;
-        if nodes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let by_id: HashMap<&str, &Node> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let qvec = embed_text(query);
         let fts_ids = self.fts_candidates(project_id, query, 200);
-        let fts_ranked: Vec<&str> = fts_ids
-            .iter()
-            .map(|s| s.as_str())
-            .filter(|id| by_id.contains_key(id))
-            .collect();
-        let fts_len = fts_ranked.len();
+        let fts_len = fts_ids.len();
         let mut lexical: HashMap<&str, f32> = HashMap::new();
-        for (idx, id) in fts_ranked.iter().enumerate() {
+        for (idx, id) in fts_ids.iter().enumerate() {
             let score = if fts_len <= 1 {
                 1.0
             } else {
                 1.0 - (idx as f32 / (fts_len - 1) as f32) * 0.7
             };
-            lexical.insert(*id, score);
+            lexical.insert(id.as_str(), score);
         }
-        let qvec = embed_text(query);
-        let embeddings = self.load_embeddings(project_id)?;
-        let mut hits: Vec<SearchHit> = Vec::new();
-        for node in &nodes {
-            if let Some(k) = kind
-                && node.kind != k
-            {
-                continue;
+        // Stream lightweight rows + raw (quantized) embedding blobs; score the
+        // blob directly without decoding to Vec<f32> or loading full nodes.
+        let mut scored: Vec<(String, f32, f32, f32)> = Vec::new();
+        if let Some(want_kind) = kind {
+            let mut stmt = self.conn.prepare(
+                "SELECT n.id, n.kind, e.dim, e.vector FROM nodes n
+                 LEFT JOIN embeddings e ON e.node_id = n.id
+                 WHERE n.project_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![project_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<Vec<u8>>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, kind_str, dim, blob) = row?;
+                if NodeKind::parse(&kind_str).ok() != Some(want_kind) {
+                    continue;
+                }
+                let sem = match (dim, blob.as_deref()) {
+                    (Some(d), Some(b)) if d > 0 => cosine_query_blob(&qvec, b, d as usize)
+                        .map(|v| v.clamp(-1.0, 1.0).max(0.0))
+                        .unwrap_or(0.0),
+                    _ => 0.0,
+                };
+                let lex = *lexical.get(id.as_str()).unwrap_or(&0.0);
+                if lex <= 0.0 && sem < 0.12 {
+                    continue;
+                }
+                let score = (0.45 * lex + 0.55 * sem).clamp(0.0, 1.0);
+                scored.push((id, score, lex, sem));
             }
-            let sem = embeddings
-                .get(&node.id)
-                .map(|v| cosine(&qvec, v).clamp(-1.0, 1.0).max(0.0))
-                .unwrap_or(0.0);
-            let lex = *lexical.get(node.id.as_str()).unwrap_or(&0.0);
-            if lex <= 0.0 && sem < 0.12 {
-                continue;
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT n.id, e.dim, e.vector FROM nodes n
+                 LEFT JOIN embeddings e ON e.node_id = n.id
+                 WHERE n.project_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![project_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, dim, blob) = row?;
+                let sem = match (dim, blob.as_deref()) {
+                    (Some(d), Some(b)) if d > 0 => cosine_query_blob(&qvec, b, d as usize)
+                        .map(|v| v.clamp(-1.0, 1.0).max(0.0))
+                        .unwrap_or(0.0),
+                    _ => 0.0,
+                };
+                let lex = *lexical.get(id.as_str()).unwrap_or(&0.0);
+                if lex <= 0.0 && sem < 0.12 {
+                    continue;
+                }
+                let score = (0.45 * lex + 0.55 * sem).clamp(0.0, 1.0);
+                scored.push((id, score, lex, sem));
             }
-            let score = (0.45 * lex + 0.55 * sem).clamp(0.0, 1.0);
-            hits.push(SearchHit {
-                node: node.clone(),
-                score,
-                lexical: lex,
-                semantic: sem,
-            });
         }
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
         });
-        hits.truncate(limit);
+        scored.truncate(limit);
+        let mut hits = Vec::with_capacity(scored.len());
+        for (id, score, lexical, semantic) in scored {
+            if let Ok(node) = self.get_node_scoped(project_id, &id) {
+                hits.push(SearchHit {
+                    node,
+                    score,
+                    lexical,
+                    semantic,
+                });
+            }
+        }
         Ok(hits)
     }
 
@@ -1764,27 +2014,58 @@ impl Store {
     pub fn prewarm(&self, project_id: &str) -> Result<PrewarmReport> {
         self.require_project(project_id)?;
         let started = Instant::now();
-        let nodes_loaded = self.all_nodes(project_id)?.len();
-        let embeddings_loaded = self.load_embeddings(project_id)?.len();
-        let fts_rows: i64 = self
+        // Only touch cheap pages/aggregates on small databases. Large graphs
+        // skip table scans here: SQLite's page cache is already warmed by the
+        // schema/query path, and O(N) prewarm cost at every MCP start is waste.
+        let page_count: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM node_fts", [], |r| r.get(0))
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
             .unwrap_or(0);
-        // Touch the code-index tables so their pages are hot too (cheap counts).
-        let _: i64 = self
+        let page_size: i64 = self
             .conn
-            .query_row(
-                "SELECT COUNT(*) FROM code_symbols WHERE project_id = ?1",
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap_or(4096);
+        let db_bytes = page_count.saturating_mul(page_size);
+        let small = db_bytes <= 4 * 1024 * 1024;
+        let mut note = "local prewarm only (no provider prompt-cache pings are sent)".to_string();
+        let (nodes_loaded, embeddings_loaded, fts_rows) = if small {
+            let nodes_loaded: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM nodes WHERE project_id = ?1",
                 [project_id],
                 |r| r.get(0),
+            )?;
+            let embeddings_loaded: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM embeddings e JOIN nodes n ON n.id = e.node_id WHERE n.project_id = ?1",
+                [project_id],
+                |r| r.get(0),
+            )?;
+            let fts_rows: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM node_fts JOIN nodes ON nodes.id = node_fts.node_id WHERE nodes.project_id = ?1",
+                    [project_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            (
+                nodes_loaded.max(0) as usize,
+                embeddings_loaded.max(0) as usize,
+                fts_rows,
             )
-            .unwrap_or(0);
+        } else {
+            note.push_str("; heavy aggregates skipped on large DB (page cache warms lazily)");
+            let _: i64 = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
+                .unwrap_or(0);
+            (0, 0, 0)
+        };
         Ok(PrewarmReport {
             nodes_loaded,
             embeddings_loaded,
             fts_rows,
             duration_ms: started.elapsed().as_millis() as u64,
-            note: "local prewarm only; no provider prompt-cache pings are sent".into(),
+            note,
         })
     }
 }

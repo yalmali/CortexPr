@@ -44,8 +44,8 @@ fn text_of(resp: &Value) -> String {
 #[test]
 fn dynamic_catalog_settings_and_batch_remember() {
     let f = fixture();
-    assert_eq!(all_tool_count(), 11);
-    assert_eq!(tool_definitions_for(&f.store).len(), 11);
+    assert_eq!(all_tool_count(), 12);
+    assert_eq!(tool_definitions_for(&f.store).len(), 12);
     let all_tokens = tool_list_tokens();
     assert!(
         all_tokens < 3200,
@@ -59,10 +59,18 @@ fn dynamic_catalog_settings_and_batch_remember() {
     f.store
         .set_setting_str("extensions.enabled", "false")
         .unwrap();
+    // Rolling is a separate optional module (9 tools when only it remains on).
+    assert_eq!(tool_definitions_for(&f.store).len(), 9);
+    f.store.set_setting_str("rolling.enabled", "false").unwrap();
     let visible = tool_definitions_for(&f.store);
     assert_eq!(visible.len(), 8);
     let names: Vec<&str> = visible.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert!(!names.contains(&"code") && !names.contains(&"skill") && !names.contains(&"ext"));
+    assert!(
+        !names.contains(&"code")
+            && !names.contains(&"skill")
+            && !names.contains(&"ext")
+            && !names.contains(&"roll")
+    );
     assert!(names.contains(&"settings"));
     assert!(tool_list_tokens_for(&f.store) < all_tokens);
 
