@@ -417,6 +417,7 @@ impl Store {
             auto_refresh: Mutex::new(HashMap::new()),
         };
         store.migrate()?;
+        store.run_internal_maintenance()?;
         #[cfg(unix)]
         {
             for name in ["cortex.db", "cortex.db-wal", "cortex.db-shm"] {
@@ -603,6 +604,113 @@ impl Store {
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(version)
+    }
+
+    /// One-time, marker-guarded maintenance that needs no schema change:
+    /// rebuild `node_fts` with Turkish i-folding (and, from P0-4, normalize the
+    /// legacy savings ledger). Runs inside the same BEGIN IMMEDIATE retry
+    /// discipline as migrations so concurrent first-opens converge.
+    fn run_internal_maintenance(&self) -> Result<()> {
+        const MARKER: &str = "__cortex.maintenance_v1";
+        let done: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![MARKER],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if done.is_some() {
+            return Ok(());
+        }
+        let mut acquired = false;
+        for attempt in 0..60u32 {
+            match self.conn.execute_batch("BEGIN IMMEDIATE;") {
+                Ok(()) => {
+                    acquired = true;
+                    break;
+                }
+                Err(e) if is_busy_db_error(&e) => sleep_db_backoff(attempt),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !acquired {
+            return Err(CortexError::Config(
+                "timed out waiting for internal maintenance lock".into(),
+            ));
+        }
+        let result = (|| -> Result<()> {
+            let done: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![MARKER],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if done.is_some() {
+                return Ok(());
+            }
+            self.rebuild_node_fts_folded()?;
+            self.normalize_savings_ledger_v2()?;
+            self.conn.execute(
+                "INSERT INTO settings(key, value, updated_at) VALUES (?1, '1', ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+                params![MARKER, now_ms()],
+            )?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                if let Err(e) = self.conn.execute_batch("COMMIT;") {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    return Err(e.into());
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    fn rebuild_node_fts_folded(&self) -> Result<()> {
+        let mut rows: Vec<(String, String, String, String)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, title, content, COALESCE(summary, '') FROM nodes",
+            )?;
+            let iter = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for r in iter {
+                rows.push(r?);
+            }
+        }
+        self.conn.execute("DELETE FROM node_fts", [])?;
+        let mut ins = self.conn.prepare(
+            "INSERT INTO node_fts(node_id, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (id, title, content, summary) in rows {
+            ins.execute(params![
+                id,
+                fold_turkish(&title),
+                fold_turkish(&content),
+                fold_turkish(&summary)
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn normalize_savings_ledger_v2(&self) -> Result<()> {
+        // Implemented in P0-4 (savings ledger honesty).
+        Ok(())
     }
 
     fn rebuild_code_fts(&self) -> Result<()> {
@@ -1102,7 +1210,12 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO node_fts(node_id, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
-            params![id, title, content, summary.as_deref().unwrap_or("")],
+            params![
+                id,
+                fold_turkish(&title),
+                fold_turkish(&content),
+                fold_turkish(summary.as_deref().unwrap_or(""))
+            ],
         )?;
         tx.execute(
             "INSERT INTO embeddings(node_id, model, dim, vector, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1377,7 +1490,12 @@ impl Store {
         tx.execute("DELETE FROM node_fts WHERE node_id = ?1", params![node_id])?;
         tx.execute(
             "INSERT INTO node_fts(node_id, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
-            params![node_id, title_final, content_final, summary_text],
+            params![
+                node_id,
+                fold_turkish(&title_final),
+                fold_turkish(&content_final),
+                fold_turkish(&summary_text)
+            ],
         )?;
         // Re-embed updated text.
         let embed_input: String = format!(
@@ -1918,10 +2036,32 @@ fn redact_json(value: &mut Value, changed: &mut bool) {
     }
 }
 
+/// Fold Turkish dotted/dotless i variants (and any combining U+0307 left by
+/// lowercasing `İ`) to ASCII `i`, and lowercase the text. Used for both the
+/// Rust query tokenizer and FTS index rows so `kullanici` ↔ `kullanıcı` and
+/// `istanbul` ↔ `İSTANBUL` overlap without a schema change.
+pub fn fold_turkish(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            'ı' | 'İ' => out.push('i'),
+            '\u{0307}' => {}
+            other => {
+                for lc in other.to_lowercase() {
+                    if lc != '\u{0307}' {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn query_tokens(query: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
-    for ch in query.to_lowercase().chars() {
+    for ch in fold_turkish(query).chars() {
         if ch.is_alphanumeric() || ch == '_' {
             current.push(ch);
         } else if !current.is_empty() {

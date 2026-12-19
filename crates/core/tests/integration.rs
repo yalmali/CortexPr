@@ -1171,6 +1171,99 @@ fn hygiene_clean_skips_git_tracked_junk_files() {
 }
 
 #[test]
+fn turkish_dotless_and_dotted_i_round_trip_in_queries_and_index() {
+    use cortex_core::store::query_tokens;
+    assert_eq!(query_tokens("kullanıcı"), vec!["kullanici".to_string()]);
+    assert_eq!(query_tokens("kullanici"), vec!["kullanici".to_string()]);
+    assert_eq!(query_tokens("İSTANBUL"), vec!["istanbul".to_string()]);
+    assert_eq!(query_tokens("İstanbul"), vec!["istanbul".to_string()]);
+    // ş/ç/ğ/ö/ü are folded by FTS5 unicode61 remove_diacritics; ı→i is ours.
+    assert_eq!(query_tokens("IŞIK"), vec!["işik".to_string()]);
+
+    let f = fixture();
+    let pid = &f.project_id;
+    remember(
+        &f.store,
+        pid,
+        "fact",
+        "Kullanıcı tercihleri",
+        "Kullanıcı kısayolu ve İSTANBUL notları",
+    );
+    remember(&f.store, pid, "fact", "IŞIK ayarı", "Işık teması varsayılan");
+
+    for q in ["kullanici", "kullanıcı", "KULLANICI"] {
+        let hits = f.store.hybrid_search(pid, q, None, 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.node.title.contains("Kullanıcı")),
+            "query {q:?} missed Turkish node: {hits:?}"
+        );
+    }
+    for q in ["istanbul", "İSTANBUL", "İstanbul"] {
+        let hits = f.store.hybrid_search(pid, q, None, 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.node.content.contains("İSTANBUL")),
+            "query {q:?} missed İSTANBUL node: {hits:?}"
+        );
+    }
+    for q in ["isik", "IŞIK", "ışık"] {
+        let hits = f.store.hybrid_search(pid, q, None, 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.node.title.contains("IŞIK")),
+            "query {q:?} missed IŞIK node: {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn legacy_raw_fts_rows_are_rebuilt_with_turkish_fold_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = CorePaths::new(dir.path().join("data"));
+    let ws = dir.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    {
+        let store = Store::open(&paths).unwrap();
+        let p = store.ensure_project_at(&ws).unwrap();
+        let node = remember(&store, &p.id, "fact", "Kullanıcı notu", "eski satır");
+        // Simulate a pre-fold FTS row containing the raw dotless-i text.
+        store
+            .conn()
+            .execute("DELETE FROM node_fts WHERE node_id = ?1", [&node])
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO node_fts(node_id, title, content, summary) VALUES (?1, ?2, ?3, '')",
+                rusqlite::params![node, "Kullanıcı notu", "eski satır"],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "DELETE FROM settings WHERE key = '__cortex.maintenance_v1'",
+                [],
+            )
+            .unwrap();
+    }
+    // Re-open triggers the one-time maintenance rebuild.
+    let store = Store::open(&paths).unwrap();
+    let project = store.list_projects().unwrap().into_iter().next().unwrap();
+    assert!(
+        store
+            .fts_candidates(&project.id, "kullanici", 5)
+            .iter()
+            .any(|id| {
+                store
+                    .get_node(id)
+                    .ok()
+                    .flatten()
+                    .map(|n| n.title.contains("Kullanıcı"))
+                    .unwrap_or(false)
+            }),
+        "legacy raw FTS row was not rebuilt for folded query"
+    );
+}
+
+#[test]
 fn iso_timestamp_matches_known_epoch() {
     use cortex_core::util::{iso_from_ms, now_iso};
     assert_eq!(iso_from_ms(0), "1970-01-01T00:00:00Z");
