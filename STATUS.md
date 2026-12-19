@@ -1,11 +1,11 @@
 # Cortex — Çalışma Durumu / Done-Doing-Next
 
-**Son güncelleme:** 19 Aralık 2026, 17:10 TRT
+**Son güncelleme:** 19 Aralık 2026, 19:35 TRT
 **Çalışma kökü:** `cortex` · **Kod:** `cortex/` · **Araştırma:** `research-notes/`
 
 Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir şeyin kanıtı test/komut/rapor satırıyla aynı dosyada veya bağlantılı dosyada bulunur.
 
-**Faz 6 planı (onay bekliyor):** `docs/PHASE6-PLAN.md` — OpenCode entegrasyon testi, kendi kullanımımız ve 4 denetim + 5 ekosistem araştırma ajanının bulgularıyla önceliklendirilmiş P0/P1/P2 yol haritası. Araştırma sentezi: `31-ekosistem-arastirmasi-ve-faz6-sentezi.md`; cortex.io/Petal Labs: R30.
+**Faz 6 planı (onay bekliyor):** `docs/PHASE6-PLAN.md` v3 — OpenCode entegrasyon testi, kendi kullanımımız, 4 denetim + **42 araştırma raporu (F1–F42)** ile 30+ araştırma ajanının bulgularından birleşik P0/P1/P2 yol haritası. Tam raporlar: `phase6-research2/`; sentezler: `30-…`, `31-…`, `32-…`, **`33-ucuncu-dalga-tam-ekosistem-arastirmasi-ve-faz6-plan-v3.md`**. Kapsanan isimli projeler: cortex.io, Petal Labs, ruflo, Moss, BeadHub/bdh, CoCo, GraphRAG Zero, ICM Architect, Pokee Isaac, Songe + 24 ekosistem kategorisi.
 
 ## v0.1 (tamamlandı ve donduruldu — commit `28745e0`)
 - Rust core: SQLite WAL (schema v2), truth ledger, context pack, checkpoint/rollback + auto-rollback, hijyen, redaction, 7 MCP aracı + skill, OpenCode CST entegrasyonu, CLI, eval/demo.
