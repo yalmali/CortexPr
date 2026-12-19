@@ -2123,8 +2123,19 @@ fn run(cli: Cli) -> AnyResult<()> {
             if json {
                 print_json(&serde_json::to_value(&report)?)?;
             } else {
-                println!("Cortex retrieval eval (built-in EN+TR golden set, throwaway DB)");
-                println!("  queries     : {}", report.queries);
+                println!(
+                    "Cortex deterministic retrieval eval v{} (fixture {}…, throwaway DB)",
+                    report.fixture_version,
+                    &report.fixture_hash[..12.min(report.fixture_hash.len())]
+                );
+                println!(
+                    "  fixtures    : {} passed, {} failed, {} total (positive {}; all_passed={})",
+                    report.passed,
+                    report.failed,
+                    report.queries,
+                    report.positives,
+                    report.all_passed
+                );
                 println!("  Recall@5    : {:.3}", report.recall_at_5);
                 println!("  MRR         : {:.3}", report.mrr);
                 println!(
@@ -2132,12 +2143,19 @@ fn run(cli: Cli) -> AnyResult<()> {
                     report.pack_recall
                 );
                 println!("  duration    : {} ms", report.duration_ms);
-                if !report.misses.is_empty() {
-                    println!("  non-top-1 or pack misses:");
-                    for m in report.misses.iter().take(10) {
+                let failed: Vec<_> = report.results.iter().filter(|r| !r.passed).collect();
+                if !failed.is_empty() {
+                    println!("  failed fixtures:");
+                    for m in failed.iter().take(14) {
                         println!(
-                            "   - [{}] rank={:?} pack={} -> {} :: {}",
-                            m.language, m.rank, m.in_pack, m.expected_title, m.query
+                            "   - [{}] {} rank={:?} (expected {:?}) pack={} (expected {}) :: {}",
+                            m.language,
+                            m.id,
+                            m.rank,
+                            m.expected_rank,
+                            m.in_pack,
+                            m.expected_in_pack,
+                            m.reasons.join("; ")
                         );
                     }
                 }

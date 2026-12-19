@@ -189,7 +189,7 @@ cortex mcp                               # MCP stdio server (auto-detects projec
 cortex doctor                            # sqlite integrity, writable data dir, workspace, link status
 cortex backup ~/cortex-backup.db         # VACUUM INTO + integrity_check; restore = copy to <data-dir>/cortex.db (stop Cortex first, remove -wal/-shm) or open a copy with --data-dir
 cortex skill show                        # print the bundled protocol skill
-cortex eval                              # built-in EN+TR retrieval sanity evaluation
+cortex eval                              # deterministic v1 frozen fixtures (exact rank/pack/negative assertions + Recall@5/MRR)
 cortex demo                              # create/reuse the safe demo project for the GUI
 
 # Phase 3

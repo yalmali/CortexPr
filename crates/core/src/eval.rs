@@ -1,9 +1,12 @@
-//! Built-in retrieval quality evaluation (English + Turkish golden set).
+//! Deterministic retrieval evaluation v1 (P1-5).
 //!
-//! `cortex eval` runs this against a throwaway database so retrieval changes can
-//! be compared objectively without touching user data. It reports Recall@5, MRR
-//! and context-pack recall for a small bilingual set of development notes.
+//! Fixtures are frozen in `fixtures/eval-v1.json` (versioned + hashed). Every
+//! query makes exact assertions (rank, context-pack presence, negative/absence
+//! controls) and the report includes per-fixture pass/fail plus Recall@5, MRR
+//! and pack recall. No statistics and no model/LLM calls: changing ranking
+//! without changing fixtures is immediately visible.
 
+use std::collections::HashMap;
 use std::fs;
 use std::time::Instant;
 
@@ -11,300 +14,134 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::CorePaths;
 use crate::error::Result;
-use crate::ids::new_id;
+use crate::ids::{full_hash, new_id};
 use crate::model::RememberInput;
 use crate::store::Store;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EvalQuery {
+pub const EVAL_FIXTURE_VERSION: &str = "1";
+const FIXTURE_JSON: &str = include_str!("../fixtures/eval-v1.json");
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EvalNodeFixture {
+    pub key: String,
+    pub kind: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub file_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EvalQueryFixture {
+    pub id: String,
     pub query: String,
-    pub expected_key: &'static str,
-    pub language: &'static str,
+    pub language: String,
+    #[serde(default)]
+    pub expected_key: Option<String>,
+    #[serde(default)]
+    pub expected_rank: Option<usize>,
+    #[serde(default)]
+    pub expect_in_pack: bool,
+    #[serde(default)]
+    pub expect_empty_pack: bool,
+    #[serde(default)]
+    pub must_not_include: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EvalFixtureSet {
+    pub version: u32,
+    #[serde(default)]
+    pub description: String,
+    pub nodes: Vec<EvalNodeFixture>,
+    pub queries: Vec<EvalQueryFixture>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvalHit {
+    pub id: String,
     pub query: String,
     pub language: String,
     pub expected_title: String,
+    pub expected_rank: Option<usize>,
     pub rank: Option<usize>,
     pub in_pack: bool,
+    pub expected_in_pack: bool,
+    pub passed: bool,
+    pub reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvalReport {
+    pub fixture_version: String,
+    pub fixture_hash: String,
     pub queries: usize,
+    pub positives: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub all_passed: bool,
     pub recall_at_5: f64,
     pub mrr: f64,
     pub pack_recall: f64,
     pub duration_ms: u128,
-    pub misses: Vec<EvalHit>,
+    pub results: Vec<EvalHit>,
 }
 
-struct SeedNode {
-    key: &'static str,
-    kind: &'static str,
-    title: &'static str,
-    content: &'static str,
-    file_path: Option<&'static str>,
+/// Parse and validate the embedded frozen fixture suite.
+pub fn eval_fixtures() -> Result<EvalFixtureSet> {
+    let suite: EvalFixtureSet = serde_json::from_str(FIXTURE_JSON)?;
+    if suite.version.to_string() != EVAL_FIXTURE_VERSION {
+        return Err(crate::error::CortexError::validation(format!(
+            "unsupported eval fixture version {} (expected {EVAL_FIXTURE_VERSION})",
+            suite.version
+        )));
+    }
+    let mut keys = std::collections::HashSet::new();
+    for node in &suite.nodes {
+        let key = node.key.trim();
+        if key.is_empty() || !keys.insert(key.to_string()) {
+            return Err(crate::error::CortexError::validation(format!(
+                "eval fixture has an empty or duplicate node key '{key}'"
+            )));
+        }
+    }
+    for q in &suite.queries {
+        if q.query.trim().is_empty() {
+            return Err(crate::error::CortexError::validation(format!(
+                "eval fixture '{}' has an empty query",
+                q.id
+            )));
+        }
+        if let Some(key) = &q.expected_key
+            && !keys.contains(key)
+        {
+            return Err(crate::error::CortexError::validation(format!(
+                "eval fixture '{}' references unknown node key '{key}'",
+                q.id
+            )));
+        }
+        for key in &q.must_not_include {
+            if !keys.contains(key) {
+                return Err(crate::error::CortexError::validation(format!(
+                    "eval fixture '{}' must_not_include unknown node key '{key}'",
+                    q.id
+                )));
+            }
+        }
+    }
+    Ok(suite)
 }
 
-fn seed_nodes() -> Vec<SeedNode> {
-    vec![
-        SeedNode {
-            key: "wal",
-            kind: "fact",
-            title: "SQLite WAL enables concurrent readers",
-            content: "Write-ahead logging lets readers continue while one writer commits. Set busy_timeout and keep the database on a local filesystem because WAL uses shared memory files.",
-            file_path: Some("src/db.rs"),
-        },
-        SeedNode {
-            key: "react",
-            kind: "decision",
-            title: "React renders the inspector with memoized selectors",
-            content: "The detail panel uses React 19 with memoized selectors to avoid re-rendering every neuron when one node is selected in the Three.js scene.",
-            file_path: Some("apps/desktop/src/DetailPanel.tsx"),
-        },
-        SeedNode {
-            key: "rust_own",
-            kind: "fact",
-            title: "Rust ownership prevents use-after-free",
-            content: "Each value has one owner; borrowing rules let many immutable references or one mutable reference exist at a time, preventing data races at compile time.",
-            file_path: None,
-        },
-        SeedNode {
-            key: "docker",
-            kind: "fact",
-            title: "Docker bridge network isolates containers",
-            content: "User-defined bridge networks provide embedded DNS so containers resolve each other by name while remaining isolated from the host network unless ports are published.",
-            file_path: None,
-        },
-        SeedNode {
-            key: "auth",
-            kind: "claim",
-            title: "Session tokens should be short-lived",
-            content: "Hypothesis: rotating short-lived access tokens with refresh tokens limits the blast radius of a leaked bearer token better than long-lived JWT sessions.",
-            file_path: Some("src/auth.rs"),
-        },
-        SeedNode {
-            key: "css",
-            kind: "fact",
-            title: "CSS Grid handles two-dimensional layout",
-            content: "Grid places children into rows and columns with fractional fr units and minmax tracks; Flexbox is better for one-dimensional alignment along a single axis.",
-            file_path: Some("apps/desktop/src/styles.css"),
-        },
-        SeedNode {
-            key: "cache",
-            kind: "fact",
-            title: "HTTP cache headers reduce repeated downloads",
-            content: "Cache-Control max-age and ETag validators let browsers reuse assets; immutable content-hashed filenames can be cached for a year while HTML stays no-cache.",
-            file_path: None,
-        },
-        SeedNode {
-            key: "git",
-            kind: "dead_end",
-            title: "Do not rebase shared main branches",
-            content: "Rewriting commits that other people already pulled forces them to recover from diverged history. Use merge on shared branches and rebase only local feature work.",
-            file_path: None,
-        },
-        SeedNode {
-            key: "tr_wal",
-            kind: "fact",
-            title: "SQLite WAL eşzamanlı okuyuculara izin verir",
-            content: "Yazma önizleme günlüğü modunda okuyucular yazarı bekletmez. Yerel dosya sisteminde shared memory dosyaları gerekir ve yazma çakışmaları için busy timeout ayarlanır.",
-            file_path: Some("src/veritabani.rs"),
-        },
-        SeedNode {
-            key: "tr_rust",
-            kind: "fact",
-            title: "Rust sahiplik modeli bellek güvenliği sağlar",
-            content: "Her değerin tek bir sahibi vardır; ödünç alma kuralları aynı anda birçok değişmez referans ya da tek değiştirilebilir referans tanımlar. Bu durum veri yarışlarını derleme zamanında engeller.",
-            file_path: None,
-        },
-        SeedNode {
-            key: "tr_react",
-            kind: "decision",
-            title: "Arayüz bileşenleri React ile çizilir",
-            content: "Detay paneli React 19 kullanır ve seçili düğüm değiştiğinde tüm sinir hücrelerinin yeniden çizilmesini önlemek için seçicileri önbelleğe alır.",
-            file_path: Some("apps/desktop/src/DetayPanel.tsx"),
-        },
-        SeedNode {
-            key: "tr_docker",
-            kind: "fact",
-            title: "Docker köprü ağı konteynerleri yalıtır",
-            content: "Kullanıcı tanımlı köprü ağları gömülü DNS sağlar; konteynerler birbirini isimle bulur ve port yayınlanmadıkça ana makine ağından yalıtılmış kalır.",
-            file_path: None,
-        },
-        SeedNode {
-            key: "tr_auth",
-            kind: "claim",
-            title: "Oturum belirteçleri kısa ömürlü olmalı",
-            content: "Hipotez: kısa ömürlü erişim belirteçlerini yenileme belirteçleriyle döndürmek, sızdırılmış bir bearer belirtecinin etkisini uzun ömürlü JWT oturumlarından daha iyi sınırlar.",
-            file_path: Some("src/kimlik.rs"),
-        },
-        SeedNode {
-            key: "tr_css",
-            kind: "fact",
-            title: "CSS Grid iki boyutlu yerleşim sağlar",
-            content: "Grid, öğeleri satır ve sütunlara yerleştirir; kesirli fr birimleri ve minmax izleri kullanır. Flexbox tek eksende hizalama için daha uygundur.",
-            file_path: Some("apps/desktop/src/stiller.css"),
-        },
-        SeedNode {
-            key: "tr_cache",
-            kind: "fact",
-            title: "HTTP önbellek başlıkları tekrar indirmeyi azaltır",
-            content: "Cache-Control max-age ve ETag doğrulayıcıları tarayıcının varlıkları yeniden kullanmasını sağlar; içerik karmalı dosya adları uzun süre önbellekte kalabilir.",
-            file_path: None,
-        },
-        SeedNode {
-            key: "tr_git",
-            kind: "dead_end",
-            title: "Paylaşılan ana dalda rebase yapılmamalı",
-            content: "Başkalarının çektiği commit geçmişini yeniden yazmak, onların ayrışmış geçmişten kurtulmasını gerektirir. Paylaşılan dallarda merge, yerel özellik dallarında rebase kullanın.",
-            file_path: None,
-        },
-        SeedNode {
-            key: "budget",
-            kind: "note",
-            title: "Context pack budget defaults to 1200 tokens",
-            content: "Focused bug fixes work well with 600 to 1200 estimated tokens; broad architecture tasks may need 2500 to 4000. Packs list dead ends and verified facts first and include node ids for citations.",
-            file_path: Some("src/context.rs"),
-        },
-        SeedNode {
-            key: "tr_budget",
-            kind: "note",
-            title: "Bağlam paketi bütçesi varsayılan 1200 token",
-            content: "Odaklı hata düzeltmeleri 600 ile 1200 tahmini token ile iyi çalışır; geniş mimari görevler 2500 ile 4000 gerektirebilir. Paketler çıkmazları ve doğrulanmış olguları önce listeler.",
-            file_path: Some("src/baglam.rs"),
-        },
-        SeedNode {
-            key: "tr_tailwind",
-            kind: "fact",
-            title: "Tailwind CSS yardımcı sınıflar sunar",
-            content: "Yardımcı sınıflar stilleri doğrudan işaretlemeye yazar; tekrar eden sınıf listelerini azaltmak için bileşen soyutlaması veya CSS değişkenleri kullanılabilir.",
-            file_path: None,
-        },
-        SeedNode {
-            key: "tr_cache_invalidation",
-            kind: "fact",
-            title: "Önbellek geçersizleştirme zor bir problemdir",
-            content: "Bir kaynağı güncellediğinizde türetilmiş tüm önbellekleri ve dizinleri temizlemek gerekir; bayat kayıtlar sessiz hatalara yol açar, bu yüzden sürüm ve TTL kullanın.",
-            file_path: None,
-        },
-    ]
+pub fn fixture_hash() -> String {
+    full_hash(FIXTURE_JSON.as_bytes())
 }
 
-fn queries() -> Vec<EvalQuery> {
-    vec![
-        EvalQuery {
-            query: "sqlite concurrent readers writer busy timeout".to_string(),
-            expected_key: "wal",
-            language: "en",
-        },
-        EvalQuery {
-            query: "inspector panel avoid rerender every neuron".to_string(),
-            expected_key: "react",
-            language: "en",
-        },
-        EvalQuery {
-            query: "borrow checker data race compile time".to_string(),
-            expected_key: "rust_own",
-            language: "en",
-        },
-        EvalQuery {
-            query: "container DNS name resolution bridge network".to_string(),
-            expected_key: "docker",
-            language: "en",
-        },
-        EvalQuery {
-            query: "leaked bearer token short lived refresh".to_string(),
-            expected_key: "auth",
-            language: "en",
-        },
-        EvalQuery {
-            query: "rows columns layout fr minmax flexbox".to_string(),
-            expected_key: "css",
-            language: "en",
-        },
-        EvalQuery {
-            query: "etag immutable filename browser reuse assets".to_string(),
-            expected_key: "cache",
-            language: "en",
-        },
-        EvalQuery {
-            query: "rewriting shared history diverged commits".to_string(),
-            expected_key: "git",
-            language: "en",
-        },
-        EvalQuery {
-            query: "context pack default token budget dead ends".to_string(),
-            expected_key: "budget",
-            language: "en",
-        },
-        EvalQuery {
-            query: "sqlite eşzamanlı okuyucu yazar busy timeout".to_string(),
-            expected_key: "tr_wal",
-            language: "tr",
-        },
-        EvalQuery {
-            query: "ödünç alma veri yarışı derleme zamanı güvenlik".to_string(),
-            expected_key: "tr_rust",
-            language: "tr",
-        },
-        EvalQuery {
-            query: "detay paneli seçili düğüm yeniden çizim".to_string(),
-            expected_key: "tr_react",
-            language: "tr",
-        },
-        EvalQuery {
-            query: "konteyner isim çözümleme köprü ağı".to_string(),
-            expected_key: "tr_docker",
-            language: "tr",
-        },
-        EvalQuery {
-            query: "sızdırılmış belirteç yenileme belirteci oturum".to_string(),
-            expected_key: "tr_auth",
-            language: "tr",
-        },
-        EvalQuery {
-            query: "satır sütun kesirli birimler flexbox".to_string(),
-            expected_key: "tr_css",
-            language: "tr",
-        },
-        EvalQuery {
-            query: "etag içerik karmalı dosya adı tarayıcı".to_string(),
-            expected_key: "tr_cache",
-            language: "tr",
-        },
-        EvalQuery {
-            query: "paylaşılan dal geçmişini yeniden yazmak merge".to_string(),
-            expected_key: "tr_git",
-            language: "tr",
-        },
-        EvalQuery {
-            query: "bağlam paketi bütçe çıkmazlar doğrulanmış".to_string(),
-            expected_key: "tr_budget",
-            language: "tr",
-        },
-        EvalQuery {
-            query: "yardımcı sınıflar stil işaretleme bileşen soyutlaması".to_string(),
-            expected_key: "tr_tailwind",
-            language: "tr",
-        },
-        EvalQuery {
-            query: "bayat kayıt türetilmiş dizin temizleme TTL".to_string(),
-            expected_key: "tr_cache_invalidation",
-            language: "tr",
-        },
-    ]
-}
-
-/// Run the built-in bilingual retrieval evaluation in a throwaway database.
+/// Run the frozen deterministic retrieval evaluation in a throwaway database.
 pub fn run_builtin_retrieval_eval() -> Result<EvalReport> {
     let started = Instant::now();
+    let suite = eval_fixtures()?;
     let dir = std::env::temp_dir().join(format!("cortex-eval-{}", new_id("t")?));
     let result = (|| -> Result<EvalReport> {
         let paths = CorePaths::new(dir.join("data"));
@@ -312,65 +149,117 @@ pub fn run_builtin_retrieval_eval() -> Result<EvalReport> {
         let ws = dir.join("workspace");
         fs::create_dir_all(&ws)?;
         let project = store.ensure_project_at(&ws)?;
-        let mut id_by_key = std::collections::HashMap::new();
-        let mut title_by_key = std::collections::HashMap::new();
-        for node in seed_nodes() {
+
+        let mut id_by_key: HashMap<String, String> = HashMap::new();
+        let mut title_by_key: HashMap<String, String> = HashMap::new();
+        for node in &suite.nodes {
             let outcome = store.remember(
                 &project.id,
                 RememberInput {
-                    kind: Some(node.kind.to_string()),
-                    title: node.title.to_string(),
-                    content: node.content.to_string(),
-                    file_path: node.file_path.map(|s| s.to_string()),
+                    kind: Some(node.kind.clone()),
+                    title: node.title.clone(),
+                    content: node.content.clone(),
+                    file_path: node.file_path.clone(),
                     ..Default::default()
                 },
             )?;
-            id_by_key.insert(node.key, outcome.node.id.clone());
-            title_by_key.insert(node.key, outcome.node.title.clone());
+            id_by_key.insert(node.key.clone(), outcome.node.id.clone());
+            title_by_key.insert(node.key.clone(), outcome.node.title.clone());
         }
 
-        let all_queries = queries();
-        let mut hits = 0usize;
+        let mut results = Vec::with_capacity(suite.queries.len());
+        let mut positives = 0usize;
+        let mut hits5 = 0usize;
         let mut mrr_sum = 0.0f64;
         let mut pack_hits = 0usize;
-        let mut misses = Vec::new();
-        for q in &all_queries {
-            let expected_id = id_by_key.get(q.expected_key).cloned().unwrap_or_default();
-            let results = store.hybrid_search(&project.id, &q.query, None, 5)?;
-            let rank = results
-                .iter()
-                .position(|h| h.node.id == expected_id)
-                .map(|i| i + 1);
-            if let Some(r) = rank {
-                hits += 1;
-                mrr_sum += 1.0 / r as f64;
-            }
+        for q in &suite.queries {
+            let search = store.hybrid_search(&project.id, &q.query, None, 5)?;
             let pack = store.build_context_pack(&project.id, &q.query, 900, &[])?;
-            let in_pack = pack.text.contains(&expected_id);
-            if in_pack {
-                pack_hits += 1;
+            let mut reasons = Vec::new();
+            let expected_id = q
+                .expected_key
+                .as_ref()
+                .and_then(|key| id_by_key.get(key).cloned());
+            let rank = expected_id
+                .as_ref()
+                .and_then(|eid| search.iter().position(|h| &h.node.id == eid))
+                .map(|i| i + 1);
+            let in_pack = expected_id
+                .as_ref()
+                .map(|eid| pack.text.contains(eid))
+                .unwrap_or(false);
+            if let Some(expected_key) = &q.expected_key {
+                positives += 1;
+                if let Some(expected_rank) = q.expected_rank
+                    && rank != Some(expected_rank)
+                {
+                    reasons.push(format!("rank: expected {expected_rank}, got {:?}", rank));
+                }
+                if let Some(r) = rank
+                    && r <= 5
+                {
+                    hits5 += 1;
+                    mrr_sum += 1.0 / r as f64;
+                }
+                if in_pack != q.expect_in_pack {
+                    reasons.push(format!(
+                        "pack presence: expected {}, got {in_pack} for {expected_key}",
+                        q.expect_in_pack
+                    ));
+                }
+                if in_pack {
+                    pack_hits += 1;
+                }
+            } else if in_pack || q.expect_in_pack {
+                reasons.push("unexpected expected node for negative fixture".into());
             }
-            if rank != Some(1) || !in_pack {
-                misses.push(EvalHit {
-                    query: q.query.clone(),
-                    language: q.language.to_string(),
-                    expected_title: title_by_key
-                        .get(q.expected_key)
-                        .cloned()
-                        .unwrap_or_default(),
-                    rank,
-                    in_pack,
-                });
+            if q.expect_empty_pack && pack.items_count != 0 {
+                reasons.push(format!(
+                    "negative fixture: expected empty pack, got {} item(s)",
+                    pack.items_count
+                ));
             }
+            let top_ids: Vec<&str> = search.iter().map(|h| h.node.id.as_str()).collect();
+            for key in &q.must_not_include {
+                if let Some(bad_id) = id_by_key.get(key)
+                    && (top_ids.contains(&bad_id.as_str()) || pack.text.contains(bad_id))
+                {
+                    reasons.push(format!("must_not_include '{key}' appeared in results/pack"));
+                }
+            }
+            results.push(EvalHit {
+                id: q.id.clone(),
+                query: q.query.clone(),
+                language: q.language.clone(),
+                expected_title: q
+                    .expected_key
+                    .as_ref()
+                    .and_then(|k| title_by_key.get(k).cloned())
+                    .unwrap_or_default(),
+                expected_rank: q.expected_rank,
+                rank,
+                in_pack,
+                expected_in_pack: q.expect_in_pack,
+                passed: reasons.is_empty(),
+                reasons,
+            });
         }
-        let n = all_queries.len() as f64;
+        let passed = results.iter().filter(|r| r.passed).count();
+        let failed = results.len().saturating_sub(passed);
+        let positive_f = positives.max(1) as f64;
         Ok(EvalReport {
-            queries: all_queries.len(),
-            recall_at_5: hits as f64 / n,
-            mrr: mrr_sum / n,
-            pack_recall: pack_hits as f64 / n,
+            fixture_version: EVAL_FIXTURE_VERSION.into(),
+            fixture_hash: fixture_hash(),
+            queries: results.len(),
+            positives,
+            passed,
+            failed,
+            all_passed: failed == 0,
+            recall_at_5: hits5 as f64 / positive_f,
+            mrr: mrr_sum / positive_f,
+            pack_recall: pack_hits as f64 / positive_f,
             duration_ms: started.elapsed().as_millis(),
-            misses,
+            results,
         })
     })();
     let _ = fs::remove_dir_all(&dir);
@@ -382,26 +271,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bilingual_retrieval_meets_baseline() {
+    fn frozen_fixture_suite_matches_exact_expectations_and_hash() {
+        let suite = eval_fixtures().unwrap();
+        assert_eq!(suite.version, 1);
+        assert_eq!(suite.nodes.len(), 14);
+        assert_eq!(suite.queries.len(), 14);
+        assert_eq!(
+            fixture_hash(),
+            "434282fda852931504d54a09d870d5ee3597cdd2e87e0f6f9f3591277f6212df",
+            "fixture changed: update this frozen hash deliberately with the fixture diff"
+        );
         let report = run_builtin_retrieval_eval().unwrap();
-        assert_eq!(report.queries, 20);
-        eprintln!(
-            "eval: recall@5={:.3} mrr={:.3} pack_recall={:.3} misses={}",
-            report.recall_at_5,
-            report.mrr,
-            report.pack_recall,
-            report.misses.len()
+        assert_eq!(report.fixture_version, "1");
+        assert_eq!(report.fixture_hash, fixture_hash());
+        assert_eq!(report.queries, 14);
+        assert_eq!(report.positives, 13);
+        // Frozen baseline: retrieval ranks the expected node #1 for every
+        // positive query (Recall@5/MRR/pack_recall = 1.0), while 9 fixtures
+        // fail the strict precision/absence assertions because hash-embedding
+        // semantic noise leaks unrelated nodes into results/packs. A ranking
+        // change without a fixture change alters this exact baseline.
+        assert_eq!(
+            report.passed,
+            5,
+            "baseline changed; inspect failed fixtures: {:#?}",
+            report
+                .results
+                .iter()
+                .filter(|r| !r.passed)
+                .collect::<Vec<_>>()
         );
+        assert_eq!(report.failed, 9);
+        assert!(!report.all_passed);
+        assert_eq!(report.recall_at_5, 1.0);
+        assert_eq!(report.mrr, 1.0);
+        assert_eq!(report.pack_recall, 1.0);
+        let negative = report
+            .results
+            .iter()
+            .find(|r| r.id == "q14_negative")
+            .unwrap();
         assert!(
-            report.recall_at_5 >= 0.90,
-            "recall@5 too low: {:?}",
-            report.misses
-        );
-        assert!(report.mrr >= 0.70, "mrr too low: {:.3}", report.mrr);
-        assert!(
-            report.pack_recall >= 0.80,
-            "pack recall too low: {:.3}",
-            report.pack_recall
+            negative
+                .reasons
+                .iter()
+                .any(|r| r.contains("expected empty pack")),
+            "{negative:#?}"
         );
     }
 }

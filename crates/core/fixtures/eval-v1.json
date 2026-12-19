@@ -1,0 +1,233 @@
+{
+  "version": 1,
+  "description": "Frozen deterministic retrieval fixtures (P1-5). Queries assert exact rank, pack presence/absence and negative controls; do not tune ranking and fixtures in the same change.",
+  "nodes": [
+    {
+      "key": "wal",
+      "kind": "fact",
+      "title": "SQLite WAL concurrent readers",
+      "content": "Write-ahead logging lets readers continue while a writer commits frames; busy_timeout avoids immediate SQLITE_BUSY errors in concurrent access.",
+      "file_path": "src/db.rs"
+    },
+    {
+      "key": "sqlite_tuning",
+      "kind": "fact",
+      "title": "SQLite checkpoint tuning",
+      "content": "WAL checkpoints flush frames to the database; PRAGMA synchronous NORMAL and cache_size tune durability and memory tradeoffs.",
+      "file_path": "src/db.rs"
+    },
+    {
+      "key": "rust_own",
+      "kind": "fact",
+      "title": "Rust ownership and borrowing",
+      "content": "Each value has one owner; borrow checker rules prevent data races at compile time with shared or mutable references.",
+      "file_path": null
+    },
+    {
+      "key": "tokio",
+      "kind": "fact",
+      "title": "Async tasks and Tokio runtime",
+      "content": "Tokio schedules asynchronous tasks on worker threads; message channels communicate between tasks without blocking.",
+      "file_path": null
+    },
+    {
+      "key": "kullanici",
+      "kind": "fact",
+      "title": "Kullanıcı tercihleri",
+      "content": "Kullanıcı arayüzü dili ve Türkçe klavye kısayolları yerel tercihlerde saklanır.",
+      "file_path": null
+    },
+    {
+      "key": "istanbul",
+      "kind": "fact",
+      "title": "İSTANBUL ulaşım notları",
+      "content": "Şehir içi ulaşım, vapur ve feribot saatleri için güncel tarife notları.",
+      "file_path": null
+    },
+    {
+      "key": "frontend",
+      "kind": "fact",
+      "title": "React panel memoization",
+      "content": "Memoized selectors stop the inspector panel from rerendering every neuron when the selected node changes.",
+      "file_path": "apps/desktop/src/Panel.tsx"
+    },
+    {
+      "key": "css",
+      "kind": "fact",
+      "title": "CSS Grid layout",
+      "content": "CSS Grid places children into rows and columns with fractional fr units and minmax tracks; Flexbox aligns one axis.",
+      "file_path": null
+    },
+    {
+      "key": "dead_rebase",
+      "kind": "dead_end",
+      "title": "Do not rebase shared main branches",
+      "content": "Rewriting commits that others already pulled forces history recovery; use merge on shared branches and rebase only local work.",
+      "file_path": null
+    },
+    {
+      "key": "cache",
+      "kind": "fact",
+      "title": "HTTP cache headers reduce downloads",
+      "content": "Cache-Control max-age and ETag validators let browsers reuse content-hashed assets; keep HTML no-cache.",
+      "file_path": null
+    },
+    {
+      "key": "docker",
+      "kind": "fact",
+      "title": "Docker bridge networks",
+      "content": "User-defined bridge networks provide embedded DNS so containers resolve each other by name and stay isolated.",
+      "file_path": null
+    },
+    {
+      "key": "budget",
+      "kind": "note",
+      "title": "Context pack budget defaults to 1200 tokens",
+      "content": "Focused tasks use 600 to 1200 estimated tokens; packs list dead ends and verified facts first and include node ids for citations.",
+      "file_path": "src/context.rs"
+    },
+    {
+      "key": "tr_cache",
+      "kind": "fact",
+      "title": "HTTP önbellek başlıkları",
+      "content": "Cache-Control max-age ve ETag doğrulayıcıları tarayıcının varlıkları yeniden kullanmasını sağlar.",
+      "file_path": null
+    },
+    {
+      "key": "buried",
+      "kind": "fact",
+      "title": "Buried rare keyword note",
+      "content": "The marker zxqvbn appears only in this specific note about archival indexing.",
+      "file_path": null
+    }
+  ],
+  "queries": [
+    {
+      "id": "q01_wal",
+      "query": "sqlite wal concurrent readers busy_timeout",
+      "language": "en",
+      "expected_key": "wal",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["css", "docker"]
+    },
+    {
+      "id": "q02_rust_ownership",
+      "query": "rust ownership borrow checker references data race",
+      "language": "en",
+      "expected_key": "rust_own",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["cache", "tokio"]
+    },
+    {
+      "id": "q03_tokio",
+      "query": "tokio async tasks worker threads channels",
+      "language": "en",
+      "expected_key": "tokio",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["docker"]
+    },
+    {
+      "id": "q04_react_panel",
+      "query": "react panel memoized selectors rerender neuron",
+      "language": "en",
+      "expected_key": "frontend",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["css"]
+    },
+    {
+      "id": "q05_css_grid",
+      "query": "css grid rows columns fractional fr flexbox",
+      "language": "en",
+      "expected_key": "css",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["frontend"]
+    },
+    {
+      "id": "q06_rebase_dead_end",
+      "query": "rebase shared main branches merge pulled commits",
+      "language": "en",
+      "expected_key": "dead_rebase",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["rust_own"]
+    },
+    {
+      "id": "q07_http_cache",
+      "query": "http cache-control max-age etag validators hashed assets",
+      "language": "en",
+      "expected_key": "cache",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["docker", "rust_own"]
+    },
+    {
+      "id": "q08_docker_dns",
+      "query": "docker bridge network embedded dns containers resolve",
+      "language": "en",
+      "expected_key": "docker",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["css", "frontend"]
+    },
+    {
+      "id": "q09_turkish_kullanici",
+      "query": "kullanici tercihleri arayüzü dili klavye",
+      "language": "tr",
+      "expected_key": "kullanici",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["docker"]
+    },
+    {
+      "id": "q10_turkish_istanbul",
+      "query": "İSTANBUL ulaşım vapur feribot saatleri",
+      "language": "tr",
+      "expected_key": "istanbul",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["docker"]
+    },
+    {
+      "id": "q11_turkish_cache",
+      "query": "HTTP önbellek başlıkları ETag doğrulayıcıları",
+      "language": "tr",
+      "expected_key": "tr_cache",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["docker"]
+    },
+    {
+      "id": "q12_budget",
+      "query": "default context pack token budget 1200 dead ends citations",
+      "language": "en",
+      "expected_key": "budget",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["css"]
+    },
+    {
+      "id": "q13_rare_marker",
+      "query": "zxqvbn archival indexing",
+      "language": "en",
+      "expected_key": "buried",
+      "expected_rank": 1,
+      "expect_in_pack": true,
+      "must_not_include": ["docker"]
+    },
+    {
+      "id": "q14_negative",
+      "query": "zzzxq plmnb vcxsd qwert",
+      "language": "en",
+      "expected_key": null,
+      "expected_rank": null,
+      "expect_in_pack": false,
+      "expect_empty_pack": true,
+      "must_not_include": ["wal", "rust_own", "docker"]
+    }
+  ]
+}
