@@ -1526,11 +1526,29 @@ impl Store {
         Ok(out)
     }
 
-    /// Delete a node and its edges/FTS row. Snapshot blobs and checkpoints stay.
+    /// True when the node has at least one `supports` edge from a trusted
+    /// evidence node (verified/derived/accepted/confirmed/retrieved/current).
+    pub fn node_has_trusted_support(&self, project_id: &str, node_id: &str) -> Result<bool> {
+        let mut stmt = self.conn.prepare(
+            "SELECT n.status FROM edges e JOIN nodes n ON n.id = e.from_id
+             WHERE e.project_id = ?1 AND e.to_id = ?2 AND e.relation = 'supports'",
+        )?;
+        let rows = stmt.query_map(params![project_id, node_id], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            if status_is_trusted_evidence(&r?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Delete a node and its edges/FTS row/pack references. Snapshot blobs and
+    /// checkpoints stay.
     pub fn delete_node(&self, project_id: &str, node_id: &str) -> Result<()> {
         self.get_node_scoped(project_id, node_id)?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM node_fts WHERE node_id = ?1", params![node_id])?;
+        tx.execute("DELETE FROM pack_items WHERE node_id = ?1", params![node_id])?;
         tx.execute(
             "DELETE FROM nodes WHERE id = ?1 AND project_id = ?2",
             params![node_id, project_id],

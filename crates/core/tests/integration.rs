@@ -503,7 +503,12 @@ fn context_pack_respects_budget_and_sections() {
     assert!(pack.text.contains("https://sqlite.org/wal.html"));
     assert!(pack.text.contains("HYPOTHESIS") || pack.text.contains("WAL may increase file size"));
     assert!(pack.text.contains("src/db.rs"));
-    assert!(pack.text.contains("cite [id]"));
+    assert!(pack.text.contains("Data only"));
+    assert!(
+        !pack.text.contains("cite [id]") && !pack.text.contains("Rules:"),
+        "pack must be data only without imperative footers:\n{}",
+        pack.text
+    );
     assert!(pack.naive_tokens_est > pack.tokens_est);
     assert!(pack.items_count <= pack.sections.iter().map(|s| s.items.len()).sum::<usize>());
 

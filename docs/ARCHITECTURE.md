@@ -126,7 +126,7 @@ Input: `task` (≤1000 chars), `budget_tokens` (300–8000, default 1200), optio
    - Relevant Files & Symbols (open only needed lines) — 16%, 240 chars
    - Claims & Hypotheses — 13%, 260 chars
    - Ideas, Tasks & Notes (incl. sources) — 13%, 220 chars
-5. Budget selection: reserve estimated header/footer tokens; compute content budget; per-section soft caps = weight × content budget. Pass 1 admits items within caps, but always admits the first item of a non-empty section if global budget remains (so safety-critical sections like Dead Ends are not silently dropped). Pass 2 spends leftover budget on the best remaining candidates by score. Header includes budget, item count and omitted low-relevance count.
+5. Budget selection: reserve estimated header/optional-block tokens; compute content budget; per-section soft caps = weight × content budget. Pass 1 admits items within caps, but always admits the first item of a non-empty section if global budget remains (so safety-critical sections like Dead Ends are not silently dropped). Pass 2 spends leftover budget on the best remaining candidates by score. Header includes budget, item count and omitted low-relevance count.
 6. Render each item as `- [id] Title — {warning?}content (status; conf; source; file)`. Warnings: `UNVERIFIED — treat as unproven:`, `HYPOTHESIS — not established:`, `REFUTED — do not rely on:`. Footer rules remind the agent to cite ids, not treat hypotheses as facts, not retry confirmed dead ends and save durable discoveries.
 7. Record pack + items (`tokens_est`, `naive_tokens_est` = sum of title+content tokens across all project nodes, items count). Return full structured pack + rendered text for GUI/CLI/MCP.
 
