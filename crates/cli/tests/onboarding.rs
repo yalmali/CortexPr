@@ -255,6 +255,65 @@ fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
 }
 
 #[test]
+fn integrate_plugin_is_explicit_opt_in_hash_pinned_and_removable() {
+    let iso = isolated();
+    let out = run_cli(
+        &iso,
+        &iso.repo_a,
+        &["integrate", "opencode", "--apply", "--plugin", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "apply --plugin failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let applied = parse_json(&out);
+    assert_eq!(applied["plugin"]["installed"], true, "{applied}");
+    let plugin_entry = PathBuf::from(applied["plugin"]["entryPath"].as_str().unwrap());
+    assert!(plugin_entry.is_file(), "plugin entry missing");
+    let bytes = fs::read(&plugin_entry).unwrap();
+    assert_eq!(
+        cortex_core::opencode_plugin::sha256_hex(&bytes),
+        cortex_core::opencode_plugin::OPENCODE_PLUGIN_SHA256
+    );
+    assert!(
+        plugin_entry.starts_with(iso.home.join(".config/opencode/plugins/cortex")),
+        "plugin must install in global OpenCode plugins dir: {}",
+        plugin_entry.display()
+    );
+    // Without --plugin the plugin is not installed (opt-in only).
+    let iso2 = isolated();
+    let out2 = run_cli(
+        &iso2,
+        &iso2.repo_a,
+        &["integrate", "opencode", "--apply", "--json"],
+    );
+    assert!(out2.status.success());
+    let applied2 = parse_json(&out2);
+    assert!(applied2.get("plugin").is_none(), "{applied2}");
+    assert!(
+        !iso2
+            .home
+            .join(".config/opencode/plugins/cortex/index.js")
+            .exists()
+    );
+    // Revoke with --plugin removes it.
+    let revoke = run_cli(
+        &iso,
+        &iso.repo_a,
+        &["integrate", "opencode", "--revoke", "--plugin", "--json"],
+    );
+    assert!(
+        revoke.status.success(),
+        "revoke --plugin failed: {}",
+        String::from_utf8_lossy(&revoke.stderr)
+    );
+    let revoked = parse_json(&revoke);
+    assert_eq!(revoked["plugin"]["installed"], false, "{revoked}");
+    assert!(!plugin_entry.exists());
+}
+
+#[test]
 fn integrate_warns_when_project_binds_home() {
     let iso = isolated();
     let out = run_cli(

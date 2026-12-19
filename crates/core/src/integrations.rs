@@ -220,6 +220,9 @@ pub struct ApplyOutcome {
     pub diff_summary: Vec<String>,
     /// Spawned `initialize` + `tools/list` check against the configured command.
     pub self_test: Option<SelfTestReport>,
+    /// Explicit opt-in hash-pinned OpenCode plugin install/remove outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<crate::opencode_plugin::PluginInstallOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1095,6 +1098,7 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
             changed: false,
             diff_summary: vec![preview.diff_summary.join("; ")],
             self_test: None,
+            plugin: None,
         });
     }
 
@@ -1195,6 +1199,7 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
         changed: any_change,
         diff_summary,
         self_test: Some(self_test),
+        plugin: None,
     })
 }
 
@@ -1253,6 +1258,7 @@ pub fn integration_revoke_opencode(paths: &IntegrationPaths) -> Result<ApplyOutc
             "config changed: {changed}, skill removed: {skill_removed}"
         )],
         self_test: None,
+        plugin: None,
     })
 }
 

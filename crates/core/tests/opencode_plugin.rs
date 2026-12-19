@@ -1,0 +1,193 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use cortex_core::config::CorePaths;
+use cortex_core::integrations::IntegrationPaths;
+use cortex_core::model::RememberInput;
+use cortex_core::opencode_plugin::{
+    OPENCODE_PLUGIN_SHA256, OPENCODE_PLUGIN_SOURCE, OPENCODE_PLUGIN_VERSION,
+    install_opencode_plugin, opencode_plugin_dir, remove_opencode_plugin, sha256_hex,
+    verify_embedded_plugin,
+};
+use cortex_core::rolling::{RollChunkInput, RollDecisionInput};
+use cortex_core::store::Store;
+
+fn repo_plugin_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/opencode/cortex/index.js")
+}
+
+#[test]
+fn embedded_plugin_is_hash_pinned_and_installs_privately() {
+    verify_embedded_plugin().unwrap();
+    assert_eq!(OPENCODE_PLUGIN_VERSION, "0.2.0");
+    assert_eq!(
+        sha256_hex(OPENCODE_PLUGIN_SOURCE.as_bytes()),
+        OPENCODE_PLUGIN_SHA256
+    );
+    let disk = fs::read(repo_plugin_path()).unwrap();
+    assert_eq!(
+        sha256_hex(&disk),
+        OPENCODE_PLUGIN_SHA256,
+        "repo plugin source and embedded source diverged"
+    );
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo_plugin_path().with_file_name("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["sha256"], OPENCODE_PLUGIN_SHA256);
+    assert_eq!(manifest["version"], OPENCODE_PLUGIN_VERSION);
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = IntegrationPaths::custom(dir.path().join("config"), dir.path().join("home"));
+    let out = install_opencode_plugin(&paths).unwrap();
+    assert!(out.installed);
+    let plugin_dir = opencode_plugin_dir(&paths);
+    let entry = plugin_dir.join("index.js");
+    let manifest = plugin_dir.join("manifest.json");
+    assert!(entry.is_file());
+    assert!(manifest.is_file());
+    assert_eq!(
+        sha256_hex(&fs::read(&entry).unwrap()),
+        OPENCODE_PLUGIN_SHA256
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&entry).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "plugin file must be private 0600, got {mode:o}"
+        );
+    }
+    // Idempotent reinstall.
+    let again = install_opencode_plugin(&paths).unwrap();
+    assert!(again.installed);
+
+    // Symlinked plugin directory is refused.
+    let dir2 = tempfile::tempdir().unwrap();
+    let paths2 = IntegrationPaths::custom(dir2.path().join("config"), dir2.path().join("home"));
+    let target = dir2.path().join("real-plugins");
+    fs::create_dir_all(&target).unwrap();
+    let parent = paths2.opencode_config_dir().join("plugins");
+    fs::create_dir_all(&parent).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, parent.join("cortex")).unwrap();
+        assert!(install_opencode_plugin(&paths2).is_err());
+    }
+
+    let removed = remove_opencode_plugin(&paths).unwrap();
+    assert!(!removed.installed);
+    assert!(!entry.exists());
+    assert!(!manifest.exists());
+}
+
+fn bun_binary() -> Option<PathBuf> {
+    [
+        PathBuf::from("bun"),
+        PathBuf::from(std::env::var("HOME").ok()?).join(".bun/bin/bun"),
+    ]
+    .into_iter()
+    .find(|candidate| {
+        Command::new(candidate)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
+}
+
+#[test]
+fn scripted_opencode_plugin_hooks_survive_compaction_hint_failure_and_fail_open() {
+    let Some(bun) = bun_binary() else {
+        eprintln!("skipping scripted plugin harness: bun not installed");
+        return;
+    };
+    let harness = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/opencode_plugin_harness.mjs");
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let data = dir.path().join("data");
+    let store = Store::open(&CorePaths::new(&data)).unwrap();
+    let project = store.ensure_project_at(&ws).unwrap();
+    store
+        .roll_append(
+            &project.id,
+            "work",
+            &[RollChunkInput {
+                kind: Some("note".into()),
+                text: "bootstrap".into(),
+            }],
+        )
+        .unwrap();
+    store
+        .roll_decide(
+            &project.id,
+            "work",
+            &RollDecisionInput {
+                key: Some("storage".into()),
+                text: "Use SQLite WAL for local storage".into(),
+                supersedes: vec![],
+                expected_active: Some("none".into()),
+            },
+        )
+        .unwrap();
+    store
+        .remember(
+            &project.id,
+            RememberInput {
+                kind: Some("decision".into()),
+                title: "Keep plugin fail-open".into(),
+                content: "Plugin hooks must never break the host.".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let first_cp = store
+        .create_checkpoint(&project.id, Some("first"), "manual")
+        .unwrap();
+    let _ = first_cp;
+    // A later checkpoint must be the one the plugin reports.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    fs::write(ws.join("src/main.rs"), "fn main() { let _ = 1; }\n").unwrap();
+    let latest_cp = store
+        .create_checkpoint(&project.id, Some("latest"), "manual")
+        .unwrap();
+    let plugin_path = repo_plugin_path().canonicalize().unwrap();
+    let ws_canon = ws.canonicalize().unwrap();
+    let output = Command::new(&bun)
+        .arg(&harness)
+        .env("CORTEX_HOME", &data)
+        .env("CORTEX_PROJECT_DIR", &ws_canon)
+        .env("PLUGIN_PATH", &plugin_path)
+        .env("EXPECT_DECISION", "Use SQLite WAL for local storage")
+        .env("EXPECT_CHECKPOINT", &latest_cp.id)
+        .output()
+        .expect("run bun harness");
+    assert!(
+        output.status.success(),
+        "bun harness failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let line = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_str(line.lines().last().unwrap())
+        .unwrap_or_else(|e| panic!("bad harness JSON ({e}): {line}"));
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["plugin_version"], OPENCODE_PLUGIN_VERSION);
+    assert!(
+        report["card_tokens_est"].as_u64().unwrap_or(999) <= 100,
+        "{report}"
+    );
+    assert!(
+        report["p95_ms"].as_f64().unwrap_or(999.0) < 150.0,
+        "hook p95 too slow: {report}"
+    );
+    assert_eq!(report["hints"], 1, "cooldown must suppress duplicate hints");
+    assert_eq!(report["fail_open_ok"], true);
+    assert_eq!(report["puts"].as_array().unwrap().len(), 2);
+}

@@ -14,6 +14,7 @@ use cortex_core::integrations::{
 };
 use cortex_core::mcp::serve_stdio;
 use cortex_core::model::{NodeKind, Project, RememberInput, SearchHit};
+use cortex_core::opencode_plugin::{install_opencode_plugin, remove_opencode_plugin};
 use cortex_core::store::Store;
 use cortex_core::util::iso_from_ms;
 use serde_json::{Value, json};
@@ -53,6 +54,9 @@ enum Command {
         /// Remove the Cortex MCP entry and skill from OpenCode
         #[arg(long)]
         revoke: bool,
+        /// Explicit opt-in: also install (or with --revoke remove) the hash-pinned Cortex OpenCode plugin
+        #[arg(long)]
+        plugin: bool,
         #[arg(long)]
         json: bool,
     },
@@ -721,6 +725,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             target,
             apply,
             revoke,
+            plugin,
             json,
         } => {
             let mut ipaths = IntegrationPaths::from_env();
@@ -776,10 +781,19 @@ fn run(cli: Cli) -> AnyResult<()> {
                 if target != "opencode" {
                     bail!("--revoke currently supports only opencode");
                 }
-                let outcome = integration_revoke_opencode(&ipaths)?;
+                let mut outcome = integration_revoke_opencode(&ipaths)?;
+                if plugin {
+                    outcome.plugin = Some(remove_opencode_plugin(&ipaths)?);
+                }
                 print_apply(&outcome, json)?;
             } else if apply {
-                let outcome = integration_apply(&ipaths, &target)?;
+                if plugin && target != "opencode" {
+                    bail!("--plugin currently supports only opencode");
+                }
+                let mut outcome = integration_apply(&ipaths, &target)?;
+                if plugin {
+                    outcome.plugin = Some(install_opencode_plugin(&ipaths)?);
+                }
                 print_apply(&outcome, json)?;
             } else {
                 let preview = integration_preview(&ipaths, &target)?;
@@ -798,6 +812,12 @@ fn run(cli: Cli) -> AnyResult<()> {
                         println!("\nA backup of the existing config will be created.");
                     }
                     if preview.target == "opencode" {
+                        if plugin {
+                            println!(
+                                "Plugin: --plugin will install hash-pinned Cortex OpenCode plugin v{} to the OpenCode config plugins dir.",
+                                cortex_core::opencode_plugin::OPENCODE_PLUGIN_VERSION
+                            );
+                        }
                         println!("Apply with: cortex integrate opencode --apply");
                     } else {
                         println!("Setup command/snippet:\n{}", preview.snippet);
@@ -2243,6 +2263,10 @@ fn print_apply(outcome: &ApplyOutcome, json: bool) -> AnyResult<()> {
                     st.error.as_deref().unwrap_or("unknown error")
                 );
             }
+        }
+        if let Some(plugin) = &outcome.plugin {
+            println!("  plugin : {}", plugin.message);
+            println!("           {}", plugin.entry_path);
         }
         for line in &outcome.diff_summary {
             println!("  - {line}");

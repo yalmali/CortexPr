@@ -90,6 +90,15 @@ and copy `skills/cortex/SKILL.md` (`cortex skill show`) to `<repo>/.opencode/ski
 
 **Plugin roadmap:** v0.1 uses MCP + skill so it is host-version resilient. A small optional V2 plugin (v0.2) can add automatic read-ledger hints, pre-edit checkpoints and session summaries without changing the MCP contract. The plugin should be fail-open, no shell/network access, and opt-in.
 
+### Optional hash-pinned plugin (explicit opt-in, P1-3)
+
+```bash
+cortex integrate opencode --apply --plugin    # installs config + skill + plugin v0.2.0
+cortex integrate opencode --revoke --plugin   # removes all three
+```
+
+The plugin is written to `~/.config/opencode/plugins/cortex/` (`index.js` + `manifest.json`, `0600`) only after the embedded source SHA-256 matches the pinned constant. It is fail-open, local-only, read-only against the Cortex SQLite DB (`bun:sqlite`), with **no network and no shell/subprocess**. It maintains a keyed persistent instruction entry `cortex.state` (active decisions + latest checkpoint id, ≤100 chars/4 tokens, updated rarely, re-asserted after compaction), tracks a per-session checkpoint cooldown in `execute.before`, and appends one factual failing-check hint with the latest valid checkpoint id in `execute.after` (30s cooldown, never auto-rollback or block). Requires OpenCode 2.6.x V2 plugin API (`@opencode/plugin`); without the flag nothing changes.
+
 ### Troubleshooting OpenCode
 | Symptom | Likely cause / fix |
 |---|---|

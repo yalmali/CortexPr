@@ -1,0 +1,36 @@
+# Cortex OpenCode plugin v0.2.0
+
+Explicit opt-in, fail-open, local-only V2 plugin for OpenCode (verified against the
+official `docs/build/plugins/server` V2 API and installed OpenCode 2.6.x).
+
+Install only with the explicit flag:
+
+```bash
+cortex integrate opencode --apply --plugin
+```
+
+This writes `index.js` + `manifest.json` (0600) to
+`~/.config/opencode/plugins/cortex/` after verifying the pinned SHA-256 hash.
+Removing it: `cortex integrate opencode --revoke --plugin` (also removes config/skill).
+
+## Behaviour
+
+- Reads Cortex's local SQLite database **read-only** (`bun:sqlite`) for the project
+  matched by `ctx.location.directory` / `ctx.location.project.canonical`.
+- On `session.hook("context")` puts a keyed persistent instruction entry
+  `cortex.state` only when it changed: active rolling decisions + latest checkpoint
+  id, ≤380 chars (≤100 chars/4 tokens).
+- On `session.hook("compaction")` re-asserts the same keyed entry (updates rarely)
+  and never overrides `event.result` or the summary.
+- On `tool.hook("execute.after")` appends one factual hint with the latest valid
+  checkpoint id after a failing check, at most once per 30s per session.
+- `tool.hook("execute.before")` tracks a per-session mutation/checkpoint cooldown
+  without touching tool input.
+
+## Privileges / security
+
+- **No network**, **no shell/subprocess**, **no auto-rollback**, **no writes** to the
+  Cortex database.
+- Plugin absence is safe: host behaviour is unchanged; every hook fails open.
+- The plugin source hash is pinned in Cortex (`OPENCODE_PLUGIN_SHA256`) and checked
+  before install; `manifest.json` records the same hash.

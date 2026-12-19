@@ -362,6 +362,16 @@ export interface ApplyOutcome {
   message: string;
   changed: boolean;
   diffSummary: string[];
+  selfTest?: { ok: boolean; tools: number; command: string[]; error: string | null } | null;
+  plugin?: {
+    installed: boolean;
+    version: string;
+    sha256: string;
+    pluginDir: string;
+    entryPath: string;
+    manifestPath: string;
+    message: string;
+  } | null;
 }
 
 export type BootState =

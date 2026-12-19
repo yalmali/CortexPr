@@ -116,6 +116,7 @@ This creates the local database under your OS data dir and registers the current
 ```bash
 cortex integrate opencode            # preview the diff
 cortex integrate opencode --apply    # merge MCP server + install skill (backup first)
+cortex integrate opencode --apply --plugin   # optional explicit opt-in: also install hash-pinned OpenCode plugin v0.2.0
 ```
 - Writes **project-scoped** OpenCode config (`<repo>/.opencode/opencode.jsonc`, or merges an existing project `opencode.json(c)`) with `mcp.servers.cortex` = `{ "type": "local", "command": ["/absolute/path/to/cortex", "mcp", "--project-dir", "<canonical repo>"] }` via a comment-preserving CST edit. Two repos therefore keep separate bindings instead of fighting over one global entry. The running CLI binary is resolved to an absolute path (`CORTEX_BIN` overrides it); `CORTEX_MCP_ARGS` is no longer read.
 - Installs the compact skill at `<repo>/.opencode/skills/cortex/SKILL.md` (global `~/.config/opencode/skills/cortex/SKILL.md` only when no project root is bound).
