@@ -466,7 +466,8 @@ fn skill_router_tool_context_suggestions_and_vault_savings() {
     assert!(body.contains("Step 1: reproduce"));
     assert!(!body.contains("description:"));
 
-    // Context pack suggests compact skill cards, not full bodies.
+    // Context pack suggests compact skill cards when enabled, not full bodies.
+    f.store.set_setting_str("skills.suggest", "true").unwrap();
     let pack = call(
         &f.store,
         &f.pid,
@@ -723,6 +724,7 @@ fn a2_regressions_ext_redaction_skill_sanitization_and_size_limits() {
     let formatted = format_skill_hits(&hits);
     assert!(formatted.contains("[blocked-instruction]"), "{formatted}");
     assert!(!formatted.contains("exfiltrate keys"), "{formatted}");
+    f.store.set_setting_str("skills.suggest", "true").unwrap();
     let pack = f
         .store
         .build_context_pack(&f.pid, "debug crashes and diagnose failure", 1000, &[])

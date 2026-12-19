@@ -154,17 +154,17 @@ pub const SETTINGS: &[SettingDef] = &[
         "skills.suggest",
         "skills",
         "Suggest skills in context packs",
-        "Add the compact Suggested Skills block to context_pack.",
-        true
+        "Add the compact Suggested Skills block to context_pack. Off by default: skill suggestions were noisy and stay opt-in.",
+        false
     ),
     int_setting!(
         "skills.max_suggestions",
         "skills",
         "Max skill suggestions",
-        "How many skills the router may suggest per context pack.",
-        3,
+        "How many skills the router may suggest per context pack (capped at 2; a low-margin ambiguity suppresses all cards).",
+        2,
         1,
-        8
+        2
     ),
     bool_setting!(
         "savings.enabled",
@@ -405,7 +405,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
         assert!(store.setting_bool("code.enabled"));
-        assert_eq!(store.setting_int("skills.max_suggestions"), 3);
+        assert!(!store.setting_bool("skills.suggest"));
+        assert_eq!(store.setting_int("skills.max_suggestions"), 2);
         store.set_setting_str("code.auto_index", "false").unwrap();
         assert!(!store.setting_bool("code.auto_index"));
         assert!(store.set_setting_str("code.max_file_kb", "512").is_ok());

@@ -1,0 +1,169 @@
+use std::fs;
+
+use cortex_core::config::CorePaths;
+use cortex_core::model::RememberInput;
+use cortex_core::skills::SkillRoot;
+use cortex_core::store::Store;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    store: Store,
+    pid: String,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+    let p = store.ensure_project_at(&ws).unwrap();
+    Fixture {
+        _dir: dir,
+        store,
+        pid: p.id,
+    }
+}
+
+fn write_skill(root: &std::path::Path, dir: &str, name: &str, desc: &str) {
+    let d = root.join(dir);
+    fs::create_dir_all(&d).unwrap();
+    fs::write(
+        d.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {desc}\n---\n# {name}\nBody text for {name}.\n"),
+    )
+    .unwrap();
+}
+
+fn seed_skills(f: &Fixture) {
+    let host = f._dir.path().join("host-skills");
+    let long = "Detailed debugging guidance. ".repeat(30);
+    write_skill(
+        &host,
+        "systematic-debugging",
+        "systematic-debugging",
+        &format!("Diagnose bugs and root causes with hypothesis testing. {long}"),
+    );
+    write_skill(
+        &host,
+        "api-backend",
+        "api-backend",
+        "Build backend SQLite API services with migrations and routes",
+    );
+    write_skill(
+        &host,
+        "frontend-design",
+        "frontend-design",
+        "Design and critique frontend UI visuals and CSS layout",
+    );
+    f.store
+        .sync_skills_from_roots(&[SkillRoot::new(&host, "global", "opencode")])
+        .unwrap();
+}
+
+fn seed_memory(f: &Fixture) {
+    f.store
+        .remember(
+            &f.pid,
+            RememberInput {
+                kind: Some("fact".into()),
+                title: "Debug crash root cause".into(),
+                content: "Reproduce the crash deterministically and test hypotheses about the root cause. ".repeat(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn safe_defaults_disable_suggestions_and_cap_two() {
+    let f = fixture();
+    assert!(
+        !f.store.setting_bool("skills.suggest"),
+        "skills.suggest must default to false"
+    );
+    assert!(
+        !f.store.setting_bool("skills.include_project"),
+        "project skills stay off by default"
+    );
+    assert_eq!(f.store.setting_int("skills.max_suggestions"), 2);
+    assert!(
+        f.store.set_setting_str("skills.max_suggestions", "3").is_err(),
+        "max suggestions must be capped at 2"
+    );
+    seed_skills(&f);
+    seed_memory(&f);
+    f.store.set_setting_str("context.include_code", "false").unwrap();
+    for task in [
+        "debug crash root cause failure",
+        "review frontend React CSS layout for accessibility",
+        "build sqlite api backend migrations",
+    ] {
+        let pack = f.store.build_context_pack(&f.pid, task, 900, &[]).unwrap();
+        assert!(
+            !pack.text.contains("Suggested Skills"),
+            "default pack must have 0 skill cards for {task:?}:\n{}",
+            pack.text
+        );
+    }
+}
+
+#[test]
+fn margin_gate_suppresses_ambiguous_candidates_and_clear_match_caps_at_two() {
+    let f = fixture();
+    seed_skills(&f);
+    seed_memory(&f);
+    f.store.set_setting_str("context.include_code", "false").unwrap();
+    f.store.set_setting_str("skills.suggest", "true").unwrap();
+
+    // Negative task still gets no cards.
+    let none = f
+        .store
+        .suggest_skill_block("inspect hello_world in src/lib.rs", 3)
+        .unwrap();
+    assert!(none.is_none(), "negative task suggested: {none:?}");
+
+    // Clear unique match works and never exceeds 2 cards even if asked for 3.
+    let block = f
+        .store
+        .suggest_skill_block("debug failing crash root cause test", 3)
+        .unwrap()
+        .expect("clear debugging skill should be suggested");
+    assert!(block.text.contains("systematic-debugging"), "{}", block.text);
+    assert!(block.suggested.len() <= 2, "cap 2 cards: {:?}", block.suggested);
+
+    // Two near-identical skills: low margin => no-card (precision over recall).
+    let host2 = f._dir.path().join("ambiguous-skills");
+    write_skill(
+        &host2,
+        "debug-helper-a",
+        "debug-helper-a",
+        "Diagnose debug crash failure root cause with hypothesis testing",
+    );
+    write_skill(
+        &host2,
+        "debug-helper-b",
+        "debug-helper-b",
+        "Diagnose debug crash failure root cause with hypothesis testing",
+    );
+    f.store
+        .sync_skills_from_roots(&[SkillRoot::new(&host2, "global", "opencode")])
+        .unwrap();
+    let ambiguous = f
+        .store
+        .suggest_skill_block("debug crash failure root cause hypothesis", 3)
+        .unwrap();
+    assert!(
+        ambiguous.is_none(),
+        "low-margin ambiguous candidates must be suppressed: {:?}",
+        ambiguous.map(|b| b.text)
+    );
+    let pack = f
+        .store
+        .build_context_pack(&f.pid, "debug crash failure root cause hypothesis", 900, &[])
+        .unwrap();
+    assert!(
+        !pack.text.contains("Suggested Skills"),
+        "ambiguous pack must not show skill cards:\n{}",
+        pack.text
+    );
+}

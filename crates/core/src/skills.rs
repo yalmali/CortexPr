@@ -1438,15 +1438,22 @@ impl Store {
             return Ok(None);
         }
         let managed_catalog_tokens: usize = catalog_tokens(enabled.iter().map(|(s, _)| s), true);
-        let max_items = max_items.clamp(1, 8);
+        // Cap at 2 cards: noisy suggestions cost more trust than they save.
+        let max_items = max_items.clamp(1, 2);
         let hits = search_skill_rows(enabled, task, None, 64);
-        // Only suggest skills with real lexical evidence or a strong semantic
-        // match; hash embeddings alone are too noisy for precision routing.
+        // Precision gate: real lexical evidence or a strong semantic match,
+        // followed by a margin check (top1 - top2). If the two best candidates
+        // are too close, emit no cards rather than guessing.
         let strong: Vec<&SkillHit> = hits
             .iter()
-            .filter(|h| h.lexical >= 0.12 || h.semantic >= 0.60)
+            .filter(|h| h.lexical >= 0.20 || h.semantic >= 0.72)
             .collect();
         if strong.is_empty() {
+            return Ok(None);
+        }
+        if let Some(second) = strong.get(1)
+            && strong[0].score - second.score < 0.06
+        {
             return Ok(None);
         }
         let mut text = String::from(
