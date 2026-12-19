@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-roll-status"
+description = "Enables the roll_status command without any pre-configured scope."
+commands.allow = ["roll_status"]
+
+[[permission]]
+identifier = "deny-roll-status"
+description = "Denies the roll_status command without any pre-configured scope."
+commands.deny = ["roll_status"]

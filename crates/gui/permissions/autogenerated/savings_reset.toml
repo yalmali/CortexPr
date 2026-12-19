@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-savings-reset"
+description = "Enables the savings_reset command without any pre-configured scope."
+commands.allow = ["savings_reset"]
+
+[[permission]]
+identifier = "deny-savings-reset"
+description = "Denies the savings_reset command without any pre-configured scope."
+commands.deny = ["savings_reset"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-skills-tree"
+description = "Enables the skills_tree command without any pre-configured scope."
+commands.allow = ["skills_tree"]
+
+[[permission]]
+identifier = "deny-skills-tree"
+description = "Denies the skills_tree command without any pre-configured scope."
+commands.deny = ["skills_tree"]

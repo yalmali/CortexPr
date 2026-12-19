@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-skills-load"
+description = "Enables the skills_load command without any pre-configured scope."
+commands.allow = ["skills_load"]
+
+[[permission]]
+identifier = "deny-skills-load"
+description = "Denies the skills_load command without any pre-configured scope."
+commands.deny = ["skills_load"]

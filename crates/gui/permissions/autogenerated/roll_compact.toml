@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-roll-compact"
+description = "Enables the roll_compact command without any pre-configured scope."
+commands.allow = ["roll_compact"]
+
+[[permission]]
+identifier = "deny-roll-compact"
+description = "Denies the roll_compact command without any pre-configured scope."
+commands.deny = ["roll_compact"]

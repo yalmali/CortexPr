@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-roll-append"
+description = "Enables the roll_append command without any pre-configured scope."
+commands.allow = ["roll_append"]
+
+[[permission]]
+identifier = "deny-roll-append"
+description = "Denies the roll_append command without any pre-configured scope."
+commands.deny = ["roll_append"]

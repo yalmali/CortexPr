@@ -675,6 +675,39 @@ fn open_store(data_dir: Option<PathBuf>) -> AnyResult<Store> {
         .with_context(|| format!("cannot open Cortex data at {}", paths.root.display()))
 }
 
+fn command_first_line(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(120).collect())
+}
+
+fn desktop_doctor() -> Value {
+    let webkit_version = command_first_line("pkg-config", &["--modversion", "webkit2gtk-4.1"])
+        .or_else(|| command_first_line("pkg-config", &["--modversion", "webkit2gtk-4.0"]));
+    let bwrap_version = command_first_line("bwrap", &["--version"]);
+    let bwrap_available = bwrap_version.is_some();
+    let sandbox_note = if bwrap_available {
+        "bwrap available: WebKitGTK can sandbox WebKitWebProcess when the distro build enables it; wry does not force the sandbox"
+    } else {
+        "bwrap not found: WebKitGTK sandbox may be unavailable on this system; check your distro's WebKitGTK build"
+    };
+    json!({
+        "webkitGtkVersion": webkit_version,
+        "bwrapAvailable": bwrap_available,
+        "bwrapVersion": bwrap_version,
+        "sandboxNote": sandbox_note,
+    })
+}
+
 fn resolve_project(store: &Store, project_dir: Option<PathBuf>) -> AnyResult<Project> {
     let dir = match project_dir {
         Some(d) => d,
@@ -2103,6 +2136,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 .find(|i| i.target == "opencode")
                 .map(|i| i.configured && i.skill_installed)
                 .unwrap_or(false);
+            let desktop = desktop_doctor();
             if json {
                 print_json(&json!({
                     "ok": integrity == "ok" && data_writable && root_ok,
@@ -2114,6 +2148,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                     "opencodeConnected": open_ok,
                     "dataDir": store.paths().root,
                     "projectRoot": project.root_path,
+                    "desktop": desktop,
                 }))?;
             } else {
                 println!("Cortex doctor");
@@ -2138,6 +2173,17 @@ fn run(cli: Cli) -> AnyResult<()> {
                     } else {
                         "not yet (cortex integrate opencode --apply)"
                     }
+                );
+                println!(
+                    "  WebKitGTK        : {}",
+                    desktop["webkitGtkVersion"]
+                        .as_str()
+                        .unwrap_or("not detected")
+                );
+                println!(
+                    "  bwrap sandbox    : {} ({})",
+                    desktop["bwrapAvailable"],
+                    desktop["sandboxNote"].as_str().unwrap_or("")
                 );
             }
         }

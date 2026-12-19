@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-roll-reset"
+description = "Enables the roll_reset command without any pre-configured scope."
+commands.allow = ["roll_reset"]
+
+[[permission]]
+identifier = "deny-roll-reset"
+description = "Denies the roll_reset command without any pre-configured scope."
+commands.deny = ["roll_reset"]

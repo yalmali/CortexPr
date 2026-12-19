@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-node-detail"
+description = "Enables the node_detail command without any pre-configured scope."
+commands.allow = ["node_detail"]
+
+[[permission]]
+identifier = "deny-node-detail"
+description = "Denies the node_detail command without any pre-configured scope."
+commands.deny = ["node_detail"]

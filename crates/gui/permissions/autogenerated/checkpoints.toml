@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-checkpoints"
+description = "Enables the checkpoints command without any pre-configured scope."
+commands.allow = ["checkpoints"]
+
+[[permission]]
+identifier = "deny-checkpoints"
+description = "Denies the checkpoints command without any pre-configured scope."
+commands.deny = ["checkpoints"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-roll-list"
+description = "Enables the roll_list command without any pre-configured scope."
+commands.allow = ["roll_list"]
+
+[[permission]]
+identifier = "deny-roll-list"
+description = "Denies the roll_list command without any pre-configured scope."
+commands.deny = ["roll_list"]

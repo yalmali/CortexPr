@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-code-outline"
+description = "Enables the code_outline command without any pre-configured scope."
+commands.allow = ["code_outline"]
+
+[[permission]]
+identifier = "deny-code-outline"
+description = "Denies the code_outline command without any pre-configured scope."
+commands.deny = ["code_outline"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-skills-adopt"
+description = "Enables the skills_adopt command without any pre-configured scope."
+commands.allow = ["skills_adopt"]
+
+[[permission]]
+identifier = "deny-skills-adopt"
+description = "Denies the skills_adopt command without any pre-configured scope."
+commands.deny = ["skills_adopt"]

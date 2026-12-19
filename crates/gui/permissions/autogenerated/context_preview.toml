@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-context-preview"
+description = "Enables the context_preview command without any pre-configured scope."
+commands.allow = ["context_preview"]
+
+[[permission]]
+identifier = "deny-context-preview"
+description = "Denies the context_preview command without any pre-configured scope."
+commands.deny = ["context_preview"]

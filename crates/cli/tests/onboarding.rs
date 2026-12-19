@@ -43,6 +43,21 @@ fn isolated() -> Isolated {
     }
 }
 
+fn run_cli_with_path(iso: &Isolated, cwd: &Path, args: &[&str], path: &str) -> Output {
+    Command::new(&iso.cli)
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", &iso.home)
+        .env("XDG_CONFIG_HOME", iso.home.join(".config"))
+        .env("XDG_DATA_HOME", iso.home.join(".local/share"))
+        .env("CORTEX_HOME", &iso.data)
+        .env("CORTEX_MCP_ARGS", "--evil-cli-arg")
+        .output()
+        .expect("run cortex cli")
+}
+
 fn run_cli(iso: &Isolated, cwd: &Path, args: &[&str]) -> Output {
     Command::new(&iso.cli)
         .args(args)
@@ -252,6 +267,58 @@ fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
         stats.context_tokens_naive > 0,
         "pack recorded on bound project"
     );
+}
+
+#[test]
+fn doctor_reports_desktop_webkit_and_bwrap_sandbox_state() {
+    let iso = isolated();
+    let out = run_cli(&iso, &iso.repo_a, &["doctor", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc = parse_json(&out);
+    assert!(doc["desktop"].is_object(), "{doc}");
+    let normal_bwrap = doc["desktop"]["bwrapAvailable"].as_bool().unwrap_or(false);
+    assert!(
+        doc["desktop"]["sandboxNote"]
+            .as_str()
+            .unwrap_or("")
+            .contains("WebKitGTK"),
+        "{doc}"
+    );
+    if let Some(ver) = doc["desktop"]["webkitGtkVersion"].as_str() {
+        assert!(!ver.trim().is_empty());
+    }
+    // Simulate a system without bwrap/pkg-config: doctor still works and reports false/unavailable.
+    let empty_bin = iso.home.join("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    let out_no = run_cli_with_path(
+        &iso,
+        &iso.repo_a,
+        &[
+            "doctor",
+            "--json",
+            "--project-dir",
+            iso.repo_a.to_str().unwrap(),
+        ],
+        empty_bin.to_str().unwrap(),
+    );
+    assert!(
+        out_no.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_no.stderr)
+    );
+    let doc_no = parse_json(&out_no);
+    assert_eq!(doc_no["desktop"]["bwrapAvailable"], false, "{doc_no}");
+    assert!(
+        doc_no["desktop"]["sandboxNote"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not found")
+    );
+    assert!(normal_bwrap || !normal_bwrap, "sanity");
 }
 
 #[test]

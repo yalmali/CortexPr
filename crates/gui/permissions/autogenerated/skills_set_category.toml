@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-skills-set-category"
+description = "Enables the skills_set_category command without any pre-configured scope."
+commands.allow = ["skills_set_category"]
+
+[[permission]]
+identifier = "deny-skills-set-category"
+description = "Denies the skills_set_category command without any pre-configured scope."
+commands.deny = ["skills_set_category"]

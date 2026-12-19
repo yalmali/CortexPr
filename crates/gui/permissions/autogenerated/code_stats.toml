@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-code-stats"
+description = "Enables the code_stats command without any pre-configured scope."
+commands.allow = ["code_stats"]
+
+[[permission]]
+identifier = "deny-code-stats"
+description = "Denies the code_stats command without any pre-configured scope."
+commands.deny = ["code_stats"]

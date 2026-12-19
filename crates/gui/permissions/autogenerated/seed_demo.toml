@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-seed-demo"
+description = "Enables the seed_demo command without any pre-configured scope."
+commands.allow = ["seed_demo"]
+
+[[permission]]
+identifier = "deny-seed-demo"
+description = "Denies the seed_demo command without any pre-configured scope."
+commands.deny = ["seed_demo"]

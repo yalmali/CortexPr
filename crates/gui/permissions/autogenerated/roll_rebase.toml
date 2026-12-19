@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-roll-rebase"
+description = "Enables the roll_rebase command without any pre-configured scope."
+commands.allow = ["roll_rebase"]
+
+[[permission]]
+identifier = "deny-roll-rebase"
+description = "Denies the roll_rebase command without any pre-configured scope."
+commands.deny = ["roll_rebase"]

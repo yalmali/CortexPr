@@ -177,6 +177,762 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the bootstrap command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-bootstrap",
+          "markdownDescription": "Enables the bootstrap command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the checkpoints command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-checkpoints",
+          "markdownDescription": "Enables the checkpoints command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the code_edit command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-code-edit",
+          "markdownDescription": "Enables the code_edit command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the code_index command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-code-index",
+          "markdownDescription": "Enables the code_index command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the code_outline command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-code-outline",
+          "markdownDescription": "Enables the code_outline command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the code_read command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-code-read",
+          "markdownDescription": "Enables the code_read command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the code_refs command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-code-refs",
+          "markdownDescription": "Enables the code_refs command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the code_search command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-code-search",
+          "markdownDescription": "Enables the code_search command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the code_stats command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-code-stats",
+          "markdownDescription": "Enables the code_stats command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the context_history command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-context-history",
+          "markdownDescription": "Enables the context_history command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the context_preview command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-context-preview",
+          "markdownDescription": "Enables the context_preview command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the create_checkpoint command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-create-checkpoint",
+          "markdownDescription": "Enables the create_checkpoint command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the delete_node command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-delete-node",
+          "markdownDescription": "Enables the delete_node command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the extension_add command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-extension-add",
+          "markdownDescription": "Enables the extension_add command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the extension_install command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-extension-install",
+          "markdownDescription": "Enables the extension_install command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the extension_install_plan command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-extension-install-plan",
+          "markdownDescription": "Enables the extension_install_plan command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the extension_integrate command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-extension-integrate",
+          "markdownDescription": "Enables the extension_integrate command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the extension_remove command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-extension-remove",
+          "markdownDescription": "Enables the extension_remove command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the extension_set_enabled command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-extension-set-enabled",
+          "markdownDescription": "Enables the extension_set_enabled command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the extension_unintegrate command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-extension-unintegrate",
+          "markdownDescription": "Enables the extension_unintegrate command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the extensions_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-extensions-list",
+          "markdownDescription": "Enables the extensions_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the graph command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-graph",
+          "markdownDescription": "Enables the graph command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the hygiene_clean command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-hygiene-clean",
+          "markdownDescription": "Enables the hygiene_clean command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the hygiene_scan command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-hygiene-scan",
+          "markdownDescription": "Enables the hygiene_scan command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the integration_apply command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-integration-apply",
+          "markdownDescription": "Enables the integration_apply command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the integration_preview command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-integration-preview",
+          "markdownDescription": "Enables the integration_preview command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the integration_revoke command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-integration-revoke",
+          "markdownDescription": "Enables the integration_revoke command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the integrations command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-integrations",
+          "markdownDescription": "Enables the integrations command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the node_detail command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-node-detail",
+          "markdownDescription": "Enables the node_detail command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_project command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-project",
+          "markdownDescription": "Enables the open_project command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the optimize_storage command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-optimize-storage",
+          "markdownDescription": "Enables the optimize_storage command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the overview command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-overview",
+          "markdownDescription": "Enables the overview command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remember command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remember",
+          "markdownDescription": "Enables the remember command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the roll_append command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-roll-append",
+          "markdownDescription": "Enables the roll_append command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the roll_compact command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-roll-compact",
+          "markdownDescription": "Enables the roll_compact command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the roll_decide command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-roll-decide",
+          "markdownDescription": "Enables the roll_decide command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the roll_expand command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-roll-expand",
+          "markdownDescription": "Enables the roll_expand command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the roll_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-roll-list",
+          "markdownDescription": "Enables the roll_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the roll_rebase command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-roll-rebase",
+          "markdownDescription": "Enables the roll_rebase command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the roll_render command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-roll-render",
+          "markdownDescription": "Enables the roll_render command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the roll_reset command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-roll-reset",
+          "markdownDescription": "Enables the roll_reset command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the roll_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-roll-status",
+          "markdownDescription": "Enables the roll_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the rollback_checkpoint command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-rollback-checkpoint",
+          "markdownDescription": "Enables the rollback_checkpoint command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the savings_reset command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-savings-reset",
+          "markdownDescription": "Enables the savings_reset command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the savings_summary command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-savings-summary",
+          "markdownDescription": "Enables the savings_summary command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the search command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-search",
+          "markdownDescription": "Enables the search command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the search_hits command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-search-hits",
+          "markdownDescription": "Enables the search_hits command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the seed_demo command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-seed-demo",
+          "markdownDescription": "Enables the seed_demo command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the settings_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-settings-list",
+          "markdownDescription": "Enables the settings_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the settings_reset command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-settings-reset",
+          "markdownDescription": "Enables the settings_reset command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the settings_set command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-settings-set",
+          "markdownDescription": "Enables the settings_set command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the skill_text command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-skill-text",
+          "markdownDescription": "Enables the skill_text command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the skills_adopt command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-skills-adopt",
+          "markdownDescription": "Enables the skills_adopt command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the skills_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-skills-list",
+          "markdownDescription": "Enables the skills_list command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the skills_load command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-skills-load",
+          "markdownDescription": "Enables the skills_load command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the skills_restore command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-skills-restore",
+          "markdownDescription": "Enables the skills_restore command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the skills_set_category command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-skills-set-category",
+          "markdownDescription": "Enables the skills_set_category command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the skills_set_enabled command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-skills-set-enabled",
+          "markdownDescription": "Enables the skills_set_enabled command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the skills_stats command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-skills-stats",
+          "markdownDescription": "Enables the skills_stats command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the skills_sync command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-skills-sync",
+          "markdownDescription": "Enables the skills_sync command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the skills_tree command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-skills-tree",
+          "markdownDescription": "Enables the skills_tree command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the update_node command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-update-node",
+          "markdownDescription": "Enables the update_node command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the verifications command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-verifications",
+          "markdownDescription": "Enables the verifications command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the bootstrap command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-bootstrap",
+          "markdownDescription": "Denies the bootstrap command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the checkpoints command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-checkpoints",
+          "markdownDescription": "Denies the checkpoints command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the code_edit command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-code-edit",
+          "markdownDescription": "Denies the code_edit command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the code_index command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-code-index",
+          "markdownDescription": "Denies the code_index command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the code_outline command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-code-outline",
+          "markdownDescription": "Denies the code_outline command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the code_read command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-code-read",
+          "markdownDescription": "Denies the code_read command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the code_refs command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-code-refs",
+          "markdownDescription": "Denies the code_refs command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the code_search command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-code-search",
+          "markdownDescription": "Denies the code_search command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the code_stats command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-code-stats",
+          "markdownDescription": "Denies the code_stats command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the context_history command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-context-history",
+          "markdownDescription": "Denies the context_history command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the context_preview command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-context-preview",
+          "markdownDescription": "Denies the context_preview command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the create_checkpoint command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-create-checkpoint",
+          "markdownDescription": "Denies the create_checkpoint command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the delete_node command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-delete-node",
+          "markdownDescription": "Denies the delete_node command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the extension_add command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-extension-add",
+          "markdownDescription": "Denies the extension_add command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the extension_install command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-extension-install",
+          "markdownDescription": "Denies the extension_install command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the extension_install_plan command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-extension-install-plan",
+          "markdownDescription": "Denies the extension_install_plan command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the extension_integrate command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-extension-integrate",
+          "markdownDescription": "Denies the extension_integrate command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the extension_remove command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-extension-remove",
+          "markdownDescription": "Denies the extension_remove command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the extension_set_enabled command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-extension-set-enabled",
+          "markdownDescription": "Denies the extension_set_enabled command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the extension_unintegrate command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-extension-unintegrate",
+          "markdownDescription": "Denies the extension_unintegrate command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the extensions_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-extensions-list",
+          "markdownDescription": "Denies the extensions_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the graph command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-graph",
+          "markdownDescription": "Denies the graph command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the hygiene_clean command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-hygiene-clean",
+          "markdownDescription": "Denies the hygiene_clean command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the hygiene_scan command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-hygiene-scan",
+          "markdownDescription": "Denies the hygiene_scan command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the integration_apply command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-integration-apply",
+          "markdownDescription": "Denies the integration_apply command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the integration_preview command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-integration-preview",
+          "markdownDescription": "Denies the integration_preview command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the integration_revoke command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-integration-revoke",
+          "markdownDescription": "Denies the integration_revoke command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the integrations command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-integrations",
+          "markdownDescription": "Denies the integrations command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the node_detail command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-node-detail",
+          "markdownDescription": "Denies the node_detail command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_project command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-project",
+          "markdownDescription": "Denies the open_project command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the optimize_storage command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-optimize-storage",
+          "markdownDescription": "Denies the optimize_storage command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the overview command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-overview",
+          "markdownDescription": "Denies the overview command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remember command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remember",
+          "markdownDescription": "Denies the remember command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the roll_append command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-roll-append",
+          "markdownDescription": "Denies the roll_append command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the roll_compact command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-roll-compact",
+          "markdownDescription": "Denies the roll_compact command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the roll_decide command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-roll-decide",
+          "markdownDescription": "Denies the roll_decide command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the roll_expand command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-roll-expand",
+          "markdownDescription": "Denies the roll_expand command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the roll_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-roll-list",
+          "markdownDescription": "Denies the roll_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the roll_rebase command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-roll-rebase",
+          "markdownDescription": "Denies the roll_rebase command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the roll_render command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-roll-render",
+          "markdownDescription": "Denies the roll_render command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the roll_reset command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-roll-reset",
+          "markdownDescription": "Denies the roll_reset command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the roll_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-roll-status",
+          "markdownDescription": "Denies the roll_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the rollback_checkpoint command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-rollback-checkpoint",
+          "markdownDescription": "Denies the rollback_checkpoint command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the savings_reset command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-savings-reset",
+          "markdownDescription": "Denies the savings_reset command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the savings_summary command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-savings-summary",
+          "markdownDescription": "Denies the savings_summary command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the search command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-search",
+          "markdownDescription": "Denies the search command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the search_hits command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-search-hits",
+          "markdownDescription": "Denies the search_hits command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the seed_demo command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-seed-demo",
+          "markdownDescription": "Denies the seed_demo command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the settings_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-settings-list",
+          "markdownDescription": "Denies the settings_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the settings_reset command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-settings-reset",
+          "markdownDescription": "Denies the settings_reset command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the settings_set command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-settings-set",
+          "markdownDescription": "Denies the settings_set command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the skill_text command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-skill-text",
+          "markdownDescription": "Denies the skill_text command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the skills_adopt command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-skills-adopt",
+          "markdownDescription": "Denies the skills_adopt command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the skills_list command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-skills-list",
+          "markdownDescription": "Denies the skills_list command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the skills_load command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-skills-load",
+          "markdownDescription": "Denies the skills_load command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the skills_restore command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-skills-restore",
+          "markdownDescription": "Denies the skills_restore command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the skills_set_category command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-skills-set-category",
+          "markdownDescription": "Denies the skills_set_category command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the skills_set_enabled command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-skills-set-enabled",
+          "markdownDescription": "Denies the skills_set_enabled command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the skills_stats command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-skills-stats",
+          "markdownDescription": "Denies the skills_stats command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the skills_sync command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-skills-sync",
+          "markdownDescription": "Denies the skills_sync command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the skills_tree command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-skills-tree",
+          "markdownDescription": "Denies the skills_tree command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the update_node command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-update-node",
+          "markdownDescription": "Denies the update_node command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the verifications command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-verifications",
+          "markdownDescription": "Denies the verifications command without any pre-configured scope."
+        },
+        {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",
           "type": "string",
           "const": "core:default",

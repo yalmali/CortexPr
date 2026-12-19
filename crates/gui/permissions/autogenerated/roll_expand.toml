@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-roll-expand"
+description = "Enables the roll_expand command without any pre-configured scope."
+commands.allow = ["roll_expand"]
+
+[[permission]]
+identifier = "deny-roll-expand"
+description = "Denies the roll_expand command without any pre-configured scope."
+commands.deny = ["roll_expand"]

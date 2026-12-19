@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-code-search"
+description = "Enables the code_search command without any pre-configured scope."
+commands.allow = ["code_search"]
+
+[[permission]]
+identifier = "deny-code-search"
+description = "Denies the code_search command without any pre-configured scope."
+commands.deny = ["code_search"]

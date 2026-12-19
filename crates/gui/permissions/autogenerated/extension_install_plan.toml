@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-extension-install-plan"
+description = "Enables the extension_install_plan command without any pre-configured scope."
+commands.allow = ["extension_install_plan"]
+
+[[permission]]
+identifier = "deny-extension-install-plan"
+description = "Denies the extension_install_plan command without any pre-configured scope."
+commands.deny = ["extension_install_plan"]

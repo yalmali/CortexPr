@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-roll-render"
+description = "Enables the roll_render command without any pre-configured scope."
+commands.allow = ["roll_render"]
+
+[[permission]]
+identifier = "deny-roll-render"
+description = "Denies the roll_render command without any pre-configured scope."
+commands.deny = ["roll_render"]
