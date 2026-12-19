@@ -519,8 +519,9 @@ impl Store {
             }
         }
         // Phase 3: one-time requantization of legacy f32 embeddings.
+        // Already inside the migration transaction, so do not open a nested one.
         if version > 0 && version < 3 {
-            self.requantize_embeddings()?;
+            self.requantize_embeddings_rows()?;
         }
         // Dev builds of the unreleased v3 schema may predate `owned`.
         if !table_has_column(&self.conn, "extensions", "owned")? {
@@ -2122,7 +2123,7 @@ impl Store {
 
     /// Convert legacy f32 embedding blobs to int8 quantized format.
     /// Returns (total_embeddings, requantized_count).
-    fn requantize_embeddings(&self) -> Result<(usize, usize)> {
+    fn requantize_embeddings_rows(&self) -> Result<(usize, usize)> {
         let rows: Vec<(String, usize, Vec<u8>)> = {
             let mut stmt = self
                 .conn
@@ -2142,7 +2143,6 @@ impl Store {
         };
         let total = rows.len();
         let mut requantized = 0usize;
-        let tx = self.conn.unchecked_transaction()?;
         for (node_id, dim, blob) in rows {
             if dim == 0 || blob.len() != dim * 4 {
                 continue;
@@ -2151,14 +2151,20 @@ impl Store {
                 continue;
             };
             let compact = encode_vec_quantized(&vec);
-            tx.execute(
+            self.conn.execute(
                 "UPDATE embeddings SET vector = ?1 WHERE node_id = ?2",
                 params![compact, node_id],
             )?;
             requantized += 1;
         }
-        tx.commit()?;
         Ok((total, requantized))
+    }
+
+    fn requantize_embeddings(&self) -> Result<(usize, usize)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let result = self.requantize_embeddings_rows()?;
+        tx.commit()?;
+        Ok(result)
     }
 
     /// One-shot storage maintenance: requantize any legacy embeddings, then

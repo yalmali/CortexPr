@@ -699,6 +699,46 @@ fn schema_v3_migration_adds_columns_and_backfills_skill_embeddings() {
 }
 
 #[test]
+fn schema_v1_migration_requantizes_legacy_embeddings_inside_migration_tx() {
+    use rusqlite::{Connection, params};
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let legacy = cortex_core::embed::encode_vec(&vec![0.5_f32; cortex_core::embed::EMBEDDING_DIM]);
+    {
+        let conn = Connection::open(data.join("cortex.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE embeddings (
+                node_id TEXT PRIMARY KEY, model TEXT NOT NULL, dim INTEGER NOT NULL,
+                vector BLOB NOT NULL, created_at INTEGER NOT NULL
+            );
+            PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO embeddings(node_id, model, dim, vector, created_at) VALUES ('n_legacy00000001', 'cortex-hash-v1', 384, ?1, 1)",
+            params![legacy],
+        )
+        .unwrap();
+    }
+    let store = Store::open(&CorePaths::new(&data)).expect("v1 database must migrate cleanly");
+    let version: i64 = store
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 6);
+    let len: i64 = store
+        .conn()
+        .query_row(
+            "SELECT length(vector) FROM embeddings WHERE node_id = 'n_legacy00000001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(len, (cortex_core::embed::EMBEDDING_DIM + 5) as i64);
+}
+
+#[test]
 fn concurrent_connections_do_not_corrupt_or_deadlock() {
     let f = fixture();
     // Drop our connection's write lock usage; each thread opens its own Store.

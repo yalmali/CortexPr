@@ -234,7 +234,7 @@ Release binaries built from this tree; Linux workspace; isolated temp `HOME`/`XD
 - **Prefix stability:** block bytes before `## Active Decisions` are unchanged across supersession; earlier block bytes still contain the historical summary. Render order is header → immutable blocks → Active Decisions register → tail.
 - **Atomicity / validation:** an invalid `supersedes` id inside `compact` rolls back the whole transaction (no block created, tail chunk count unchanged); unknown/already-superseded ids, invalid keys, empty/oversized text, and >20 decisions fail with validation errors.
 - **Sanitization:** decision text with an API-key-like token and an instruction-injection line is redacted/sanitized, collapsed to one line, and cannot start a structural heading; nonce fence `DECISIONS BEGIN/END` stays intact.
-- **Migration:** schema version is now **v6**; v3 test DBs migrate with `roll_streams.next_decision_seq` and `roll_decisions` present; existing 8-thread parallel migration test passes.
+- **Migration:** schema version is now **v6**; v3 test DBs migrate with `roll_streams.next_decision_seq` and `roll_decisions` present; a v1 legacy DB with f32 embeddings migrates to v6 (requantized to 389-byte vectors) without a nested-transaction error; existing 8-thread parallel migration test passes.
 
 ## P5-2. MCP catalog (current working tree)
 
@@ -252,10 +252,10 @@ Release binaries built from this tree; Linux workspace; isolated temp `HOME`/`XD
 
 - Rolling actions via MCP (release, one warm stream): append first-call incl. lazy setup ~4.2 ms; compact+decision 0.55 ms; `decide` 0.31 ms; `render` 0.24 ms; `status` 0.26 ms. (Phase 4 warm timings remain in P4-3.)
 - Frontend bundle (Vite production): initial JS **499.50 kB** (gzip 141.60 kB) + lazy BrainMap chunk **621.99 kB** (gzip 154.36 kB); CSS **97.44 kB** (gzip 18.34 kB). Growth from 495.26 kB is graph tabs, decision form and EN/TR strings.
-- Release binaries: `target/release/cortex` **14,073,192 bytes**; `target/release/cortex-desktop` **17,582,056 bytes**.
+- Release binaries: `target/release/cortex` **14,074,856 bytes**; `target/release/cortex-desktop` **17,583,720 bytes**.
 
 ## P5-4. Tests, security gate and GUI walkthrough
 
-- `cargo test --workspace`: **108 tests** pass — 57 core unit + 3 API/demo + 27 integration + 7 Phase 3 + **14 security** (new MCP decision flow + migration assertions).
+- `cargo test --workspace`: **109 tests** pass — 57 core unit + 3 API/demo + 27 integration + 7 Phase 3 + **15 security** (new MCP decision flow + v3/v1 migration assertions).
 - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`: clean. `scripts/security-check.sh`: **PASS** (cargo audit 0 vulnerabilities / 8 inherited warnings, npm audit 0, CSP/capability, sink/secret scan).
 - Playwright dev-mock walkthrough (Chromium headless, 1440×980): Brain Map tabs start with active project; `+ Open graph` lists `pulse-billing`; switching changes graph stats (8 nodes / 23 edges); reload restores both tabs; closing active tab selects remaining tab. Rolling: compact + record `d1`, same-key decision produces register `d2 … (supersedes d1)` and status `1 active · 1 superseded`; explicit `d3` (supersedes d2) replaces active register; bad id shows action-specific error `Record decision failed: decision 'd99' not found in stream 'decisions'`; TR header renders. **0 console errors.** Screenshots: `docs/screenshots/p5-brain-tabs.png`, `docs/screenshots/p5-rolling-decisions.png`.

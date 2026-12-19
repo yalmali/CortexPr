@@ -2,7 +2,7 @@
 
 Cortex speaks two universal languages: **MCP (stdio)** and **Agent Skills** (`SKILL.md`), plus `AGENTS.md` as an optional pointer for hosts that read it. OpenCode gets a one-command apply because it is the primary target; Claude Code, Cursor and Codex CLI receive copy-ready commands/snippets.
 
-> **Version note:** sections above the "Phase 3 — MCP surface changes & Extension Hub" section describe v0.1 (7 tools, 24 Tauri commands, 49 tests). Phase 3 added the dynamic 11-tool catalog, Extension Hub and 79 tests; Phase 4 added `roll` (up to 12 tools), rolling context/CLI/GUI, schema v5, 104 tests and the security gate (13 adversarial security tests). Phase 5 adds the rolling Active Decisions register (`roll decide`, `compact decisions[]`), schema v6, persistent multi-project Brain Map tabs and 108 tests (14 security). Use the Phase 5 section at the end and `ARCHITECTURE.md` for current behaviour.
+> **Version note:** sections above the "Phase 3 — MCP surface changes & Extension Hub" section describe v0.1 (7 tools, 24 Tauri commands, 49 tests). Phase 3 added the dynamic 11-tool catalog, Extension Hub and 79 tests; Phase 4 added `roll` (up to 12 tools), rolling context/CLI/GUI, schema v5, 104 tests and the security gate (13 adversarial security tests). Phase 5 adds the rolling Active Decisions register (`roll decide`, `compact decisions[]`), schema v6, persistent multi-project Brain Map tabs and 109 tests (15 security). Use the Phase 5 section at the end and `ARCHITECTURE.md` for current behaviour.
 
 ## How Cortex attaches to a host
 

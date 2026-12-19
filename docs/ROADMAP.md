@@ -27,7 +27,7 @@ This roadmap combines the v0.1 prototype and Phase 3 working tree with the resea
 
 - **Decision supersession (schema v6):** `roll_decisions` ledger + `roll_streams.next_decision_seq`; `roll compact` accepts atomic `decisions[]`; MCP `roll decide`, CLI `cortex roll decide`, Tauri `roll_decide`, GUI form; same-key auto-supersede and explicit `supersedes` ids; authoritative nonce-fenced `## Active Decisions` register rendered between immutable blocks and tail; old block bytes unchanged; sanitization/redaction/quotas/transaction rollback; status/list decision counts; reset cascade, rebase preserves.
 - **Multi-project graphs:** persistent Brain Map project tabs (`cortex.openGraphs`), `+ Open graph` menu, accessible close, neighbour selection, project-scoped graph fetching; backend `graph_data` isolation test; mock parity; EN/TR strings.
-- **Process/docs:** design + plan under `docs/superpowers/`; prompt comparison / applied Aria expectations in research note R29; 108 tests (14 security), Playwright walkthrough, updated measurements/screenshots (`p5-brain-tabs.png`, `p5-rolling-decisions.png`).
+- **Process/docs:** design + plan under `docs/superpowers/`; prompt comparison / applied Aria expectations in research note R29; 109 tests (15 security), Playwright walkthrough, updated measurements/screenshots (`p5-brain-tabs.png`, `p5-rolling-decisions.png`).
 - **Deliberate limits:** decisions are explicit structured records (no free-text NLP detection); graph tabs share the active project and do not persist per-tab camera/view state; no combined cross-project graph; concurrent MCP project work still uses one project-scoped server per host session.
 
 ## Phase 4 — Rolling Context, Audit Hardening & Security Gate (implemented in working tree, 19 Dec 2026)
