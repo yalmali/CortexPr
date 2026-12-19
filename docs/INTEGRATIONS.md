@@ -28,8 +28,8 @@ Host model follows the lazily-loaded `cortex` skill protocol
 |---|---|---|
 | MCP `tools/list` (7 tools: `context_pack`, `remember`, `search`, `link`, `checkpoint`, `verify`, `hygiene`) | 4,170 bytes JSON ≈ 950–1,050 tokens depending on tokenizer (952 in o200k per R17) | Directly only if the host exposes full tool schemas. OpenCode Code Mode instead catalogs MCP tools compactly: R17's live OpenCode 2.5.0/2.6.3 measurement showed only ~9 / ~2 marginal tokens per request. |
 | `initialize.instructions` | 170 chars (~45 tokens) | Once per MCP session if the host includes it in the system prompt. |
-| Skill entry in system prefix | `description` ~35–50 tokens | Always (per installed skill; only when `cortex` skill is allowed/visible). |
-| Skill body `SKILL.md` | ~3.6 KB (~850–930 tokens) | Only when the agent loads the skill (progressive disclosure; R17 measured ~900 o200k tokens). |
+| Skill entry in system prefix | `description` ~56 chars/4 tokens (~35–50 in older provider tokenizers) | Always (per installed skill; only when `cortex` skill is allowed/visible). |
+| Skill body `SKILL.md` | 7,609 bytes (~1,893 chars/4 tokens; re-measure provider tokens after the Phase 6 edits) | Only when the agent loads the skill (progressive disclosure). |
 | `context://protocol` resource | same as skill body | Only if a client reads the resource explicitly. |
 | `context_pack` call | 300–8000 tokens, default 1200; typical focused pack 300–800 | Per task start. Replaces broad exploration reads and repeated memory questions. |
 
