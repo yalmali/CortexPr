@@ -336,47 +336,47 @@ mod tests {
 
     #[test]
     fn redacts_common_tokens() {
-        let text = "key sk-abcdef1234567890abcd and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 and AKIAIOSFODNN7EXAMPLE";
+        let text = "key sk-abcdef1234567890abcd and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 and AKIAIOSFODNN7EXAMPLE"; // cortex:allow: redaction test fixture
         let (clean, changed) = redact_secrets(text);
         assert!(changed);
-        assert!(!clean.contains("sk-abcdef1234567890abcd"));
-        assert!(!clean.contains("ghp_"));
-        assert!(!clean.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!clean.contains("sk-abcdef1234567890abcd")); // cortex:allow: redaction test fixture
+        assert!(!clean.contains("ghp_")); // cortex:allow: redaction test fixture
+        assert!(!clean.contains("AKIAIOSFODNN7EXAMPLE")); // cortex:allow: redaction test fixture
     }
 
     #[test]
     fn redacts_pgp_age_short_values_and_mid_word_example() {
-        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\nlQOYBGabcdef\n-----END PGP PRIVATE KEY BLOCK-----";
+        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\nlQOYBGabcdef\n-----END PGP PRIVATE KEY BLOCK-----"; // cortex:allow: redaction test fixture
         let (clean, changed) = redact_secrets(pgp);
         assert!(changed);
-        assert!(!clean.contains("lQOYBGabcdef"));
+        assert!(!clean.contains("lQOYBGabcdef")); // cortex:allow: redaction test fixture
 
-        let (clean, changed) = redact_secrets("AGE-SECRET-KEY-1ABCDEFGHIJKLMNOP");
+        let (clean, changed) = redact_secrets("AGE-SECRET-KEY-1ABCDEFGHIJKLMNOP"); // cortex:allow: redaction test fixture
         assert!(changed);
-        assert!(!clean.contains("AGE-SECRET-KEY"));
+        assert!(!clean.contains("AGE-SECRET-KEY")); // cortex:allow: redaction test fixture
 
         let (clean, changed) = redact_secrets("password=hunter2");
         assert!(changed, "short 7-char password must be redacted: {clean}");
         assert!(!clean.contains("hunter2"));
 
-        let (clean, changed) = redact_secrets("client_secret=MyExampleCorpSecret12345");
+        let (clean, changed) = redact_secrets("client_secret=MyExampleCorpSecret12345"); // cortex:allow: redaction test fixture
         assert!(
             changed,
             "real secret containing example mid-value must not be skipped"
         );
-        assert!(!clean.contains("MyExampleCorpSecret12345"));
+        assert!(!clean.contains("MyExampleCorpSecret12345")); // cortex:allow: redaction test fixture
     }
 
     #[test]
     fn keeps_placeholders() {
-        let text = r#"api_key = "your_api_key_here_12345""#;
+        let text = r#"api_key = "your_api_key_here_12345""#; // cortex:allow: redaction test fixture
         let (clean, changed) = redact_secrets(text);
         assert!(!changed, "placeholder should not be redacted: {clean}");
     }
 
     #[test]
     fn redacts_generic_assignment() {
-        let text = r#"password = "hunter2hunter2hunter2""#;
+        let text = r#"password = "hunter2hunter2hunter2""#; // cortex:allow: redaction test fixture
         let (clean, changed) = redact_secrets(text);
         assert!(changed);
         assert!(clean.contains("[REDACTED]"));
@@ -397,52 +397,52 @@ mod tests {
 
     #[test]
     fn redacts_env_style_url_jwt_stripe_and_half_pem() {
-        let env = "DB_PASSWORD=hunter2hunter2hunter2 AWS_SECRET_ACCESS_KEY=abcd1234abcd1234";
+        let env = "DB_PASSWORD=hunter2hunter2hunter2 AWS_SECRET_ACCESS_KEY=abcd1234abcd1234"; // cortex:allow: redaction test fixture
         let (clean, changed) = redact_secrets(env);
         assert!(changed);
         assert!(!clean.contains("hunter2"));
         assert!(!clean.contains("abcd1234abcd1234"));
 
-        let url = "postgres://admin:supersecretpass@db.internal:5432/app";
+        let url = "postgres://admin:supersecretpass@db.internal:5432/app"; // cortex:allow: redaction test fixture
         let (clean, changed) = redact_secrets(url);
         assert!(changed);
         assert!(!clean.contains("supersecretpass"));
-        assert!(clean.contains("postgres://admin:[REDACTED]@"));
+        assert!(clean.contains("postgres://admin:[REDACTED]@")); // cortex:allow: redaction test fixture
 
-        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"; // cortex:allow: redaction test fixture
         let (clean, changed) = redact_secrets(jwt);
         assert!(changed);
         assert!(!clean.contains("eyJhbGci"));
 
-        let stripe = "STRIPE_KEY=sk_live_51Habcdefghijklmnop";
+        let stripe = "STRIPE_KEY=sk_live_51Habcdefghijklmnop"; // cortex:allow: redaction test fixture
         let (clean, changed) = redact_secrets(stripe);
         assert!(changed);
         assert!(!clean.contains("sk_live_"));
 
         let pem =
-            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"; // cortex:allow: redaction test fixture
         let (clean, changed) = redact_secrets(pem);
         assert!(changed);
         assert!(!clean.contains("MIIEvQIBADAN"));
     }
     #[test]
     fn redacts_chained_basic_auth_and_account_key_shapes() {
-        let (out, changed) = redact_secrets("my_secret: api_key: SUPERSECRETVALUE123456");
+        let (out, changed) = redact_secrets("my_secret: api_key: SUPERSECRETVALUE123456"); // cortex:allow: redaction test fixture
         assert!(changed);
         assert!(out.contains("[REDACTED]"), "{out}");
         assert!(!out.contains("SUPERSECRETVALUE123456"), "{out}");
-        let (out, changed) = redact_secrets("AccountKey=abcd1234abcd1234abcd==");
+        let (out, changed) = redact_secrets("AccountKey=abcd1234abcd1234abcd=="); // cortex:allow: redaction test fixture
         assert!(changed);
         assert!(!out.contains("abcd1234abcd1234abcd=="), "{out}");
         assert!(out.contains("AccountKey="), "{out}");
-        let (out, changed) = redact_secrets("SharedAccessKey=abcd1234abcd1234abcd==");
+        let (out, changed) = redact_secrets("SharedAccessKey=abcd1234abcd1234abcd=="); // cortex:allow: redaction test fixture
         assert!(changed);
         assert!(!out.contains("abcd1234abcd1234abcd=="), "{out}");
-        let (out, changed) = redact_secrets("Authorization: Basic dXNlcjpwYXNzd29yZA==");
+        let (out, changed) = redact_secrets("Authorization: Basic dXNlcjpwYXNzd29yZA=="); // cortex:allow: redaction test fixture
         assert!(changed);
         assert!(!out.contains("dXNlcjpwYXNzd29yZA=="), "{out}");
         assert!(out.contains("Basic [REDACTED]"), "{out}");
-        let (out, changed) = redact_secrets("Basic dXNlcjpwYXNzd29yZA==");
+        let (out, changed) = redact_secrets("Basic dXNlcjpwYXNzd29yZA=="); // cortex:allow: redaction test fixture
         assert!(changed);
         assert!(!out.contains("dXNlcjpwYXNzd29yZA=="), "{out}");
         // Plain prose "Basic authentication" must not be redacted.
