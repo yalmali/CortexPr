@@ -632,6 +632,22 @@ export interface RollChunkInput {
   text: string;
 }
 
+export interface RollDecisionInput {
+  key?: string;
+  text: string;
+  supersedes?: string[];
+}
+
+export interface RollDecision {
+  id: string;
+  key: string | null;
+  text: string;
+  status: string;
+  supersedes: string[];
+  supersededBy: string | null;
+  createdAt: number;
+}
+
 export interface RollStreamSummary {
   stream: string;
   blocks: number;
@@ -645,6 +661,8 @@ export interface RollStreamSummary {
   prefixHash: string;
   rebaseSuggested: boolean;
   updatedAt: number;
+  activeDecisions: number;
+  supersededDecisions: number;
 }
 
 export interface RollAppendReport {
@@ -679,6 +697,8 @@ export interface RollCompactReport {
   flagged: number;
   cacheNote: string;
   archiveNote: string;
+  decisionsRecorded: number;
+  decisions: RollDecision[];
 }
 
 export interface RollRenderReport {
@@ -692,6 +712,7 @@ export interface RollRenderReport {
   tailChunks: number;
   rebaseSuggested: boolean;
   hashVerified: boolean;
+  activeDecisions: number;
 }
 
 export interface RollRebaseReport {

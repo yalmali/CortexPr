@@ -1,7 +1,7 @@
 use cortex_core::api::{boot, brain_position, graph_data, node_detail, overview, search_lite};
 use cortex_core::config::CorePaths;
 use cortex_core::demo::seed_demo;
-use cortex_core::model::NodeKind;
+use cortex_core::model::{NodeKind, RememberInput};
 use cortex_core::store::Store;
 
 #[test]
@@ -86,4 +86,43 @@ fn demo_seeds_rich_graph_and_is_idempotent() {
         "tool catalog too heavy: {} tokens",
         b.mcp_tool_tokens
     );
+}
+
+#[test]
+fn graph_data_is_isolated_per_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = CorePaths::new(dir.path().join("data"));
+    let store = Store::open(&paths).unwrap();
+    let ws_a = dir.path().join("project-a");
+    let ws_b = dir.path().join("project-b");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let pa = store.ensure_project_at(&ws_a).unwrap();
+    let pb = store.ensure_project_at(&ws_b).unwrap();
+    assert_ne!(pa.id, pb.id);
+    for (pid, title) in [(&pa.id, "alpha-only fact"), (&pb.id, "beta-only fact")] {
+        store
+            .remember(
+                pid,
+                RememberInput {
+                    kind: Some("note".into()),
+                    title: title.into(),
+                    content: format!("{title} belongs to its own project graph"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let ga = graph_data(&store, &pa.id).unwrap();
+    let gb = graph_data(&store, &pb.id).unwrap();
+    assert_eq!(ga.nodes.len(), 1);
+    assert_eq!(gb.nodes.len(), 1);
+    assert!(ga.nodes[0].title.contains("alpha-only"));
+    assert!(gb.nodes[0].title.contains("beta-only"));
+    assert!(ga.nodes.iter().all(|n| !n.title.contains("beta-only")));
+    assert!(gb.nodes.iter().all(|n| !n.title.contains("alpha-only")));
+    let b = boot(&store, "0.1.0").unwrap();
+    assert_eq!(b.projects.len(), 2);
+    assert!(b.projects.iter().any(|p| p.id == pa.id));
+    assert!(b.projects.iter().any(|p| p.id == pb.id));
 }

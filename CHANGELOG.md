@@ -2,6 +2,19 @@
 
 All notable changes to Cortex (working title) are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows SemVer once v1.0 is reached.
 
+## [Unreleased] — Phase 5: Active Decision Register & Multi-Project Graph Tabs (2026-12-19 working tree)
+
+### Added
+- **Rolling Active Decisions (schema v6):** new `roll_decisions` ledger (`d1, d2, …` per stream, optional topic `key`, explicit `supersedes` ids, `status=active|superseded`, `superseded_by`, partial unique active-key index) and `roll_streams.next_decision_seq`; v3/v4/v5→v6 migration. `roll compact` accepts atomic `decisions[]` (≤20); new MCP action `roll decide`, CLI `cortex roll decide --key --text --supersedes`, Tauri `roll_decide`, GUI decision form, status/list decision counts. Reusing an active key or listing ids supersedes older decisions; `render` inserts an authoritative nonce-fenced `## Active Decisions` register between immutable blocks and the tail; old block bytes stay identical and `prefix_hash`/`prefix_tokens` keep describing only the immutable block prefix. Decision text is secret-redacted, sanitized, control-stripped, single-line and ≤2,000 chars; decision storage/render chars count toward existing quotas; bad refs roll back the whole compact transaction; reset cascades decisions; rebase preserves them.
+- **Multiple project graphs:** Brain Map now keeps multiple project graphs open as persistent tabs (`localStorage` key `cortex.openGraphs`, max 8, unknown ids pruned), with `+ Open graph` menu, accessible close buttons, neighbour selection when closing the active tab, and per-tab project-scoped `graph(project)` loading; `App.tsx` passes `boot.projects` and project selection. EN/TR strings added. Backend `graph_data` per-project isolation covered by a new API test.
+- **Mock parity & docs:** `src/mock.ts` mirrors decision validation/supersession/register/counts; docs add Phase 5 design/plan under `docs/superpowers/` and research note R29; README/STATUS/ARCHITECTURE/ROADMAP/MEASUREMENTS/INTEGRATIONS/SECURITY and `skills/cortex/SKILL.md` updated.
+
+### Verification
+- **108 tests pass** (57 core unit + 3 API/demo + 27 integration + 7 Phase 3 + 14 security); fmt + clippy `-D warnings` clean; `scripts/security-check.sh` PASS. Release binaries: `cortex` 14,073,192 B; `cortex-desktop` 17,582,056 B. Frontend: initial JS 499.50 kB (gzip 141.60) + lazy BrainMap 621.99 kB; CSS 97.44 kB. Playwright dev-mock walkthrough of graph tabs + decision register/supersession/error handling with 0 console errors (`docs/screenshots/p5-*.png`).
+
+### Known gaps
+- Same deferred list as Phase 4 (host hook + provider-billed A/B cache measurement, MCP 2026-07-28 dual-stack, ANN/prefilter vectors, archive search, analytics retention, Windows Job Object, native Tauri navigation allowlist, CI GUI/CLI tests, etc.). Decision supersession is explicit/structured only: Cortex does not infer decisions from free-form summaries; callers must use `decide`/`decisions[]`. Graph tabs share the globally active project (one project at a time in side views); there is no combined cross-project graph or separate per-tab view-state/camera persistence.
+
 ## [Unreleased] — Phase 4: Rolling Context, Audit Hardening & Security (2026-12-19 working tree)
 
 ### Added

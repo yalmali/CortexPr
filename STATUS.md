@@ -1,6 +1,6 @@
 # Cortex — Çalışma Durumu / Done-Doing-Next
 
-**Son güncelleme:** 19 Aralık 2026, 15:55 TRT
+**Son güncelleme:** 19 Aralık 2026, 16:40 TRT
 **Çalışma kökü:** `cortex` · **Kod:** `cortex/` · **Araştırma:** `research-notes/`
 
 Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir şeyin kanıtı test/komut/rapor satırıyla aynı dosyada veya bağlantılı dosyada bulunur.
@@ -9,6 +9,22 @@ Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir �
 - Rust core: SQLite WAL (schema v2), truth ledger, context pack, checkpoint/rollback + auto-rollback, hijyen, redaction, 7 MCP aracı + skill, OpenCode CST entegrasyonu, CLI, eval/demo.
 - Tauri 2 + React/Three.js GUI (8 ekran + onboarding); 49 test; clippy/fmt temiz; cargo-audit 0 zafiyet; release binary 11,148,136 B.
 - Araştırma R01–R18 + A1/A2/A3 Faz 1/2 + kapanış doğrulamaları (A2 kod/güvenlik P0'ı yok).
+
+## Faz 5 — Aktif Karar Kaydı + Çoklu Proje Grafik Sekmeleri (19 Ara 2026, tamamlandı — yerel commit)
+
+### Bu turda tamamlananlar (kanıtlı)
+| Alan | Durum | Kanıt |
+|---|---|---|
+| Eski kararların compact sonrası çelişmesi | **Bitti (schema v6)** | `roll_decisions` tablosu (`d1, d2…`, konu `key`, `supersedes` id listesi, `active/superseded`, `superseded_by`, aktif-key partial unique index) + `roll_streams.next_decision_seq`; v3/v4/v5→v6 migration. `compact(decisions[])` (≤20) atomik; yeni MCP `roll decide`, CLI `cortex roll decide --key --text --supersedes`, Tauri `roll_decide`, GUI karar formu. Aynı aktif anahtar veya açık id supersede eder; `render` bloklar ile tail arasına **`## Active Decisions (authoritative)`** nonce-zarflı kayıt ekler; eski blok baytları değişmez, `prefix_hash` yalnız değişmez blok zincirini temsil eder. Karar metni secret-redakte + sanitize + kontrol/bidi temiz + tek satır + ≤2.000 char; render/storage kotalarına dahil; geçersiz supersede id tüm compact tx'ini geri alır; reset cascade, rebase kararları korur. Birim + MCP + CLI + Playwright kanıtı. |
+| Çoklu proje grafikleri | **Bitti** | Her proje zaten `project_id` ile izole (nodes/edges/checkpoints/packs/savings/rolling); yeni API testi iki projenin `graph_data` ve `boot` izolasyonunu doğruluyor. Brain Map'e kalıcı **proje grafik sekmeleri** eklendi (`localStorage: cortex.openGraphs`, en fazla 8, bilinmeyen id temizliği): `+ Open graph` menüsü, erişilebilir kapatma düğmeleri, aktif sekme kapanınca komşuya geçiş; her sekme kendi `graph(project)` çağrısını kullanır. `App.tsx` `boot.projects` + `onSelectProject` geçirir; mock'ta iki proje ile doğrulandı. EN/TR metinleri + CSS. |
+| Kullanıcı sistem promptu karşılaştırması | **Bitti** | Bir sistem promptu taslagi (ARIA, 938 kelime/~1.648 tahmini token, 11 sert kural + akış + modlar) ile Karpathy `multica-ai/andrej-karpathy-skills` CLAUDE.md (358 kelime/~590 token, 4 kural) karşılaştırıldı; sonuç ve uygulanan Aria beklentileri (en dar kapsam, kanıt etiketli iddialar, plan eşiği, güvenli sınırlar, sessiz fallback yok) `29-sistem-promptu-karsilastirma-ve-faz5-beklentileri.md` notunda. |
+| Skill workflow | **Uygulandı** | brainstorming → tasarım belgesi (`docs/superpowers/specs/2026-12-19-phase5-decision-register-multigraph-design.md`) → yazma planı (`docs/superpowers/plans/2026-12-19-phase5-decision-register-multigraph.md`) → TDD (önce kırmızı test/derleme hatası, sonra uygulama) → ponytail (mevcut şema/yardımcıların yeniden kullanımı, yeni bağımlılık yok) → doğrulama önce bitiş. |
+| Test / build / GUI | **Bitti** | **108 test** geçiyor (57 unit + 3 api/demo + 27 integration + 7 phase3 + **14 security**); fmt/clippy `-D warnings` temiz; release `cortex` **14.073.192 B**, `cortex-desktop` **17.582.056 B**; frontend ilk JS **499.50 kB** (gzip 141.60) + lazy BrainMap 621.99 kB, CSS 97.44 kB; MCP kataloğu 12 araç **9.938 B** (~2.485 token), `roll` kapalı 11/7.676 B. Playwright: grafik sekmeleri (ekleme/değiştirme/reload kalıcılığı/aktif kapatma), rolling karar d1→d2 supersede, d3 açık supersede, hatalı id mesajı, TR başlık; **0 konsol hatası**; ekran görüntüleri `docs/screenshots/p5-brain-tabs.png`, `p5-rolling-decisions.png`. |
+
+### Faz 5 bilinçli sınırlar
+- Kararlar **açık ve yapılandırılmıştır**: serbest özet metninden karar çıkarımı yapılmaz; ajan `roll decide` veya `compact decisions[]` kullanmalı (SKILL §6 güncellendi).
+- Grafik sekmeleri aynı aktif projeyi paylaşır (yan görünümler aktif projeyi izler); tek görünümde birleşik çapraz-proje grafiği yok, sekme başına kamera/görünüm durumu kalıcı değil.
+- Gerçek Tauri IPC/WebKitGTK görsel testi ve gerçek OpenCode oturum testi bu ortamda yapılmadı (dev-mock Playwright + Rust/IPC birim testleri).
 
 ## Faz 4 — Rolling Context + Optimizasyon + Siber Güvenlik (19 Ara 2026, tamamlandı — yerel commit)
 
@@ -69,9 +85,10 @@ Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir �
 - **Native GUI doğrulaması:** Yeni paneller Playwright mock köprüsüyle doğrulandı; gerçek Tauri IPC + WebKitGTK CSP/görsel testi bu ortamda yapılmadı.
 - **v0.1'den devralınan lansman açıkları:** Truth Ledger UI yazma/silme/doğrulama (Tauri `update_node`/`delete_node` var UI'a bağlı değil), rollback dosya önizlemesi, 2D/List erişilebilir graf, export/import/backup/GC/şifreleme, native WebKitGTK CSP smoke, 5–8 kullanıcı testi, isim değişikliği (Cortex hâlâ çalışma adı; Mnemlo/Engramloom/Gliara adayları), remote/CI/installer.
 - **A/B tasarruf ölçümü:** R24'ün 10 görevlik gerçek A/B protokolü ve sağlayıcı cache-read faturalandırma ölçümü yapılmadı; tüm tasarruf sayıları `chars/4` tahmini veya deterministik katalog karşılaştırması. `roll` host hook/plugin olmadan gerçek önek önbellek kazancı sağlamaz; `context_roll` değerleri "potansiyel" etiketli.
+- **Faz 5 sınırları:** karar supersession yalnız yapılandırılmış kayıtlarla; serbest özetten otomatik karar çıkarımı yok. Grafik sekmeleri tek aktif proje bağlamını paylaşır; birleşik çoklu-proje grafiği ve sekme-başına görünüm durumu yok. MCP sunucusu tasarımı gereği proje başına çalışır (`--project-dir`/cwd); aynı anda birden fazla proje için birden fazla host MCP oturumu/CLI çağrısı gerekir.
 - **Faz 4 ertelenen yol haritası:** OpenCode host hook/plugin + sağlayıcı faturalı A/B; MCP 2026-07-28 stateless dual-stack (`server/discover`, `ttlMs`/`cacheScope`); bellek vektörleri için ANN/ön-filtre (O(N) tarama); maliyet-farkındalıklı rebase önerisi; rolling arşiv arama; analitik retention; Windows Job Object süreç-ağacı timeout; native Tauri navigasyon allowlist; rolling stream sync/export; R23 kalanları; gövde anahtar kelimeli skill yönlendirme + 40 görev KPI; >200 skill sayfalama; toast yığılması; GUI/CLI otomatik testlerin CI'a eklenmesi.
 
 ### Sıradaki adımlar
 1. (Tamamlandı) A1/A2/A3 Faz 3 bağımsız denetimleri + kapanış doğrulamaları: A2 açık bulgu yok, A3 koşullu READY, A1 koşullu geçti ve doküman artıkları düzeltildi.
-2. İsteğe bağlı sonraki iyileştirmeler: OpenCode host hook/plugin + sağlayıcı faturalı A/B cache ölçümü, MCP 2026-07-28 dual-stack, ANN/ön-filtre, gövde anahtar kelimeleriyle skill yönlendirme + 40 görevlik KPI seti, R23 kalanları (FTS5 contentless, otomatik özet kaldırma, format sıkıştırma), Go/LSP kod desteği, gerçek OpenCode oturumunda DeskDive entegrasyon duman testi, native WebKitGTK görsel/CSP testi, 200+ skill için sayfalama, kalan backend metinlerinin TR yerelleştirmesi, otomatik GUI/CLI testleri + CI.
+2. İsteğe bağlı sonraki iyileştirmeler: Faz 5 karar kaydının ajan akışında yaygın kullanımı (SKILL + MCP) ve gerekirse sekme-başına görünüm durumu; OpenCode host hook/plugin + sağlayıcı faturalı A/B cache ölçümü, MCP 2026-07-28 dual-stack, ANN/ön-filtre, gövde anahtar kelimeleriyle skill yönlendirme + 40 görevlik KPI seti, R23 kalanları (FTS5 contentless, otomatik özet kaldırma, format sıkıştırma), Go/LSP kod desteği, gerçek OpenCode oturumunda DeskDive entegrasyon duman testi, native WebKitGTK görsel/CSP testi, 200+ skill için sayfalama, kalan backend metinlerinin TR yerelleştirmesi, otomatik GUI/CLI testleri + CI.
 3. Lansman öncesi (v0.1’den devralınan): isim değişikliği (Cortex çalışma adı), lisans/marka hukuk taraması, uzak depo + CI koşumu, paketleme/imzalama, 5–8 kullanıcı testi, 2D/List erişilebilir graf, Truth Ledger UI yazma/silme/doğrulama, rollback dosya önizlemesi, export/import/backup/GC/şifreleme.

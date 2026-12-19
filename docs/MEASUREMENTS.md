@@ -2,7 +2,7 @@
 
 All numbers below were measured in this workspace on **18 December 2026** on Linux (14 GiB RAM, Rust 1.100.1, debug builds unless noted). They are engineering sanity checks on the prototype, not independent production benchmarks. Token figures are estimates (`ceil(chars/4)`) unless stated otherwise. Re-run with your own data before making cost decisions.
 
-**Historical sections 1–7 describe v0.1 (7 tools, 49 tests, f32 embeddings).** Phase 3 measurements are in **P3-1 … P3-7**; Phase 4 measurements (rolling context, optimization, security gate) are in **P4-1 … P4-5** at the end of this file.
+**Historical sections 1–7 describe v0.1 (7 tools, 49 tests, f32 embeddings).** Phase 3 measurements are in **P3-1 … P3-7**; Phase 4 measurements (rolling context, optimization, security gate) are in **P4-1 … P4-5**; current Phase 5 measurements (decision register, multi-project graph tabs) are in **P5-1 … P5-4** at the end of this file.
 
 ## 1. MCP server end-to-end (debug binary, temp data dir)
 
@@ -220,3 +220,42 @@ Result: **PASS**.
 - `cargo test --workspace`: **104 tests** (55 core unit + 2 API/demo + 27 integration + 7 Phase 3 + 13 security), all pass.
 - Release binaries: `cortex` **13,998,568 bytes**; `cortex-desktop` **17,514,856 bytes**.
 - Playwright dev-mock walkthrough (final): Rolling tab extractive compact on a small tail succeeds; archive chip + View raw chunks shows archived raw text; bad stream name error is "Append to tail failed: …" (not "Could not load"); reset auto-selects `default`; Features order `Context | Code brain | Skills | Savings | Tools | Extensions | Rolling context | Cache`; disabling `rolling.enabled` disables dependent sliders and shows a disabled Rolling tab notice; TR labels (`Rolling bağlam`, localized labels/descriptions) verified; 0 console errors. Screenshots: `docs/screenshots/p4-rolling-archive-expand.png`, `docs/screenshots/p4-rolling-disabled.png`, `docs/screenshots/p4-brainmap-lazy.png`.
+
+
+---
+
+# Phase 5 measurements — Active Decision Register & Multi-Project Graphs (19 December 2026, working tree)
+
+Release binaries built from this tree; Linux workspace; isolated temp `HOME`/`XDG_*`/`CORTEX_HOME` profiles. Token figures are `chars/4` estimates. These are engineering checks, not independent cost billing.
+
+## P5-1. Decision register correctness
+
+- **Auto/explicit supersession (unit + MCP + CLI + mock):** compact with `decisions[{key:"storage", text:"Use SQLite WAL"}]` records `d1`; a second compact with the same key records `d2` and auto-supersedes `d1`; explicit `decide` with `key:"db_engine", supersedes:["d2"]` records `d3`. Status: `active=1, superseded=2`; register shows only `- [d3] db_engine: … (supersedes d2)`.
+- **Prefix stability:** block bytes before `## Active Decisions` are unchanged across supersession; earlier block bytes still contain the historical summary. Render order is header → immutable blocks → Active Decisions register → tail.
+- **Atomicity / validation:** an invalid `supersedes` id inside `compact` rolls back the whole transaction (no block created, tail chunk count unchanged); unknown/already-superseded ids, invalid keys, empty/oversized text, and >20 decisions fail with validation errors.
+- **Sanitization:** decision text with an API-key-like token and an instruction-injection line is redacted/sanitized, collapsed to one line, and cannot start a structural heading; nonce fence `DECISIONS BEGIN/END` stays intact.
+- **Migration:** schema version is now **v6**; v3 test DBs migrate with `roll_streams.next_decision_seq` and `roll_decisions` present; existing 8-thread parallel migration test passes.
+
+## P5-2. MCP catalog (current working tree)
+
+| Settings state | Tools | Raw JSON bytes | chars/4 tokens (est.) |
+|---|---:|---:|---:|
+| Default (all feature modules on) | 12 | 9,938 | 2,485 |
+| `rolling.enabled=false` | 11 | 7,676 | 1,919 |
+| cumulative `+code.enabled=false` | 10 | 6,027 | 1,507 |
+| cumulative `+skills.enabled=false` | 9 | 5,232 | 1,308 |
+| cumulative `+extensions.enabled=false` | 8 | 4,865 | 1,216 |
+
+`roll` tool bytes grew from 1,588 to ~2,262 (action `decide`, `key`, `supersedes`, `decisions[]` schema) while keeping the tool description under the 220-char test threshold; all rows measured directly from `tools/list` on a fresh temp profile.
+
+## P5-3. Performance, UI and build
+
+- Rolling actions via MCP (release, one warm stream): append first-call incl. lazy setup ~4.2 ms; compact+decision 0.55 ms; `decide` 0.31 ms; `render` 0.24 ms; `status` 0.26 ms. (Phase 4 warm timings remain in P4-3.)
+- Frontend bundle (Vite production): initial JS **499.50 kB** (gzip 141.60 kB) + lazy BrainMap chunk **621.99 kB** (gzip 154.36 kB); CSS **97.44 kB** (gzip 18.34 kB). Growth from 495.26 kB is graph tabs, decision form and EN/TR strings.
+- Release binaries: `target/release/cortex` **14,073,192 bytes**; `target/release/cortex-desktop` **17,582,056 bytes**.
+
+## P5-4. Tests, security gate and GUI walkthrough
+
+- `cargo test --workspace`: **108 tests** pass — 57 core unit + 3 API/demo + 27 integration + 7 Phase 3 + **14 security** (new MCP decision flow + migration assertions).
+- `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`: clean. `scripts/security-check.sh`: **PASS** (cargo audit 0 vulnerabilities / 8 inherited warnings, npm audit 0, CSP/capability, sink/secret scan).
+- Playwright dev-mock walkthrough (Chromium headless, 1440×980): Brain Map tabs start with active project; `+ Open graph` lists `pulse-billing`; switching changes graph stats (8 nodes / 23 edges); reload restores both tabs; closing active tab selects remaining tab. Rolling: compact + record `d1`, same-key decision produces register `d2 … (supersedes d1)` and status `1 active · 1 superseded`; explicit `d3` (supersedes d2) replaces active register; bad id shows action-specific error `Record decision failed: decision 'd99' not found in stream 'decisions'`; TR header renders. **0 console errors.** Screenshots: `docs/screenshots/p5-brain-tabs.png`, `docs/screenshots/p5-rolling-decisions.png`.

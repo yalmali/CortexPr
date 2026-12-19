@@ -218,6 +218,7 @@ CREATE TABLE IF NOT EXISTS roll_streams (
     nonce TEXT NOT NULL DEFAULT '',
     next_chunk_seq INTEGER NOT NULL DEFAULT 1,
     next_block_seq INTEGER NOT NULL DEFAULT 1,
+    next_decision_seq INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY(project_id, stream)
@@ -261,6 +262,23 @@ CREATE TABLE IF NOT EXISTS roll_archive (
     archived_at INTEGER NOT NULL,
     PRIMARY KEY(project_id, stream, chunk_seq)
 );
+CREATE TABLE IF NOT EXISTS roll_decisions (
+    project_id TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    key TEXT,
+    text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','superseded')),
+    supersedes TEXT NOT NULL DEFAULT '[]',
+    superseded_by INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(project_id, stream, seq),
+    FOREIGN KEY(project_id, stream) REFERENCES roll_streams(project_id, stream) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_roll_decisions_active_key
+    ON roll_decisions(project_id, stream, key)
+    WHERE status = 'active' AND key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_skills_name ON skills(name);
 CREATE TABLE IF NOT EXISTS code_files (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -428,7 +446,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 5;
+        const SCHEMA_VERSION: i64 = 6;
         let initial = self.read_user_version()?;
         if initial > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -481,7 +499,7 @@ impl Store {
 
     /// Runs inside an open IMMEDIATE transaction; returns the pre-migration version.
     fn migrate_locked(&self) -> Result<i64> {
-        const SCHEMA_VERSION: i64 = 5;
+        const SCHEMA_VERSION: i64 = 6;
         let version = self.read_user_version()?;
         if version > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -574,6 +592,12 @@ impl Store {
         }
         if version > 0 && version < 5 {
             self.backfill_skill_embeddings()?;
+        }
+        // v6: rolling decision register.
+        if !table_has_column(&self.conn, "roll_streams", "next_decision_seq")? {
+            self.conn.execute_batch(
+                "ALTER TABLE roll_streams ADD COLUMN next_decision_seq INTEGER NOT NULL DEFAULT 1;",
+            )?;
         }
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;

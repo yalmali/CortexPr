@@ -570,6 +570,21 @@ enum RollAction {
         #[arg(long)]
         json: bool,
     },
+    /// Record a structured decision; reusing a key or listing supersedes ids marks older decisions superseded
+    Decide {
+        stream: String,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Decision ids to supersede (repeatable, e.g. --supersedes d1 --supersedes d2)
+        #[arg(long = "supersedes")]
+        supersedes: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Merge the whole compacted block chain into one block (invalidates cached prefix once)
     Rebase {
         stream: String,
@@ -1803,7 +1818,8 @@ fn run(cli: Cli) -> AnyResult<()> {
                     json,
                 } => {
                     let summary = read_side_text(summary, summary_file)?;
-                    let rep = store.roll_compact(pid, &stream, summary.as_deref(), keep_recent)?;
+                    let rep =
+                        store.roll_compact(pid, &stream, summary.as_deref(), keep_recent, &[])?;
                     if json {
                         print_json(&serde_json::to_value(&rep)?)?;
                     } else {
@@ -1827,6 +1843,40 @@ fn run(cli: Cli) -> AnyResult<()> {
                             println!(
                                 "note: rebase suggested (merges blocks once; invalidates cached prefix)"
                             );
+                        }
+                    }
+                }
+                RollAction::Decide {
+                    stream,
+                    key,
+                    text,
+                    file,
+                    supersedes,
+                    json,
+                } => {
+                    let text = read_side_text(text, file)?
+                        .ok_or_else(|| anyhow::anyhow!("provide --text or --file"))?;
+                    let input = cortex_core::rolling::RollDecisionInput {
+                        key,
+                        text,
+                        supersedes,
+                    };
+                    let d = store.roll_decide(pid, &stream, &input)?;
+                    if json {
+                        print_json(&serde_json::to_value(&d)?)?;
+                    } else {
+                        println!(
+                            "recorded decision [{}] on stream '{}'{}: {}",
+                            d.id,
+                            stream,
+                            d.key
+                                .as_deref()
+                                .map(|k| format!(" key={k}"))
+                                .unwrap_or_default(),
+                            d.text
+                        );
+                        if !d.supersedes.is_empty() {
+                            println!("supersedes {}", d.supersedes.join(", "));
                         }
                     }
                 }
@@ -1866,7 +1916,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                         print_json(&serde_json::to_value(&st)?)?;
                     } else {
                         println!(
-                            "stream '{}': blocks={} tail={} chunk(s) ~{} tok; compacted ~{} -> ~{} tok (potential saved ~{}, requires host prefix reuse); archived raw chunks={} ~{} tok; prefix_hash={} rebase_suggested={}",
+                            "stream '{}': blocks={} tail={} chunk(s) ~{} tok; compacted ~{} -> ~{} tok (potential saved ~{}, requires host prefix reuse); archived raw chunks={} ~{} tok; decisions={} active/{} superseded; prefix_hash={} rebase_suggested={}",
                             st.stream,
                             st.blocks,
                             st.tail_chunks,
@@ -1876,6 +1926,8 @@ fn run(cli: Cli) -> AnyResult<()> {
                             st.saved_tokens,
                             st.archived_chunks,
                             st.archived_tokens,
+                            st.active_decisions,
+                            st.superseded_decisions,
                             if st.prefix_hash.is_empty() {
                                 "-".into()
                             } else {
@@ -1894,12 +1946,14 @@ fn run(cli: Cli) -> AnyResult<()> {
                     } else {
                         for st in &list {
                             println!(
-                                "{}: blocks={} tail={} chunk(s) ~{} tok saved ~{} prefix_hash={} rebase_suggested={}",
+                                "{}: blocks={} tail={} chunk(s) ~{} tok saved ~{} decisions={}act/{}sup prefix_hash={} rebase_suggested={}",
                                 st.stream,
                                 st.blocks,
                                 st.tail_chunks,
                                 st.tail_tokens,
                                 st.saved_tokens,
+                                st.active_decisions,
+                                st.superseded_decisions,
                                 if st.prefix_hash.is_empty() {
                                     "-".into()
                                 } else {

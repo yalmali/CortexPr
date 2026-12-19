@@ -29,8 +29,8 @@ use cortex_core::integrations::{
 };
 use cortex_core::model::{Node, NodeKind, Project, RememberInput, RememberOutcome, SearchHit};
 use cortex_core::rolling::{
-    RollAppendReport, RollChunkInput, RollCompactReport, RollExpandReport, RollRebaseReport,
-    RollRenderReport, RollResetReport, RollStreamSummary,
+    RollAppendReport, RollChunkInput, RollCompactReport, RollDecision, RollDecisionInput,
+    RollExpandReport, RollRebaseReport, RollRenderReport, RollResetReport, RollStreamSummary,
 };
 use cortex_core::savings::SavingsSummary;
 use cortex_core::settings::SettingItem;
@@ -875,7 +875,23 @@ async fn roll_compact(
                 &stream,
                 summary.as_deref().filter(|s| !s.trim().is_empty()),
                 keep_recent_tokens.map(|v| v as usize),
+                &[],
             )
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn roll_decide(
+    state: State<'_, AppState>,
+    project: String,
+    stream: String,
+    input: RollDecisionInput,
+) -> Result<RollDecision, String> {
+    run_store(state, move |store| {
+        store
+            .roll_decide(&project, &stream, &input)
             .map_err(|e| e.to_string())
     })
     .await
@@ -989,6 +1005,7 @@ pub fn run() {
             roll_render,
             roll_append,
             roll_compact,
+            roll_decide,
             roll_rebase,
             roll_expand,
             roll_reset,

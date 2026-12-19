@@ -39,6 +39,8 @@ import type {
   StorageOptimizeReport,
   RollAppendReport,
   RollCompactReport,
+  RollDecision,
+  RollDecisionInput,
   RollExpandReport,
   RollRebaseReport,
   RollRenderReport,
@@ -136,6 +138,8 @@ export const api = {
       summary,
       keep_recent_tokens: keepRecentTokens,
     }),
+  rollDecide: (project: string, stream: string, input: RollDecisionInput) =>
+    call<RollDecision>('roll_decide', { project, stream, input }),
   rollRebase: (project: string, stream: string, summary?: string) =>
     call<RollRebaseReport>('roll_rebase', { project, stream, summary }),
   rollExpand: (project: string, stream: string, blockSeq?: number) =>

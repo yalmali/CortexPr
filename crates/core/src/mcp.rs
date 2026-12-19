@@ -314,6 +314,12 @@ struct RollArgs {
     keep_recent_tokens: Option<u32>,
     #[serde(default)]
     block_seq: Option<i64>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    supersedes: Vec<String>,
+    #[serde(default)]
+    decisions: Vec<crate::rolling::RollDecisionInput>,
 }
 
 /// Every tool the server can expose. `tool_definitions_for` filters this by
@@ -516,18 +522,21 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "roll",
-            "description": "Rolling context: append|compact|render|status|rebase|list|expand. Compact only the tail into an immutable block (earlier blocks stay stable; raw archived, expand). Rebase merges blocks and invalidates prefix.",
+            "description": "Rolling context: append|compact|render|status|rebase|list|expand|decide. Compact tail into immutable blocks (raw archived). Decisions supersede by key/ids; render adds Active Decisions register. Rebase resets prefix.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["append","compact","render","status","rebase","list","expand"] },
+                    "action": { "type": "string", "enum": ["append","compact","render","status","rebase","list","expand","decide"] },
                     "stream": { "type": "string", "description": "Stream slug (default: default)." },
                     "chunks": { "type": "array", "maxItems": 100, "items": { "type": "object", "properties": { "kind": { "type": "string" }, "text": { "type": "string" } }, "required": ["text"], "additionalProperties": false } },
-                    "text": { "type": "string", "description": "Single chunk text for append (alternative to chunks[])." },
+                    "text": { "type": "string", "description": "Single chunk text for append, or decision text for decide." },
                     "kind": { "type": "string", "description": "Chunk kind for single append (text, tool, code, note...)." },
                     "summary": { "type": "string", "description": "For compact/rebase: your compact summary of ONLY the uncompacted tail (or of all blocks for rebase). Raw chunks are archived, not lost. Omit for deterministic extractive compaction (default compacts the whole tail when it fits the keep budget)." },
                     "keep_recent_tokens": { "type": "integer", "minimum": 0, "maximum": 32000, "description": "Extractive compact only: keep newest raw tail chunks up to this token budget. Explicit values >= tail tokens fail; omitted compacts all when small." },
-                    "block_seq": { "type": "integer", "minimum": 1, "description": "For expand: block sequence number (default: latest block)." }
+                    "block_seq": { "type": "integer", "minimum": 1, "description": "For expand: block sequence number (default: latest block)." },
+                    "key": { "type": "string", "description": "For decide: topic key; reusing an active key supersedes that decision." },
+                    "supersedes": { "type": "array", "items": { "type": "string" }, "description": "For decide: decision ids (d1, d2...) to supersede." },
+                    "decisions": { "type": "array", "maxItems": 20, "description": "For compact: structured decisions recorded atomically with the new block. Same key or supersedes ids mark older decisions superseded; render shows only active ones.", "items": { "type": "object", "properties": { "key": { "type": "string" }, "text": { "type": "string" }, "supersedes": { "type": "array", "items": { "type": "string" } } }, "required": ["text"], "additionalProperties": false } }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -1246,6 +1255,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                             stream,
                             a.summary.as_deref(),
                             a.keep_recent_tokens.map(|v| v as usize),
+                            &a.decisions,
                         )?;
                         let mut out = format!(
                             "compacted {} chunk(s) (seq {}-{}) into block #{} [{}] {} -> {} tok (saved ~{}); blocks={} tail={} chunk(s)/{} tok; prefix_hash={}",
@@ -1265,11 +1275,56 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         if rep.flagged > 0 {
                             out.push_str(&format!("; flagged {}", rep.flagged));
                         }
+                        if !rep.decisions.is_empty() {
+                            out.push_str(&format!(
+                                "\ndecisions recorded: {}",
+                                rep.decisions
+                                    .iter()
+                                    .map(|d| format!(
+                                        "{}[{}{}]",
+                                        d.id,
+                                        d.key.as_deref().unwrap_or("-"),
+                                        if d.supersedes.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" supersedes {}", d.supersedes.join(","))
+                                        }
+                                    ))
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            ));
+                        }
                         out.push_str(&format!("\n{}\n{}", rep.cache_note, rep.archive_note));
                         if rep.rebase_suggested {
                             out.push_str("\nrebase suggested: many blocks; an explicit rebase merges the chain but invalidates the cached prefix once.");
                         }
                         Ok(out)
+                    }
+                    "decide" => {
+                        let text = a
+                            .text
+                            .ok_or_else(|| CortexError::invalid("text is required for roll decide"))?;
+                        let input = crate::rolling::RollDecisionInput {
+                            key: a.key,
+                            text,
+                            supersedes: a.supersedes,
+                        };
+                        let d = store.roll_decide(project_id, stream, &input)?;
+                        Ok(format!(
+                            "decision [{}] recorded on stream '{}'{}: {}{}",
+                            d.id,
+                            stream,
+                            d.key
+                                .as_deref()
+                                .map(|k| format!(" key={k}"))
+                                .unwrap_or_default(),
+                            d.text,
+                            if d.supersedes.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (supersedes {})", d.supersedes.join(", "))
+                            }
+                        ))
                     }
                     "render" => {
                         let rep = store.roll_render(project_id, stream)?;
@@ -1290,7 +1345,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     "status" => {
                         let st = store.roll_status(project_id, stream)?;
                         Ok(format!(
-                            "stream '{}' [{}]: blocks={} tail={} chunk(s) ~{} tok; raw compacted ~{} tok -> ~{} tok (potential saved ~{}, requires host prefix reuse); archived raw chunks={} ~{} tok; prefix_hash={}; rebase_suggested={}",
+                            "stream '{}' [{}]: blocks={} tail={} chunk(s) ~{} tok; raw compacted ~{} tok -> ~{} tok (potential saved ~{}, requires host prefix reuse); archived raw chunks={} ~{} tok; decisions={} active/{} superseded; prefix_hash={}; rebase_suggested={}",
                             st.stream,
                             if store.setting_bool("rolling.enabled") { "enabled" } else { "disabled" },
                             st.blocks,
@@ -1301,6 +1356,8 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                             st.saved_tokens,
                             st.archived_chunks,
                             st.archived_tokens,
+                            st.active_decisions,
+                            st.superseded_decisions,
                             if st.prefix_hash.is_empty() { "-" } else { &st.prefix_hash[..12] },
                             st.rebase_suggested
                         ))
@@ -1329,7 +1386,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                                 .into_iter()
                                 .map(|s| {
                                     format!(
-                                        "{}: {} block(s), {} tail chunk(s) ~{} tok, compacted ~{}/~{} tok, saved ~{} tok, rebase_suggested={}",
+                                        "{}: {} block(s), {} tail chunk(s) ~{} tok, compacted ~{}/~{} tok, saved ~{} tok, decisions {}act/{}sup, rebase_suggested={}",
                                         s.stream,
                                         s.blocks,
                                         s.tail_chunks,
@@ -1337,6 +1394,8 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                                         s.compacted_tokens,
                                         s.compacted_source_tokens,
                                         s.saved_tokens,
+                                        s.active_decisions,
+                                        s.superseded_decisions,
                                         s.rebase_suggested
                                     )
                                 })
@@ -1365,7 +1424,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         Ok(out)
                     }
                     other => Err(CortexError::invalid(format!(
-                        "unknown roll action '{}'; use append, compact, render, status, rebase, list or expand",
+                        "unknown roll action '{}'; use append, compact, render, status, rebase, list, expand or decide",
                         safe_echo(other, 60)
                     ))),
                 }

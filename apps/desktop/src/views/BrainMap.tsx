@@ -9,6 +9,7 @@ import {
   Share2,
   Sparkles,
   Type,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
 import { BrainScene, type SceneLabels } from '../components/BrainScene';
@@ -32,17 +33,36 @@ export interface BrainSelection {
   nonce: number;
 }
 
+const OPEN_GRAPHS_KEY = 'cortex.openGraphs';
+const MAX_OPEN_GRAPHS = 8;
+
+function readOpenGraphIds(): string[] {
+  try {
+    const raw = localStorage.getItem(OPEN_GRAPHS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === 'string').slice(-MAX_OPEN_GRAPHS);
+  } catch {
+    return [];
+  }
+}
+
 export function BrainMapView({
   project,
+  projects,
   selection,
   refreshKey,
+  onSelectProject,
   onAddMemory,
   onSeedDemo,
   onNavigate,
 }: {
   project: Project;
+  projects: Project[];
   selection: BrainSelection | null;
   refreshKey: number;
+  onSelectProject: (project: Project) => void;
   onAddMemory: () => void;
   onSeedDemo: () => Promise<void>;
   onNavigate: (view: ViewId) => void;
@@ -73,6 +93,83 @@ export function BrainMapView({
   const [autoRotate, setAutoRotate] = useState(!reducedMotion);
   const [highlightIds, setHighlightIds] = useState<Set<string> | null>(null);
   const [demoBusy, setDemoBusy] = useState(false);
+  const [openIds, setOpenIds] = useState<string[]>(() => readOpenGraphIds());
+  const [addOpen, setAddOpen] = useState(false);
+  const tabsRef = useRef<HTMLDivElement | null>(null);
+
+  const projectById = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
+  const openProjects = useMemo(
+    () => openIds.map((id) => projectById.get(id)).filter((p): p is Project => Boolean(p)),
+    [openIds, projectById],
+  );
+  const availableProjects = useMemo(
+    () => projects.filter((p) => !openIds.includes(p.id)),
+    [projects, openIds],
+  );
+
+  // Keep the active project tab open; prune removed projects and cap the strip.
+  useEffect(() => {
+    const known = new Set(projects.map((p) => p.id));
+    setOpenIds((prev) => {
+      const next = prev.filter((id) => known.has(id));
+      if (!next.includes(project.id)) next.push(project.id);
+      let limited = next;
+      if (limited.length > MAX_OPEN_GRAPHS) {
+        limited = limited.slice(-MAX_OPEN_GRAPHS);
+        if (!limited.includes(project.id)) limited[limited.length - 1] = project.id;
+      }
+      if (limited.length === prev.length && limited.every((id, i) => id === prev[i])) return prev;
+      return limited;
+    });
+  }, [projects, project.id]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(OPEN_GRAPHS_KEY, JSON.stringify(openIds));
+    } catch {
+      /* storage unavailable */
+    }
+  }, [openIds]);
+
+  useEffect(() => {
+    if (!addOpen) return;
+    const onDocDown = (event: MouseEvent) => {
+      if (tabsRef.current && !tabsRef.current.contains(event.target as Node)) setAddOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setAddOpen(false);
+    };
+    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [addOpen]);
+
+  const openGraph = useCallback(
+    (next: Project) => {
+      setAddOpen(false);
+      if (next.id !== project.id) onSelectProject(next);
+    },
+    [onSelectProject, project.id],
+  );
+
+  const closeGraphTab = useCallback(
+    (id: string) => {
+      const index = openIds.indexOf(id);
+      const next = openIds.filter((x) => x !== id);
+      if (next.length === 0) return;
+      setOpenIds(next);
+      setAddOpen(false);
+      if (id === project.id) {
+        const nextId = next[Math.min(index, next.length - 1)] ?? next[0];
+        const nextProject = projectById.get(nextId);
+        if (nextProject) onSelectProject(nextProject);
+      }
+    },
+    [onSelectProject, openIds, project.id, projectById],
+  );
 
   // Reset view state when switching projects.
   const prevProjectRef = useRef(project.id);
@@ -226,6 +323,83 @@ export function BrainMapView({
       {/* ------------------------------------------------------------ top bar */}
       <div className="brain-top">
         <div className="brain-top-left">
+          <div className="brain-tabs" role="tablist" aria-label={t('brain.tabsLabel')}>
+            <div className="brain-tabs-list">
+              {openProjects.map((p) => {
+                const active = p.id === project.id;
+                return (
+                  <div key={p.id} className={cx('brain-tab', active && 'is-active')}>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      className="brain-tab-main"
+                      title={p.rootPath ?? p.name}
+                      onClick={() => openGraph(p)}
+                    >
+                      <span className="brain-tab-initial" aria-hidden="true">
+                        {p.name.slice(0, 1).toUpperCase()}
+                      </span>
+                      <span className="brain-tab-name">{p.name}</span>
+                    </button>
+                    {openProjects.length > 1 && (
+                      <button
+                        type="button"
+                        className="brain-tab-close"
+                        aria-label={t('brain.tabClose', { name: p.name })}
+                        onClick={() => closeGraphTab(p.id)}
+                      >
+                        <X size={12} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            {availableProjects.length > 0 && (
+              <div className="brain-tab-add-wrap" ref={tabsRef}>
+                <button
+                  type="button"
+                  className="brain-tab-add"
+                  aria-haspopup="menu"
+                  aria-expanded={addOpen}
+                  disabled={openIds.length >= MAX_OPEN_GRAPHS}
+                  title={
+                    openIds.length >= MAX_OPEN_GRAPHS
+                      ? t('brain.tabLimit', { count: MAX_OPEN_GRAPHS })
+                      : t('brain.tabAddTitle')
+                  }
+                  onClick={() => {
+                    if (openIds.length < MAX_OPEN_GRAPHS) setAddOpen((v) => !v);
+                  }}
+                >
+                  <Plus size={13} aria-hidden="true" />
+                  {t('brain.tabOpen')}
+                </button>
+                {addOpen && (
+                  <div className="brain-tab-menu" role="menu" aria-label={t('brain.tabAddTitle')}>
+                    {availableProjects.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        role="menuitem"
+                        className="brain-tab-menu-item"
+                        onClick={() => openGraph(p)}
+                      >
+                        <span className="brain-tab-initial" aria-hidden="true">
+                          {p.name.slice(0, 1).toUpperCase()}
+                        </span>
+                        <span className="brain-tab-menu-text">
+                          <span className="brain-tab-name">{p.name}</span>
+                          <span className="brain-tab-menu-path">{p.rootPath ?? t('project.noRoot')}</span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <div className="brain-heading">
             <h1 className="brain-title">{t('brain.title')}</h1>
             <p className="brain-subtitle">{t('brain.subtitle')}</p>

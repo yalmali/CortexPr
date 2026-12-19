@@ -311,8 +311,10 @@ export default function App() {
           >
             <BrainMapView
               project={activeProject}
+              projects={boot.projects}
               selection={selection}
               refreshKey={refreshKey}
+              onSelectProject={handleSelectProject}
               onAddMemory={handleAddMemory}
               onSeedDemo={handleSeedDemo}
               onNavigate={handleNavigate}

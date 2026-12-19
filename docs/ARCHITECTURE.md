@@ -2,7 +2,7 @@
 
 **Status:** v0.1 core (18 Dec 2026) + Phase 3 "Orchestrator Brain" working tree (19 Dec 2026) · **License:** MIT · **Core:** Rust 2024 edition (MSRV 1.92) · **GUI:** Tauri 2 + React 19 + Three.js
 
-> All sections before the "Phase 3 — Orchestrator Brain" section describe the frozen v0.1 baseline (7 tools, 24 Tauri commands, 49 tests, f32 embeddings, no network code); Phase 3 additions (schema v3, settings/flags, 11-tool dynamic MCP catalog, skill router/vault, code brain, savings ledger, extension hub, storage optimizer, GUI tabs) are in the "Phase 3" section; the current state is the **Phase 4** section at the end (schema v5, 12-tool dynamic catalog with optional `roll`, 19 settings, 104 tests). Where sections differ, Phase 4 is current.
+> All sections before the "Phase 3 — Orchestrator Brain" section describe the frozen v0.1 baseline (7 tools, 24 Tauri commands, 49 tests, f32 embeddings, no network code); Phase 3 additions (schema v3, settings/flags, 11-tool dynamic MCP catalog, skill router/vault, code brain, savings ledger, extension hub, storage optimizer, GUI tabs) are in the "Phase 3" section; the current state is the **Phase 5** section at the end (schema v6, 12-tool dynamic catalog with optional `roll` + decision register, 19 settings, 108 tests, multi-project graph tabs). Where sections differ, Phase 5 is current.
 
 Cortex is a two-layer local application for vibe coders:
 
@@ -394,3 +394,32 @@ Settings (total 19): `rolling.enabled` (true), `rolling.keep_tail_tokens` (0–1
 Security gate: `scripts/security-check.sh` passes — fmt/clippy, `cargo audit` 0 vulnerabilities (8 inherited transitive warnings), `npm audit --omit=dev` 0, security tests 13/13, frontend dangerous-sink scan, Tauri CSP + `core:default` capability check, tracked-file secret scan.
 
 **Residual risks / documented gaps:** same-user local TOCTOU still possible (openat2/cap-std future); Windows process-tree timeout uses child.kill only (Unix uses session/process-group kill); native Tauri navigation allowlist not added (ExternalLink uses `safeHttpUrl` + desktop guard, raw anchors removed, control chars stripped); provider cache benefit unmeasured; `roll` MCP tool is not a host hook; MCP protocol remains 2025-11-25 (2026-07-28 stateless `server/discover`/`ttlMs` dual-stack is roadmap); `code` tool is a multi-action tool so per-action destructive hints are approximated by description; analytics retention/pruning not yet implemented.
+
+---
+
+# Phase 5 — Active Decision Register & Multi-Project Graph Tabs (19 Dec 2026)
+
+> Phase 5 supersedes Phase 4 where they differ: schema **v6**, **108 tests** (57 core unit + 3 API/demo + 27 integration + 7 Phase 3 + 14 security), decision register in rolling context, and persistent multi-project Brain Map tabs. Phase 4 remains the record for rolling context hardening, performance audit fixes and the security gate.
+
+## 1. Stale decisions after compaction (schema v6)
+
+Rolling blocks are immutable for prefix caching, so superseding a decision can **never rewrite** an older block. Instead decisions are tracked in a separate append-only ledger:
+
+- **Schema v6:** `roll_streams.next_decision_seq` (migration-safe `ALTER TABLE` for v5 DBs) and `roll_decisions(project_id, stream, seq, key, text, status CHECK(active|superseded), supersedes JSON, superseded_by, created_at, updated_at)` with a partial unique index on `(project_id, stream, key) WHERE status='active' AND key IS NOT NULL`, composite FK to `roll_streams` with `ON DELETE CASCADE`. All DDL is in the idempotent schema batch, so existing v3/v4/v5 DBs migrate inside the same `BEGIN IMMEDIATE` transaction.
+- **Decision model:** ids are per-stream human-readable `d1, d2, …`. Inputs (`RollDecisionInput`) have optional `key` (slug ≤48 chars `[a-z0-9_.-]`, starts alphanumeric), `text` (required; secret-redacted, `sanitize_untrusted`, control/bidi-stripped, line markers escaped, whitespace collapsed to one line, ≤2,000 chars) and `supersedes: [ids]` (≤20). Reusing an active `key` **auto-supersedes** the active decision with that key; explicit ids supersede cross-key decisions. Missing/already-superseded ids fail validation; unknown/broken inputs never leave partial state (compact runs in one IMMEDIATE tx; the bad-ref rollback is tested).
+- **Recording APIs:** `Store::roll_decide` (new `decide` MCP action, CLI `cortex roll decide --key --text --supersedes`, Tauri `roll_decide`, GUI form) and atomic `decisions[]` on `roll_compact` (MCP `roll compact`; max 20 per call). A stream must already exist (`append` first). Superseded rows keep `superseded_by` and stay as history; they are removed only when the stream is reset (FK cascade).
+- **Rendering:** `render` emits the header + immutable nonce-fenced blocks + **`## Active Decisions (authoritative)`** register (nonce-fenced `DECISIONS` block) + raw tail. The register lists only active decisions (`- [d2] key: text (supersedes d1)`). Old block bytes are byte-identical when decisions change; the register is deliberately outside `prefix_hash`/`prefix_tokens` (which still describe the immutable block prefix) and sits before the tail so appending tail chunks keeps blocks + register in the cached prefix. The header states that the register is authoritative over conflicting blocks.
+- **Limits:** decisions count toward the 120,000-char render budget and 8 MiB/project rolling storage quota; `append`, `compact` and `decide` all project/check them before commit. `status`/`list` expose `active_decisions` and `superseded_decisions` via SQL aggregates. `rebase` leaves decisions untouched; `reset` cascades them.
+
+## 2. Multiple projects, separate graphs
+
+- Data isolation was already project-scoped (`nodes`, `edges`, checkpoints, packs, savings, rolling streams all filter by `project_id`; MCP/CLI resolve one project per process/call). `graph_data(store, project_id)` loads only that project's nodes/edges; a new API/demo test creates two projects with distinct nodes and asserts each graph contains only its own node and `boot` lists both projects.
+- **Brain Map graph tabs:** `BrainMapView` receives `projects` + `onSelectProject`. Open project graph ids persist under `localStorage` key `cortex.openGraphs` (max 8, unknown ids pruned), the active project is always present, switching tabs calls the same project-selection path as the sidebar switcher (all project-scoped views follow), the `+ Open graph` menu lists other projects, and each tab has an accessible close button (closing the active tab selects its neighbour; the last tab cannot be closed). Each tab still fetches `graph(project)` for its own project id, so no cross-project mixing occurs.
+- **Mock parity:** `src/mock.ts` already seeds two projects; rolling mock now mirrors decision validation/supersession/register rendering and reports counts, and graph mock remains project-filtered. `App.tsx` passes `boot.projects` to the Brain Map. EN/TR strings added for tabs and the decision form.
+
+## 3. Files changed (Phase 5)
+
+- Core: `crates/core/src/store.rs` (schema v6), `rolling.rs` (decisions, rendering, quotas, tests), `mcp.rs` (roll schema/args/dispatch), `tests/security.rs` (MCP decision flow, migration assertions), `tests/api_demo.rs` (project graph isolation).
+- Interfaces: `crates/cli/src/main.rs` (`roll decide`, counts), `crates/gui/src/lib.rs` (`roll_decide`).
+- Desktop: `apps/desktop/src/types.ts`, `api.ts`, `mock.ts`, `i18n.tsx`, `App.tsx`, `views/BrainMap.tsx`, `components/p3/RollingPanel.tsx`, `styles.css`.
+- Docs/workflow: `docs/superpowers/specs/2026-12-19-phase5-decision-register-multigraph-design.md`, `docs/superpowers/plans/2026-12-19-phase5-decision-register-multigraph.md`, README/STATUS/CHANGELOG/ROADMAP/MEASUREMENTS/INTEGRATIONS/SECURITY, `skills/cortex/SKILL.md`, research note R29.

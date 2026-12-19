@@ -39,6 +39,9 @@ export function RollingPanel({ project }: { project: Project | null }) {
   const [appendText, setAppendText] = useState('');
   const [kind, setKind] = useState('text');
   const [summary, setSummary] = useState('');
+  const [decisionKey, setDecisionKey] = useState('');
+  const [decisionText, setDecisionText] = useState('');
+  const [decisionSupersedes, setDecisionSupersedes] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -271,6 +274,11 @@ export function RollingPanel({ project }: { project: Project | null }) {
             <span className="p3-stat-chip"><b>{status.archivedChunks}</b> {t('p3.roll.archivedChunks')} · ~{formatNumber(status.archivedTokens, lang)}</span>
             <span className="p3-stat-chip"><b>~{formatNumber(status.compactedSourceTokens, lang)} → ~{formatNumber(status.compactedTokens, lang)}</b> {t('p3.roll.compacted')}</span>
             <span className="p3-stat-chip"><b>~{formatNumber(status.savedTokens, lang)}</b> {t('p3.roll.saved')}</span>
+            {(status.activeDecisions > 0 || status.supersededDecisions > 0) && (
+              <span className="p3-stat-chip">
+                <b>{status.activeDecisions}</b> {t('p3.roll.activeDecisions')} · {status.supersededDecisions} {t('p3.roll.supersededDecisions')}
+              </span>
+            )}
             <span className="p3-stat-chip"><b>{status.prefixHash ? status.prefixHash.slice(0, 12) : '—'}</b> {t('p3.roll.prefixHash')}</span>
           </div>
         )}
@@ -383,6 +391,65 @@ export function RollingPanel({ project }: { project: Project | null }) {
             </button>
           </div>
 
+          <h3 className="p3-subhead p3-roll-gap"><FileText size={14} aria-hidden="true" /> {t('p3.roll.decisionTitle')}</h3>
+          <p className="p3-setting-desc">{t('p3.roll.decisionDesc')}</p>
+          <div className="p3-roll-decision-row">
+            <label className="field">
+              <span className="field-label">{t('p3.roll.decisionKey')}</span>
+              <input
+                className="input mono-input"
+                value={decisionKey}
+                onChange={(e) => setDecisionKey(e.target.value)}
+                placeholder={t('p3.roll.decisionKeyPlaceholder')}
+                spellCheck={false}
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">{t('p3.roll.decisionSupersedes')}</span>
+              <input
+                className="input mono-input"
+                value={decisionSupersedes}
+                onChange={(e) => setDecisionSupersedes(e.target.value)}
+                placeholder={t('p3.roll.decisionSupersedesPlaceholder')}
+                spellCheck={false}
+              />
+            </label>
+          </div>
+          <label className="field">
+            <span className="field-label">{t('p3.roll.decisionText')}</span>
+            <textarea
+              className="input textarea"
+              rows={2}
+              value={decisionText}
+              onChange={(e) => setDecisionText(e.target.value)}
+              placeholder={t('p3.roll.decisionTextPlaceholder')}
+            />
+          </label>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            disabled={busy !== null || !hasStream || !decisionText.trim()}
+            onClick={() =>
+              void run('decide', t('p3.roll.decisionBtn'), async (key) => {
+                const d = await api.rollDecide(project.id, key, {
+                  key: decisionKey.trim() || undefined,
+                  text: decisionText.trim(),
+                  supersedes: decisionSupersedes
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                });
+                setDecisionKey('');
+                setDecisionText('');
+                setDecisionSupersedes('');
+                return t('p3.roll.decisionRecorded', { id: d.id, text: d.text });
+              })
+            }
+          >
+            {busy === 'decide' ? <Spinner size={13} /> : <Plus size={13} aria-hidden="true" />}
+            {t('p3.roll.decisionBtn')}
+          </button>
+
           <h3 className="p3-subhead p3-roll-gap"><RotateCcw size={14} aria-hidden="true" /> {t('p3.roll.rebaseTitle')}</h3>
           <p className="p3-setting-desc">{t('p3.roll.rebaseDesc')}</p>
           {confirmRebase ? (
@@ -448,6 +515,9 @@ export function RollingPanel({ project }: { project: Project | null }) {
                       async () => {
                         setSummary('');
                         setAppendText('');
+                        setDecisionKey('');
+                        setDecisionText('');
+                        setDecisionSupersedes('');
                         try {
                           const list = await api.rollList(project.id);
                           setStreams(list);
