@@ -184,6 +184,7 @@ cortex hygiene scan                      # exits 2 when suspected secrets are fo
 cortex hygiene clean --yes               # only high-confidence junk files (skips git-tracked files)
 cortex mcp                               # MCP stdio server (auto-detects project from cwd)
 cortex doctor                            # sqlite integrity, writable data dir, workspace, link status
+cortex backup ~/cortex-backup.db         # VACUUM INTO + integrity_check; restore = copy to <data-dir>/cortex.db (stop Cortex first, remove -wal/-shm) or open a copy with --data-dir
 cortex skill show                        # print the bundled protocol skill
 cortex eval                              # built-in EN+TR retrieval sanity evaluation
 cortex demo                              # create/reuse the safe demo project for the GUI

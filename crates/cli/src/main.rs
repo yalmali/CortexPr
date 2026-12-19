@@ -188,6 +188,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Create a consistent database backup (VACUUM INTO + integrity check)
+    Backup {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Append-only rolling context: append chunks, compact only the uncompacted tail, render stable prefix + tail
     Roll {
         #[command(subcommand)]
@@ -1726,6 +1732,23 @@ fn run(cli: Cli) -> AnyResult<()> {
                         println!("disabled [{}]", ext.id);
                     }
                 }
+            }
+        }
+        Command::Backup { path, json } => {
+            let rep = store.backup_to(&path)?;
+            if json {
+                print_json(&serde_json::to_value(&rep)?)?;
+            } else {
+                println!("backup written: {}", rep.path);
+                println!("  bytes           : {}", rep.bytes);
+                println!("  integrity_check : ok (schema v{})", rep.schema_version);
+                println!(
+                    "  contents        : {} nodes, {} packs, {} roll streams, {} decisions, {} savings events",
+                    rep.nodes, rep.context_packs, rep.roll_streams, rep.roll_decisions, rep.savings_events
+                );
+                println!(
+                    "  restore         : stop Cortex, copy this file to <data-dir>/cortex.db (remove old cortex.db-wal/-shm first), or open a copy with `cortex --data-dir <new-dir> status`."
+                );
             }
         }
         Command::Optimize { json } => {

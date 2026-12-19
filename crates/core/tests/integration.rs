@@ -1264,6 +1264,76 @@ fn legacy_raw_fts_rows_are_rebuilt_with_turkish_fold_once() {
 }
 
 #[test]
+fn backup_via_vacuum_into_is_integrity_checked_and_restorable() {
+    let f = fixture();
+    let pid = &f.project_id;
+    remember(&f.store, pid, "fact", "Backup fact", "WAL pages are included in VACUUM INTO backups.");
+    remember(&f.store, pid, "decision", "Keep backups simple", "Use VACUUM INTO with integrity check.");
+    let pack = f
+        .store
+        .build_context_pack(pid, "backup WAL pages", 600, &[])
+        .unwrap();
+    assert!(pack.items_count >= 1);
+    f.store
+        .roll_append(
+            pid,
+            "work",
+            &[cortex_core::rolling::RollChunkInput {
+                kind: Some("note".into()),
+                text: "checkpoint before backup".into(),
+            }],
+        )
+        .unwrap();
+    f.store
+        .roll_decide(
+            pid,
+            "work",
+            &cortex_core::rolling::RollDecisionInput {
+                key: Some("backup".into()),
+                text: "Use cortex backup before risky changes".into(),
+                supersedes: vec![],
+            },
+        )
+        .unwrap();
+
+    let dest = f._dir.path().join("backup.db");
+    let rep = f.store.backup_to(&dest).unwrap();
+    assert!(rep.integrity_ok, "{rep:?}");
+    assert_eq!(rep.nodes, 2);
+    assert_eq!(rep.context_packs, 1);
+    assert_eq!(rep.roll_streams, 1);
+    assert_eq!(rep.roll_decisions, 1);
+    assert!(rep.bytes > 0);
+    assert!(dest.exists());
+    // Existing destination is never overwritten.
+    assert!(f.store.backup_to(&dest).is_err());
+
+    let conn = rusqlite::Connection::open_with_flags(
+        &dest,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    drop(conn);
+
+    // Restore = copy the backup file as cortex.db into a fresh data dir.
+    let restored_data = f._dir.path().join("restored-data");
+    fs::create_dir_all(&restored_data).unwrap();
+    fs::copy(&dest, restored_data.join("cortex.db")).unwrap();
+    let restored = Store::open(&CorePaths::new(&restored_data)).unwrap();
+    let project = restored.list_projects().unwrap().into_iter().next().unwrap();
+    let stats = restored.stats(&project.id).unwrap();
+    assert_eq!(stats.total_nodes, 2);
+    assert_eq!(stats.context_packs, 1);
+    assert_eq!(restored.roll_list(&project.id).unwrap().len(), 1);
+    let status = restored.roll_status(&project.id, "work").unwrap();
+    assert_eq!(status.active_decisions, 1);
+}
+
+#[test]
 fn iso_timestamp_matches_known_epoch() {
     use cortex_core::util::{iso_from_ms, now_iso};
     assert_eq!(iso_from_ms(0), "1970-01-01T00:00:00Z");

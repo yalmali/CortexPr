@@ -458,6 +458,16 @@ impl Store {
         if initial == SCHEMA_VERSION {
             return Ok(());
         }
+        // Best-effort consistent pre-migration backup for existing databases.
+        if initial > 0 && initial < SCHEMA_VERSION {
+            let backups = self.paths.root.join("backups");
+            if std::fs::create_dir_all(&backups).is_ok() {
+                let dest = backups.join(format!("pre-migration-v{}-{}.db", initial, now_ms()));
+                if std::fs::symlink_metadata(&dest).is_err() {
+                    let _ = self.vacuum_into(&dest);
+                }
+            }
+        }
         // Serialize migrations across processes with BEGIN IMMEDIATE + retry.
         let mut acquired = false;
         for attempt in 0..60u32 {
@@ -2249,7 +2259,94 @@ pub struct StorageOptimizeReport {
     pub wal_truncated: bool,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupReport {
+    pub path: String,
+    pub bytes: u64,
+    pub integrity_ok: bool,
+    pub schema_version: i64,
+    pub nodes: i64,
+    pub context_packs: i64,
+    pub roll_streams: i64,
+    pub roll_decisions: i64,
+    pub savings_events: i64,
+}
+
 impl Store {
+    fn vacuum_into(&self, dest: &Path) -> Result<()> {
+        let dest_str = dest
+            .to_str()
+            .ok_or_else(|| CortexError::validation("backup path must be valid UTF-8"))?;
+        self.conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        Ok(())
+    }
+
+    /// Write a consistent, read-only-verifiable backup using `VACUUM INTO`.
+    /// Refuses to overwrite an existing path or the live database itself.
+    pub fn backup_to(&self, dest: &Path) -> Result<BackupReport> {
+        if dest.as_os_str().is_empty() {
+            return Err(CortexError::validation("backup path is required"));
+        }
+        if std::fs::symlink_metadata(dest).is_ok() {
+            return Err(CortexError::validation(format!(
+                "backup destination already exists: {}",
+                dest.display()
+            )));
+        }
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let check_parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        if let (Ok(dest_dir), Ok(db_path), Ok(live_dir)) = (
+            std::fs::canonicalize(check_parent),
+            std::fs::canonicalize(&self.paths.db_path),
+            std::fs::canonicalize(self.paths.db_path.parent().unwrap_or_else(|| Path::new("."))),
+        ) {
+            if dest_dir == live_dir && dest.file_name() == db_path.file_name() {
+                return Err(CortexError::validation(
+                    "backup destination must differ from the live database",
+                ));
+            }
+        }
+        self.vacuum_into(dest)?;
+        let outcome = (|| -> Result<BackupReport> {
+            let conn = Connection::open_with_flags(
+                dest,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            let integrity: String =
+                conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            if integrity != "ok" {
+                return Err(CortexError::Config(format!(
+                    "backup integrity_check failed: {integrity}"
+                )));
+            }
+            let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let count = |table: &str| -> Result<i64> {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .map_err(Into::into)
+            };
+            Ok(BackupReport {
+                path: dest.display().to_string(),
+                bytes: std::fs::metadata(dest)?.len(),
+                integrity_ok: true,
+                schema_version,
+                nodes: count("nodes")?,
+                context_packs: count("context_packs")?,
+                roll_streams: count("roll_streams")?,
+                roll_decisions: count("roll_decisions")?,
+                savings_events: count("savings_events")?,
+            })
+        })();
+        if outcome.is_err() {
+            let _ = std::fs::remove_file(dest);
+        }
+        outcome
+    }
+
     fn db_files_bytes(&self) -> u64 {
         let mut total = 0u64;
         for name in ["cortex.db", "cortex.db-wal", "cortex.db-shm"] {

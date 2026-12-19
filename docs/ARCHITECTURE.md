@@ -59,7 +59,7 @@ skills/cortex/ SKILL.md bundled protocol
 
 ### CLI (`cortex`)
 
-Clap-based commands: `init`, `integrate` (`--apply`, `--revoke`, `list`), `mcp`, `status`, `remember`, `update`, `forget` (requires `--yes`), `search`, `pack`, `checkpoint {create,list,rollback}`, `verify`, `hygiene {scan,clean --yes}`, `skill {show,export}`, `doctor`, `eval`, `demo`. Global flags `--data-dir` (`CORTEX_HOME`) and `--project-dir` (`CORTEX_PROJECT_DIR`). Logs go to stderr; MCP stdout carries only protocol JSON.
+Clap-based commands: `init`, `integrate` (`--apply`, `--revoke`, `list`), `mcp`, `status`, `remember`, `update`, `forget` (requires `--yes`), `search`, `pack`, `checkpoint {create,list,rollback}`, `verify`, `hygiene {scan,clean --yes}`, `skill {show,export}`, `doctor`, `backup <path>` (`VACUUM INTO` + `integrity_check`; restore by copying to `<data-dir>/cortex.db`), `eval`, `demo`. Global flags `--data-dir` (`CORTEX_HOME`) and `--project-dir` (`CORTEX_PROJECT_DIR`). Logs go to stderr; MCP stdout carries only protocol JSON.
 
 ### GUI (`cortex-gui` + `apps/desktop`)
 
