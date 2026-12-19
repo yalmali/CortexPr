@@ -1231,16 +1231,20 @@ fn legacy_raw_fts_rows_are_rebuilt_with_turkish_fold_once() {
         let store = Store::open(&paths).unwrap();
         let p = store.ensure_project_at(&ws).unwrap();
         let node = remember(&store, &p.id, "fact", "Kullanıcı notu", "eski satır");
+        let seq: i64 = store
+            .conn()
+            .query_row("SELECT seq FROM nodes WHERE id = ?1", [&node], |r| r.get(0))
+            .unwrap();
         // Simulate a pre-fold FTS row containing the raw dotless-i text.
         store
             .conn()
-            .execute("DELETE FROM node_fts WHERE node_id = ?1", [&node])
+            .execute("DELETE FROM node_fts WHERE rowid = ?1", [seq])
             .unwrap();
         store
             .conn()
             .execute(
-                "INSERT INTO node_fts(node_id, title, content, summary) VALUES (?1, ?2, ?3, '')",
-                rusqlite::params![node, "Kullanıcı notu", "eski satır"],
+                "INSERT INTO node_fts(rowid, title, content, summary) VALUES (?1, ?2, ?3, '')",
+                rusqlite::params![seq, "Kullanıcı notu", "eski satır"],
             )
             .unwrap();
         store

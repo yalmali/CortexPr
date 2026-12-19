@@ -24,7 +24,7 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
 
 #[test]
 fn golden_v1_v3_v5_v6_databases_migrate_to_v7_with_backup() {
-    for version in ["v1", "v3", "v5", "v6"] {
+    for version in ["v1", "v3", "v5", "v6", "v7"] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         fs::create_dir_all(&data).unwrap();
@@ -38,7 +38,7 @@ fn golden_v1_v3_v5_v6_databases_migrate_to_v7_with_backup() {
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_version, 7, "{version}");
+        assert_eq!(user_version, 8, "{version}");
         let integrity: String = store
             .conn()
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))

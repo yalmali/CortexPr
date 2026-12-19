@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 CREATE TABLE IF NOT EXISTS nodes (
     id TEXT PRIMARY KEY,
+    seq INTEGER,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     kind TEXT NOT NULL,
     title TEXT NOT NULL,
@@ -58,7 +59,7 @@ CREATE INDEX IF NOT EXISTS idx_nodes_project_kind ON nodes(project_id, kind);
 CREATE INDEX IF NOT EXISTS idx_nodes_hash ON nodes(project_id, content_hash);
 CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(project_id, file_path);
 CREATE VIRTUAL TABLE IF NOT EXISTS node_fts USING fts5(
-    node_id UNINDEXED, title, content, summary, tokenize='unicode61 remove_diacritics 2'
+    title, content, summary, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2'
 );
 CREATE TABLE IF NOT EXISTS checkpoint_skipped_files (
     checkpoint_id TEXT NOT NULL REFERENCES checkpoints(id) ON DELETE CASCADE,
@@ -450,7 +451,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 7;
+        const SCHEMA_VERSION: i64 = 8;
         let initial = self.read_user_version()?;
         if initial > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -513,7 +514,7 @@ impl Store {
 
     /// Runs inside an open IMMEDIATE transaction; returns the pre-migration version.
     fn migrate_locked(&self) -> Result<i64> {
-        const SCHEMA_VERSION: i64 = 7;
+        const SCHEMA_VERSION: i64 = 8;
         let version = self.read_user_version()?;
         if version > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -630,6 +631,25 @@ impl Store {
                 self.conn.execute_batch(ddl)?;
             }
         }
+        // v8: stable node seq + contentless FTS5 (no duplicated text columns).
+        if !table_has_column(&self.conn, "nodes", "seq")? {
+            self.conn
+                .execute_batch("ALTER TABLE nodes ADD COLUMN seq INTEGER;")?;
+        }
+        self.conn.execute_batch(
+            "UPDATE nodes SET seq = rowid WHERE seq IS NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_seq ON nodes(seq);",
+        )?;
+        if version < 8 {
+            self.conn.execute_batch(
+                "DROP TABLE IF EXISTS node_fts;
+                 CREATE VIRTUAL TABLE node_fts USING fts5(
+                     title, content, summary, content='', contentless_delete=1,
+                     tokenize='unicode61 remove_diacritics 2'
+                 );",
+            )?;
+            self.rebuild_node_fts_folded()?;
+        }
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(version)
@@ -710,14 +730,15 @@ impl Store {
     }
 
     fn rebuild_node_fts_folded(&self) -> Result<()> {
-        let mut rows: Vec<(String, String, String, String)> = Vec::new();
+        let mut rows: Vec<(i64, String, String, String)> = Vec::new();
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, title, content, COALESCE(summary, '') FROM nodes")?;
+            let mut stmt = self.conn.prepare(
+                "SELECT seq, title, content, COALESCE(summary, '') FROM nodes
+                 WHERE seq IS NOT NULL ORDER BY seq",
+            )?;
             let iter = stmt.query_map([], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
@@ -729,11 +750,11 @@ impl Store {
         }
         self.conn.execute("DELETE FROM node_fts", [])?;
         let mut ins = self.conn.prepare(
-            "INSERT INTO node_fts(node_id, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO node_fts(rowid, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
         )?;
-        for (id, title, content, summary) in rows {
+        for (seq, title, content, summary) in rows {
             ins.execute(params![
-                id,
+                seq,
                 fold_turkish(&title),
                 fold_turkish(&content),
                 fold_turkish(&summary)
@@ -1379,18 +1400,20 @@ impl Store {
         }
 
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO nodes(id, project_id, kind, title, content, summary, status, confidence, source_url, file_path, content_hash, tags, meta, importance, access_count, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?15)",
+        let seq: i64 = tx.query_row(
+            "INSERT INTO nodes(id, seq, project_id, kind, title, content, summary, status, confidence, source_url, file_path, content_hash, tags, meta, importance, access_count, created_at, updated_at)
+             VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM nodes), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?15)
+             RETURNING seq",
             params![
                 id, project_id, kind.as_str(), title, content, summary, status, confidence,
                 source_url, file_path, content_hash, tags_json, meta_json, importance, now
             ],
+            |r| r.get(0),
         )?;
         tx.execute(
-            "INSERT INTO node_fts(node_id, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO node_fts(rowid, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
             params![
-                id,
+                seq,
                 fold_turkish(&title),
                 fold_turkish(&content),
                 fold_turkish(summary.as_deref().unwrap_or(""))
@@ -1569,7 +1592,12 @@ impl Store {
     pub fn delete_node(&self, project_id: &str, node_id: &str) -> Result<()> {
         self.get_node_scoped(project_id, node_id)?;
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM node_fts WHERE node_id = ?1", params![node_id])?;
+        let seq: i64 = tx.query_row(
+            "SELECT seq FROM nodes WHERE id = ?1 AND project_id = ?2",
+            params![node_id, project_id],
+            |r| r.get(0),
+        )?;
+        tx.execute("DELETE FROM node_fts WHERE rowid = ?1", params![seq])?;
         tx.execute(
             "DELETE FROM pack_items WHERE node_id = ?1",
             params![node_id],
@@ -1679,6 +1707,11 @@ impl Store {
         );
         let now = now_ms();
         let tx = self.conn.unchecked_transaction()?;
+        let seq: i64 = tx.query_row(
+            "SELECT seq FROM nodes WHERE id = ?1 AND project_id = ?2",
+            params![node_id, project_id],
+            |r| r.get(0),
+        )?;
         tx.execute(
             "UPDATE nodes SET title = ?1, content = ?2, summary = ?3, status = ?4, confidence = ?5, tags = ?6, updated_at = ?7, content_hash = ?8 WHERE id = ?9 AND project_id = ?10",
             params![
@@ -1687,11 +1720,11 @@ impl Store {
                 serde_json::to_string(&tags_final)?, now, content_hash, node_id, project_id
             ],
         )?;
-        tx.execute("DELETE FROM node_fts WHERE node_id = ?1", params![node_id])?;
+        tx.execute("DELETE FROM node_fts WHERE rowid = ?1", params![seq])?;
         tx.execute(
-            "INSERT INTO node_fts(node_id, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO node_fts(rowid, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
             params![
-                node_id,
+                seq,
                 fold_turkish(&title_final),
                 fold_turkish(&content_final),
                 fold_turkish(&summary_text)
@@ -1754,7 +1787,7 @@ impl Store {
             .collect::<Vec<_>>()
             .join(" OR ");
         let mut stmt = match self.conn.prepare(
-            "SELECT node_fts.node_id FROM node_fts JOIN nodes ON nodes.id = node_fts.node_id
+            "SELECT nodes.id FROM node_fts JOIN nodes ON nodes.seq = node_fts.rowid
              WHERE node_fts MATCH ?1 AND nodes.project_id = ?2
              ORDER BY bm25(node_fts) LIMIT ?3",
         ) {
@@ -2407,7 +2440,7 @@ impl Store {
             let fts_rows: i64 = self
                 .conn
                 .query_row(
-                    "SELECT COUNT(*) FROM node_fts JOIN nodes ON nodes.id = node_fts.node_id WHERE nodes.project_id = ?1",
+                    "SELECT COUNT(*) FROM node_fts JOIN nodes ON nodes.seq = node_fts.rowid WHERE nodes.project_id = ?1",
                     [project_id],
                     |r| r.get(0),
                 )
