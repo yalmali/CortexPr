@@ -660,7 +660,10 @@ impl Store {
     /// legacy savings ledger). Runs inside the same BEGIN IMMEDIATE retry
     /// discipline as migrations so concurrent first-opens converge.
     fn run_internal_maintenance(&self) -> Result<()> {
-        const MARKER: &str = "__cortex.maintenance_v1";
+        // v2: re-run once after the P1 upgrade so legacy rows written by
+        // older running processes after the P0 maintenance pass are also
+        // normalized/rebuilt.
+        const MARKER: &str = "__cortex.maintenance_v2";
         let done: Option<String> = self
             .conn
             .query_row(

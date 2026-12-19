@@ -1249,9 +1249,9 @@ fn legacy_raw_fts_rows_are_rebuilt_with_turkish_fold_once() {
             .unwrap();
         store
             .conn()
-            .execute(
-                "DELETE FROM settings WHERE key = '__cortex.maintenance_v1'",
-                [],
+            .execute_batch(
+                "DELETE FROM settings WHERE key = '__cortex.maintenance_v2';
+                 INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES ('__cortex.maintenance_v1', '1', 1);",
             )
             .unwrap();
     }

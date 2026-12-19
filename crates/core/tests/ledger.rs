@@ -358,12 +358,13 @@ fn legacy_ledger_is_recomputed_honestly_and_pack_rows_aligned() {
             rusqlite::params![f.pid, created],
         )
         .unwrap();
-    // Force the one-time maintenance pass on reopen.
+    // Simulate an upgraded P0 database (v1 marker present) that still has
+    // legacy rows written by an older running process; v2 maintenance reruns.
     f.store
         .conn()
-        .execute(
-            "DELETE FROM settings WHERE key = '__cortex.maintenance_v1'",
-            [],
+        .execute_batch(
+            "DELETE FROM settings WHERE key = '__cortex.maintenance_v2';
+             INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES ('__cortex.maintenance_v1', '1', 1);",
         )
         .unwrap();
     drop(f.store);
