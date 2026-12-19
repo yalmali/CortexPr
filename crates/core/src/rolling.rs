@@ -12,9 +12,9 @@
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{CortexError, Result};
+use crate::error::{CortexError, Result, RollConflict};
 use crate::ids::{full_hash, new_id};
-use crate::redact::{redact_secrets, sanitize_untrusted};
+use crate::redact::{redact_secrets, sanitize_untrusted, strip_control_chars};
 use crate::store::{Store, is_busy_db_error};
 use crate::util::{collapse_ws, estimate_tokens, now_ms, truncate_chars};
 
@@ -209,7 +209,7 @@ pub struct RollChunk {
     pub tokens: i64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RollDecisionInput {
     #[serde(default)]
@@ -217,6 +217,63 @@ pub struct RollDecisionInput {
     pub text: String,
     #[serde(default)]
     pub supersedes: Vec<String>,
+    /// CAS guard for superseding: expected active decision id (e.g. `"d3"`),
+    /// or `"none"` to require that no active decision exists for the key.
+    /// Omitted (`None`) keeps the legacy last-writer-wins behaviour.
+    #[serde(default)]
+    pub expected_active: Option<String>,
+}
+
+/// Attribution derived from the transport channel/environment (never from
+/// agent-supplied MCP tool arguments). Stored with every decision so multiple
+/// Cortex processes sharing one WAL database can be told apart.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RollAttribution {
+    pub actor: String,
+    pub session: String,
+    pub task: Option<String>,
+}
+
+impl RollAttribution {
+    pub fn from_channel(channel: &str) -> Self {
+        let clean_field = |raw: &str, max: usize| -> Option<String> {
+            let (redacted, _) = redact_secrets(raw);
+            let flat = collapse_ws(&strip_control_chars(&redacted));
+            let flat = flat.trim();
+            if flat.is_empty() {
+                None
+            } else {
+                Some(truncate_chars(flat, max))
+            }
+        };
+        let channel_clean: String = channel
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(24)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let channel_clean = if channel_clean.is_empty() {
+            "core".to_string()
+        } else {
+            channel_clean
+        };
+        let env_field = |key: &str, max: usize| -> Option<String> {
+            std::env::var(key).ok().and_then(|v| clean_field(&v, max))
+        };
+        let pid = std::process::id();
+        let actor =
+            env_field("CORTEX_ACTOR", 64).unwrap_or_else(|| format!("{channel_clean}#{pid}"));
+        let session = env_field("CORTEX_SESSION", 64)
+            .or_else(|| env_field("OPENCODE_SESSION_ID", 64))
+            .unwrap_or_else(|| format!("{channel_clean}#{pid}"));
+        let task = env_field("CORTEX_TASK", 120);
+        Self {
+            actor,
+            session,
+            task,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +285,9 @@ pub struct RollDecision {
     pub status: String,
     pub supersedes: Vec<String>,
     pub superseded_by: Option<String>,
+    pub actor: String,
+    pub session: String,
+    pub task: Option<String>,
     pub created_at: i64,
 }
 
@@ -588,7 +648,7 @@ impl Store {
 
     fn roll_active_decisions(&self, project_id: &str, stream: &str) -> Result<Vec<RollDecision>> {
         let mut stmt = self.conn.prepare(
-            "SELECT seq, key, text, supersedes, created_at
+            "SELECT seq, key, text, supersedes, actor, session, task, created_at
              FROM roll_decisions WHERE project_id = ?1 AND stream = ?2 AND status = 'active'
              ORDER BY seq ASC",
         )?;
@@ -604,7 +664,10 @@ impl Store {
                 status: "active".into(),
                 supersedes,
                 superseded_by: None,
-                created_at: r.get(4)?,
+                actor: r.get(4)?,
+                session: r.get(5)?,
+                task: r.get(6)?,
+                created_at: r.get(7)?,
             })
         })?;
         let mut out = Vec::new();
@@ -911,6 +974,27 @@ impl Store {
         keep_recent_tokens: Option<usize>,
         decisions: &[RollDecisionInput],
     ) -> Result<RollCompactReport> {
+        let attribution = RollAttribution::from_channel("core");
+        self.roll_compact_with_attribution(
+            project_id,
+            stream,
+            summary,
+            keep_recent_tokens,
+            decisions,
+            &attribution,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn roll_compact_with_attribution(
+        &self,
+        project_id: &str,
+        stream: &str,
+        summary: Option<&str>,
+        keep_recent_tokens: Option<usize>,
+        decisions: &[RollDecisionInput],
+        attribution: &RollAttribution,
+    ) -> Result<RollCompactReport> {
         self.rolling_enabled()?;
         self.require_project(project_id)?;
         let stream = normalize_stream(stream)?;
@@ -1190,6 +1274,8 @@ impl Store {
                 key.as_deref(),
                 decision_text,
                 &input.supersedes,
+                input.expected_active.as_deref(),
+                attribution,
                 now,
             )?);
         }
@@ -1244,6 +1330,17 @@ impl Store {
         project_id: &str,
         stream: &str,
         input: &RollDecisionInput,
+    ) -> Result<RollDecision> {
+        let attribution = RollAttribution::from_channel("core");
+        self.roll_decide_with_attribution(project_id, stream, input, &attribution)
+    }
+
+    pub fn roll_decide_with_attribution(
+        &self,
+        project_id: &str,
+        stream: &str,
+        input: &RollDecisionInput,
+        attribution: &RollAttribution,
     ) -> Result<RollDecision> {
         self.rolling_enabled()?;
         self.require_project(project_id)?;
@@ -1321,6 +1418,8 @@ impl Store {
             key.as_deref(),
             &text,
             &input.supersedes,
+            input.expected_active.as_deref(),
+            attribution,
             now,
         )?;
         tx.commit()?;
@@ -1713,6 +1812,42 @@ impl Store {
     }
 }
 
+fn roll_conflict_error(
+    project_id: &str,
+    stream: &str,
+    key: Option<&str>,
+    expected: Option<i64>,
+    actual: Option<i64>,
+    context: &str,
+) -> CortexError {
+    let expected_id = expected.map(decision_id);
+    let actual_id = actual.map(decision_id);
+    let key_note = key.map(|k| format!(" key '{k}'")).unwrap_or_default();
+    let message = match (&expected_id, &actual_id) {
+        (Some(exp), Some(act)) => format!(
+            "rolling conflict on stream '{stream}'{key_note}: expected active {exp} but current active is {act} ({context}); re-read roll render and retry"
+        ),
+        (None, Some(act)) => format!(
+            "rolling conflict on stream '{stream}'{key_note}: expected no active decision but current active is {act} ({context}); re-read roll render and retry"
+        ),
+        (Some(exp), None) => format!(
+            "rolling conflict on stream '{stream}'{key_note}: expected active {exp} but no active decision exists ({context}); re-read roll render and retry"
+        ),
+        (None, None) => format!(
+            "rolling conflict on stream '{stream}'{key_note}: expected no active decision ({context})"
+        ),
+    };
+    CortexError::conflict(RollConflict {
+        project_id: project_id.to_string(),
+        stream: stream.to_string(),
+        key: key.map(str::to_string),
+        expected_active: expected_id,
+        actual_active: actual_id,
+        message,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn insert_decision_tx(
     tx: &rusqlite::Transaction<'_>,
     project_id: &str,
@@ -1720,6 +1855,8 @@ fn insert_decision_tx(
     key: Option<&str>,
     text: &str,
     supersedes: &[String],
+    expected_active: Option<&str>,
+    attribution: &RollAttribution,
     now: i64,
 ) -> Result<RollDecision> {
     let seq: i64 = tx
@@ -1730,9 +1867,26 @@ fn insert_decision_tx(
         )
         .optional()?
         .ok_or_else(|| CortexError::NotFound(format!("roll stream '{stream}'")))?;
+    let expected_seq: Option<Option<i64>> = match expected_active {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                Some(None)
+            } else {
+                Some(Some(parse_decision_seq(trimmed)?))
+            }
+        }
+    };
+    if expected_seq.is_some() && key.is_none() && supersedes.len() > 1 {
+        return Err(CortexError::validation(
+            "expected_active supports the same-key supersede or a single explicit supersede target",
+        ));
+    }
     let mut targets: Vec<i64> = Vec::new();
+    let mut key_active: Option<i64> = None;
     if let Some(key) = key {
-        let existing: Option<i64> = tx
+        key_active = tx
             .query_row(
                 "SELECT seq FROM roll_decisions
                  WHERE project_id = ?1 AND stream = ?2 AND key = ?3 AND status = 'active'
@@ -1741,33 +1895,66 @@ fn insert_decision_tx(
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(existing_seq) = existing {
+        if let Some(existing_seq) = key_active {
             targets.push(existing_seq);
         }
     }
     for raw in supersedes {
         let target = parse_decision_seq(raw)?;
-        let status: Option<String> = tx
+        let row: Option<(String, Option<i64>)> = tx
             .query_row(
-                "SELECT status FROM roll_decisions WHERE project_id = ?1 AND stream = ?2 AND seq = ?3",
+                "SELECT status, superseded_by FROM roll_decisions
+                 WHERE project_id = ?1 AND stream = ?2 AND seq = ?3",
                 params![project_id, stream, target],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        match status.as_deref() {
+        match row {
             None => {
                 return Err(CortexError::validation(format!(
                     "decision '{}' not found in stream '{stream}'",
                     decision_id(target)
                 )));
             }
-            Some("active") => targets.push(target),
-            Some(_) => {
+            Some((status, _)) if status == "active" => targets.push(target),
+            Some((_, superseded_by)) => {
+                if let Some(expected) = expected_seq {
+                    let actual = superseded_by.or(key_active);
+                    if expected != actual {
+                        return Err(roll_conflict_error(
+                            project_id,
+                            stream,
+                            key,
+                            expected,
+                            actual,
+                            "supersede target is already superseded",
+                        ));
+                    }
+                }
                 return Err(CortexError::validation(format!(
                     "decision '{}' is already superseded",
                     decision_id(target)
                 )));
             }
+        }
+    }
+    if let Some(expected) = expected_seq {
+        let actual = if key.is_some() {
+            key_active
+        } else if supersedes.is_empty() {
+            None
+        } else {
+            targets.first().copied()
+        };
+        if expected != actual {
+            return Err(roll_conflict_error(
+                project_id,
+                stream,
+                key,
+                expected,
+                actual,
+                "compare-and-swap failed",
+            ));
         }
     }
     targets.sort_unstable();
@@ -1783,8 +1970,8 @@ fn insert_decision_tx(
     }
     let supersedes_json = serde_json::to_string(&supersedes_ids)?;
     tx.execute(
-        "INSERT INTO roll_decisions(project_id, stream, seq, key, text, status, supersedes, superseded_by, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, NULL, ?7, ?7)",
+        "INSERT INTO roll_decisions(project_id, stream, seq, key, text, status, supersedes, superseded_by, actor, session, task, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, NULL, ?7, ?8, ?9, ?10, ?10)",
         params![
             project_id,
             stream,
@@ -1792,6 +1979,9 @@ fn insert_decision_tx(
             key,
             text,
             supersedes_json,
+            attribution.actor,
+            attribution.session,
+            attribution.task,
             now
         ],
     )?;
@@ -1806,6 +1996,9 @@ fn insert_decision_tx(
         status: "active".into(),
         supersedes: supersedes_ids,
         superseded_by: None,
+        actor: attribution.actor.clone(),
+        session: attribution.session.clone(),
+        task: attribution.task.clone(),
         created_at: now,
     })
 }
@@ -2274,6 +2467,7 @@ mod tests {
             key: key.map(str::to_string),
             text: text.to_string(),
             supersedes: supersedes.iter().map(|s| s.to_string()).collect(),
+            expected_active: None,
         }
     }
 

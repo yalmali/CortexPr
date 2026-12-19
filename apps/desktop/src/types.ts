@@ -650,6 +650,7 @@ export interface RollDecisionInput {
   key?: string;
   text: string;
   supersedes?: string[];
+  expectedActive?: string | null;
 }
 
 export interface RollDecision {
@@ -659,6 +660,9 @@ export interface RollDecision {
   status: string;
   supersedes: string[];
   supersededBy: string | null;
+  actor?: string;
+  session?: string;
+  task?: string | null;
   createdAt: number;
 }
 

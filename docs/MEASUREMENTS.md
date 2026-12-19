@@ -57,7 +57,7 @@ Built-in 20-query bilingual (10 EN + 10 TR) golden set over 20 synthetic dev not
 
 - Context pack soft budget respected in tests: budget 700 → `tokens_est` ≤ 750 even with long fact/decision/dead-end contents; six sections rendered with provenance; naive baseline (sum of all node title+content tokens) > pack tokens once memory is non-trivial.
 - `context_pack` on the demo with budget 1000 includes facts, decisions, dead ends and focused `store.rs` file context.
-- Direct `tools/list` cost is 4,170 bytes JSON (~952 o200k tokens, ~1,043 by chars/4) when full schemas are exposed; in OpenCode Code Mode the tools are listed compactly in the catalog (R17 live measurement: ~9 marginal tokens on 2.5.0, ~2 on 2.6.3), so the per-request cost is far lower. The bundled skill description is ~56 chars/4 tokens (earlier ~35–50 provider tokens); the skill body is 7,609 bytes (~1,893 chars/4 tokens after the Phase 6 edits) and loads only on invocation.
+- Direct `tools/list` cost is 4,170 bytes JSON (~952 o200k tokens, ~1,043 by chars/4) when full schemas are exposed; in OpenCode Code Mode the tools are listed compactly in the catalog (R17 live measurement: ~9 marginal tokens on 2.5.0, ~2 on 2.6.3), so the per-request cost is far lower. The bundled skill description is ~56 chars/4 tokens (earlier ~35–50 provider tokens); the skill body is 7,844 bytes (~1,951 chars/4 tokens after the Phase 6 edits) and loads only on invocation.
 
 ## 5. Frontend and Tauri checks
 

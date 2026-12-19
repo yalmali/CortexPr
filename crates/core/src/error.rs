@@ -1,5 +1,21 @@
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
+/// Structured compare-and-swap conflict for rolling decisions. Returned when
+/// `expected_active` no longer matches the current active decision, so two
+/// concurrent writers cannot silently overwrite each other.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RollConflict {
+    pub project_id: String,
+    pub stream: String,
+    pub key: Option<String>,
+    pub expected_active: Option<String>,
+    pub actual_active: Option<String>,
+    pub message: String,
+}
+
 /// Typed errors for the core. User-facing messages are short and actionable;
 /// internal errors never include secrets or file contents.
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +38,8 @@ pub enum CortexError {
     PathEscape(PathBuf),
     #[error("config error: {0}")]
     Config(String),
+    #[error("{}", .0.message)]
+    Conflict(Box<RollConflict>),
 }
 
 impl CortexError {
@@ -33,6 +51,9 @@ impl CortexError {
     }
     pub fn security(msg: impl Into<String>) -> Self {
         Self::Security(msg.into())
+    }
+    pub fn conflict(conflict: RollConflict) -> Self {
+        Self::Conflict(Box::new(conflict))
     }
 }
 

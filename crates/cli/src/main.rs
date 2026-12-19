@@ -588,6 +588,9 @@ enum RollAction {
         /// Decision ids to supersede (repeatable, e.g. --supersedes d1 --supersedes d2)
         #[arg(long = "supersedes")]
         supersedes: Vec<String>,
+        /// CAS guard: expected active decision id (e.g. d3) or "none"
+        #[arg(long = "expected-active")]
+        expected_active: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1888,6 +1891,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                     text,
                     file,
                     supersedes,
+                    expected_active,
                     json,
                 } => {
                     let text = read_side_text(text, file)?
@@ -1896,8 +1900,14 @@ fn run(cli: Cli) -> AnyResult<()> {
                         key,
                         text,
                         supersedes,
+                        expected_active,
                     };
-                    let d = store.roll_decide(pid, &stream, &input)?;
+                    let d = store.roll_decide_with_attribution(
+                        pid,
+                        &stream,
+                        &input,
+                        &cortex_core::rolling::RollAttribution::from_channel("cli"),
+                    )?;
                     if json {
                         print_json(&serde_json::to_value(&d)?)?;
                     } else {

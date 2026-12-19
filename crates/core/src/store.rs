@@ -271,6 +271,9 @@ CREATE TABLE IF NOT EXISTS roll_decisions (
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','superseded')),
     supersedes TEXT NOT NULL DEFAULT '[]',
     superseded_by INTEGER,
+    actor TEXT NOT NULL DEFAULT '',
+    session TEXT NOT NULL DEFAULT '',
+    task TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY(project_id, stream, seq),
@@ -447,7 +450,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 6;
+        const SCHEMA_VERSION: i64 = 7;
         let initial = self.read_user_version()?;
         if initial > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -510,7 +513,7 @@ impl Store {
 
     /// Runs inside an open IMMEDIATE transaction; returns the pre-migration version.
     fn migrate_locked(&self) -> Result<i64> {
-        const SCHEMA_VERSION: i64 = 6;
+        const SCHEMA_VERSION: i64 = 7;
         let version = self.read_user_version()?;
         if version > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -610,6 +613,22 @@ impl Store {
             self.conn.execute_batch(
                 "ALTER TABLE roll_streams ADD COLUMN next_decision_seq INTEGER NOT NULL DEFAULT 1;",
             )?;
+        }
+        // v7: roll decision attribution (actor/session/task derived from channel).
+        for (col, ddl) in [
+            (
+                "actor",
+                "ALTER TABLE roll_decisions ADD COLUMN actor TEXT NOT NULL DEFAULT '';",
+            ),
+            (
+                "session",
+                "ALTER TABLE roll_decisions ADD COLUMN session TEXT NOT NULL DEFAULT '';",
+            ),
+            ("task", "ALTER TABLE roll_decisions ADD COLUMN task TEXT;"),
+        ] {
+            if !table_has_column(&self.conn, "roll_decisions", col)? {
+                self.conn.execute_batch(ddl)?;
+            }
         }
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;

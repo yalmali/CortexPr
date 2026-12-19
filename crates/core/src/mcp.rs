@@ -319,6 +319,8 @@ struct RollArgs {
     #[serde(default)]
     supersedes: Vec<String>,
     #[serde(default)]
+    expected_active: Option<String>,
+    #[serde(default)]
     decisions: Vec<crate::rolling::RollDecisionInput>,
 }
 
@@ -536,7 +538,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "block_seq": { "type": "integer", "minimum": 1, "description": "For expand: block sequence number (default: latest block)." },
                     "key": { "type": "string", "description": "For decide: topic key; reusing an active key supersedes that decision." },
                     "supersedes": { "type": "array", "items": { "type": "string" }, "description": "For decide: decision ids (d1, d2...) to supersede." },
-                    "decisions": { "type": "array", "maxItems": 20, "description": "For compact: structured decisions recorded atomically with the new block. Same key or supersedes ids mark older decisions superseded; render shows only active ones.", "items": { "type": "object", "properties": { "key": { "type": "string" }, "text": { "type": "string" }, "supersedes": { "type": "array", "items": { "type": "string" } } }, "required": ["text"], "additionalProperties": false } }
+                    "expected_active": { "type": "string", "description": "For decide: CAS guard — expected active decision id (e.g. d3) or 'none' when no active decision exists; mismatch returns a structured conflict. Omit for legacy last-writer-wins." },
+                    "decisions": { "type": "array", "maxItems": 20, "description": "For compact: structured decisions recorded atomically with the new block. Same key or supersedes ids mark older decisions superseded; render shows only active ones.", "items": { "type": "object", "properties": { "key": { "type": "string" }, "text": { "type": "string" }, "supersedes": { "type": "array", "items": { "type": "string" } }, "expected_active": { "type": "string" } }, "required": ["text"], "additionalProperties": false } }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -1240,12 +1243,13 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         Ok(out)
                     }
                     "compact" => {
-                        let rep = store.roll_compact(
+                        let rep = store.roll_compact_with_attribution(
                             project_id,
                             stream,
                             a.summary.as_deref(),
                             a.keep_recent_tokens.map(|v| v as usize),
                             &a.decisions,
+                            &crate::rolling::RollAttribution::from_channel("mcp"),
                         )?;
                         let mut out = format!(
                             "compacted {} chunk(s) (seq {}-{}) into block #{} [{}] {} -> {} tok (saved ~{}); blocks={} tail={} chunk(s)/{} tok; prefix_hash={}",
@@ -1298,8 +1302,14 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                             key: a.key,
                             text,
                             supersedes: a.supersedes,
+                            expected_active: a.expected_active,
                         };
-                        let d = store.roll_decide(project_id, stream, &input)?;
+                        let d = store.roll_decide_with_attribution(
+                            project_id,
+                            stream,
+                            &input,
+                            &crate::rolling::RollAttribution::from_channel("mcp"),
+                        )?;
                         Ok(format!(
                             "decision [{}] recorded on stream '{}'{}: {}{}",
                             d.id,
@@ -1425,6 +1435,14 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
     };
     match result {
         Ok(text) => tool_result(text, false),
+        Err(CortexError::Conflict(conflict)) => tool_result(
+            serde_json::to_string(&json!({
+                "error": "conflict",
+                "conflict": conflict.as_ref(),
+            }))
+            .unwrap_or_else(|_| conflict.message.clone()),
+            true,
+        ),
         Err(e) => tool_error(e.to_string()),
     }
 }
@@ -1479,6 +1497,40 @@ fn rpc_err(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+/// Per-connection MCP session state. The tool catalog is snapshotted at
+/// `initialize`, which keeps the declared `tools.listChanged: false` truthful:
+/// mid-session settings flips only take effect in the next session.
+#[derive(Debug, Clone, Default)]
+pub struct McpSession {
+    tools: Option<Vec<Value>>,
+    catalog_hash: Option<String>,
+}
+
+impl McpSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_snapshot(&mut self, store: &Store) -> &[Value] {
+        if self.tools.is_none() {
+            let defs = tool_definitions_for(store);
+            self.catalog_hash = Some(tool_catalog_hash(&defs));
+            self.tools = Some(defs);
+        }
+        self.tools.as_deref().unwrap_or(&[])
+    }
+
+    pub fn catalog_hash(&self) -> Option<String> {
+        self.catalog_hash.clone()
+    }
+}
+
+/// Deterministic hash of a tool catalog (`{"tools":[...]}` compact JSON).
+pub fn tool_catalog_hash(tools: &[Value]) -> String {
+    let payload = serde_json::to_string(&json!({ "tools": tools })).unwrap_or_default();
+    crate::ids::short_hash(&[payload.as_bytes()])
+}
+
 /// Server instructions, plus a non-fatal warning when the host cwd differs
 /// from the project bound with `--project-dir` (a global/mis-scoped entry).
 fn server_instructions_for(store: &Store, project_id: &str) -> String {
@@ -1501,9 +1553,21 @@ fn server_instructions_for(store: &Store, project_id: &str) -> String {
     out
 }
 
-/// Handle a single JSON-RPC message. Returns `None` for notifications and
-/// for lifecycle messages that do not expect a reply.
+/// Handle a single JSON-RPC message using a fresh session (one-shot callers and
+/// tests). Stateful stdio servers should use `handle_rpc_with_session`.
 pub fn handle_rpc(store: &Store, project_id: &str, msg: &Value, version: &str) -> Option<Value> {
+    let mut session = McpSession::new();
+    handle_rpc_with_session(store, project_id, msg, version, &mut session)
+}
+
+/// Handle a single JSON-RPC message with per-session tool catalog snapshot.
+pub fn handle_rpc_with_session(
+    store: &Store,
+    project_id: &str,
+    msg: &Value,
+    version: &str,
+    session: &mut McpSession,
+) -> Option<Value> {
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let id = msg.get("id").cloned();
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -1525,6 +1589,8 @@ pub fn handle_rpc(store: &Store, project_id: &str, msg: &Value, version: &str) -
             } else {
                 MCP_PROTOCOL_DEFAULT.to_string()
             };
+            // Snapshot the visible catalog at initialize.
+            session.ensure_snapshot(store);
             Some(rpc_ok(
                 id,
                 json!({
@@ -1540,7 +1606,10 @@ pub fn handle_rpc(store: &Store, project_id: &str, msg: &Value, version: &str) -
             ))
         }
         "ping" => Some(rpc_ok(id, json!({}))),
-        "tools/list" => Some(rpc_ok(id, json!({ "tools": tool_definitions_for(store) }))),
+        "tools/list" => {
+            let tools = session.ensure_snapshot(store).to_vec();
+            Some(rpc_ok(id, json!({ "tools": tools })))
+        }
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned();
@@ -1557,7 +1626,8 @@ pub fn handle_rpc(store: &Store, project_id: &str, msg: &Value, version: &str) -
                     &format!("unknown tool '{}'", truncate_chars(name, 60)),
                 ));
             }
-            let available = tool_definitions_for(store)
+            let available = session
+                .ensure_snapshot(store)
                 .iter()
                 .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(name));
             if !available {
@@ -1679,6 +1749,7 @@ pub fn serve_stdio(
         let _ = store.prewarm(&project_id);
     }
     let mut raw = Vec::new();
+    let mut session = McpSession::new();
     loop {
         match read_bounded_line(&mut input, &mut raw, MAX_LINE_BYTES)? {
             None => break,
@@ -1715,7 +1786,9 @@ pub fn serve_stdio(
         if msg.get("method").and_then(|m| m.as_str()) == Some("exit") {
             break;
         }
-        if let Some(resp) = handle_rpc(&store, &project_id, &msg, version) {
+        if let Some(resp) =
+            handle_rpc_with_session(&store, &project_id, &msg, version, &mut session)
+        {
             writeln!(output, "{}", resp)?;
             output.flush()?;
         }

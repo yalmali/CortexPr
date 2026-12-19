@@ -1311,6 +1311,7 @@ fn backup_via_vacuum_into_is_integrity_checked_and_restorable() {
                 key: Some("backup".into()),
                 text: "Use cortex backup before risky changes".into(),
                 supersedes: vec![],
+                expected_active: None,
             },
         )
         .unwrap();

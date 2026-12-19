@@ -870,12 +870,13 @@ async fn roll_compact(
 ) -> Result<RollCompactReport, String> {
     run_store(state, move |store| {
         store
-            .roll_compact(
+            .roll_compact_with_attribution(
                 &project,
                 &stream,
                 summary.as_deref().filter(|s| !s.trim().is_empty()),
                 keep_recent_tokens.map(|v| v as usize),
                 &[],
+                &cortex_core::rolling::RollAttribution::from_channel("gui"),
             )
             .map_err(|e| e.to_string())
     })
@@ -891,7 +892,12 @@ async fn roll_decide(
 ) -> Result<RollDecision, String> {
     run_store(state, move |store| {
         store
-            .roll_decide(&project, &stream, &input)
+            .roll_decide_with_attribution(
+                &project,
+                &stream,
+                &input,
+                &cortex_core::rolling::RollAttribution::from_channel("gui"),
+            )
             .map_err(|e| e.to_string())
     })
     .await
