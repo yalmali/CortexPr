@@ -1,6 +1,8 @@
 # Cortex Architecture
 
-**Status:** v0.1 working prototype (18 Dec 2026) · **License:** MIT · **Core:** Rust 2024 edition (MSRV 1.92) · **GUI:** Tauri 2 + React 19 + Three.js
+**Status:** v0.1 core (18 Dec 2026) + Phase 3 "Orchestrator Brain" working tree (19 Dec 2026) · **License:** MIT · **Core:** Rust 2024 edition (MSRV 1.92) · **GUI:** Tauri 2 + React 19 + Three.js
+
+> All sections before the "Phase 3 — Orchestrator Brain" section describe the frozen v0.1 baseline (7 tools, 24 Tauri commands, 49 tests, f32 embeddings, no network code); the Phase 3 additions (schema v3, settings/flags, 11-tool dynamic MCP catalog, skill router/vault, code brain, savings ledger, extension hub, storage optimizer, GUI tabs) are documented in the "Phase 3 — Orchestrator Brain" section at the end of this file. Where the two differ (e.g. 7 vs up to 11 MCP tools, 24 vs 54 Tauri commands, f32 vs int8 embeddings), the Phase 3 section is current.
 
 Cortex is a two-layer local application for vibe coders:
 
@@ -19,7 +21,7 @@ The design is deliberately "small engine, thin shell": every feature must be use
 | **Truth by construction** | `remember` rejects `verified`/`derived` without a `source_url` or existing `evidence_ids`; defaults claims to `hypothesis` and facts to `unverified`; contradictions are explicit edges; context packs label unverified/hypothesis/refuted items. |
 | **Budgeted context, not context dumps** | `context_pack` ranks nodes with hybrid lexical + semantic relevance, kind/status priors and focus-file boosts, then fills six weighted sections under a token estimate and records the pack for savings analytics. |
 | **Reversible safety** | Checkpoints snapshot files into zstd blobs keyed by BLAKE3. Rollback first snapshots current state (recovery checkpoint), then restores modified/deleted files and removes files created after the checkpoint. `verify` auto-rolls back failed checks. |
-| **Terse by default** | Seven MCP tools with short descriptions; one lazily-loaded skill; one short protocol resource. Core knowledge lives in a small database, not in always-on prompts. |
+| **Terse by default** | v0.1: seven MCP tools with short descriptions (Phase 3: up to 11, with optional modules hidden by settings); one lazily-loaded skill; one short protocol resource. Core knowledge lives in a small database, not in always-on prompts. |
 | **Least privilege shell** | Tauri capabilities contain only `core:default`; no shell/fs/http plugins; all state changes go through narrow, validated commands; strict production CSP. |
 | **Fail closed on paths, fail open on UX** | Path escapes, symlinks and manifest tampering are refused. Rollback/recovery, config merge backups and idempotent edits avoid destructive surprises. Agent-facing tools return actionable errors instead of crashing. |
 | **No junk in user repos** | DB, blobs, checkpoints and skill files live under the data/config dirs. Project folders only ever contain user source files; hygiene cleans only high-confidence junk. |
@@ -221,3 +223,113 @@ See [`SECURITY.md`](SECURITY.md) for the threat model and audit findings. Key ar
 - **Total: 49 tests** (20 unit + 27 integration + 2 API/demo); A2 Phase 2 snapshot verified 45/45 before the final four integrity regression tests were added.
 - CLI + MCP end-to-end smoke checks performed manually (documented in [`MEASUREMENTS.md`](MEASUREMENTS.md)): init, JSONC integrate preview/apply with comment preservation, MCP initialize/tools/list/call flow, checkpoint→verify fail→auto-rollback.
 - CI: `cargo fmt --all -- --check`, `cargo clippy -p cortex-core -p cortex-cli --all-targets -- -D warnings`, `cargo test -p cortex-core -p cortex-cli`, frontend `npm run build`, `cargo check -p cortex-gui --features tauri/custom-protocol`, `cargo clippy -p cortex-gui -- -D warnings`, `cargo audit`, `npm audit --audit-level=high`; GitHub Actions pinned by commit SHA; `cargo deny` + fuzzing planned for v0.2.
+
+---
+
+# Phase 3 — Orchestrator Brain (working tree, 19 Dec 2026)
+
+Phase 3 turns Cortex from a memory + safety companion into a small orchestration layer for AI agents: it routes skills, indexes code into a symbol/block graph, records token savings honestly, hides feature tools that are not enabled, manages optional extensions and compacts its own storage. v0.1 modules are unchanged in intent; this section documents the additions.
+
+## 1. Schema v3 (`crates/core/src/store.rs`)
+
+`SCHEMA_VERSION = 3`. Opening an older DB runs `CREATE TABLE IF NOT EXISTS` then one-time migrations: checkpoint `mode` column (v1→v2) and legacy f32 embedding requantization + `VACUUM` (v2→v3). New tables:
+
+| Table | Purpose |
+|---|---|
+| `settings(key, value, updated_at)` | Validated feature flags/settings as compact JSON scalars. |
+| `savings_events(...)` | Token savings ledger: project, category, `label` (`estimated` / `measured_counterfactual` / `observed`), counterfactual kind, baseline/used/saved/overhead/net tokens, `value_delivered`, bounded detail, timestamp. |
+| `skills(...)` | Skill registry: name, description, nested `category_path` (manual-override flag), tags, source path/kind/scope, managed-vault flag, enabled flag, content hash, body chars/tokens, origin path, use count, timestamps. |
+| `code_files(project_id, path, lang, size, lines, tokens, sha, mtime, indexed_at, symbols_count)` | Incremental file index keyed by `(project_id, path)`; `size+mtime` skips unchanged files; `sha` is BLAKE3 of content. |
+| `code_symbols(id, project_id, file_path, name, kind, parent, start_line, end_line, start_col, end_col, signature, preview, snippet_hash, tokens)` | Symbol/block table; ids are content-addressed short hashes including project, path, kind, qualified name and start line. |
+| `code_fts` (FTS5) | Lexical search over symbol name, signature, preview and file path (`unicode61 remove_diacritics 2`). |
+| `code_edges(project_id, file_path, from_symbol, to_name, to_symbol, relation, created_at)` | Lexical graph: `imports` edges and `calls` edges (regex-extracted call-like names; resolved to a symbol id when a unique matching name exists). |
+| `extensions(...)` | Extension registry: built-in/custom, source URL, binary, install hint, MCP entry JSON, enabled/installed/integrated/status/detail, timestamps. |
+| `extension_events(id, extension_id, action, outcome, detail, created_at)` | Append-only audit trail for install/detect/integrate actions. |
+
+## 2. Core modules added
+
+| Module | Responsibility |
+|---|---|
+| `settings.rs` | Canonical `SETTINGS` definitions (bool/int with category, label, description, bounds, defaults), validated get/set/reset/list, `set_setting_auto` for CLI/GUI/MCP inputs. |
+| `savings.rs` | `record_savings` / `record_savings_ex`, per-project summary grouped by category+label, recent events, computed current-state savings (skills hidden in vault, hidden tool schema payload), honest token-estimator and disclaimer strings. |
+| `skills.rs` | Built-in nested taxonomy (~20 categories, 2 levels built-in; manual category overrides accept up to 3 levels), frontmatter parser (quoted/literal/folded values, tag normalisation), deterministic keyword + hash-embedding classifier with deepest-specific-match preference, host root discovery (OpenCode, Claude Code, Agent Skills, project-local, `CORTEX_SKILLS_EXTRA`), incremental sync, hybrid search with word-aware lexical matching + embeddings, compact cards, hidden-vault adopt/restore, manual category override, enable/disable. |
+| `code_index.rs` | Incremental tree-sitter indexer (Rust, TypeScript, TSX, JavaScript, Python), symbol extractor (functions, methods, structs, classes, interfaces, enums, types, traits, modules, constants, macros, Rust impl/trait methods), import/call extraction, hybrid lexical search with BM25 + name boosts and LIKE fallback, block read, outline, references, hash-guarded batched edits with automatic checkpoint. |
+| `extensions.rs` | Built-in pinned DeskDive manifest (v0.4.0, official GitHub release assets with size + SHA-256 per platform), download/verify/extract/probe installer (no shell script), OpenCode MCP merge/remove, custom MCP entry validation/add/remove/enable, audit events, read-only formatters for MCP `ext`. |
+
+### 2.1 Settings and feature flags
+
+`SETTINGS` currently defines 14 keys: `context.include_code`, `context.include_skills`, `code.enabled`, `code.auto_index`, `code.auto_checkpoint`, `code.max_file_kb` (16–2048, default 256), `skills.enabled`, `skills.auto_scan`, `skills.suggest`, `skills.max_suggestions` (1–8, default 3), `savings.enabled`, `extensions.enabled`, `cache.local_prewarm`, `tools.dynamic_catalog`. Every key is read at runtime by the core/MCP layer:
+
+- `code.enabled=false` hides the `code` tool, rejects code edits/indexing, and disables context-pack code snippets.
+- `skills.enabled=false` hides the `skill` tool and suppresses suggestions; `skills.auto_scan=false` skips the MCP-start read-only skill scan.
+- `extensions.enabled=false` hides the `ext` tool and rejects calls.
+- `savings.enabled=false` stops ledger writes while keeping earlier events visible.
+- `tools.dynamic_catalog=false` advertises all 11 tools regardless of module flags.
+- `cache.local_prewarm` only warms local SQLite/FTS/embeddings at MCP start; Cortex intentionally sends **no provider prompt-cache pings** (R26 found no documented TTL renewal for DeepSeek/OpenAI/Gemini and wasted spend risk; only Anthropic has a documented TTL refresh mechanism, not enabled here).
+
+Settings are user-controlled through GUI Settings → Features and `cortex settings ...`; the MCP `settings` tool is **read-only** (`list`/`get`).
+
+### 2.2 MCP surface (11 tools, dynamically advertised)
+
+Core: `context_pack`, `remember`, `search`, `link`, `checkpoint`, `verify`, `hygiene`. Optional feature tools: `code`, `skill`, `ext`. Always available: `settings` (read-only).
+
+- `tool_definitions_for(store)` filters optional tools by flags; `handle_rpc` `tools/list` returns only visible tools and `tools/call` rejects hidden tools with JSON-RPC error `-32602 "tool not available in current settings"` before dispatch. `call_tool` also checks the feature flag defensively.
+- `context_pack` gains `preview: true` (build without recording analytics or savings rows). Its text can include two optional budgeted blocks after the six memory sections: `## Suggested Skills` (at most `skills.max_suggestions` compact cards, each ≤2 lines; block admitted only if ≤ budget/5) and `## Code Snippets` (symbol-level blocks from focus files and relevant lexical hits; code budget = 20% of pack budget clamped to 60–500 tokens; snippets whose block would exceed the budget are skipped).
+- `remember` accepts either the legacy single-item fields or `items[]` (1–50 items). Batch mode saves items independently, reports per-item errors, returns a compact header `batch: saved k/n in one call`, and records an estimated `remember_batch` event when ≥2 items succeed in one call.
+- `code` actions: `index`, `stats`, `search`, `read`, `outline`, `refs`, `edit`. `read` takes `id` (symbol block) or `file` + `start_line`/`end_line`; `edit` accepts `edits[]` (≤12) or a single `new_text` with `id`/`file`+range+`sha`. Search/read record savings events (`code_search`, `code_read`).
+- `skill` actions: `search`, `tree`, `list`, `load`, `stats`, `sync`. Only compact cards are listed; `load` returns the body (frontmatter stripped) and increments `use_count`. Adopt/restore/category/enable/disable/forget are CLI/GUI only (deliberate: the AI tool is not destructive).
+- `settings` actions: `list`, `get` (read-only). `ext` actions: `list`, `describe` (read-only).
+
+### 2.3 Context-pack integration and savings accounting
+
+Baseline/counterfactual rules (also returned in the ledger rows):
+
+| Category | Baseline | Actual | Label |
+|---|---|---|---|
+| `context_pack` | sum of all node title+content tokens + full text tokens of files represented in injected code snippets | rendered pack token estimate | estimated |
+| `skill_route` | sum of body tokens of suggested skills | skill-card block tokens (only recorded when baseline > actual) | estimated |
+| `code_search` | full tokens of distinct matched files | compact hit-card tokens | estimated |
+| `code_read` | full file token baseline of the block's file | rendered block tokens | estimated |
+| `remember_batch` | 120 tokens × saved items (per-call overhead estimate) | 120 tokens (one call) | estimated |
+| `tools_hidden_by_settings` (computed, not ledgered per request) | full 11-tool `tools/list` payload tokens | visible `tools/list` payload tokens | measured_counterfactual (deterministic chars/4 count of real JSON) |
+| `skills_hidden_in_vault` (computed) | estimate of `name: description` for managed skills | 0 (host no longer lists them) | estimated |
+
+No event is written when baseline is zero; in particular a pack that selects zero memory items writes no `context_pack` event for memory (only code-file baseline if snippets were actually included, and the skill-card event separately). The ledger stores a label per event; `by_category` keeps label splits, while `savingsSummary` top-level totals sum rows across labels and are always presented as estimates; deterministic `computed` savings (`measured_counterfactual` tool-catalog diff and estimated vault-hidden skills) are listed separately and never have zero-baseline events.
+
+### 2.4 Skill router and vault
+
+- **Discovery roots:** `$OPENCODE_CONFIG_DIR/skills` or `~/.config/opencode/skills`; `~/.claude/skills`; `~/.agents/skills`; project `.opencode/skills`, `.claude/skills`, `.agents/skills`; plus `CORTEX_SKILLS_EXTRA` (path list). `SKILL.md` files only, regular files (symlinks skipped), ≤512 KB, up to 5000 files, depth ≤4. The `cortex` skill itself is skipped so it stays host-visible. Scanning is read-only.
+- **Sync:** matches rows by canonical source path; updates changed frontmatter/hash, preserves manual category overrides, removes host rows whose file vanished, keeps managed rows.
+- **Classification:** explicit frontmatter `category`/`cortex_category` wins; then keyword hits over name (extra weight), description and tags, preferring the deepest category within 45% of the top score (so `research/web` beats generic `research`); fallback to embedding cosine vs category cards; otherwise `other`.
+- **Untrusted metadata:** skill `name` is clamped to 120 chars and `description` to 1,000 chars on parse; `SKILL.md` reads are size-checked before and during read (max 512 KB via bounded `take`); cards/hits/packs render sanitised+truncated name/description/category with a `⚠` marker if instruction-like text was neutralised. Skill-root-level `SKILL.md` files are skipped; sync only prunes host rows under roots that are currently accessible; cross-device copy refuses symlinks, preserves file modes, verifies file count+bytes, and cleans partial copies.
+- **Search/suggestion scoring:** stopword-filtered query tokens; word-aware matching (short tokens only match whole words; longer tokens allow prefix/substring); lexical score ×0.9 + semantic cosine ×0.22; category-only semantic matches are filtered; compact cards show `[id] category · name — description (~N tok body)`; suggestions require lexical ≥0.12 or semantic ≥0.60; dedup by lowercase name (managed copy wins).
+- **Vault:** `adopt` moves each host skill directory (atomic rename, fallback copy-only-regular-files ≤500 files / 32 MB then verify `SKILL.md` exists, remove source) into `CORTEX_HOME/skills/<skill_id>/`, stores `origin_path`, and rolls back the move if the DB update fails. `restore` moves directories back (refuses if the original path exists) and restores host fields. `forget` refuses managed rows and never deletes files. MCP start performs a best-effort read-only scan when `skills.enabled && skills.auto_scan`.
+
+### 2.5 Code brain
+
+- **Indexing:** workspace files excluding `.git`, data dirs, VCS/build dirs, checkpoints and symlink ancestors (reuses `checkpoint` workspace listing). Supported: `.rs`, `.ts/.mts/.cts` (typescript), `.tsx`, `.js/.jsx/.mjs/.cjs` (javascript), `.py/.pyi` (python). `.min.*` skipped; files > `code.max_file_kb`, empty, non-UTF8 or over 5000 files are skipped/truncated. Incremental check uses `(size, mtime)`; deleted files are pruned (symbols, FTS rows, edges). Indexing one file is transactional: delete old rows, insert `code_files`, `code_symbols`, `code_fts`, `code_edges`.
+- **Symbols:** tree-sitter queries via node traversal; `export`/decorator wrappers unwrapped; TS/JS arrow/function-valued `const` declarations captured as functions; Rust `impl`/`trait` methods get the implemented type as `parent`; Python class methods get `method`; Go/JSON/YAML are not indexed yet. Max 400 symbols/file. Calls are regex-detected identifier(` patterns (keywords/stdlib filtered, ≤30/symbol) and imports are parsed lexically per language; edges are a *lexical* graph, not full LSP/data-flow.
+- **Search:** FTS5 query from stopword-filtered tokens OR-ed with quoted terms plus BM25 rank, boosted by exact/contains name match; kind/path-prefix filters; fallback LIKE over name/signature/file path for substrings not tokenised by FTS; deterministic sort; ≤30 hits.
+- **Read:** symbol block read from the current file on disk after validating the workspace-relative path, rejecting symlinks/`..`/the Cortex data-root (even when `CORTEX_HOME` sits inside the workspace), ≤2 MiB, UTF-8. Symbol reads verify the file's current BLAKE3 equals the indexed sha and return the freshly computed sha instead of silently using a stale range; line-range reads require a valid 1-based range within the file and ≤300 lines; no range returns the first ≤120 lines.
+- **Outline / refs:** outline lists symbols for a file/directory prefix or file overview; refs finds callers/importers via `code_edges` (from both `calls` and `imports`).
+- **Edit:** resolves each edit by symbol `id` or `file` + `start_line`/`end_line` + `sha` (8–64 hex prefix of current file BLAKE3; wrong/stale sha rejects the whole batch). Insertion is `start_line == end_line + 1`. Overlaps are rejected per file (including insertions that fall inside/border a replacement range in the same batch; `checked_add` avoids `u32::MAX` overflow); edits are applied bottom-up so line numbers stay valid; the data-root/symlink guard is re-checked immediately before each write; CRLF and trailing newline style are preserved; max 12 edits, 32,000 chars/edit, ≤2 MiB result. When `code.auto_checkpoint` is on (default), a checkpoint is created before any disk write; a failure while writing restores already-written files and returns an error. After success the index refreshes incrementally and the tool reminds the agent to verify.
+
+### 2.6 Extension hub (DeskDive + custom MCP entries)
+
+- Built-in catalog: **DeskDive v0.4.0** (`github.com/lymvista/DeskDive`, MIT OR Apache-2.0). R25 verified that `deskdive.org` is an independent guide and the official source is the `lymvista/DeskDive` repository. Cortex embeds pinned per-platform release assets (linux-x86_64, macos-arm64, windows-x86_64) with URL, byte size, SHA-256 and archive member.
+- **Install (explicit user action only):** if a managed binary exists under `CORTEX_HOME/extensions/deskdive/0.4.0/` it reports installed; if `deskdive` exists on PATH it records it as detected/unmanaged; otherwise it acquires an install lock (stale after 1h), downloads the pinned asset with a trusted absolute `curl` path (`--proto =https --tlsv1.2 -fsSL --max-time 300`, no shell), verifies exact byte size and SHA-256 with the `sha2` crate, extracts only the expected binary member with `tar --no-same-owner --no-same-permissions` into a private staging dir, re-checks SHA-256 after extraction, requires the extracted member to be a regular non-empty file (symlink_metadata; nlink=1 on Unix), sets mode 0755, renames into place, runs `deskdive --version` and requires the exact `0.4.0` token. Only then is it marked installed. Child processes run in their own process group on Unix and are force-killed on timeout; reader threads are awaited at most 2 s so a grandchild holding pipes cannot hang the call. No `curl | sh`, no PATH modification.
+- **Integrate:** asks the installed binary for `mcp --print-config` (8 s timeout) and extracts a valid local MCP entry, falling back to `{"type":"local","command":["<absolute-binary>","mcp"]}`. Merges only `mcp.servers.deskdive` into OpenCode's JSONC config via the CST helper (lock, backup, no-clobber); other hosts get manual instructions (future).
+- **Remove integration:** removes only `mcp.servers.<id>` via the CST helper with backup.
+- **Custom extensions:** register id/name/description/source URL + a validated OpenCode-style MCP entry (local command array + optional environment map, or remote https URL). Cortex never executes custom entries; it only merges one entry when the user clicks Integrate.
+- **Ownership and state:** `extensions.owned` records whether Cortex actually added the OpenCode entry. Integrating when `mcp.servers.<id>` already exists leaves the user entry untouched and does not take ownership; `Remove integration` then never deletes it. Config-write/DB-write failures roll back the config change (restore backup or remove a newly created file).
+- **Audit:** `extension_events` records install/detect/integrate/remove_integration outcomes (detail truncated to 300 chars). `ext` MCP output redacts environment values to `[REDACTED]`, redacts secret-like command/URL tokens, sanitises name/description and truncates fields.
+
+### 2.7 Storage optimizer
+
+`embed.rs` now writes quantized blobs by default: version byte `0x02` + f32 LE scale (`max_abs/127`) + one i8 per dimension (389 bytes for 384 dims vs 1,536 legacy). `decode_vec` still reads legacy f32 blobs, so old DBs remain readable. On v2→v3 migration, and on `cortex optimize` / GUI "Compact storage", `optimize_storage` requantizes any legacy f32 blobs in one transaction, runs `VACUUM` and `PRAGMA wal_checkpoint(TRUNCATE)`, and reports bytes before/after plus counts. FTS5 contentless tables, summary removal and full-prompt compression (R23 P0 beyond int8) are **not** implemented yet; see ROADMAP.
+
+### 2.8 GUI Phase 3
+
+Tauri backend now registers 54 validated async commands (`spawn_blocking`): the 24 v0.1 commands plus 30 new ones — `optimize_storage`, settings (3), skills (9), code (7), savings (2), extensions (8). `context_preview` now builds with `record: false` so previewing packs no longer writes analytics or savings events.
+
+The desktop window enforces a 1100 px minimum width (responsive below that is best-effort only). Settings UI has five tabs: **General** (existing preferences, local data + Compact storage button, about), **Features** (grouped toggles/sliders bound to real settings with reset), **Skills** (stats, scan, two-step confirmed vault adopt/restore, category tree, search, enable switches, category editor, body viewer), **Code Brain** (stats, index button, search with kind/path filters, symbol cards, block reader, outline, refs), **Extensions** (cards, install plan confirmation, install via pinned verifier, integrate/unintegrate, enable switch, custom MCP form). Overview adds a **Token savings** card labelled "Estimates (chars/4)" with net/gross/events, category bars, computed static savings and disclaimer. The EN/TR dictionaries cover all new UI strings.

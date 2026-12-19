@@ -1,0 +1,2173 @@
+//! Skill library: a hierarchical, token-aware router for installed AI skills.
+//!
+//! The host normally advertises every installed skill in its system prefix,
+//! which is expensive with dozens/hundreds of skills. Cortex indexes skills
+//! into categories, can adopt them into a hidden managed vault, and exposes
+//! only task-relevant shortlist cards in `context_pack`; bodies are loaded on
+//! demand with the compact `skill` MCP tool.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
+
+use crate::config::{home_dir, user_config_root};
+use crate::embed::{cosine, embed_text};
+use crate::error::{CortexError, Result};
+use crate::ids::{full_hash, short_hash};
+use crate::redact::sanitize_untrusted;
+use crate::store::Store;
+use crate::util::{collapse_ws, estimate_tokens, now_ms, truncate_words};
+
+pub const MAX_SKILL_BYTES: usize = 512 * 1024;
+const MAX_SKILLS: usize = 5000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct CategoryDef {
+    pub path: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub keywords: &'static [&'static str],
+}
+
+/// Deterministic, broad software/agent taxonomy. Manual category overrides may
+/// use any valid slug path (<=3 levels), including paths outside this list.
+pub const CATEGORIES: &[CategoryDef] = &[
+    CategoryDef {
+        path: "coding",
+        name: "Coding",
+        description: "Software implementation, understanding and changing source code",
+        keywords: &[
+            "code",
+            "kod",
+            "implement",
+            "function",
+            "class",
+            "refactor",
+            "source",
+        ],
+    },
+    CategoryDef {
+        path: "coding/backend",
+        name: "Backend",
+        description: "Server-side logic, APIs, databases, services and persistence",
+        keywords: &[
+            "backend",
+            "server",
+            "api",
+            "database",
+            "sqlite",
+            "sql",
+            "postgres",
+            "endpoint",
+            "http",
+            "service",
+            "auth",
+            "persistence",
+            "wal",
+            "veritabanı",
+            "sunucu",
+        ],
+    },
+    CategoryDef {
+        path: "coding/frontend",
+        name: "Frontend",
+        description: "UI components, browser code, CSS, React and accessibility",
+        keywords: &[
+            "frontend",
+            "react",
+            "css",
+            "html",
+            "ui",
+            "component",
+            "browser",
+            "three",
+            "vite",
+            "accessibility",
+            "tailwind",
+            "arayüz",
+            "bileşen",
+        ],
+    },
+    CategoryDef {
+        path: "coding/security",
+        name: "Security",
+        description: "Threat modeling, security review, vulnerabilities, secrets and hardening",
+        keywords: &[
+            "security",
+            "threat model",
+            "threat",
+            "vulnerab",
+            "owasp",
+            "pentest",
+            "secret",
+            "exploit",
+            "hardening",
+            "sanitize",
+            "permission",
+            "güvenlik",
+            "tehdit",
+            "zorlama",
+        ],
+    },
+    CategoryDef {
+        path: "coding/testing",
+        name: "Testing",
+        description: "Tests, TDD, property-based testing, fuzzing and coverage",
+        keywords: &[
+            "test",
+            "tdd",
+            "assert",
+            "coverage",
+            "fuzz",
+            "mutation",
+            "e2e",
+            "unit",
+            "qa",
+            "doğrulama",
+            "sınama",
+        ],
+    },
+    CategoryDef {
+        path: "coding/debugging",
+        name: "Debugging",
+        description: "Root-cause analysis, diagnosing errors, failures and crashes",
+        keywords: &[
+            "debug",
+            "bug",
+            "error",
+            "failure",
+            "crash",
+            "trace",
+            "root cause",
+            "diagnos",
+            "fix",
+            "hata",
+            "ayıklama",
+            "çökme",
+        ],
+    },
+    CategoryDef {
+        path: "coding/architecture",
+        name: "Architecture",
+        description: "Architecture, codebase mapping, diagrams, onboarding and refactoring",
+        keywords: &[
+            "architecture",
+            "diagram",
+            "graph",
+            "map",
+            "onboard",
+            "codebase",
+            "structure",
+            "refactor",
+            "mimari",
+            "harita",
+            "grafik",
+            "yapı",
+        ],
+    },
+    CategoryDef {
+        path: "coding/devops",
+        name: "DevOps & Git",
+        description: "Deployment, containers, CI/CD, infrastructure and git workflow",
+        keywords: &[
+            "devops",
+            "docker",
+            "deploy",
+            "ci",
+            "cd",
+            "infra",
+            "kubernetes",
+            "git",
+            "release",
+            "workflow",
+            "terminal",
+            "shell",
+        ],
+    },
+    CategoryDef {
+        path: "coding/data",
+        name: "Data & ML",
+        description: "Data engineering, embeddings, machine learning and analytics",
+        keywords: &[
+            "data",
+            "ml",
+            "embedding",
+            "analytics",
+            "pipeline",
+            "vector",
+            "training",
+            "dataset",
+            "istatistik",
+        ],
+    },
+    CategoryDef {
+        path: "coding/mobile",
+        name: "Mobile",
+        description: "iOS, Android and cross-platform mobile development",
+        keywords: &[
+            "mobile", "ios", "android", "swift", "kotlin", "flutter", "mobil",
+        ],
+    },
+    CategoryDef {
+        path: "research",
+        name: "Research",
+        description: "Searching, fetching, reading and synthesizing sources",
+        keywords: &[
+            "research",
+            "araştır",
+            "source",
+            "web",
+            "fetch",
+            "summar",
+            "investigate",
+            "araştırma",
+        ],
+    },
+    CategoryDef {
+        path: "research/web",
+        name: "Web research",
+        description: "Web search, page fetching, current facts and online documentation",
+        keywords: &[
+            "web", "url", "http", "fetch", "search", "internet", "site", "doküman",
+        ],
+    },
+    CategoryDef {
+        path: "research/literature",
+        name: "Literature",
+        description: "Academic papers, citations and literature review",
+        keywords: &[
+            "paper",
+            "arxiv",
+            "citation",
+            "literature",
+            "study",
+            "science",
+            "makale",
+            "atıf",
+        ],
+    },
+    CategoryDef {
+        path: "design",
+        name: "Design",
+        description: "Visual design, UI/UX, graphics and interface aesthetics",
+        keywords: &[
+            "design",
+            "visual",
+            "layout",
+            "typography",
+            "color",
+            "figma",
+            "aesthetic",
+            "tasarım",
+        ],
+    },
+    CategoryDef {
+        path: "writing",
+        name: "Writing",
+        description: "Documentation, copywriting, editing and translation",
+        keywords: &[
+            "write",
+            "docs",
+            "copy",
+            "prose",
+            "edit",
+            "translation",
+            "grammar",
+            "markdown",
+            "yazı",
+        ],
+    },
+    CategoryDef {
+        path: "planning",
+        name: "Planning",
+        description: "Specifications, plans, tasks, strategy and decision records",
+        keywords: &[
+            "plan",
+            "spec",
+            "strategy",
+            "roadmap",
+            "decision",
+            "adr",
+            "requirement",
+            "planlama",
+        ],
+    },
+    CategoryDef {
+        path: "memory",
+        name: "Memory & Context",
+        description: "Memory, context engineering, notes and token budgets",
+        keywords: &[
+            "memory",
+            "context",
+            "note",
+            "knowledge",
+            "retrieval",
+            "compact",
+            "budget",
+            "token",
+            "bellek",
+            "bağlam",
+        ],
+    },
+    CategoryDef {
+        path: "quality",
+        name: "Quality & Review",
+        description: "Code review, verification, audits and quality gates",
+        keywords: &[
+            "review", "verify", "audit", "quality", "validate", "lint", "inceleme", "denetim",
+        ],
+    },
+    CategoryDef {
+        path: "agent",
+        name: "Agent Operations",
+        description: "Agent orchestration, subagents, prompting, skills and tools",
+        keywords: &[
+            "agent",
+            "subagent",
+            "orchestrat",
+            "prompt",
+            "skill",
+            "tool",
+            "mcp",
+            "llm",
+            "ajan",
+        ],
+    },
+    CategoryDef {
+        path: "other",
+        name: "Other",
+        description: "Skills that do not fit another category yet",
+        keywords: &[],
+    },
+];
+
+fn category_def(path: &str) -> Option<&'static CategoryDef> {
+    CATEGORIES.iter().find(|c| c.path == path)
+}
+
+pub fn valid_category_path(path: &str) -> bool {
+    let p = path.trim();
+    if p.is_empty() || p.len() > 96 {
+        return false;
+    }
+    let parts: Vec<&str> = p.split('/').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return false;
+    }
+    parts.iter().all(|seg| {
+        !seg.is_empty()
+            && seg.len() <= 24
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            && !seg.starts_with('-')
+    })
+}
+
+pub fn category_label(path: &str) -> String {
+    if let Some(def) = category_def(path) {
+        return def.name.to_string();
+    }
+    let last = path.rsplit('/').next().unwrap_or(path);
+    let mut chars = last.replace(['_', '-'], " ").chars().collect::<Vec<_>>();
+    if let Some(c) = chars.first_mut() {
+        c.make_ascii_uppercase();
+    }
+    chars.into_iter().collect()
+}
+
+pub fn category_description(path: &str) -> String {
+    category_def(path)
+        .map(|d| d.description.to_string())
+        .unwrap_or_else(|| format!("Custom category for {}", category_label(path)))
+}
+
+#[derive(Debug, Clone)]
+pub struct SkillRoot {
+    pub path: PathBuf,
+    pub scope: String,
+    pub host: String,
+}
+
+impl SkillRoot {
+    pub fn new(path: impl Into<PathBuf>, scope: &str, host: &str) -> Self {
+        Self {
+            path: path.into(),
+            scope: scope.to_string(),
+            host: host.to_string(),
+        }
+    }
+}
+
+/// Host skill directories that OpenCode / Claude Code / Agent Skills discover.
+pub fn default_skill_roots(project_root: Option<&Path>) -> Vec<SkillRoot> {
+    let mut roots = Vec::new();
+    let config_root = if let Ok(dir) = std::env::var("OPENCODE_CONFIG_DIR") {
+        if !dir.trim().is_empty() {
+            PathBuf::from(dir).join("skills")
+        } else {
+            user_config_root().join("opencode").join("skills")
+        }
+    } else {
+        user_config_root().join("opencode").join("skills")
+    };
+    roots.push(SkillRoot::new(config_root, "global", "opencode"));
+    roots.push(SkillRoot::new(
+        home_dir().join(".claude").join("skills"),
+        "global",
+        "claude",
+    ));
+    roots.push(SkillRoot::new(
+        home_dir().join(".agents").join("skills"),
+        "global",
+        "agents",
+    ));
+    if let Some(root) = project_root {
+        roots.push(SkillRoot::new(
+            root.join(".opencode").join("skills"),
+            "project",
+            "opencode",
+        ));
+        roots.push(SkillRoot::new(
+            root.join(".claude").join("skills"),
+            "project",
+            "claude",
+        ));
+        roots.push(SkillRoot::new(
+            root.join(".agents").join("skills"),
+            "project",
+            "agents",
+        ));
+    }
+    if let Ok(extra) = std::env::var("CORTEX_SKILLS_EXTRA") {
+        for path in std::env::split_paths(&extra) {
+            if !path.as_os_str().is_empty() {
+                roots.push(SkillRoot::new(path, "custom", "custom"));
+            }
+        }
+    }
+    roots
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub category_path: String,
+    pub category_manual: bool,
+    pub tags: String,
+    pub source_path: String,
+    pub source_kind: String,
+    pub scope: String,
+    pub managed: bool,
+    pub enabled: bool,
+    pub content_hash: String,
+    pub body_chars: i64,
+    pub body_tokens: i64,
+    pub origin_path: Option<String>,
+    pub use_count: i64,
+    pub last_used_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillHit {
+    pub skill: SkillRecord,
+    pub score: f32,
+    pub lexical: f32,
+    pub semantic: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSyncReport {
+    pub roots: usize,
+    pub scanned_files: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub skipped: usize,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCategoryNode {
+    pub path: String,
+    pub name: String,
+    pub description: String,
+    pub count: i64,
+    pub subtree_count: i64,
+    pub children: Vec<SkillCategoryNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillStats {
+    pub total: i64,
+    pub enabled: i64,
+    pub managed: i64,
+    pub host_visible: i64,
+    pub category_count: i64,
+    pub catalog_tokens_all: i64,
+    pub catalog_tokens_managed: i64,
+    pub body_tokens_total: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillMutationReport {
+    pub changed: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+    pub items: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSuggestionBlock {
+    pub text: String,
+    pub tokens: usize,
+    pub suggested: Vec<String>,
+    pub suggested_body_tokens: usize,
+    pub managed_catalog_tokens: usize,
+    pub managed_used_tokens: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedSkill {
+    name: String,
+    description: String,
+    tags: String,
+    category: Option<String>,
+    body: String,
+    body_chars: usize,
+    body_tokens: i64,
+}
+
+/// Read at most `max` bytes (plus one to detect oversize) from a regular file.
+/// Returns None if the file is missing, unreadable, or larger than `max`.
+fn read_limited_utf8(path: &Path, max: usize) -> Option<String> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max as u64 {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max));
+    file.take(max as u64 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > max {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn parse_frontmatter(content: &str) -> ParsedSkill {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut name = String::new();
+    let mut description = String::new();
+    let mut tags = String::new();
+    let mut category: Option<String> = None;
+    let mut body = content.to_string();
+
+    let normalized = content.replace("\r\n", "\n");
+    if let Some(rest) = normalized.strip_prefix("---\n")
+        && let Some(end) = rest.find("\n---")
+    {
+        let front = &rest[..end];
+        let after = &rest[end + 4..];
+        body = after.trim_start_matches('\n').to_string();
+        let lines: Vec<&str> = front.lines().collect();
+        let mut i = 0usize;
+        while i < lines.len() {
+            let line = lines[i];
+            if line.starts_with(' ') || line.starts_with('\t') || line.trim().is_empty() {
+                i += 1;
+                continue;
+            }
+            let Some((key, val)) = line.split_once(':') else {
+                i += 1;
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let mut value = val.trim().to_string();
+            if value.starts_with('>') || value.starts_with('|') {
+                let mut parts = Vec::new();
+                i += 1;
+                while i < lines.len() {
+                    let next = lines[i];
+                    if next.starts_with(' ') || next.starts_with('\t') {
+                        parts.push(next.trim());
+                        i += 1;
+                    } else if next.trim().is_empty() {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                value = parts.join(if value.starts_with('|') { "\n" } else { " " });
+                i = i.saturating_sub(1);
+            } else if (value.starts_with('"') && value.ends_with('"') && value.len() >= 2)
+                || (value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2)
+            {
+                let quote = value.chars().next().unwrap_or('"');
+                value = value[1..value.len() - 1]
+                    .replace("\\\"", "\"")
+                    .replace("\\'", "'");
+                if quote == '"' {
+                    value = value.replace("\\n", "\n");
+                }
+            }
+            match key.as_str() {
+                "name" => name = value.trim().to_string(),
+                "description" => description = value.trim().to_string(),
+                "tags" | "keywords" => tags = value.trim().to_string(),
+                "category" | "cortex_category" => {
+                    let v = value.trim();
+                    if valid_category_path(v) {
+                        category = Some(v.to_string());
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    if description.is_empty() {
+        // First meaningful body line as a fallback (strip markdown headings).
+        let first = body
+            .lines()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("```"))
+            .unwrap_or("");
+        description = truncate_words(&collapse_ws(first), 160);
+    }
+    if name.is_empty() {
+        name = String::new(); // filled by caller from directory name
+    }
+    // Normalise tags: strip brackets and split on commas/whitespace.
+    let tags_clean = tags
+        .trim_matches(|c| c == '[' || c == ']')
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|s| {
+            truncate_words(
+                &s.trim_matches(|c| c == '"' || c == '\'').to_lowercase(),
+                40,
+            )
+        })
+        .filter(|s| !s.is_empty())
+        .take(16)
+        .collect::<Vec<_>>()
+        .join(",");
+    let body_chars = body.trim().chars().count();
+    let body_tokens = estimate_tokens(body.trim()) as i64;
+    // Bound untrusted metadata stored/embedded/emitted for MCP. Names and
+    // descriptions come from third-party SKILL.md files; never let one file
+    // bloat the DB, embeddings CPU or tool output.
+    let name = truncate_words(&collapse_ws(&name), 120);
+    let description = collapse_ws(&description);
+    let description = truncate_words(&description, 1000);
+    ParsedSkill {
+        name,
+        description,
+        tags: tags_clean,
+        category,
+        body,
+        body_chars,
+        body_tokens,
+    }
+}
+
+/// Deterministic keyword + embedding classification into the nested taxonomy.
+pub fn classify_skill(name: &str, description: &str, tags: &str, explicit: Option<&str>) -> String {
+    if let Some(c) = explicit
+        && valid_category_path(c)
+    {
+        return c.to_string();
+    }
+    let text = format!("{name} {description} {tags}").to_lowercase();
+    let name_l = name.to_lowercase();
+    let qv = embed_text(&format!("{name} {description} {tags}"));
+
+    // Keyword hits with a name bonus; collect all matches so a more specific
+    // child category (e.g. research/web) can win over a broad parent (research).
+    let mut scored: Vec<(&'static str, f32, usize)> = Vec::new();
+    for def in CATEGORIES {
+        if def.keywords.is_empty() {
+            continue;
+        }
+        let mut kw_score = 0.0f32;
+        for kw in def.keywords {
+            let kw_l = kw.to_lowercase();
+            if keyword_hit(&text, &kw_l) {
+                kw_score += 1.0;
+                if keyword_hit(&name_l, &kw_l) {
+                    kw_score += 0.8;
+                }
+            }
+        }
+        if kw_score > 0.0 {
+            scored.push((def.path, kw_score, def.path.matches('/').count()));
+        }
+    }
+    if let Some(&(_, top, _)) = scored
+        .iter()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        && top > 0.5
+    {
+        // Prefer the deepest category that still explains a substantial
+        // share of the winning match (specific beats generic).
+        let threshold = (top * 0.45).max(1.0);
+        let best = scored
+            .iter()
+            .filter(|(_, score, _)| *score >= threshold)
+            .max_by(|a, b| {
+                a.2.cmp(&b.2)
+                    .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            })
+            .unwrap();
+        return best.0.to_string();
+    }
+
+    // Fallback: semantic similarity against category cards.
+    let mut sem_best = ("other", 0.0f32);
+    for def in CATEGORIES {
+        if def.keywords.is_empty() {
+            continue;
+        }
+        let cat_text = format!(
+            "{} {} {}",
+            def.name,
+            def.description,
+            def.keywords.join(" ")
+        );
+        let sem = cosine(&qv, &embed_text(&cat_text)).clamp(0.0, 1.0);
+        if sem > sem_best.1 {
+            sem_best = (def.path, sem);
+        }
+    }
+    if sem_best.1 >= 0.52 {
+        sem_best.0.to_string()
+    } else {
+        "other".to_string()
+    }
+}
+
+/// Keyword match for skill classification: 1–3 character keywords (ui, css,
+/// api, tdd, ci, ml, ...) must match a whole word so "ui" cannot hit "build";
+/// longer stems keep substring matching for morphological tolerance.
+fn keyword_hit(hay_lower: &str, kw_lower: &str) -> bool {
+    if kw_lower.chars().count() <= 3 {
+        hay_lower
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+            .any(|w| w == kw_lower || w.strip_suffix('s') == Some(kw_lower))
+    } else {
+        hay_lower.contains(kw_lower)
+    }
+}
+
+fn row_to_skill(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillRecord> {
+    Ok(SkillRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        description: row.get(2)?,
+        category_path: row.get(3)?,
+        tags: row.get(4)?,
+        source_path: row.get(5)?,
+        source_kind: row.get(6)?,
+        scope: row.get(7)?,
+        managed: row.get::<_, i64>(8)? != 0,
+        enabled: row.get::<_, i64>(9)? != 0,
+        category_manual: row.get::<_, i64>(10)? != 0,
+        content_hash: row.get(11)?,
+        body_chars: row.get(12)?,
+        body_tokens: row.get(13)?,
+        origin_path: row.get(14)?,
+        use_count: row.get(15)?,
+        last_used_at: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
+    })
+}
+
+const SKILL_COLS: &str = "id, name, description, category_path, tags, source_path, source_kind, scope, managed, enabled, category_manual, content_hash, body_chars, body_tokens, origin_path, use_count, last_used_at, created_at, updated_at";
+
+impl Store {
+    /// Index skills from the default host folders (read-only). `project_root`
+    /// adds project-level skill folders.
+    pub fn sync_skills(&self, project_root: Option<&Path>) -> Result<SkillSyncReport> {
+        let roots = default_skill_roots(project_root);
+        self.sync_skills_from_roots(&roots)
+    }
+
+    /// Index skills from explicit roots. Existing rows are matched by
+    /// `source_path`; missing host rows are removed, managed rows are kept.
+    pub fn sync_skills_from_roots(&self, roots: &[SkillRoot]) -> Result<SkillSyncReport> {
+        let started = Instant::now();
+        let mut report = SkillSyncReport {
+            roots: roots.len(),
+            ..Default::default()
+        };
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        for root in roots {
+            if !root.path.is_dir() {
+                continue;
+            }
+            let walker = WalkDir::new(&root.path)
+                .max_depth(4)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| {
+                    e.depth() == 0 || !e.file_name().to_string_lossy().starts_with(".git")
+                });
+            for entry in walker.flatten() {
+                if !entry.file_type().is_file() || entry.file_name() != "SKILL.md" {
+                    continue;
+                }
+                // A SKILL.md directly inside a skill root is not a skill folder;
+                // never index/adopt the whole root directory.
+                if entry.depth() <= 1 {
+                    report.skipped += 1;
+                    continue;
+                }
+                if report.scanned_files >= MAX_SKILLS {
+                    report.skipped += 1;
+                    continue;
+                }
+                let source = entry.path();
+                if fs::symlink_metadata(source)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(true)
+                {
+                    report.skipped += 1;
+                    continue;
+                }
+                let dir = match source.parent() {
+                    Some(d) => d.to_path_buf(),
+                    None => {
+                        report.skipped += 1;
+                        continue;
+                    }
+                };
+                let dir_name = dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("skill")
+                    .to_string();
+                if dir_name.eq_ignore_ascii_case("cortex") {
+                    // Keep the Cortex protocol skill visible to the host.
+                    report.skipped += 1;
+                    continue;
+                }
+                let canonical = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+                let source_str = canonical.to_string_lossy().to_string();
+                if !seen_paths.insert(source_str.clone()) {
+                    report.skipped += 1;
+                    continue;
+                }
+                report.scanned_files += 1;
+                let content = match read_limited_utf8(&canonical, MAX_SKILL_BYTES) {
+                    Some(text) => text,
+                    None => {
+                        report.skipped += 1;
+                        continue;
+                    }
+                };
+                let parsed = parse_frontmatter(&content);
+                let name = if parsed.name.trim().is_empty() {
+                    dir_name.clone()
+                } else {
+                    parsed.name.trim().to_string()
+                };
+                if name.eq_ignore_ascii_case("cortex") || name.is_empty() {
+                    report.skipped += 1;
+                    continue;
+                }
+                let content_hash = full_hash(content.as_bytes());
+                let existing: Option<SkillRecord> = self
+                    .conn
+                    .query_row(
+                        &format!("SELECT {SKILL_COLS} FROM skills WHERE source_path = ?1"),
+                        params![source_str],
+                        row_to_skill,
+                    )
+                    .optional()?;
+                let now = now_ms();
+                if let Some(prev) = existing {
+                    let category = if prev.category_manual {
+                        prev.category_path.clone()
+                    } else {
+                        classify_skill(
+                            &name,
+                            &parsed.description,
+                            &parsed.tags,
+                            parsed.category.as_deref(),
+                        )
+                    };
+                    if prev.content_hash != content_hash
+                        || prev.name != name
+                        || prev.description != parsed.description
+                        || prev.category_path != category
+                        || prev.tags != parsed.tags
+                    {
+                        self.conn.execute(
+                            "UPDATE skills SET name=?1, description=?2, category_path=?3, tags=?4, content_hash=?5,
+                                    body_chars=?6, body_tokens=?7, scope=?8, updated_at=?9 WHERE id=?10",
+                            params![
+                                name,
+                                parsed.description,
+                                category,
+                                parsed.tags,
+                                content_hash,
+                                parsed.body_chars as i64,
+                                parsed.body_tokens,
+                                root.scope,
+                                now,
+                                prev.id
+                            ],
+                        )?;
+                        report.updated += 1;
+                    }
+                } else {
+                    let category = classify_skill(
+                        &name,
+                        &parsed.description,
+                        &parsed.tags,
+                        parsed.category.as_deref(),
+                    );
+                    let mut id = format!(
+                        "sk_{}",
+                        short_hash(&[name.to_lowercase().as_bytes(), source_str.as_bytes()])
+                    );
+                    let mut attempt = 0;
+                    while self.get_skill(&id)?.is_some() {
+                        attempt += 1;
+                        id = format!(
+                            "sk_{}",
+                            short_hash(&[id.as_bytes(), attempt.to_string().as_bytes()])
+                        );
+                    }
+                    self.conn.execute(
+                        "INSERT INTO skills(id, name, description, category_path, tags, source_path, source_kind, scope,
+                                            managed, enabled, category_manual, content_hash, body_chars, body_tokens,
+                                            origin_path, use_count, last_used_at, created_at, updated_at)
+                         VALUES (?1,?2,?3,?4,?5,?6,'host',?7,0,1,0,?8,?9,?10,NULL,0,NULL,?11,?11)",
+                        params![
+                            id,
+                            name,
+                            parsed.description,
+                            category,
+                            parsed.tags,
+                            source_str,
+                            root.scope,
+                            content_hash,
+                            parsed.body_chars as i64,
+                            parsed.body_tokens,
+                            now
+                        ],
+                    )?;
+                    report.added += 1;
+                }
+            }
+        }
+        // Remove host rows whose files vanished; keep managed vault rows.
+        let rows: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, source_path FROM skills WHERE source_kind = 'host'")?;
+            let iter =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut v = Vec::new();
+            for r in iter {
+                v.push(r?);
+            }
+            v
+        };
+        // Only prune host rows whose source was covered by a root that is
+        // currently accessible. A temporarily unmounted/unavailable root must
+        // not lose manual categories, enabled flags and usage counters.
+        let active_roots: Vec<PathBuf> = roots
+            .iter()
+            .filter(|r| r.path.is_dir())
+            .map(|r| fs::canonicalize(&r.path).unwrap_or_else(|_| r.path.clone()))
+            .collect();
+        for (id, source) in rows {
+            let src = Path::new(&source);
+            let covered = active_roots.iter().any(|root| src.starts_with(root));
+            if covered && !src.is_file() {
+                self.conn
+                    .execute("DELETE FROM skills WHERE id = ?1", params![id])?;
+                report.removed += 1;
+            }
+        }
+        report.duration_ms = started.elapsed().as_millis() as u64;
+        Ok(report)
+    }
+
+    pub fn get_skill(&self, id: &str) -> Result<Option<SkillRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {SKILL_COLS} FROM skills WHERE id = ?1"),
+                params![id],
+                row_to_skill,
+            )
+            .optional()?)
+    }
+
+    pub fn list_skills(&self, enabled_only: bool) -> Result<Vec<SkillRecord>> {
+        let sql = if enabled_only {
+            format!(
+                "SELECT {SKILL_COLS} FROM skills WHERE enabled = 1 ORDER BY category_path, name"
+            )
+        } else {
+            format!("SELECT {SKILL_COLS} FROM skills ORDER BY category_path, name")
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], row_to_skill)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Set a manual category override for a skill (by id or exact name).
+    pub fn set_skill_category(&self, ident: &str, category: &str) -> Result<SkillRecord> {
+        let category = category.trim();
+        if !valid_category_path(category) {
+            return Err(CortexError::invalid(
+                "category must be 1-3 lowercase slug levels separated by '/' (e.g. coding/backend)",
+            ));
+        }
+        let skill = self
+            .resolve_skill(ident)?
+            .ok_or_else(|| CortexError::NotFound(format!("skill {ident}")))?;
+        self.conn.execute(
+            "UPDATE skills SET category_path = ?1, category_manual = 1, updated_at = ?2 WHERE id = ?3",
+            params![category, now_ms(), skill.id],
+        )?;
+        self.get_skill(&skill.id)?
+            .ok_or_else(|| CortexError::NotFound(skill.id))
+    }
+
+    pub fn set_skill_enabled(&self, ident: &str, enabled: bool) -> Result<SkillRecord> {
+        let skill = self
+            .resolve_skill(ident)?
+            .ok_or_else(|| CortexError::NotFound(format!("skill {ident}")))?;
+        self.conn.execute(
+            "UPDATE skills SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+            params![if enabled { 1 } else { 0 }, now_ms(), skill.id],
+        )?;
+        self.get_skill(&skill.id)?
+            .ok_or_else(|| CortexError::NotFound(skill.id))
+    }
+
+    fn resolve_skill(&self, ident: &str) -> Result<Option<SkillRecord>> {
+        let ident = ident.trim();
+        if ident.is_empty() {
+            return Ok(None);
+        }
+        if let Some(s) = self.get_skill(ident)? {
+            return Ok(Some(s));
+        }
+        // Exact name fallback: prefer managed, then enabled, then newest.
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {SKILL_COLS} FROM skills WHERE lower(name) = lower(?1)
+                     ORDER BY managed DESC, enabled DESC, updated_at DESC LIMIT 1"
+                ),
+                params![ident],
+                row_to_skill,
+            )
+            .optional()?)
+    }
+
+    /// Hybrid lexical + semantic search, optionally restricted to a category
+    /// subtree (e.g. "coding" or "coding/backend").
+    pub fn search_skills(
+        &self,
+        query: &str,
+        category_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SkillHit>> {
+        self.search_skills_scoped(query, category_prefix, limit, false)
+    }
+
+    /// Like `search_skills` but also returns disabled skills (for GUI management).
+    pub fn search_skills_all(
+        &self,
+        query: &str,
+        category_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SkillHit>> {
+        self.search_skills_scoped(query, category_prefix, limit, true)
+    }
+
+    fn search_skills_scoped(
+        &self,
+        query: &str,
+        category_prefix: Option<&str>,
+        limit: usize,
+        include_disabled: bool,
+    ) -> Result<Vec<SkillHit>> {
+        let all = self.list_skills(!include_disabled)?;
+        let prefix = category_prefix.map(str::trim).filter(|s| !s.is_empty());
+        let q = query.trim().to_lowercase();
+        // Stopword-filtered, deduplicated query tokens (same tokenizer as memory search).
+        let q_tokens: Vec<String> = crate::store::query_tokens(&q);
+        let qvec = if q.is_empty() {
+            None
+        } else {
+            Some(embed_text(&q))
+        };
+        let mut dedup: HashMap<String, SkillHit> = HashMap::new();
+        for skill in all {
+            if let Some(p) = prefix
+                && !(skill.category_path == p || skill.category_path.starts_with(&format!("{p}/")))
+            {
+                continue;
+            }
+            let name_l = skill.name.to_lowercase();
+            let desc_l = skill.description.to_lowercase();
+            let tags_l = skill.tags.to_lowercase();
+            let category_l = skill.category_path.replace('/', " ").to_lowercase();
+            let (lexical, semantic, score) = if q.is_empty() {
+                (0.0, 0.0, 0.5f32)
+            } else {
+                let mut lex = 0.0f32;
+                if !q_tokens.is_empty() {
+                    let mut hits = 0.0f32;
+                    for t in &q_tokens {
+                        if skill_token_hit(&name_l, t) {
+                            hits += 2.5;
+                        }
+                        if skill_token_hit(&desc_l, t)
+                            || skill_token_hit(&tags_l, t)
+                            || skill_token_hit(&category_l, t)
+                        {
+                            hits += 1.0;
+                        }
+                    }
+                    lex = (hits / (q_tokens.len() as f32 * 2.5)).min(1.0);
+                }
+                if name_l == q || name_l.replace(['_', '-'], " ") == q.replace('-', " ") {
+                    lex = 1.0;
+                }
+                let text = format!(
+                    "{} {} {} {}",
+                    skill.name,
+                    skill.description,
+                    skill.tags,
+                    skill.category_path.replace('/', " ")
+                );
+                let sem = qvec
+                    .as_ref()
+                    .map(|v| cosine(v, &embed_text(&text)).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let score = lex * 0.9 + sem * 0.22;
+                (lex, sem, score)
+            };
+            if !q.is_empty() && lexical == 0.0 && semantic < 0.55 {
+                continue;
+            }
+            let key = skill.name.to_lowercase();
+            let replace = match dedup.get(&key) {
+                None => true,
+                Some(prev) => (skill.managed && !prev.skill.managed) || score > prev.score + 0.001,
+            };
+            if replace {
+                dedup.insert(
+                    key,
+                    SkillHit {
+                        skill,
+                        score,
+                        lexical,
+                        semantic,
+                    },
+                );
+            }
+        }
+        let mut hits: Vec<SkillHit> = dedup.into_values().collect();
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.skill.name.cmp(&b.skill.name))
+        });
+        hits.truncate(limit.clamp(1, 200));
+        Ok(hits)
+    }
+
+    /// Compact suggested-skill block for `context_pack`. Only short cards are
+    /// emitted; full bodies load on demand via the skill tool.
+    pub fn suggest_skill_block(
+        &self,
+        task: &str,
+        max_items: usize,
+    ) -> Result<Option<SkillSuggestionBlock>> {
+        let enabled = self.list_skills(true)?;
+        if enabled.is_empty() {
+            return Ok(None);
+        }
+        let managed_catalog_tokens: usize = unique_catalog_tokens(&enabled, true);
+        let max_items = max_items.clamp(1, 8);
+        let hits = self.search_skills(task, None, max_items)?;
+        // Only suggest skills with real lexical evidence or a strong semantic
+        // match; hash embeddings alone are too noisy for precision routing.
+        let strong: Vec<&SkillHit> = hits
+            .iter()
+            .filter(|h| h.lexical >= 0.12 || h.semantic >= 0.60)
+            .collect();
+        if strong.is_empty() {
+            return Ok(None);
+        }
+        let mut text = String::from(
+            "## Suggested Skills (call `skill` action=load with id; load only if useful)\n",
+        );
+        let mut suggested = Vec::new();
+        let mut suggested_body_tokens = 0usize;
+        let mut managed_used_tokens = 0usize;
+        for hit in strong.iter().take(max_items) {
+            let s = &hit.skill;
+            suggested_body_tokens += s.body_tokens.max(0) as usize;
+            let (safe_name, nf) = sanitize_untrusted(&s.name);
+            let (safe_desc, df) = sanitize_untrusted(&s.description);
+            let (safe_cat, cf) = sanitize_untrusted(&s.category_path);
+            let warn = if nf || df || cf { "⚠ " } else { "" };
+            let line = format!(
+                "- {warn}[{}] {} · {} — {} (~{} tok body)\n",
+                s.id,
+                truncate_words(&safe_cat, 60),
+                truncate_words(&safe_name, 80),
+                truncate_words(&safe_desc, 120),
+                s.body_tokens
+            );
+            if s.managed {
+                managed_used_tokens += estimate_tokens(&line);
+            }
+            suggested.push(s.id.clone());
+            text.push_str(&line);
+        }
+        let tokens = estimate_tokens(&text);
+        Ok(Some(SkillSuggestionBlock {
+            text,
+            tokens,
+            suggested,
+            suggested_body_tokens,
+            managed_catalog_tokens,
+            managed_used_tokens,
+        }))
+    }
+
+    /// Load a skill's markdown body (frontmatter stripped) and record usage.
+    pub fn load_skill_body(&self, ident: &str) -> Result<(SkillRecord, String)> {
+        let skill = self
+            .resolve_skill(ident)?
+            .ok_or_else(|| CortexError::NotFound(format!("skill '{ident}'")))?;
+        let source = Path::new(&skill.source_path);
+        let meta = fs::symlink_metadata(source).map_err(|_| {
+            CortexError::NotFound(format!("skill file missing: {}", skill.source_path))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CortexError::security("skill source must be a regular file"));
+        }
+        if meta.len() > MAX_SKILL_BYTES as u64 {
+            return Err(CortexError::validation("skill file is too large to load"));
+        }
+        let raw = read_limited_utf8(source, MAX_SKILL_BYTES).ok_or_else(|| {
+            CortexError::validation("skill file could not be read or exceeds the size limit")
+        })?;
+        let parsed = parse_frontmatter(&raw);
+        let body = parsed.body.trim().to_string();
+        let now = now_ms();
+        self.conn.execute(
+            "UPDATE skills SET use_count = use_count + 1, last_used_at = ?1 WHERE id = ?2",
+            params![now, skill.id],
+        )?;
+        let dir = source.parent().unwrap_or(Path::new("."));
+        let mut refs = Vec::new();
+        for sub in ["references", "scripts", "assets"] {
+            if let Ok(rd) = fs::read_dir(dir.join(sub)) {
+                for e in rd.flatten().take(12) {
+                    if let Some(n) = e.file_name().to_str() {
+                        refs.push(format!("{sub}/{n}"));
+                    }
+                }
+            }
+        }
+        let mut out = format!("# {} [{}]\n{}", skill.name, skill.category_path, body);
+        if !refs.is_empty() {
+            out.push_str(&format!(
+                "\n\n---\nresources in {}: {}",
+                dir.display(),
+                refs.join(", ")
+            ));
+        }
+        let updated = self
+            .get_skill(&skill.id)?
+            .ok_or_else(|| CortexError::NotFound(skill.id.clone()))?;
+        Ok((updated, out))
+    }
+
+    /// Build the nested category tree of enabled skills (non-empty branches).
+    pub fn skill_tree(&self) -> Result<Vec<SkillCategoryNode>> {
+        let skills = self.list_skills(true)?;
+        let mut direct: HashMap<String, i64> = HashMap::new();
+        for s in &skills {
+            *direct.entry(s.category_path.clone()).or_insert(0) += 1;
+        }
+        let mut roots: Vec<SkillCategoryNode> = Vec::new();
+        let mut top_paths: Vec<String> = CATEGORIES.iter().map(|c| c.path.to_string()).collect();
+        for path in direct.keys() {
+            if !top_paths.contains(path) {
+                top_paths.push(path.clone());
+            }
+        }
+        // Split any custom path and add its ancestors.
+        let mut all_paths: HashSet<String> = HashSet::new();
+        for p in &top_paths {
+            let mut cur = String::new();
+            for seg in p.split('/') {
+                if !cur.is_empty() {
+                    cur.push('/');
+                }
+                cur.push_str(seg);
+                all_paths.insert(cur.clone());
+            }
+        }
+        let mut nodes: HashMap<String, SkillCategoryNode> = HashMap::new();
+        for p in &all_paths {
+            let subtree: i64 = direct
+                .iter()
+                .filter(|(k, _)| *k == p || k.starts_with(&format!("{p}/")))
+                .map(|(_, v)| *v)
+                .sum();
+            nodes.insert(
+                p.clone(),
+                SkillCategoryNode {
+                    path: p.clone(),
+                    name: category_label(p),
+                    description: category_description(p),
+                    count: *direct.get(p).unwrap_or(&0),
+                    subtree_count: subtree,
+                    children: Vec::new(),
+                },
+            );
+        }
+        // Attach children deepest first.
+        let mut paths_sorted: Vec<String> = all_paths.into_iter().collect();
+        paths_sorted.sort_by(|a, b| {
+            b.matches('/')
+                .count()
+                .cmp(&a.matches('/').count())
+                .then_with(|| a.cmp(b))
+        });
+        for p in &paths_sorted {
+            if let Some((parent, _)) = p.rsplit_once('/')
+                && let (Some(child), Some(par)) = (nodes.get(p).cloned(), nodes.get_mut(parent))
+            {
+                par.children.push(child);
+            }
+        }
+        let mut top: Vec<&str> = nodes
+            .keys()
+            .filter(|k| !k.contains('/'))
+            .map(|s| s.as_str())
+            .collect();
+        top.sort();
+        for t in top {
+            if let Some(n) = nodes.get(t)
+                && (n.subtree_count > 0 || category_def(t).is_some())
+                && n.subtree_count > 0
+            {
+                roots.push(n.clone());
+            }
+        }
+        fn sort_node(n: &mut SkillCategoryNode) {
+            n.children.sort_by(|a, b| a.path.cmp(&b.path));
+            for c in &mut n.children {
+                sort_node(c);
+            }
+        }
+        for r in &mut roots {
+            sort_node(r);
+        }
+        Ok(roots)
+    }
+
+    pub fn skill_stats(&self) -> Result<SkillStats> {
+        let all = self.list_skills(false)?;
+        let enabled: Vec<&SkillRecord> = all.iter().filter(|s| s.enabled).collect();
+        let managed = enabled.iter().filter(|s| s.managed).count() as i64;
+        let host_visible = enabled.iter().filter(|s| !s.managed).count() as i64;
+        let catalog_all = catalog_tokens(enabled.iter().copied(), false);
+        let catalog_managed = catalog_tokens(enabled.iter().copied(), true);
+        let cats: HashSet<&str> = enabled.iter().map(|s| s.category_path.as_str()).collect();
+        Ok(SkillStats {
+            total: all.len() as i64,
+            enabled: enabled.len() as i64,
+            managed,
+            host_visible,
+            category_count: cats.len() as i64,
+            catalog_tokens_all: catalog_all as i64,
+            catalog_tokens_managed: catalog_managed as i64,
+            body_tokens_total: enabled.iter().map(|s| s.body_tokens).sum(),
+        })
+    }
+
+    /// Move host skills into Cortex's hidden vault (originals preserved there
+    /// and in `origin_path`; reversible with `restore_skills`).
+    pub fn adopt_skills(&self, scope: &str) -> Result<SkillMutationReport> {
+        let scope = scope.trim().to_ascii_lowercase();
+        if !matches!(scope.as_str(), "global" | "project" | "custom" | "all") {
+            return Err(CortexError::invalid(
+                "scope must be global, project, custom or all",
+            ));
+        }
+        let all = self.list_skills(false)?;
+        let mut report = SkillMutationReport {
+            changed: 0,
+            skipped: 0,
+            errors: Vec::new(),
+            items: Vec::new(),
+        };
+        let vault_root = self.paths().root.join("skills");
+        if let Some(parent) = vault_root.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        for skill in all {
+            if skill.managed || skill.source_kind != "host" {
+                continue;
+            }
+            if scope != "all" && skill.scope != scope {
+                continue;
+            }
+            let source_file = PathBuf::from(&skill.source_path);
+            let Some(source_dir) = source_file.parent() else {
+                report.skipped += 1;
+                continue;
+            };
+            let dest_dir = vault_root.join(&skill.id);
+            if dest_dir.exists() {
+                report.skipped += 1;
+                report
+                    .errors
+                    .push(format!("{}: vault destination exists", skill.name));
+                continue;
+            }
+            if !source_dir.is_dir() {
+                report.skipped += 1;
+                continue;
+            }
+            if let Err(e) = move_dir_safe(source_dir, &dest_dir) {
+                // A cross-device copy may have left a partial destination;
+                // the source is intact, so remove only the partial copy.
+                let _ = fs::remove_dir_all(&dest_dir);
+                report.skipped += 1;
+                report.errors.push(format!("{}: {e}", skill.name));
+                continue;
+            }
+            let vault_file = dest_dir.join("SKILL.md");
+            if !vault_file.is_file() {
+                // Safety rollback: move directory back.
+                let _ = move_dir_safe(&dest_dir, source_dir);
+                report.skipped += 1;
+                report
+                    .errors
+                    .push(format!("{}: moved directory has no SKILL.md", skill.name));
+                continue;
+            }
+            let _ = fs::create_dir_all(&vault_root);
+            let res = self.conn.execute(
+                "UPDATE skills SET source_path = ?1, source_kind = 'managed', managed = 1, origin_path = ?2, updated_at = ?3 WHERE id = ?4",
+                params![
+                    vault_file.to_string_lossy().to_string(),
+                    source_dir.to_string_lossy().to_string(),
+                    now_ms(),
+                    skill.id
+                ],
+            );
+            if res.is_err() {
+                match move_dir_safe(&dest_dir, source_dir) {
+                    Ok(()) => {
+                        report.skipped += 1;
+                        report.errors.push(format!(
+                            "{}: db update failed, restored original",
+                            skill.name
+                        ));
+                    }
+                    Err(restore_err) => {
+                        report.skipped += 1;
+                        report.errors.push(format!(
+                            "{}: db update failed AND restoring original failed ({restore_err}); files remain at {}",
+                            skill.name,
+                            dest_dir.display()
+                        ));
+                    }
+                }
+                continue;
+            }
+            report.changed += 1;
+            report.items.push(format!("{} → vault", skill.name));
+        }
+        Ok(report)
+    }
+
+    /// Undo adoption: move vault directories back to their original host path.
+    pub fn restore_skills(&self, ids: Option<&[String]>) -> Result<SkillMutationReport> {
+        let all = self.list_skills(false)?;
+        let mut report = SkillMutationReport {
+            changed: 0,
+            skipped: 0,
+            errors: Vec::new(),
+            items: Vec::new(),
+        };
+        for skill in all {
+            if !skill.managed {
+                continue;
+            }
+            if let Some(list) = ids
+                && !list
+                    .iter()
+                    .any(|x| x == &skill.id || x.eq_ignore_ascii_case(&skill.name))
+            {
+                continue;
+            }
+            let Some(origin) = skill.origin_path.as_deref() else {
+                report.skipped += 1;
+                report
+                    .errors
+                    .push(format!("{}: origin path unknown", skill.name));
+                continue;
+            };
+            let vault_dir = PathBuf::from(&skill.source_path)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            let origin_dir = PathBuf::from(origin);
+            if !vault_dir.is_dir() {
+                report.skipped += 1;
+                report
+                    .errors
+                    .push(format!("{}: vault directory missing", skill.name));
+                continue;
+            }
+            if origin_dir.exists() {
+                report.skipped += 1;
+                report
+                    .errors
+                    .push(format!("{}: original path already exists", skill.name));
+                continue;
+            }
+            if let Some(parent) = origin_dir.parent()
+                && let Err(e) = fs::create_dir_all(parent)
+            {
+                report.skipped += 1;
+                report.errors.push(format!("{}: {e}", skill.name));
+                continue;
+            }
+            if let Err(e) = move_dir_safe(&vault_dir, &origin_dir) {
+                // origin_dir did not exist before this call; clean partial copy.
+                let _ = fs::remove_dir_all(&origin_dir);
+                report.skipped += 1;
+                report.errors.push(format!("{}: {e}", skill.name));
+                continue;
+            }
+            let restored_file = origin_dir.join("SKILL.md");
+            let res = self.conn.execute(
+                "UPDATE skills SET source_path = ?1, source_kind = 'host', managed = 0, origin_path = NULL, updated_at = ?2 WHERE id = ?3",
+                params![restored_file.to_string_lossy().to_string(), now_ms(), skill.id],
+            );
+            if res.is_err() {
+                match move_dir_safe(&origin_dir, &vault_dir) {
+                    Ok(()) => {
+                        report.skipped += 1;
+                        report.errors.push(format!(
+                            "{}: db update failed; restored to vault",
+                            skill.name
+                        ));
+                    }
+                    Err(re) => {
+                        report.skipped += 1;
+                        report.errors.push(format!(
+                            "{}: db update failed AND returning to vault failed ({re}); files remain at {}",
+                            skill.name,
+                            origin_dir.display()
+                        ));
+                    }
+                }
+                continue;
+            }
+            report.changed += 1;
+            report.items.push(format!("{} → restored", skill.name));
+        }
+        Ok(report)
+    }
+
+    /// Remove a single registry row (does not delete files).
+    pub fn forget_skill(&self, ident: &str) -> Result<bool> {
+        if let Some(skill) = self.resolve_skill(ident)? {
+            if skill.managed {
+                return Err(CortexError::validation(
+                    "refusing to forget a managed skill without restoring it first",
+                ));
+            }
+            self.conn
+                .execute("DELETE FROM skills WHERE id = ?1", params![skill.id])?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Format a compact category tree for MCP output.
+    pub fn skill_tree_text(&self) -> Result<String> {
+        let stats = self.skill_stats()?;
+        if stats.total == 0 {
+            return Ok(
+                "skill registry is empty; run `cortex skills scan` to index installed skills"
+                    .into(),
+            );
+        }
+        let tree = self.skill_tree()?;
+        let mut out = format!(
+            "skills: {} enabled ({} managed/hidden, {} host-visible), {} categories\n",
+            stats.enabled, stats.managed, stats.host_visible, stats.category_count
+        );
+        fn walk(nodes: &[SkillCategoryNode], depth: usize, out: &mut String, total: i64) {
+            for n in nodes {
+                let pad = "  ".repeat(depth);
+                let share = if total > 0 {
+                    format!(" {}", n.subtree_count)
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "{pad}{} {}{} — {}\n",
+                    n.name,
+                    n.path,
+                    share,
+                    truncate_words(&n.description, 70)
+                ));
+                walk(&n.children, depth + 1, out, total);
+            }
+        }
+        walk(&tree, 0, &mut out, stats.enabled);
+        Ok(out)
+    }
+}
+
+fn unique_catalog_tokens(skills: &[SkillRecord], managed_only: bool) -> usize {
+    catalog_tokens(skills.iter(), managed_only)
+}
+
+fn catalog_tokens<'a, I>(skills: I, managed_only: bool) -> usize
+where
+    I: IntoIterator<Item = &'a SkillRecord>,
+{
+    let mut seen: HashMap<String, &SkillRecord> = HashMap::new();
+    for s in skills {
+        if !s.enabled || (managed_only && !s.managed) {
+            continue;
+        }
+        // Mirror host listing: duplicate names (e.g. Claude + agents copies)
+        // are shown once; managed copies win when present.
+        match seen.get(&s.name.to_lowercase()) {
+            Some(prev) if !(s.managed && !prev.managed) => {}
+            _ => {
+                seen.insert(s.name.to_lowercase(), s);
+            }
+        }
+    }
+    seen.values()
+        .map(|s| estimate_tokens(&format!("{}: {}", s.name, s.description)))
+        .sum()
+}
+
+fn tree_stats(src: &Path) -> Result<(usize, usize)> {
+    let mut files = 0usize;
+    let mut bytes = 0usize;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Err(CortexError::validation(
+                "skill directory contains a symlink; refusing an unsafe cross-device copy",
+            ));
+        }
+        if kind.is_dir() {
+            let (f, b) = tree_stats(&entry.path())?;
+            files += f;
+            bytes += b;
+        } else if kind.is_file() {
+            files += 1;
+            bytes += entry.metadata()?.len() as usize;
+            if files > 500 || bytes > 32 * 1024 * 1024 {
+                return Err(CortexError::validation(
+                    "skill directory is too large to adopt",
+                ));
+            }
+        }
+    }
+    Ok((files, bytes))
+}
+
+fn copy_tree_preserving(src: &Path, dst: &Path) -> Result<(usize, usize)> {
+    let mut files = 0usize;
+    let mut bytes = 0usize;
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let name = entry.file_name();
+        let target = dst.join(&name);
+        if kind.is_symlink() {
+            return Err(CortexError::validation(
+                "skill directory contains a symlink; refusing an unsafe cross-device copy",
+            ));
+        }
+        if kind.is_dir() {
+            let (f, b) = copy_tree_preserving(&entry.path(), &target)?;
+            files += f;
+            bytes += b;
+        } else if kind.is_file() {
+            bytes += entry.metadata()?.len() as usize;
+            if files > 500 || bytes > 32 * 1024 * 1024 {
+                return Err(CortexError::validation(
+                    "skill directory is too large to adopt",
+                ));
+            }
+            // fs::copy preserves the source permission bits on Unix (including
+            // executable scripts in references/scripts); do not strip them.
+            fs::copy(entry.path(), &target)?;
+            files += 1;
+        }
+    }
+    Ok((files, bytes))
+}
+
+fn move_dir_safe(src: &Path, dst: &Path) -> Result<()> {
+    if dst.exists() {
+        return Err(CortexError::validation(format!(
+            "destination already exists: {}",
+            dst.display()
+        )));
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    // Cross-device fallback: verify the tree first (symlinks/size caps), copy
+    // regular files with permissions, verify counts+bytes, then remove source.
+    // `dst` did not exist at entry, so any failure cleans the partial copy.
+    let expected = match tree_stats(src) {
+        Ok(stats) => stats,
+        Err(e) => {
+            let _ = fs::remove_dir_all(dst);
+            return Err(e);
+        }
+    };
+    let copied = match copy_tree_preserving(src, dst) {
+        Ok(stats) => stats,
+        Err(e) => {
+            let _ = fs::remove_dir_all(dst);
+            return Err(e);
+        }
+    };
+    if copied != expected || !dst.join("SKILL.md").is_file() {
+        let _ = fs::remove_dir_all(dst);
+        return Err(CortexError::validation(
+            "skill directory copy verification failed (count/size/SKILL.md mismatch)",
+        ));
+    }
+    if let Err(e) = fs::remove_dir_all(src) {
+        let _ = fs::remove_dir_all(dst);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Format search hits for MCP. Compact one-line cards, never full bodies.
+pub fn format_skill_hits(hits: &[SkillHit]) -> String {
+    if hits.is_empty() {
+        return "no matching skills".into();
+    }
+    let mut out = String::new();
+    for (i, h) in hits.iter().enumerate() {
+        let s = &h.skill;
+        if i > 0 {
+            out.push('\n');
+        }
+        let (safe_name, nf) = sanitize_untrusted(&s.name);
+        let (safe_desc, df) = sanitize_untrusted(&s.description);
+        let (safe_cat, cf) = sanitize_untrusted(&s.category_path);
+        let warn = if nf || df || cf { "⚠ " } else { "" };
+        out.push_str(&format!(
+            "{warn}[{}] {} · {} — {} (~{} tok{})",
+            s.id,
+            truncate_words(&safe_cat, 60),
+            truncate_words(&safe_name, 80),
+            truncate_words(&safe_desc, 110),
+            s.body_tokens,
+            if s.managed { ", hidden" } else { "" }
+        ));
+    }
+    out
+}
+
+/// Word-aware token match used by skill search: short tokens only match whole
+/// words (so "in" cannot hit "inside"), longer tokens allow prefix/substring.
+fn skill_token_hit(hay: &str, token: &str) -> bool {
+    if token.chars().count() < 2 || hay.is_empty() {
+        return false;
+    }
+    for word in hay.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')) {
+        if word.is_empty() {
+            continue;
+        }
+        if word == token {
+            return true;
+        }
+        if token.chars().count() >= 4 && word.starts_with(token) {
+            return true;
+        }
+        if token.chars().count() >= 5 && word.chars().count() >= 4 && token.starts_with(word) {
+            return true;
+        }
+    }
+    token.chars().count() >= 5 && hay.contains(token)
+}
+
+/// Truncate a category path to its top-level root for summaries.
+pub fn root_category(path: &str) -> &str {
+    path.split('/').next().unwrap_or(path)
+}
+
+/// Helpers used by the GUI/CLI to summarize available category presets.
+pub fn known_categories() -> Vec<(&'static str, &'static str, &'static str)> {
+    CATEGORIES
+        .iter()
+        .map(|c| (c.path, c.name, c.description))
+        .collect()
+}
+
+/// Public wrapper so tests/CLI can construct a stable skill id from a name+path.
+pub fn preview_skill_id(name: &str, source_path: &str) -> String {
+    format!(
+        "sk_{}",
+        short_hash(&[name.to_lowercase().as_bytes(), source_path.as_bytes()])
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CorePaths;
+
+    fn write_skill(root: &Path, dir: &str, name: &str, desc: &str, body: &str) {
+        let d = root.join(dir);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn frontmatter_parsing_multiline_and_fallback() {
+        let raw = "---\nname: demo\ndescription: >\n  first line\n  second line\ntags: [rust, testing]\n--\n# body\nhello";
+        // no closing --- here: fallback body
+        let p = parse_frontmatter(raw);
+        assert!(!p.body.is_empty());
+        let raw2 = "---\nname: demo\ndescription: >\n  first line\n  second line\ntags: [rust, testing]\n---\n# Body\nDo things.";
+        let p2 = parse_frontmatter(raw2);
+        assert_eq!(p2.name, "demo");
+        assert_eq!(p2.description, "first line second line");
+        assert_eq!(p2.tags, "rust,testing");
+        assert!(p2.body.contains("Do things."));
+        assert!(!p2.body.contains("name: demo"));
+    }
+
+    #[test]
+    fn classify_common_skills() {
+        let cases = [
+            (
+                "systematic-debugging",
+                "Diagnose bugs and root causes with hypothesis testing",
+                "coding/debugging",
+            ),
+            (
+                "threat-model",
+                "Threat model a project with STRIDE",
+                "coding/security",
+            ),
+            (
+                "impeccable",
+                "Design and critique frontend UI visuals and CSS",
+                "coding/frontend",
+            ),
+            (
+                "md-fetch-summarize",
+                "Fetch web pages and summarize online sources",
+                "research/web",
+            ),
+            (
+                "tdd-workflow",
+                "Test driven development with unit tests",
+                "coding/testing",
+            ),
+            (
+                "ponytail-review",
+                "Review code for over-engineering and quality",
+                "quality",
+            ),
+            (
+                "graphify",
+                "Knowledge graph over codebase architecture and files",
+                "coding/architecture",
+            ),
+        ];
+        for (name, desc, want) in cases {
+            let got = classify_skill(name, desc, "", None);
+            assert_eq!(got, want, "{name}: got {got}");
+        }
+        assert_eq!(
+            classify_skill("x", "y", "", Some("custom/foo")),
+            "custom/foo"
+        );
+    }
+
+    #[test]
+    fn scan_search_suggest_load_adopt_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let store = Store::open(&CorePaths::new(&data)).unwrap();
+        let host_a = dir.path().join("host-opencode");
+        let host_b = dir.path().join("host-claude");
+        write_skill(
+            &host_a,
+            "systematic-debugging",
+            "systematic-debugging",
+            "Diagnose bugs and root causes with tests",
+            "# Protocol\nStep 1: reproduce the bug.",
+        );
+        write_skill(
+            &host_a,
+            "threat-model",
+            "threat-model",
+            "Threat model a project with STRIDE",
+            "# Threat model\nAssets and boundaries.",
+        );
+        write_skill(
+            &host_b,
+            "impeccable",
+            "impeccable",
+            "Design and critique frontend UI visuals",
+            "# Design\nVisual hierarchy.",
+        );
+        write_skill(
+            &host_a,
+            "cortex",
+            "cortex",
+            "Our protocol",
+            "should be skipped",
+        );
+        let roots = vec![
+            SkillRoot::new(&host_a, "global", "opencode"),
+            SkillRoot::new(&host_b, "global", "claude"),
+        ];
+        let rep = store.sync_skills_from_roots(&roots).unwrap();
+        assert_eq!(rep.added, 3, "{rep:?}");
+        assert_eq!(rep.skipped, 1);
+        let all = store.list_skills(true).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(
+            all.iter()
+                .any(|s| s.name == "systematic-debugging" && s.category_path == "coding/debugging")
+        );
+
+        let hits = store
+            .search_skills("fix concurrency debug test failure", None, 5)
+            .unwrap();
+        assert_eq!(hits[0].skill.name, "systematic-debugging");
+        let sec = store
+            .search_skills("security", Some("coding/security"), 5)
+            .unwrap();
+        assert_eq!(sec.len(), 1);
+        assert_eq!(sec[0].skill.name, "threat-model");
+
+        let block = store
+            .suggest_skill_block("debug a failing root cause test", 3)
+            .unwrap()
+            .unwrap();
+        assert!(block.text.contains("systematic-debugging"));
+        assert!(block.text.contains("[sk_"));
+        assert_eq!(block.managed_catalog_tokens, 0);
+
+        let body = store.load_skill_body("systematic-debugging").unwrap().1;
+        assert!(body.contains("Step 1: reproduce"));
+        assert!(!body.contains("description:"));
+        assert_eq!(
+            store
+                .get_skill(&hits[0].skill.id)
+                .unwrap()
+                .unwrap()
+                .use_count,
+            1
+        );
+
+        // Adopt global skills -> originals removed from host folders, bodies still loadable.
+        let adopted = store.adopt_skills("global").unwrap();
+        assert_eq!(adopted.changed, 3, "{adopted:?}");
+        assert!(!host_a.join("systematic-debugging").exists());
+        assert!(!host_b.join("impeccable").exists());
+        let body2 = store.load_skill_body("threat-model").unwrap().1;
+        assert!(body2.contains("Threat model"));
+        let stats = store.skill_stats().unwrap();
+        assert_eq!(stats.managed, 3);
+        assert!(stats.catalog_tokens_managed > 0);
+        let block2 = store
+            .suggest_skill_block("debug failure test", 3)
+            .unwrap()
+            .unwrap();
+        assert!(block2.managed_catalog_tokens > 0);
+
+        // Category override survives and restore puts files back.
+        store
+            .set_skill_category("threat-model", "custom/foo")
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_skill("threat-model")
+                .unwrap()
+                .unwrap()
+                .category_path,
+            "custom/foo"
+        );
+        let restored = store.restore_skills(None).unwrap();
+        assert_eq!(restored.changed, 3, "{restored:?}");
+        assert!(
+            host_a
+                .join("systematic-debugging")
+                .join("SKILL.md")
+                .is_file()
+        );
+        assert!(host_b.join("impeccable").join("SKILL.md").is_file());
+        assert_eq!(store.skill_stats().unwrap().managed, 0);
+    }
+
+    #[test]
+    fn keyword_boundaries_and_suggestions_avoid_false_positives() {
+        // "ui" inside "build"/"guide" must not pull unrelated skills into frontend.
+        assert_ne!(
+            classify_skill(
+                "random-guide",
+                "Build guided tours and explain concepts",
+                "",
+                None
+            ),
+            "coding/frontend"
+        );
+        assert_eq!(
+            classify_skill(
+                "design-system",
+                "Frontend UI CSS component design system",
+                "",
+                None
+            ),
+            "coding/frontend"
+        );
+        assert_eq!(
+            classify_skill(
+                "systematic-debugging",
+                "Diagnose bugs and root causes",
+                "",
+                None
+            ),
+            "coding/debugging"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+        let host = dir.path().join("host");
+        write_skill(
+            &host,
+            "built-in-browser",
+            "built-in-browser",
+            "Read this before the first step that uses the built-in browser, the browser pane inside the desktop app",
+            "body",
+        );
+        write_skill(
+            &host,
+            "systematic-debugging",
+            "systematic-debugging",
+            "Diagnose bugs and root causes with hypothesis testing",
+            "Step 1: reproduce.",
+        );
+        store
+            .sync_skills_from_roots(&[SkillRoot::new(&host, "global", "opencode")])
+            .unwrap();
+        // No lexical overlap -> no suggested skill (semantic-only noise is filtered).
+        let none = store
+            .suggest_skill_block("inspect hello_world in src/lib.rs", 3)
+            .unwrap();
+        assert!(none.is_none(), "unexpected suggestion: {none:?}");
+        let some = store
+            .suggest_skill_block("debug a failing test and find the root cause", 3)
+            .unwrap()
+            .expect("debugging skill suggested");
+        assert!(some.text.contains("systematic-debugging"));
+        assert!(!some.text.contains("Step 1: reproduce"));
+        // Word-boundary search also avoids matching "in" inside "inside".
+        let hits = store
+            .search_skills("in hello_world src lib", None, 5)
+            .unwrap();
+        assert!(
+            hits.iter().all(|h| h.skill.name != "built-in-browser"),
+            "{hits:?}"
+        );
+    }
+
+    #[test]
+    fn skill_tree_and_disabled_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+        let host = dir.path().join("host");
+        write_skill(&host, "sys-debug", "sys-debug", "debug failures", "body");
+        write_skill(
+            &host,
+            "api-design",
+            "api-design",
+            "backend sqlite api service",
+            "body",
+        );
+        store
+            .sync_skills_from_roots(&[SkillRoot::new(&host, "global", "opencode")])
+            .unwrap();
+        let tree = store.skill_tree().unwrap();
+        let coding = tree.iter().find(|n| n.path == "coding").unwrap();
+        assert_eq!(coding.subtree_count, 2);
+        assert!(coding.children.iter().any(|c| c.path == "coding/debugging"));
+        let text = store.skill_tree_text().unwrap();
+        assert!(text.contains("coding"));
+        let all = store.list_skills(true).unwrap();
+        store.set_skill_enabled(&all[0].name, false).unwrap();
+        assert_eq!(store.skill_stats().unwrap().enabled, 1);
+    }
+}

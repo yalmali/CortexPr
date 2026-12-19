@@ -3,9 +3,12 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
+use std::time::Instant;
 
 use crate::config::{CorePaths, resolve_workspace, restrict_file};
-use crate::embed::{EMBEDDING_DIM, EMBEDDING_MODEL, cosine, decode_vec, embed_text, encode_vec};
+use crate::embed::{
+    EMBEDDING_DIM, EMBEDDING_MODEL, cosine, decode_vec, embed_text, encode_vec_quantized,
+};
 use crate::error::{CortexError, Result};
 use crate::ids::{full_hash, new_id, short_hash};
 use crate::model::{
@@ -130,6 +133,125 @@ CREATE TABLE IF NOT EXISTS pack_items (
     score REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pack_items_pack ON pack_items(pack_id);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS savings_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT,
+    category TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT 'estimated',
+    counterfactual TEXT NOT NULL DEFAULT '',
+    baseline_tokens INTEGER NOT NULL DEFAULT 0,
+    used_tokens INTEGER NOT NULL DEFAULT 0,
+    saved_tokens INTEGER NOT NULL DEFAULT 0,
+    overhead_tokens INTEGER NOT NULL DEFAULT 0,
+    net_saved_tokens INTEGER NOT NULL DEFAULT 0,
+    value_delivered INTEGER NOT NULL DEFAULT 1,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_savings_project ON savings_events(project_id, created_at);
+CREATE TABLE IF NOT EXISTS extension_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    extension_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_extension_events ON extension_events(extension_id, created_at);
+CREATE TABLE IF NOT EXISTS extensions (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'mcp',
+    source_url TEXT NOT NULL DEFAULT '',
+    binary TEXT NOT NULL DEFAULT '',
+    install_hint TEXT NOT NULL DEFAULT '',
+    builtin INTEGER NOT NULL DEFAULT 0,
+    mcp_entry TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    installed INTEGER NOT NULL DEFAULT 0,
+    integrated INTEGER NOT NULL DEFAULT 0,
+    owned INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'not_installed',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skills (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    category_path TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '',
+    source_path TEXT NOT NULL UNIQUE,
+    source_kind TEXT NOT NULL DEFAULT 'host',
+    scope TEXT NOT NULL DEFAULT 'global',
+    managed INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    category_manual INTEGER NOT NULL DEFAULT 0,
+    content_hash TEXT NOT NULL,
+    body_chars INTEGER NOT NULL DEFAULT 0,
+    body_tokens INTEGER NOT NULL DEFAULT 0,
+    origin_path TEXT,
+    use_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skills_category ON skills(category_path);
+CREATE INDEX IF NOT EXISTS idx_skills_name ON skills(name);
+CREATE TABLE IF NOT EXISTS code_files (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    lang TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    lines INTEGER NOT NULL,
+    tokens INTEGER NOT NULL,
+    sha TEXT NOT NULL,
+    mtime INTEGER NOT NULL,
+    indexed_at INTEGER NOT NULL,
+    symbols_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(project_id, path)
+);
+CREATE TABLE IF NOT EXISTS code_symbols (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    parent TEXT,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    start_col INTEGER NOT NULL,
+    end_col INTEGER NOT NULL,
+    signature TEXT NOT NULL,
+    preview TEXT NOT NULL DEFAULT '',
+    snippet_hash TEXT NOT NULL,
+    tokens INTEGER NOT NULL,
+    FOREIGN KEY(project_id, file_path) REFERENCES code_files(project_id, path) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_code_symbols_file ON code_symbols(project_id, file_path);
+CREATE INDEX IF NOT EXISTS idx_code_symbols_name ON code_symbols(project_id, name);
+CREATE VIRTUAL TABLE IF NOT EXISTS code_fts USING fts5(
+    symbol_id UNINDEXED, name, signature, preview, file_path,
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TABLE IF NOT EXISTS code_edges (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    file_path TEXT NOT NULL,
+    from_symbol TEXT NOT NULL DEFAULT '',
+    to_name TEXT NOT NULL,
+    to_symbol TEXT,
+    relation TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(project_id, file_path, from_symbol, to_name, relation)
+);
+CREATE INDEX IF NOT EXISTS idx_code_edges_target ON code_edges(project_id, to_name);
 "#;
 
 pub struct Store {
@@ -187,7 +309,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 2;
+        const SCHEMA_VERSION: i64 = 3;
         let version: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -218,6 +340,40 @@ impl Store {
                 self.conn
                     .execute_batch("ALTER TABLE checkpoint_files ADD COLUMN mode INTEGER;")?;
             }
+        }
+        // Phase 3 storage optimizer: one-time migration from legacy f32
+        // embeddings to int8 quantization for existing databases.
+        if version > 0 && version < 3 {
+            // Propagate requantization failure so the version bump is not
+            // recorded and the migration is retried next open. VACUUM is
+            // best-effort (space reclamation can be retried via optimize).
+            self.requantize_embeddings()?;
+            let _ = self
+                .conn
+                .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+
+        // Dev builds of the unreleased v3 schema may predate the `owned` column.
+        {
+            let has_owned = {
+                let mut stmt = self.conn.prepare("PRAGMA table_info(extensions)")?;
+                let mut found = false;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                for name in rows {
+                    if name? == "owned" {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_owned {
+                self.conn.execute_batch(
+                    "ALTER TABLE extensions ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+        }
+        if version != SCHEMA_VERSION {
             self.conn
                 .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         }
@@ -716,7 +872,7 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO embeddings(node_id, model, dim, vector, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, EMBEDDING_MODEL, EMBEDDING_DIM as i64, encode_vec(&vector), now],
+            params![id, EMBEDDING_MODEL, EMBEDDING_DIM as i64, encode_vec_quantized(&vector), now],
         )?;
         // Node, FTS row, embedding and all evidence/contradiction/similarity edges
         // commit atomically: a verified node can never exist without its support edges.
@@ -1001,7 +1157,7 @@ impl Store {
         tx.execute(
             "INSERT INTO embeddings(node_id, model, dim, vector, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(node_id) DO UPDATE SET model = excluded.model, dim = excluded.dim, vector = excluded.vector, created_at = excluded.created_at",
-            params![node_id, EMBEDDING_MODEL, EMBEDDING_DIM as i64, encode_vec(&vector), now],
+            params![node_id, EMBEDDING_MODEL, EMBEDDING_DIM as i64, encode_vec_quantized(&vector), now],
         )?;
         tx.commit()?;
         let _ = redacted;
@@ -1588,4 +1744,142 @@ fn is_stopword(token: &str) -> bool {
 /// Estimate tokens for a node's full content (used for naive baseline).
 pub fn node_tokens(node: &Node) -> usize {
     estimate_tokens(&node.title) + estimate_tokens(&node.content)
+}
+
+/// Result of a purely local warm-up pass (no network, no provider pings).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrewarmReport {
+    pub nodes_loaded: usize,
+    pub embeddings_loaded: usize,
+    pub fts_rows: i64,
+    pub duration_ms: u64,
+    pub note: String,
+}
+
+impl Store {
+    /// Warm SQLite page cache, embeddings and FTS indexes for a project. This
+    /// is the only "cache keep-alive" Cortex performs: local, deterministic,
+    /// and free of provider API calls (see R26).
+    pub fn prewarm(&self, project_id: &str) -> Result<PrewarmReport> {
+        self.require_project(project_id)?;
+        let started = Instant::now();
+        let nodes_loaded = self.all_nodes(project_id)?.len();
+        let embeddings_loaded = self.load_embeddings(project_id)?.len();
+        let fts_rows: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM node_fts", [], |r| r.get(0))
+            .unwrap_or(0);
+        // Touch the code-index tables so their pages are hot too (cheap counts).
+        let _: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM code_symbols WHERE project_id = ?1",
+                [project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(PrewarmReport {
+            nodes_loaded,
+            embeddings_loaded,
+            fts_rows,
+            duration_ms: started.elapsed().as_millis() as u64,
+            note: "local prewarm only; no provider prompt-cache pings are sent".into(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageOptimizeReport {
+    pub embeddings_total: usize,
+    pub embeddings_requantized: usize,
+    pub db_bytes_before: u64,
+    pub db_bytes_after: u64,
+    /// Signed: can be negative if WAL/SHM grew during maintenance.
+    pub saved_bytes: i64,
+    pub vacuumed: bool,
+    /// True only when `PRAGMA wal_checkpoint(TRUNCATE)` reported `busy=0`.
+    pub wal_truncated: bool,
+}
+
+impl Store {
+    fn db_files_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for name in ["cortex.db", "cortex.db-wal", "cortex.db-shm"] {
+            let p = self.paths.root.join(name);
+            if let Ok(m) = std::fs::metadata(&p) {
+                total += m.len();
+            }
+        }
+        total
+    }
+
+    /// Convert legacy f32 embedding blobs to int8 quantized format.
+    /// Returns (total_embeddings, requantized_count).
+    fn requantize_embeddings(&self) -> Result<(usize, usize)> {
+        let rows: Vec<(String, usize, Vec<u8>)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT node_id, dim, vector FROM embeddings")?;
+            let iter = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as usize,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            let mut v = Vec::new();
+            for r in iter {
+                v.push(r?);
+            }
+            v
+        };
+        let total = rows.len();
+        let mut requantized = 0usize;
+        let tx = self.conn.unchecked_transaction()?;
+        for (node_id, dim, blob) in rows {
+            if dim == 0 || blob.len() != dim * 4 {
+                continue;
+            }
+            let Ok(vec) = decode_vec(&blob, dim) else {
+                continue;
+            };
+            let compact = encode_vec_quantized(&vec);
+            tx.execute(
+                "UPDATE embeddings SET vector = ?1 WHERE node_id = ?2",
+                params![compact, node_id],
+            )?;
+            requantized += 1;
+        }
+        tx.commit()?;
+        Ok((total, requantized))
+    }
+
+    /// One-shot storage maintenance: requantize any legacy embeddings, then
+    /// VACUUM and checkpoint WAL to actually return freed bytes to the OS.
+    pub fn optimize_storage(&self) -> Result<StorageOptimizeReport> {
+        let before = self.db_files_bytes();
+        let (total, requantized) = self.requantize_embeddings()?;
+        let vacuumed = self.conn.execute_batch("VACUUM;").is_ok();
+        let mut wal_truncated = false;
+        if vacuumed {
+            wal_truncated = self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok(r.get::<_, i64>(0)? == 0)
+                })
+                .unwrap_or(false);
+        }
+        let after = self.db_files_bytes();
+        Ok(StorageOptimizeReport {
+            embeddings_total: total,
+            embeddings_requantized: requantized,
+            db_bytes_before: before,
+            db_bytes_after: after,
+            saved_bytes: before as i64 - after as i64,
+            vacuumed,
+            wal_truncated,
+        })
+    }
 }

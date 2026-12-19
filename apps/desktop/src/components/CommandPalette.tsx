@@ -2,15 +2,19 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowRight,
+  Boxes,
+  Code2,
   History,
   Layers,
   LayoutDashboard,
+  Library,
   Network,
   Plug,
   ScanLine,
   Scale,
   Search,
   Settings,
+  SlidersHorizontal,
   type LucideIcon,
 } from 'lucide-react';
 import { api } from '../api';
@@ -36,8 +40,30 @@ const NAV_ITEMS: NavItem[] = [
   { view: 'settings', labelKey: 'nav.settings', icon: Settings },
 ];
 
+type SettingsTabId = 'general' | 'features' | 'skills' | 'code' | 'extensions';
+
+const SETTINGS_COMMANDS: Array<{
+  tab: SettingsTabId;
+  labelKey: TKey;
+  icon: LucideIcon;
+}> = [
+  { tab: 'general', labelKey: 'palette.settingsGeneral', icon: Settings },
+  { tab: 'features', labelKey: 'palette.settingsFeatures', icon: SlidersHorizontal },
+  { tab: 'skills', labelKey: 'palette.settingsSkills', icon: Library },
+  { tab: 'code', labelKey: 'palette.settingsCode', icon: Code2 },
+  { tab: 'extensions', labelKey: 'palette.settingsExtensions', icon: Boxes },
+];
+
 type PaletteItem =
-  | { kind: 'nav'; id: string; view: ViewId; label: string; icon: LucideIcon; hint: string }
+  | {
+      kind: 'nav';
+      id: string;
+      view: ViewId;
+      label: string;
+      icon: LucideIcon;
+      hint: string;
+      settingsTab?: SettingsTabId;
+    }
   | { kind: 'memory'; id: string; hit: SearchLite };
 
 export function CommandPalette({
@@ -117,12 +143,24 @@ export function CommandPalette({
       icon: n.icon,
       hint: t('palette.nav'),
     }));
+    const settingsNav: PaletteItem[] = SETTINGS_COMMANDS.filter((cmd) => {
+      if (!q) return true;
+      return t(cmd.labelKey).toLowerCase().includes(q);
+    }).map((cmd) => ({
+      kind: 'nav',
+      id: `settings-${cmd.tab}`,
+      view: 'settings',
+      label: t(cmd.labelKey),
+      icon: cmd.icon,
+      hint: t('palette.nav'),
+      settingsTab: cmd.tab,
+    }));
     const memory: PaletteItem[] = hits.map((hit) => ({
       kind: 'memory',
       id: `mem-${hit.node.id}`,
       hit,
     }));
-    return [...nav, ...memory];
+    return [...nav, ...settingsNav, ...memory];
   }, [query, hits, t]);
 
   // Clamp the active index whenever the list shrinks/changes.
@@ -135,8 +173,19 @@ export function CommandPalette({
   const run = (item: PaletteItem | undefined) => {
     if (!item) return;
     onClose();
-    if (item.kind === 'nav') onNavigate(item.view);
-    else onOpenBrain(item.hit.node.id);
+    if (item.kind === 'nav') {
+      if (item.settingsTab) {
+        try {
+          localStorage.setItem('cortex.settingsTab', item.settingsTab);
+        } catch {
+          /* storage unavailable */
+        }
+        window.dispatchEvent(new CustomEvent('cortex:settings-tab', { detail: item.settingsTab }));
+      }
+      onNavigate(item.view);
+    } else {
+      onOpenBrain(item.hit.node.id);
+    }
   };
 
   const onKeyDown = (event: React.KeyboardEvent) => {

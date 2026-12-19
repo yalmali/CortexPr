@@ -18,6 +18,25 @@ import type {
   RollbackOutcome,
   SearchLite,
   Verification,
+  CodeBlock,
+  CodeEditInput,
+  CodeEditReport,
+  CodeHit,
+  CodeIndexReport,
+  CodeIndexStats,
+  ExtensionActionReport,
+  ExtensionInfo,
+  JsonValue,
+  SavingsSummary,
+  SettingItem,
+  SkillCategoryNode,
+  SkillHit,
+  SkillLoadResult,
+  SkillMutationReport,
+  SkillRecord,
+  SkillStats,
+  SkillSyncReport,
+  StorageOptimizeReport,
 } from './types';
 
 /**
@@ -87,4 +106,75 @@ export const api = {
   integrationRevoke: (target: string) =>
     call<ApplyOutcome>('integration_revoke', { target }),
   skillText: () => call<string>('skill_text'),
+
+  // Phase 3: settings, skills, code brain, savings, extensions
+  optimizeStorage: () => call<StorageOptimizeReport>('optimize_storage'),
+  settingsList: () => call<SettingItem[]>('settings_list'),
+  settingsSet: (key: string, value: JsonValue) =>
+    call<SettingItem[]>('settings_set', { key, value }),
+  settingsReset: (key: string) => call<SettingItem[]>('settings_reset', { key }),
+
+  skillsStats: () => call<SkillStats>('skills_stats'),
+  skillsTree: () => call<SkillCategoryNode[]>('skills_tree'),
+  skillsList: (query?: string, category?: string, limit?: number) =>
+    call<SkillHit[]>('skills_list', { query, category, limit }),
+  skillsSync: (project?: string) => call<SkillSyncReport>('skills_sync', { project }),
+  skillsSetEnabled: (id: string, enabled: boolean) =>
+    call<SkillRecord>('skills_set_enabled', { id, enabled }),
+  skillsSetCategory: (id: string, category: string) =>
+    call<SkillRecord>('skills_set_category', { id, category }),
+  skillsAdopt: (scope: string) => call<SkillMutationReport>('skills_adopt', { scope }),
+  skillsRestore: (ids?: string[]) => call<SkillMutationReport>('skills_restore', { ids }),
+  skillsLoad: (id: string) => call<SkillLoadResult>('skills_load', { id }),
+
+  codeIndex: (project: string) => call<CodeIndexReport>('code_index', { project }),
+  codeStats: (project: string) => call<CodeIndexStats>('code_stats', { project }),
+  codeSearch: (project: string, query: string, kind?: string, path?: string, limit?: number) =>
+    call<CodeHit[]>('code_search', { project, query, kind, path, limit }),
+  codeOutline: (project: string, path?: string, limit?: number) =>
+    call<string>('code_outline', { project, path, limit }),
+  // rename_all = "snake_case" on the Rust command.
+  codeRead: (
+    project: string,
+    opts: { id?: string; file?: string; startLine?: number; endLine?: number },
+  ) =>
+    call<CodeBlock>('code_read', {
+      project,
+      id: opts.id,
+      file: opts.file,
+      start_line: opts.startLine,
+      end_line: opts.endLine,
+    }),
+  codeRefs: (project: string, ident: string, limit?: number) =>
+    call<string>('code_refs', { project, ident, limit }),
+  codeEdit: (project: string, edits: CodeEditInput[]) =>
+    call<CodeEditReport>('code_edit', { project, edits }),
+
+  savingsSummary: (project: string, limit?: number) =>
+    call<SavingsSummary>('savings_summary', { project, limit }),
+  savingsReset: (project: string) => call<number>('savings_reset', { project }),
+
+  extensionsList: () => call<ExtensionInfo[]>('extensions_list'),
+  extensionInstallPlan: (id: string) => call<string>('extension_install_plan', { id }),
+  // rename_all = "snake_case" on the Rust command.
+  extensionAdd: (input: {
+    id: string;
+    name: string;
+    description: string;
+    sourceUrl: string;
+    mcpEntry: JsonValue;
+  }) =>
+    call<ExtensionInfo>('extension_add', {
+      id: input.id,
+      name: input.name,
+      description: input.description,
+      source_url: input.sourceUrl,
+      mcp_entry: input.mcpEntry,
+    }),
+  extensionSetEnabled: (id: string, enabled: boolean) =>
+    call<ExtensionInfo>('extension_set_enabled', { id, enabled }),
+  extensionRemove: (id: string) => call<boolean>('extension_remove', { id }),
+  extensionInstall: (id: string) => call<ExtensionActionReport>('extension_install', { id }),
+  extensionIntegrate: (id: string) => call<ExtensionActionReport>('extension_integrate', { id }),
+  extensionUnintegrate: (id: string) => call<ExtensionActionReport>('extension_unintegrate', { id }),
 };

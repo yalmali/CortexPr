@@ -7,18 +7,23 @@
 
 pub mod api;
 pub mod checkpoint;
+pub mod code_index;
 pub mod config;
 pub mod context;
 pub mod demo;
 pub mod embed;
 pub mod error;
 pub mod eval;
+pub mod extensions;
 pub mod hygiene;
 pub mod ids;
 pub mod integrations;
 pub mod mcp;
 pub mod model;
 pub mod redact;
+pub mod savings;
+pub mod settings;
+pub mod skills;
 pub mod store;
 pub mod util;
 

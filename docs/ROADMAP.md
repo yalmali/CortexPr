@@ -1,6 +1,6 @@
 # Roadmap
 
-This roadmap combines the v0.1 prototype with the research findings in `` (18 research notes, 3 independent audits with Phase 2 re-audits) and ``. Priorities may change after the independent audits and user feedback. Everything in v0.1 is implemented and tested; later items are plans, not promises.
+This roadmap combines the v0.1 prototype and Phase 3 working tree with the research findings in `` (26 research notes R01–R27, 3 independent audits with Phase 2 re-audits) and ``. Priorities may change after the independent audits and user feedback. Everything in v0.1 and the Phase 3 section below is implemented and tested; later items are plans, not promises.
 
 ## v0.1 — Local-first brain for vibe coders (current)
 
@@ -22,6 +22,21 @@ This roadmap combines the v0.1 prototype with the research findings in `` (18 re
 
 **Quality/security**
 - 49 Rust tests (20 unit + 27 integration + 2 API/demo) + CLI/MCP e2e smoke; clippy `-D warnings`; `cargo audit` 0 known vulnerabilities (8 transitive warnings); independent audits A1–A3 + Phase 2 re-audits; threat model & security docs.
+
+## Phase 3 — Orchestrator Brain (implemented in working tree, 19 Dec 2026; unreleased)
+
+Implemented on top of v0.1 (`cortex/` working tree, not yet committed/tagged/released):
+- **Settings & feature flags:** SQLite `settings` table, 14 validated keys, CLI `settings`, GUI Settings → Features with toggles/sliders/reset, real runtime effect in core/MCP; read-only `settings` MCP tool.
+- **Dynamic MCP catalog:** 11 tools total (7 core + optional `code`, `skill`, `ext` + always-available read-only `settings`); disabling a module hides its tool from `tools/list` and rejects `tools/call` with `-32602`; `tools.dynamic_catalog` override. Default 11-tool payload 7,785 bytes (~1,947 chars/4 est.); 8-tool payload 5,301 bytes.
+- **Skill router & vault:** nested ~20-category taxonomy, frontmatter parser, deterministic keyword+hierarchy+embedding classifier, read-only host scan (54 real skills / 16 categories / ~4,366 catalog tokens on this machine), word-aware hybrid search, compact suggestion cards in `context_pack`, `skill` MCP tool (search/tree/list/load/stats/sync), CLI/GUI management (sync, adopt/restore vault with move-rollback, manual category, enable/disable, body viewer), computed hidden-catalog savings.
+- **Code brain:** incremental tree-sitter index (Rust, TS/TSX, JS, Python) with 7 tables/tables' indexes, 1,000 symbols / 6,712 lexical edges over this repo (61 files, 242 ms), MCP `code` (index/stats/search/read/outline/refs/edit), hash-guarded batched edits with automatic checkpoint + atomic writes + reindex, focus/lexical code snippets in `context_pack`, CLI `code`, GUI Settings → Code Brain.
+- **Token savings ledger:** `savings_events` with label/counterfactual/baseline/used/overhead/net/value, `record_savings_ex`, summary grouped by category+label, computed static savings, CLI `savings`, GUI Overview Token savings card (explicitly labelled estimates + disclaimer), batch `remember items[]` savings, preview-path no-log fix (`context_pack preview` and GUI preview), honest zero-baseline rule.
+- **Extension hub:** SQLite `extensions` + `extension_events`, built-in pinned DeskDive v0.4.0 manifest (official GitHub repo, MIT OR Apache-2.0, per-platform URL/size/SHA-256), confirmed install via HTTPS curl + size/SHA-256 verify + single-member extract + `--version` probe into `CORTEX_HOME/extensions/deskdive/0.4.0/` (no curl|sh, no PATH change), OpenCode JSONC CST merge/remove with backup/no-clobber, custom MCP entry add/validate/remove/enable, read-only `ext` MCP tool, CLI `ext`, GUI Settings → Extensions; R25 DeskDive verification documented (deskdive.org is not official).
+- **Storage optimizer:** int8 quantized embedding blob format (389 vs 1,536 bytes per 384-d vector, legacy f32 still decodable), automatic v2→v3 requantization + VACUUM on migration, `optimize_storage` CLI/GUI "Compact storage", test proves >50 KB reclaimed on 120 legacy embeddings.
+- **Cache decision:** R26 evaluated; no provider prompt-cache ping implemented. `cache.local_prewarm` (default on) warms SQLite/FTS/embeddings locally at MCP start only.
+- **GUI:** Settings rebuilt with 5 tabs (General + Compact storage, Features, Skills, Code Brain, Extensions), Overview savings card, 54 Tauri commands, Playwright mock walkthrough with 0 console/page errors and TR screenshots; release binary 17,093,864 bytes.
+
+**Phase 3 explicit non-goals / deferred:** FTS5 contentless tables and auto-summary removal (R23 P0 remainder), full body/keyword skill routing, LSP/Go/JSON/YAML code indexing, automatic Claude Code/Cursor/Codex extension config writers, signed extension catalog/updater, OpenCode plugin auto-install for skill hiding, provider prompt-cache ping, and real end-to-end DeskDive download test (manifest values sourced from R25's primary verification).
 
 ## v0.2 — Depth, speed and trust hardening (next)
 

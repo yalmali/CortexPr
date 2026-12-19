@@ -2,17 +2,20 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Brain,
+  Code2,
   Layers,
+  Library,
   Plus,
+  RotateCcw,
   ScanLine,
   Scale,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import { api } from '../api';
-import { useI18n, kindNameKey, regionHintKey, regionNameKey } from '../i18n';
+import { useI18n, type TKey, kindNameKey, regionHintKey, regionNameKey } from '../i18n';
 import { REGIONS, REGION_COLOR } from '../theme';
-import type { Boot, Overview as OverviewData, Project, Region, ViewId } from '../types';
+import type { Boot, Overview as OverviewData, Project, Region, SavingsSummary, ViewId } from '../types';
 import {
   cx,
   formatCompact,
@@ -33,6 +36,20 @@ import {
   Spinner,
   StatusBadge,
 } from '../components/ui';
+
+const OP_LABEL_KEYS: Record<string, TKey> = {
+  context_pack: 'p3.op.context_pack',
+  code_search: 'p3.op.code_search',
+  code_read: 'p3.op.code_read',
+  skill_route: 'p3.op.skill_route',
+  remember_batch: 'p3.op.remember_batch',
+  tool_hide: 'p3.op.tool_hide',
+};
+
+const COMPUTED_LABEL_KEYS: Record<string, TKey> = {
+  skills_hidden_in_vault: 'p3.computed.skills_hidden_in_vault',
+  tools_hidden_by_settings: 'p3.computed.tools_hidden_by_settings',
+};
 
 export function OverviewView({
   project,
@@ -58,7 +75,25 @@ export function OverviewView({
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const [demoBusy, setDemoBusy] = useState(false);
+  const [savings, setSavings] = useState<SavingsSummary | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
   const seqRef = useRef(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .savingsSummary(project.id, 12)
+      .then((res) => {
+        if (!cancelled) setSavings(res);
+      })
+      .catch(() => {
+        if (!cancelled) setSavings(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [project.id, refreshKey, reloadTick]);
 
   useEffect(() => {
     const seq = ++seqRef.current;
@@ -90,7 +125,42 @@ export function OverviewView({
     }
   }, [demoBusy, onSeedDemo, toast]);
 
+  const openSettingsTab = useCallback(
+    (tab: 'skills' | 'code') => {
+      try {
+        localStorage.setItem('cortex.settingsTab', tab);
+      } catch {
+        /* storage unavailable */
+      }
+      window.dispatchEvent(new CustomEvent('cortex:settings-tab', { detail: tab }));
+      onNavigate('settings');
+    },
+    [onNavigate],
+  );
+
+  const handleResetSavings = useCallback(async () => {
+    setResetBusy(true);
+    try {
+      await api.savingsReset(project.id);
+      setSavings(await api.savingsSummary(project.id, 12));
+      setConfirmReset(false);
+      toast('success', t('p3.savings.resetDone'));
+    } catch (err) {
+      toast('error', normalizeError(err));
+    } finally {
+      setResetBusy(false);
+    }
+  }, [project.id, t, toast]);
+
   const greeting = t(`overview.greeting.${greetingPart(new Date().getHours())}`);
+  const opLabel = (category: string) => {
+    const key = OP_LABEL_KEYS[category];
+    return key ? t(key) : category;
+  };
+  const computedLabel = (item: string) => {
+    const key = COMPUTED_LABEL_KEYS[item];
+    return key ? t(key) : item;
+  };
   const stats = data?.stats;
 
   return (
@@ -232,6 +302,111 @@ export function OverviewView({
               </p>
             </article>
           </section>
+
+          {/* ---------------------------------------------------------- token savings */}
+          {savings && (
+            <section className="glass panel-card p3-savings-card">
+              <div className="section-head">
+                <div>
+                  <h2 className="section-title">{t('p3.savings.title')}</h2>
+                  <p className="section-subtitle">{t('p3.savings.subtitle')}</p>
+                </div>
+                <div className="p3-savings-head-actions">
+                  {confirmReset ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={resetBusy}
+                        onClick={() => void handleResetSavings()}
+                      >
+                        {t('p3.savings.resetConfirm')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={resetBusy}
+                        onClick={() => setConfirmReset(false)}
+                      >
+                        {t('common.cancel')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={savings.events === 0}
+                      onClick={() => setConfirmReset(true)}
+                    >
+                      <RotateCcw size={13} aria-hidden="true" />
+                      {t('p3.savings.reset')}
+                    </button>
+                  )}
+                  <span className="p3-badge p3-badge-cyan">{t('p3.savings.estimatePill')}</span>
+                </div>
+              </div>
+              <div className="p3-savings-grid">
+                <div className="p3-savings-main">
+                  <span className="p3-savings-num">~{formatCompact(savings.netSavedTokens, lang)}</span>
+                  <span className="p3-savings-cap">{t('p3.savings.netSaved')}</span>
+                </div>
+                <div className="p3-savings-cell">
+                  <span className="p3-savings-num-sm">~{formatCompact(savings.savedTokens, lang)}</span>
+                  <span className="p3-savings-cap">{t('p3.savings.grossSaved')}</span>
+                </div>
+                <div className="p3-savings-cell">
+                  <span className="p3-savings-num-sm">{formatNumber(savings.events, lang)}</span>
+                  <span className="p3-savings-cap">{t('p3.savings.events')}</span>
+                </div>
+                <div className="p3-savings-cell">
+                  <span className="p3-savings-num-sm">{savings.enabled ? t('p3.savings.on') : t('p3.savings.off')}</span>
+                  <span className="p3-savings-cap">{t('p3.savings.ledger')}</span>
+                </div>
+              </div>
+              {savings.byCategory.length > 0 && (
+                <div className="p3-savings-cats">
+                  {savings.byCategory.slice(0, 6).map((c) => {
+                    const max = Math.max(1, ...savings.byCategory.map((x) => Math.max(0, x.netSavedTokens)));
+                    const pct = Math.round((Math.max(0, c.netSavedTokens) / max) * 100);
+                    return (
+                      <div className="p3-savings-row" key={`${c.category}:${c.label}`}>
+                        <span className="p3-savings-cat">{opLabel(c.category)}</span>
+                        <span className="p3-savings-track" aria-hidden="true">
+                          <span style={{ width: `${pct}%` }} />
+                        </span>
+                        <span className="p3-savings-val">~{formatCompact(c.netSavedTokens, lang)}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {savings.computed.length > 0 && (
+                <ul className="p3-savings-computed">
+                  {savings.computed.map((c) => (
+                    <li key={c.item}>
+                      <span>{computedLabel(c.item)}</span>
+                      <strong>~{formatNumber(c.savedTokens, lang)} tok</strong>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {savings.recent.length > 0 && (
+                <div className="p3-savings-recent-wrap">
+                  <h3 className="p3-subhead">{t('p3.savings.recentTitle')}</h3>
+                  <ul className="p3-savings-recent">
+                    {savings.recent.slice(0, 4).map((event) => (
+                      <li key={event.id}>
+                        <span className="p3-savings-cat">{opLabel(event.category)}</span>
+                        <span className="p3-muted">{formatRelative(event.createdAt, lang)}</span>
+                        <span className="p3-savings-val">~{formatCompact(Math.max(0, event.netSavedTokens), lang)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              <p className="p3-note">{t('p3.savings.disclaimer')} · {t('p3.savings.estimator')}</p>
+            </section>
+          )}
 
           {/* ---------------------------------------------------------- how it works */}
           <section className="glass panel-card how-card">
@@ -381,6 +556,20 @@ export function OverviewView({
                   />
                   <QuickAction
                     color="#34d399"
+                    icon={<Library size={17} aria-hidden="true" />}
+                    label={t('overview.quickSkills')}
+                    desc={t('overview.quickSkillsDesc')}
+                    onClick={() => openSettingsTab('skills')}
+                  />
+                  <QuickAction
+                    color="#22d3ee"
+                    icon={<Code2 size={17} aria-hidden="true" />}
+                    label={t('overview.quickCode')}
+                    desc={t('overview.quickCodeDesc')}
+                    onClick={() => openSettingsTab('code')}
+                  />
+                  <QuickAction
+                    color="#f472b6"
                     icon={<Sparkles size={17} aria-hidden="true" />}
                     label={t('overview.quickConnect')}
                     desc={t('overview.quickConnectDesc')}

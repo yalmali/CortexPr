@@ -1,5 +1,8 @@
+import { useCallback, useEffect, useState } from 'react';
 import {
+  Boxes,
   Check,
+  Code2,
   Command,
   Cpu,
   Database,
@@ -7,22 +10,32 @@ import {
   Globe,
   Info,
   Keyboard,
+  Library,
   RotateCcw,
   ShieldCheck,
+  SlidersHorizontal,
   Wrench,
 } from 'lucide-react';
+import { api } from '../api';
 import { CopyButton, PageHeader } from '../components/ui';
+import { CodePanel } from '../components/p3/CodePanel';
+import { ExtensionsPanel } from '../components/p3/ExtensionsPanel';
+import { FeaturesPanel } from '../components/p3/FeaturesPanel';
+import { SkillsPanel } from '../components/p3/SkillsPanel';
 import { useI18n, type Lang } from '../i18n';
 import { useToast } from '../toast';
-import type { Boot } from '../types';
+import type { Boot, Project, StorageOptimizeReport } from '../types';
 import { cx, formatBytes, formatNumber } from '../utils';
+
+export type SettingsTab = 'general' | 'features' | 'skills' | 'code' | 'extensions';
+const SETTINGS_TAB_KEY = 'cortex.settingsTab';
 
 const LANG_OPTIONS: Array<{ id: Lang; label: string; code: string }> = [
   { id: 'en', label: 'English', code: 'EN' },
   { id: 'tr', label: 'Türkçe', code: 'TR' },
 ];
 
-export function SettingsView({
+function GeneralPanel({
   boot,
   onResetPreferences,
 }: {
@@ -31,16 +44,29 @@ export function SettingsView({
 }) {
   const { t, lang, setLang } = useI18n();
   const { toast } = useToast();
+  const [storageBusy, setStorageBusy] = useState(false);
+  const [storageReport, setStorageReport] = useState<StorageOptimizeReport | null>(null);
 
   const handleReset = () => {
     onResetPreferences();
     toast('success', t('settings.resetDone'));
   };
 
-  return (
-    <div className="view view-settings">
-      <PageHeader title={t('settings.title')} subtitle={t('settings.subtitle')} />
+  const handleOptimize = async () => {
+    setStorageBusy(true);
+    try {
+      const rep = await api.optimizeStorage();
+      setStorageReport(rep);
+      toast('success', t('p3.storage.done', { saved: formatBytes(Math.max(0, rep.savedBytes), lang) }));
+    } catch (err) {
+      toast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setStorageBusy(false);
+    }
+  };
 
+  return (
+    <>
       <div className="settings-grid">
         <div className="settings-col">
           <section className="glass panel-card settings-card">
@@ -191,6 +217,22 @@ export function SettingsView({
               </div>
             </div>
 
+            <div className="p3-storage-row">
+              <button type="button" className="btn btn-ghost btn-sm" disabled={storageBusy} onClick={() => void handleOptimize()}>
+                <Database size={14} aria-hidden="true" />
+                {t('p3.storage.optimize')}
+              </button>
+              <span className="p3-muted">
+                {storageReport
+                  ? t('p3.storage.result', {
+                      before: formatBytes(storageReport.dbBytesBefore, lang),
+                      after: formatBytes(storageReport.dbBytesAfter, lang),
+                      requantized: storageReport.embeddingsRequantized,
+                    })
+                  : t('p3.storage.desc')}
+              </span>
+            </div>
+
             <div className="security-note">
               <ShieldCheck size={15} aria-hidden="true" />
               <span>{t('settings.localNote')}</span>
@@ -225,6 +267,123 @@ export function SettingsView({
             </div>
           </section>
         </div>
+      </div>
+    </>
+  );
+}
+const TABS: Array<{ id: SettingsTab; icon: typeof SlidersHorizontal; labelKey: 'p3.tab.general' | 'p3.tab.features' | 'p3.tab.skills' | 'p3.tab.code' | 'p3.tab.extensions' }> = [
+  { id: 'general', icon: Globe, labelKey: 'p3.tab.general' },
+  { id: 'features', icon: SlidersHorizontal, labelKey: 'p3.tab.features' },
+  { id: 'skills', icon: Library, labelKey: 'p3.tab.skills' },
+  { id: 'code', icon: Code2, labelKey: 'p3.tab.code' },
+  { id: 'extensions', icon: Boxes, labelKey: 'p3.tab.extensions' },
+];
+
+const TAB_IDS: SettingsTab[] = ['general', 'features', 'skills', 'code', 'extensions'];
+
+function readStoredTab(): SettingsTab {
+  try {
+    const stored = localStorage.getItem(SETTINGS_TAB_KEY);
+    if (stored && (TAB_IDS as string[]).includes(stored)) return stored as SettingsTab;
+  } catch {
+    /* storage unavailable */
+  }
+  return 'general';
+}
+
+export function SettingsView({
+  boot,
+  project,
+  onResetPreferences,
+}: {
+  boot: Boot;
+  project: Project | null;
+  onResetPreferences: () => void;
+}) {
+  const { t } = useI18n();
+  const [tab, setTabState] = useState<SettingsTab>(readStoredTab);
+
+  const selectTab = useCallback((next: SettingsTab) => {
+    setTabState(next);
+    try {
+      localStorage.setItem(SETTINGS_TAB_KEY, next);
+    } catch {
+      /* storage unavailable */
+    }
+  }, []);
+
+  // Allow the command palette / Overview shortcuts to open a specific tab.
+  useEffect(() => {
+    const onOpenTab = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      if (detail && (TAB_IDS as string[]).includes(detail)) selectTab(detail as SettingsTab);
+    };
+    window.addEventListener('cortex:settings-tab', onOpenTab);
+    return () => window.removeEventListener('cortex:settings-tab', onOpenTab);
+  }, [selectTab]);
+
+  const moveTab = (index: number, delta: number | 'home' | 'end') => {
+    const nextIndex =
+      delta === 'home'
+        ? 0
+        : delta === 'end'
+          ? TABS.length - 1
+          : (index + delta + TABS.length) % TABS.length;
+    const next = TABS[nextIndex];
+    selectTab(next.id);
+    window.requestAnimationFrame(() => document.getElementById(`p3-tab-${next.id}`)?.focus());
+  };
+
+  return (
+    <div className="view view-settings">
+      <PageHeader title={t('settings.title')} subtitle={t('p3.settings.subtitle')} />
+
+      <div className="p3-tabs" role="tablist" aria-label={t('p3.tabsLabel')}>
+        {TABS.map(({ id, icon: Icon, labelKey }, index) => (
+          <button
+            key={id}
+            id={`p3-tab-${id}`}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            aria-controls={`p3-panel-${id}`}
+            tabIndex={tab === id ? 0 : -1}
+            className={cx('p3-tab', tab === id && 'is-active')}
+            onClick={() => selectTab(id)}
+            onKeyDown={(event) => {
+              if (event.key === 'ArrowRight') {
+                event.preventDefault();
+                moveTab(index, 1);
+              } else if (event.key === 'ArrowLeft') {
+                event.preventDefault();
+                moveTab(index, -1);
+              } else if (event.key === 'Home') {
+                event.preventDefault();
+                moveTab(index, 'home');
+              } else if (event.key === 'End') {
+                event.preventDefault();
+                moveTab(index, 'end');
+              }
+            }}
+          >
+            <Icon size={15} aria-hidden="true" />
+            {t(labelKey)}
+          </button>
+        ))}
+      </div>
+
+      <div
+        className="p3-tabpanel"
+        role="tabpanel"
+        id={`p3-panel-${tab}`}
+        aria-labelledby={`p3-tab-${tab}`}
+        tabIndex={0}
+      >
+        {tab === 'general' && <GeneralPanel boot={boot} onResetPreferences={onResetPreferences} />}
+        {tab === 'features' && <FeaturesPanel />}
+        {tab === 'skills' && <SkillsPanel project={project} />}
+        {tab === 'code' && <CodePanel project={project} />}
+        {tab === 'extensions' && <ExtensionsPanel />}
       </div>
     </div>
   );

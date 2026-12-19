@@ -14,6 +14,26 @@ pub const DEFAULT_CONTEXT_BUDGET: usize = 1200;
 pub const MIN_CONTEXT_BUDGET: usize = 300;
 pub const MAX_CONTEXT_BUDGET: usize = 8000;
 
+#[derive(Debug, Clone)]
+pub struct ContextPackOptions {
+    /// Persist the pack analytics row and token-savings events.
+    pub record: bool,
+    /// Allow code-index snippets when the feature settings permit it.
+    pub include_code: bool,
+    /// Allow skill-router suggestions when the feature settings permit it.
+    pub include_skills: bool,
+}
+
+impl Default for ContextPackOptions {
+    fn default() -> Self {
+        Self {
+            record: true,
+            include_code: true,
+            include_skills: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextItem {
@@ -113,6 +133,23 @@ impl Store {
         budget_tokens: usize,
         focus_files: &[String],
     ) -> Result<ContextPack> {
+        self.build_context_pack_with(
+            project_id,
+            task,
+            budget_tokens,
+            focus_files,
+            &ContextPackOptions::default(),
+        )
+    }
+
+    pub fn build_context_pack_with(
+        &self,
+        project_id: &str,
+        task: &str,
+        budget_tokens: usize,
+        focus_files: &[String],
+        opts: &ContextPackOptions,
+    ) -> Result<ContextPack> {
         self.require_project(project_id)?;
         let task = collapse_ws(task.trim());
         if task.is_empty() {
@@ -121,12 +158,134 @@ impl Store {
         if task.chars().count() > 1000 {
             return Err(CortexError::invalid("task too long (max 1000 chars)"));
         }
+        if focus_files.len() > 50 {
+            return Err(CortexError::invalid("focus_files is limited to 50 paths"));
+        }
+        if focus_files
+            .iter()
+            .any(|f| f.chars().count() > 512 || f.contains('\0'))
+        {
+            return Err(CortexError::invalid(
+                "each focus_files entry must be at most 512 chars and contain no NUL",
+            ));
+        }
         let (task, _) = redact_secrets(&task);
         let budget = if budget_tokens == 0 {
             DEFAULT_CONTEXT_BUDGET
         } else {
             budget_tokens.clamp(MIN_CONTEXT_BUDGET, MAX_CONTEXT_BUDGET)
         };
+
+        // --- Optional skill cards (compact) ---------------------------------
+        let include_skills = opts.include_skills
+            && self.setting_bool("skills.enabled")
+            && self.setting_bool("skills.suggest")
+            && self.setting_bool("context.include_skills");
+        let skill_block = if include_skills {
+            let max_items = self.setting_int("skills.max_suggestions").clamp(1, 8) as usize;
+            match self.suggest_skill_block(&task, max_items) {
+                Ok(Some(b)) if b.tokens <= (budget / 5).max(40) => Some(b),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        // --- Optional code snippets (budgeted, symbol-level) ----------------
+        let include_code = opts.include_code
+            && self.setting_bool("code.enabled")
+            && self.setting_bool("context.include_code");
+        let mut code_text = String::new();
+        let mut code_files_tokens = 0usize;
+        let mut code_snippet_count = 0usize;
+        if include_code {
+            let _ = self.auto_refresh_code(project_id);
+            let code_budget = (budget * 20 / 100).clamp(60, 500);
+            let focus_norm: Vec<String> = focus_files
+                .iter()
+                .map(|f| normalize_lower(f).trim_start_matches("./").to_string())
+                .filter(|f| !f.is_empty())
+                .collect();
+            let mut candidates: Vec<crate::code_index::CodeHit> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for f in &focus_norm {
+                if let Ok(hits) = self.code_symbols_in_file(project_id, f, 3) {
+                    for h in hits {
+                        if seen.insert(h.symbol.id.clone()) {
+                            candidates.push(h);
+                        }
+                    }
+                }
+            }
+            let q = format!("{} {}", task, focus_files.join(" "));
+            if let Ok(hits) = self.search_code(project_id, &q, None, None, 6) {
+                let qtokens: Vec<String> = query_tokens(&task)
+                    .into_iter()
+                    .filter(|t| t.chars().count() >= 3)
+                    .collect();
+                for h in hits {
+                    let sym = &h.symbol;
+                    let hay = format!(
+                        "{} {} {} {}",
+                        sym.name,
+                        sym.signature,
+                        sym.file_path,
+                        sym.parent.clone().unwrap_or_default()
+                    )
+                    .to_lowercase();
+                    let path_l = sym.file_path.to_lowercase();
+                    let focus_hit = focus_norm
+                        .iter()
+                        .any(|f| path_l == *f || path_l.starts_with(&format!("{f}/")));
+                    let token_hit = qtokens.iter().any(|t| hay.contains(t.as_str()));
+                    if (focus_hit || token_hit) && seen.insert(sym.id.clone()) {
+                        candidates.push(h);
+                    }
+                }
+            }
+            if !candidates.is_empty() {
+                let heading = "## Code Snippets (indexed; open only needed ranges)\n";
+                let mut text = String::from(heading);
+                let mut used_tokens = estimate_tokens(heading);
+                let mut files_seen: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut file_tokens_sum = 0usize;
+                for h in candidates.iter().take(8) {
+                    if used_tokens + 40 >= code_budget {
+                        break;
+                    }
+                    let remaining = code_budget - used_tokens;
+                    let Ok(block) = self.read_code_symbol(project_id, &h.symbol.id) else {
+                        continue;
+                    };
+                    // Reserve ~28 tokens for the block header/brackets.
+                    let max_chars = ((remaining.saturating_sub(28)) * 4).clamp(120, 2400);
+                    let rendered = crate::code_index::format_code_block(&block, max_chars);
+                    let mut candidate = rendered;
+                    candidate.push('\n');
+                    let t = estimate_tokens(&candidate);
+                    if used_tokens + t > code_budget {
+                        continue;
+                    }
+                    text.push_str(&candidate);
+                    used_tokens += t;
+                    code_snippet_count += 1;
+                    if files_seen.insert(block.file_path.clone()) {
+                        file_tokens_sum += block.file_tokens;
+                    }
+                }
+                if code_snippet_count > 0 {
+                    code_text = text;
+                    code_files_tokens = file_tokens_sum;
+                }
+            }
+        }
+        let extra_reserved = skill_block.as_ref().map(|b| b.tokens + 2).unwrap_or(0)
+            + if code_text.is_empty() {
+                0
+            } else {
+                estimate_tokens(&code_text) + 2
+            };
 
         let nodes = self.all_nodes(project_id)?;
         let naive_tokens_est: usize = nodes
@@ -137,13 +296,35 @@ impl Store {
         let created_at = now_ms();
 
         if nodes.is_empty() {
-            let text = format!(
-                "# Cortex Context Pack — {}\n(no memories saved yet; budget {} tok, used ~0)\n\nNo relevant knowledge yet. Save durable facts, decisions and dead ends with the `remember` tool so future tasks start informed.\n",
+            let mut text = format!(
+                "# Cortex Context Pack — {}\n(no memories saved yet; budget {} tok)\n\nNo stored memory matched this task. Save durable facts, decisions and dead ends as you work.\n",
                 truncate_words(&task, 120),
                 budget
             );
+            if let Some(b) = &skill_block {
+                text.push('\n');
+                text.push_str(&b.text);
+                if !b.text.ends_with('\n') {
+                    text.push('\n');
+                }
+            }
+            if !code_text.is_empty() {
+                text.push('\n');
+                text.push_str(&code_text);
+            }
+            text.push_str("\nRules: cite [id] for reused knowledge; UNVERIFIED/HYPOTHESIS items are unproven; never retry a confirmed dead end; save durable discoveries with `remember`.\n");
             let tokens_est = estimate_tokens(&text);
-            self.record_context_pack(project_id, &pack_id, &task, budget, tokens_est, 0, &[])?;
+            if opts.record {
+                self.record_context_pack(project_id, &pack_id, &task, budget, tokens_est, 0, &[])?;
+                self.record_pack_savings(
+                    project_id,
+                    tokens_est,
+                    0,
+                    code_files_tokens,
+                    code_snippet_count,
+                    &skill_block,
+                )?;
+            }
             return Ok(ContextPack {
                 id: pack_id,
                 project_id: project_id.to_string(),
@@ -316,7 +497,10 @@ impl Store {
         )) + 20;
         let footer_rule = "\nRules: cite [id] for reused knowledge; UNVERIFIED/HYPOTHESIS items are unproven; never retry a confirmed dead end; open only needed file ranges. Save durable discoveries with `remember`.";
         let footer_est = estimate_tokens(footer_rule) + 30;
-        let content_budget = budget.saturating_sub(header_est + footer_est).max(80);
+        let selection_budget = budget.saturating_sub(extra_reserved);
+        let content_budget = selection_budget
+            .saturating_sub(header_est + footer_est)
+            .max(80);
 
         let section_caps: Vec<usize> = SECTIONS
             .iter()
@@ -324,7 +508,7 @@ impl Store {
             .collect();
         let mut section_used = vec![0usize; SECTIONS.len()];
         let mut section_heading_used = vec![false; SECTIONS.len()];
-        let mut remaining = budget.saturating_sub(header_est + footer_est);
+        let mut remaining = selection_budget.saturating_sub(header_est + footer_est);
         let mut chosen: Vec<usize> = Vec::new();
         let mut taken = vec![false; candidates.len()];
 
@@ -426,8 +610,9 @@ impl Store {
                     items: items_out,
                 });
             }
-            // Rebuild text with sections in canonical order (the loop above already
-            // appends in order). Attach rules footer.
+            // Sections are appended in canonical order; now attach optional
+            // skill cards and code snippets, then the rules footer.
+            append_optional_blocks(&mut text, &skill_block, &code_text);
             text.push_str(footer_rule);
             text.push('\n');
             let tokens_est = estimate_tokens(&text);
@@ -443,15 +628,25 @@ impl Store {
                     )
                 })
                 .collect();
-            self.record_context_pack(
-                project_id,
-                &pack_id,
-                &task,
-                budget,
-                tokens_est,
-                naive_tokens_est,
-                &items,
-            )?;
+            if opts.record {
+                self.record_context_pack(
+                    project_id,
+                    &pack_id,
+                    &task,
+                    budget,
+                    tokens_est,
+                    naive_tokens_est,
+                    &items,
+                )?;
+                self.record_pack_savings(
+                    project_id,
+                    tokens_est,
+                    naive_tokens_est,
+                    code_files_tokens,
+                    code_snippet_count,
+                    &skill_block,
+                )?;
+            }
             return Ok(ContextPack {
                 id: pack_id,
                 project_id: project_id.to_string(),
@@ -466,18 +661,32 @@ impl Store {
                 created_at,
             });
         }
+        append_optional_blocks(&mut text, &skill_block, &code_text);
         text.push_str(footer_rule);
         text.push('\n');
         let tokens_est = estimate_tokens(&text);
-        self.record_context_pack(
-            project_id,
-            &pack_id,
-            &task,
-            budget,
-            tokens_est,
-            naive_tokens_est,
-            &[],
-        )?;
+        if opts.record {
+            self.record_context_pack(
+                project_id,
+                &pack_id,
+                &task,
+                budget,
+                tokens_est,
+                naive_tokens_est,
+                &[],
+            )?;
+            // No memory item was selected: never claim savings against all
+            // stored memories. Only code files actually represented in snippets
+            // count as a baseline here.
+            self.record_pack_savings(
+                project_id,
+                tokens_est,
+                0,
+                code_files_tokens,
+                code_snippet_count,
+                &skill_block,
+            )?;
+        }
         Ok(ContextPack {
             id: pack_id,
             project_id: project_id.to_string(),
@@ -493,6 +702,53 @@ impl Store {
         })
     }
 
+    /// Write savings ledger events for one context pack. Baseline is the naive
+    /// "load all memory + full text of represented code files" counterfactual;
+    /// actual is the rendered pack estimate. No event is written when baseline
+    /// is zero (an empty pack must never look like a big saving).
+    fn record_pack_savings(
+        &self,
+        project_id: &str,
+        pack_tokens: usize,
+        naive_memory_tokens: usize,
+        code_files_tokens: usize,
+        code_snippets: usize,
+        skill_block: &Option<crate::skills::SkillSuggestionBlock>,
+    ) -> Result<()> {
+        let baseline = naive_memory_tokens + code_files_tokens;
+        if baseline > 0 {
+            let mut detail = format!(
+                "pack ~{} tok vs baseline memory+files ~{} tok",
+                pack_tokens, baseline
+            );
+            if code_snippets > 0 {
+                detail.push_str(&format!("; {} code snippet(s)", code_snippets));
+            }
+            if let Some(b) = skill_block {
+                detail.push_str(&format!("; {} skill card(s)", b.suggested.len()));
+            }
+            self.record_savings(
+                Some(project_id),
+                "context_pack",
+                baseline,
+                pack_tokens,
+                &detail,
+            )?;
+        }
+        if let Some(b) = skill_block
+            && b.suggested_body_tokens > b.tokens
+        {
+            self.record_savings(
+                Some(project_id),
+                "skill_route",
+                b.suggested_body_tokens,
+                b.tokens,
+                &format!("{} skill card(s) vs loading full bodies", b.suggested.len()),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Convert a stored context pack to a compact text block for logs / GUI.
     pub fn context_pack_summary(
         &self,
@@ -500,6 +756,28 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
         self.list_context_packs(project_id, limit)
+    }
+}
+
+fn append_optional_blocks(
+    text: &mut String,
+    skill_block: &Option<crate::skills::SkillSuggestionBlock>,
+    code_text: &str,
+) {
+    if let Some(b) = skill_block {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&b.text);
+        if !b.text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    if !code_text.is_empty() {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(code_text);
     }
 }
 

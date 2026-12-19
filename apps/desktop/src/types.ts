@@ -368,3 +368,257 @@ export type BootState =
   | { status: 'loading' }
   | { status: 'ready'; boot: Boot }
   | { status: 'error'; message: string };
+
+// ---------------------------------------------------------------- Phase 3: settings
+export interface SettingItem {
+  key: string;
+  kind: 'bool' | 'int' | 'string';
+  category: string;
+  label: string;
+  description: string;
+  value: JsonValue;
+  default: JsonValue;
+  defaultBool: boolean;
+  defaultInt: number;
+  minInt: number;
+  maxInt: number;
+}
+
+// ---------------------------------------------------------------- Phase 3: skills
+export interface SkillRecord {
+  id: string;
+  name: string;
+  description: string;
+  categoryPath: string;
+  categoryManual: boolean;
+  tags: string;
+  sourcePath: string;
+  sourceKind: string;
+  scope: string;
+  managed: boolean;
+  enabled: boolean;
+  contentHash: string;
+  bodyChars: number;
+  bodyTokens: number;
+  originPath: string | null;
+  useCount: number;
+  lastUsedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SkillHit {
+  skill: SkillRecord;
+  score: number;
+  lexical: number;
+  semantic: number;
+}
+
+export interface SkillCategoryNode {
+  path: string;
+  name: string;
+  description: string;
+  count: number;
+  subtreeCount: number;
+  children: SkillCategoryNode[];
+}
+
+export interface SkillStats {
+  total: number;
+  enabled: number;
+  managed: number;
+  hostVisible: number;
+  categoryCount: number;
+  catalogTokensAll: number;
+  catalogTokensManaged: number;
+  bodyTokensTotal: number;
+}
+
+export interface SkillSyncReport {
+  roots: number;
+  scannedFiles: number;
+  added: number;
+  updated: number;
+  removed: number;
+  skipped: number;
+  durationMs: number;
+}
+
+export interface SkillMutationReport {
+  changed: number;
+  skipped: number;
+  errors: string[];
+  items: string[];
+}
+
+export interface SkillLoadResult {
+  skill: SkillRecord;
+  body: string;
+}
+
+// ---------------------------------------------------------------- Phase 3: code brain
+export interface CodeIndexReport {
+  indexedFiles: number;
+  unchangedFiles: number;
+  removedFiles: number;
+  skippedFiles: number;
+  symbols: number;
+  edges: number;
+  truncated: boolean;
+  durationMs: number;
+}
+
+export interface CodeIndexStats {
+  files: number;
+  symbols: number;
+  edges: number;
+  tokens: number;
+  lines: number;
+  lastIndexedAt: number | null;
+  languages: string[];
+}
+
+export interface CodeSymbol {
+  id: string;
+  filePath: string;
+  name: string;
+  kind: string;
+  parent: string | null;
+  startLine: number;
+  endLine: number;
+  signature: string;
+  tokens: number;
+  snippetHash: string;
+}
+
+export interface CodeHit {
+  symbol: CodeSymbol;
+  score: number;
+  fileSha: string;
+  fileTokens: number;
+}
+
+export interface CodeBlock {
+  id: string;
+  filePath: string;
+  lang: string;
+  name: string;
+  kind: string;
+  startLine: number;
+  endLine: number;
+  signature: string;
+  body: string;
+  fileSha: string;
+  fileTokens: number;
+}
+
+export interface CodeEditInput {
+  id?: string | null;
+  file?: string | null;
+  startLine?: number | null;
+  endLine?: number | null;
+  sha?: string | null;
+  newText: string;
+}
+
+export interface CodeEditReport {
+  editedFiles: Array<{ path: string; sha: string; startLine: number; endLine: number }>;
+  checkpointId: string | null;
+  reindexed: boolean;
+  durationMs: number;
+}
+
+// ---------------------------------------------------------------- Phase 3: savings
+export interface SavingsEvent {
+  id: number;
+  projectId: string | null;
+  category: string;
+  label: string;
+  counterfactual: string;
+  baselineTokens: number;
+  usedTokens: number;
+  savedTokens: number;
+  overheadTokens: number;
+  netSavedTokens: number;
+  valueDelivered: boolean;
+  detail: string;
+  createdAt: number;
+}
+
+export interface SavingsCategory {
+  category: string;
+  label: string;
+  events: number;
+  baselineTokens: number;
+  usedTokens: number;
+  savedTokens: number;
+  netSavedTokens: number;
+}
+
+export interface ComputedSavings {
+  item: string;
+  label: string;
+  baselineTokens: number;
+  activeTokens: number;
+  savedTokens: number;
+  detail: string;
+}
+
+export interface SavingsSummary {
+  projectId: string;
+  enabled: boolean;
+  events: number;
+  baselineTokens: number;
+  usedTokens: number;
+  savedTokens: number;
+  netSavedTokens: number;
+  byCategory: SavingsCategory[];
+  recent: SavingsEvent[];
+  computed: ComputedSavings[];
+  tokenEstimator: string;
+  disclaimer: string;
+}
+
+// ---------------------------------------------------------------- Phase 3: extensions
+export interface ExtensionInfo {
+  id: string;
+  name: string;
+  description: string;
+  kind: string;
+  sourceUrl: string;
+  binary: string;
+  installHint: string;
+  builtin: boolean;
+  enabled: boolean;
+  installed: boolean;
+  integrated: boolean;
+  status: string;
+  detail: string;
+  mcpEntry: JsonValue | null;
+  binaryPath: string | null;
+  installCommand: string | null;
+  canInstall: boolean;
+  canIntegrate: boolean;
+  canRemove: boolean;
+}
+
+export interface ExtensionActionReport {
+  id: string;
+  action: string;
+  ok: boolean;
+  changed: boolean;
+  message: string;
+  backupPath: string | null;
+  output: string | null;
+  extension: ExtensionInfo | null;
+}
+
+export interface StorageOptimizeReport {
+  embeddingsTotal: number;
+  embeddingsRequantized: number;
+  dbBytesBefore: number;
+  dbBytesAfter: number;
+  savedBytes: number;
+  vacuumed: boolean;
+  walTruncated: boolean;
+}

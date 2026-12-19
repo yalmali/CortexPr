@@ -101,7 +101,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
-/// Serialize f32 vector as little-endian bytes for compact SQLite BLOBs.
+/// Serialize f32 vector as little-endian bytes (legacy 4 bytes/dim format).
 pub fn encode_vec(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);
     for x in v {
@@ -110,19 +110,55 @@ pub fn encode_vec(v: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Quantized compact format: version byte `2`, f32 scale (LE), then one i8 per
+/// dimension. 384 dims take 389 bytes instead of 1536 (about 4x smaller); R23
+/// measured Recall@5 0.9956 vs 1.000 for f32 on the Cortex golden set.
+pub const QUANT_VERSION: u8 = 2;
+
+pub fn encode_vec_quantized(v: &[f32]) -> Vec<u8> {
+    let max_abs = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
+    let mut out = Vec::with_capacity(v.len() + 5);
+    out.push(QUANT_VERSION);
+    out.extend_from_slice(&scale.to_le_bytes());
+    if scale > 0.0 {
+        for x in v {
+            let q = (x / scale).round().clamp(-127.0, 127.0) as i8;
+            out.push(q as u8);
+        }
+    } else {
+        out.extend(std::iter::repeat_n(0u8, v.len()));
+    }
+    out
+}
+
 pub fn decode_vec(bytes: &[u8], dim: usize) -> Result<Vec<f32>> {
-    if bytes.len() != dim * 4 {
-        return Err(CortexError::validation(format!(
-            "corrupt embedding: expected {} bytes, got {}",
-            dim * 4,
-            bytes.len()
-        )));
+    // Legacy f32 format.
+    if bytes.len() == dim * 4 {
+        let mut out = Vec::with_capacity(dim);
+        for chunk in bytes.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        return Ok(out);
     }
-    let mut out = Vec::with_capacity(dim);
-    for chunk in bytes.as_chunks::<4>().0 {
-        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    // Quantized int8 format.
+    if bytes.len() == dim + 5 && bytes[0] == QUANT_VERSION {
+        let scale = f32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        if !scale.is_finite() || scale < 0.0 {
+            return Err(CortexError::validation("corrupt embedding: invalid scale"));
+        }
+        let mut out = Vec::with_capacity(dim);
+        for b in &bytes[5..] {
+            out.push((*b as i8) as f32 * scale);
+        }
+        return Ok(out);
     }
-    Ok(out)
+    Err(CortexError::validation(format!(
+        "corrupt embedding: expected {} legacy bytes or {} quantized bytes, got {}",
+        dim * 4,
+        dim + 5,
+        bytes.len()
+    )))
 }
 
 #[cfg(test)]
@@ -148,5 +184,54 @@ mod tests {
         let bytes = encode_vec(&v);
         let back = decode_vec(&bytes, EMBEDDING_DIM).unwrap();
         assert_eq!(v, back);
+    }
+}
+
+#[cfg(test)]
+mod quant_tests {
+    use super::*;
+
+    #[test]
+    fn quantized_roundtrip_preserves_cosine() {
+        let texts = [
+            "SQLite WAL mode enables concurrent readers while one writer holds the lock",
+            "enable SQLite WAL journal mode for concurrent readers and writers",
+            "the quick brown fox jumps over the lazy dog in a sunny field",
+            "cargo test clippy rust async tcp server client",
+        ];
+        let vecs: Vec<Vec<f32>> = texts.iter().map(|t| embed_text(t)).collect();
+        let mut max_cos_err = 0.0f32;
+        for i in 0..vecs.len() {
+            let enc = encode_vec_quantized(&vecs[i]);
+            assert_eq!(enc.len(), EMBEDDING_DIM + 5);
+            let dec = decode_vec(&enc, EMBEDDING_DIM).unwrap();
+            assert_eq!(dec.len(), EMBEDDING_DIM);
+            for j in 0..vecs.len() {
+                let orig = cosine(&vecs[i], &vecs[j]);
+                let quant = cosine(
+                    &dec,
+                    &decode_vec(&encode_vec_quantized(&vecs[j]), EMBEDDING_DIM).unwrap(),
+                );
+                max_cos_err = max_cos_err.max((orig - quant).abs());
+            }
+        }
+        assert!(max_cos_err < 0.02, "cosine error too high: {max_cos_err}");
+        // Zero vector stays decodable and zero.
+        let zero = encode_vec_quantized(&vec![0.0; EMBEDDING_DIM]);
+        assert_eq!(zero.len(), EMBEDDING_DIM + 5);
+        assert!(
+            decode_vec(&zero, EMBEDDING_DIM)
+                .unwrap()
+                .iter()
+                .all(|x| *x == 0.0)
+        );
+        // Legacy f32 bytes still decode.
+        let legacy = encode_vec(&vecs[0]);
+        assert_eq!(legacy.len(), EMBEDDING_DIM * 4);
+        let a = decode_vec(&legacy, EMBEDDING_DIM).unwrap();
+        let b = decode_vec(&encode_vec_quantized(&vecs[0]), EMBEDDING_DIM).unwrap();
+        assert!(cosine(&a, &b) > 0.999);
+        // Garbage is rejected.
+        assert!(decode_vec(&[9u8; 10], EMBEDDING_DIM).is_err());
     }
 }

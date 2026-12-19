@@ -388,12 +388,14 @@ export function Switch({
   checked,
   onChange,
   label,
+  ariaLabel,
   id,
   disabled,
 }: {
   checked: boolean;
   onChange: (next: boolean) => void;
   label?: string;
+  ariaLabel?: string;
   id?: string;
   disabled?: boolean;
 }) {
@@ -406,7 +408,7 @@ export function Switch({
         id={switchId}
         role="switch"
         aria-checked={checked}
-        aria-label={label}
+        aria-label={ariaLabel ?? label}
         disabled={disabled}
         className={cx('switch', checked && 'is-on')}
         onClick={() => onChange(!checked)}

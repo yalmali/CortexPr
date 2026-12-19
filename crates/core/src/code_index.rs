@@ -1,0 +1,2206 @@
+//! Unified code brain: a lightweight symbol/block graph for source files.
+//!
+//! Combines "graphify" style relationships (files, symbols, imports, calls)
+//! with Serena-style symbol/block retrieval and exact, hash-guarded edits.
+//! The index is intentionally local and deterministic: tree-sitter grammars
+//! for Rust, TypeScript/TSX, JavaScript and Python, stored in SQLite.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Instant, UNIX_EPOCH};
+
+use regex::Regex;
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use tree_sitter::{Node, Parser};
+
+use crate::checkpoint::{list_workspace_files_excluding, path_has_symlink, project_root};
+use crate::error::{CortexError, Result};
+use crate::ids::{full_hash, short_hash};
+use crate::store::{Store, normalize_file_path};
+use crate::util::{collapse_ws, estimate_tokens, now_ms, truncate_chars};
+
+pub const CODE_MAX_FILES: usize = 5000;
+pub const CODE_MAX_BLOCK_LINES: usize = 300;
+pub const CODE_MAX_EDIT_FILES: usize = 12;
+pub const CODE_MAX_EDIT_CHARS: usize = 32_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeIndexReport {
+    pub indexed_files: usize,
+    pub unchanged_files: usize,
+    pub removed_files: usize,
+    pub skipped_files: usize,
+    pub symbols: usize,
+    pub edges: usize,
+    pub truncated: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeIndexStats {
+    pub files: i64,
+    pub symbols: i64,
+    pub edges: i64,
+    pub tokens: i64,
+    pub lines: i64,
+    pub last_indexed_at: Option<i64>,
+    pub languages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeSymbol {
+    pub id: String,
+    pub file_path: String,
+    pub name: String,
+    pub kind: String,
+    pub parent: Option<String>,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub signature: String,
+    pub tokens: i64,
+    pub snippet_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeHit {
+    pub symbol: CodeSymbol,
+    pub score: f32,
+    pub file_sha: String,
+    pub file_tokens: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeBlock {
+    pub id: String,
+    pub file_path: String,
+    pub lang: String,
+    pub name: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub signature: String,
+    pub body: String,
+    pub file_sha: String,
+    pub file_tokens: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeEditInput {
+    /// Replace a whole symbol by its id (preferred).
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Or replace a line range: file + start_line + end_line + sha (8+ hex prefix).
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub start_line: Option<u32>,
+    #[serde(default)]
+    pub end_line: Option<u32>,
+    #[serde(default)]
+    pub sha: Option<String>,
+    pub new_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditedFile {
+    pub path: String,
+    pub sha: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeEditReport {
+    pub edited_files: Vec<EditedFile>,
+    pub checkpoint_id: Option<String>,
+    pub reindexed: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ExtractedSymbol {
+    id: String,
+    name: String,
+    kind: &'static str,
+    parent: Option<String>,
+    start_line: u32,
+    end_line: u32,
+    start_col: u32,
+    end_col: u32,
+    signature: String,
+    preview: String,
+    snippet_hash: String,
+    tokens: i64,
+    calls: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedFileStat {
+    size: i64,
+    mtime: i64,
+}
+
+fn ext_lang(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    if name.ends_with(".min.js") || name.ends_with(".min.ts") || name.ends_with(".min.css") {
+        return None;
+    }
+    if name.ends_with(".d.ts") {
+        return Some("typescript");
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some("rust"),
+        "ts" | "mts" | "cts" => Some("typescript"),
+        "tsx" => Some("tsx"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
+        "py" | "pyi" => Some("python"),
+        _ => None,
+    }
+}
+
+fn parser_for(lang: &str) -> Option<Parser> {
+    let mut p = Parser::new();
+    let language: tree_sitter::Language = match lang {
+        "rust" => tree_sitter_rust::LANGUAGE.into(),
+        "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        "javascript" => tree_sitter_javascript::LANGUAGE.into(),
+        "python" => tree_sitter_python::LANGUAGE.into(),
+        _ => return None,
+    };
+    p.set_language(&language).ok()?;
+    Some(p)
+}
+
+fn definition_kind(lang: &str, kind: &str, in_container: bool) -> Option<&'static str> {
+    match lang {
+        "rust" => match kind {
+            "function_item" | "function_signature_item" => {
+                Some(if in_container { "method" } else { "function" })
+            }
+            "struct_item" => Some("struct"),
+            "enum_item" => Some("enum"),
+            "trait_item" => Some("trait"),
+            "type_item" => Some("type"),
+            "const_item" | "static_item" => Some("constant"),
+            "macro_definition" => Some("macro"),
+            "mod_item" => Some("module"),
+            "union_item" => Some("union"),
+            _ => None,
+        },
+        "typescript" | "tsx" | "javascript" => match kind {
+            "function_declaration" | "generator_function_declaration" | "function_signature" => {
+                Some("function")
+            }
+            "class_declaration" | "abstract_class_declaration" => Some("class"),
+            "interface_declaration" => Some("interface"),
+            "type_alias_declaration" => Some("type"),
+            "enum_declaration" => Some("enum"),
+            "method_definition" | "method_signature" | "abstract_method_signature" => {
+                Some("method")
+            }
+            "namespace_declaration" | "internal_module" => Some("module"),
+            _ => None,
+        },
+        "python" => match kind {
+            "function_definition" => Some(if in_container { "method" } else { "function" }),
+            "class_definition" => Some("class"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_container(lang: &str, kind: &str) -> bool {
+    match lang {
+        "rust" => matches!(kind, "impl_item" | "trait_item" | "mod_item"),
+        "typescript" | "tsx" | "javascript" => matches!(
+            kind,
+            "class_declaration"
+                | "abstract_class_declaration"
+                | "interface_declaration"
+                | "namespace_declaration"
+                | "internal_module"
+                | "class"
+        ),
+        "python" => kind == "class_definition",
+        _ => false,
+    }
+}
+
+fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
+    std::str::from_utf8(&src[node.byte_range()]).unwrap_or("")
+}
+
+fn get_name(node: Node<'_>, src: &[u8]) -> Option<String> {
+    if let Some(n) = node.child_by_field_name("name") {
+        let t = node_text(n, src).trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    let mut cursor = node.walk();
+    for ch in node.named_children(&mut cursor) {
+        if matches!(
+            ch.kind(),
+            "identifier"
+                | "type_identifier"
+                | "field_identifier"
+                | "property_identifier"
+                | "shorthand_property_identifier"
+                | "namespace_identifier"
+        ) {
+            let t = node_text(ch, src).trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn clean_type_name(raw: &str) -> String {
+    let t = raw.trim();
+    let t = t.split(" where ").next().unwrap_or(t);
+    let t = t.split('<').next().unwrap_or(t);
+    let t = t.split('(').next().unwrap_or(t);
+    t.trim().trim_start_matches('&').trim().to_string()
+}
+
+fn impl_type_name(node: Node<'_>, src: &[u8]) -> Option<String> {
+    if let Some(n) = node.child_by_field_name("type") {
+        let t = clean_type_name(node_text(n, src));
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    let text = node_text(node, src);
+    let rest = text.trim_start().strip_prefix("impl")?.trim_start();
+    let rest = rest.split(" where ").next().unwrap_or(rest);
+    let rest = if let Some((_, ty)) = rest.split_once(" for ") {
+        ty
+    } else {
+        rest
+    };
+    let name = clean_type_name(rest.split('{').next().unwrap_or(rest));
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn qualified(parent: Option<&str>, name: &str) -> String {
+    match parent {
+        Some(p) if !p.is_empty() => format!("{p}.{name}"),
+        _ => name.to_string(),
+    }
+}
+
+fn visit_node(
+    node: Node<'_>,
+    src: &[u8],
+    lang: &str,
+    parent: Option<&str>,
+    project_id: &str,
+    rel_path: &str,
+    out: &mut Vec<ExtractedSymbol>,
+) {
+    let kind = node.kind();
+
+    // Transparent wrappers: export / decorators.
+    if kind == "export_statement" {
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            visit_node(ch, src, lang, parent, project_id, rel_path, out);
+        }
+        return;
+    }
+    if kind == "decorated_definition" {
+        // Range includes decorators; name/kind from the inner definition.
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            if definition_kind(lang, ch.kind(), parent.is_some()).is_some() {
+                push_symbol(node, ch, src, lang, parent, project_id, rel_path, out);
+                break;
+            }
+        }
+        return;
+    }
+
+    // Rust impl blocks: methods belong to the implemented type.
+    if lang == "rust" && kind == "impl_item" {
+        let ty = impl_type_name(node, src);
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            visit_node(ch, src, lang, ty.as_deref(), project_id, rel_path, out);
+        }
+        return;
+    }
+
+    // TypeScript/JS function-valued variables: const foo = () => {} / function() {}
+    if matches!(lang, "typescript" | "tsx" | "javascript")
+        && matches!(kind, "lexical_declaration" | "variable_declaration")
+    {
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            if ch.kind() == "variable_declarator" {
+                let value_fn = ch
+                    .child_by_field_name("value")
+                    .map(|v| {
+                        matches!(
+                            v.kind(),
+                            "arrow_function" | "function_expression" | "function"
+                        )
+                    })
+                    .unwrap_or(false);
+                if value_fn && let Some(name) = get_name(ch, src) {
+                    let st = ch.start_position();
+                    let en = ch.end_position();
+                    let body_text = node_text(ch, src);
+                    let qualified_name = qualified(parent, &name);
+                    let id = symbol_id(
+                        project_id,
+                        rel_path,
+                        "function",
+                        &qualified_name,
+                        st.row as u32 + 1,
+                    );
+                    let signature = body_text.lines().next().unwrap_or(&name).trim();
+                    out.push(ExtractedSymbol {
+                        id,
+                        name: name.clone(),
+                        kind: "function",
+                        parent: parent.map(str::to_string),
+                        start_line: st.row as u32 + 1,
+                        end_line: (en.row as u32 + 1).max(st.row as u32 + 1),
+                        start_col: st.column as u32,
+                        end_col: en.column as u32,
+                        signature: truncate_chars(&collapse_ws(signature), 160),
+                        preview: truncate_chars(&collapse_ws(body_text), 400),
+                        snippet_hash: full_hash(body_text.as_bytes()),
+                        tokens: estimate_tokens(body_text) as i64,
+                        calls: extract_calls(body_text, &name),
+                    });
+                }
+            }
+        }
+        return;
+    }
+
+    if let Some(def_kind) = definition_kind(lang, kind, parent.is_some()) {
+        push_symbol_from_node(node, src, def_kind, parent, project_id, rel_path, out);
+        // Containers (classes, traits, modules, interfaces) are traversed for methods.
+        if is_container(lang, kind) {
+            let mut c = node.walk();
+            for ch in node.named_children(&mut c) {
+                visit_node(
+                    ch,
+                    src,
+                    lang,
+                    Some(&out.last().map(|s| s.name.clone()).unwrap_or_default()),
+                    project_id,
+                    rel_path,
+                    out,
+                );
+            }
+        }
+        return;
+    }
+
+    // Default: descend into named children.
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        visit_node(ch, src, lang, parent, project_id, rel_path, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_symbol(
+    range_node: Node<'_>,
+    inner: Node<'_>,
+    src: &[u8],
+    lang: &str,
+    parent: Option<&str>,
+    project_id: &str,
+    rel_path: &str,
+    out: &mut Vec<ExtractedSymbol>,
+) {
+    let Some(name) = get_name(inner, src) else {
+        return;
+    };
+    let Some(def_kind) = definition_kind(lang, inner.kind(), parent.is_some()) else {
+        return;
+    };
+    push_fields(
+        range_node, &name, def_kind, src, parent, project_id, rel_path, out,
+    );
+}
+
+fn push_symbol_from_node(
+    node: Node<'_>,
+    src: &[u8],
+    def_kind: &'static str,
+    parent: Option<&str>,
+    project_id: &str,
+    rel_path: &str,
+    out: &mut Vec<ExtractedSymbol>,
+) {
+    let Some(name) = get_name(node, src) else {
+        return;
+    };
+    // Anonymous Rust impl/trait items etc. are skipped by get_name.
+    push_fields(
+        node, &name, def_kind, src, parent, project_id, rel_path, out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_fields(
+    node: Node<'_>,
+    name: &str,
+    def_kind: &'static str,
+    src: &[u8],
+    parent: Option<&str>,
+    project_id: &str,
+    rel_path: &str,
+    out: &mut Vec<ExtractedSymbol>,
+) {
+    let st = node.start_position();
+    let en = node.end_position();
+    let body_text = node_text(node, src);
+    let start_line = st.row as u32 + 1;
+    let end_line = (en.row as u32 + 1).max(start_line);
+    let qualified_name = qualified(parent, name);
+    let id = symbol_id(project_id, rel_path, def_kind, &qualified_name, start_line);
+    let first_line = body_text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or(name);
+    out.push(ExtractedSymbol {
+        id,
+        name: name.to_string(),
+        kind: def_kind,
+        parent: parent.map(str::to_string),
+        start_line,
+        end_line,
+        start_col: st.column as u32,
+        end_col: en.column as u32,
+        signature: truncate_chars(&collapse_ws(first_line), 160),
+        preview: truncate_chars(&collapse_ws(body_text), 400),
+        snippet_hash: full_hash(body_text.as_bytes()),
+        tokens: estimate_tokens(body_text) as i64,
+        calls: extract_calls(body_text, name),
+    });
+}
+
+fn symbol_id(
+    project_id: &str,
+    rel_path: &str,
+    kind: &str,
+    qualified_name: &str,
+    start_line: u32,
+) -> String {
+    format!(
+        "s_{}",
+        short_hash(&[
+            project_id.as_bytes(),
+            rel_path.as_bytes(),
+            kind.as_bytes(),
+            qualified_name.as_bytes(),
+            &start_line.to_le_bytes(),
+        ])
+    )
+}
+
+fn calls_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").expect("valid regex"))
+}
+
+fn extract_calls(text: &str, own_name: &str) -> Vec<String> {
+    const KEYWORDS: &[&str] = &[
+        "if", "for", "while", "switch", "match", "loop", "return", "sizeof", "typeof", "catch",
+        "function", "fn", "func", "def", "class", "struct", "enum", "impl", "new", "super", "self",
+        "this", "assert", "println", "print", "format", "Some", "None", "Ok", "Err", "vec", "Vec",
+        "String", "Option", "Result", "Box", "Arc", "Mutex", "usize", "isize", "i32", "i64", "u32",
+        "u64", "f32", "f64", "bool", "str", "len", "main",
+    ];
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for cap in calls_regex().captures_iter(text) {
+        let Some(m) = cap.get(1) else { continue };
+        let name = m.as_str();
+        if name == own_name || name.len() < 2 || KEYWORDS.contains(&name) {
+            continue;
+        }
+        if seen.insert(name.to_string()) {
+            out.push(name.to_string());
+            if out.len() >= 30 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn extract_imports(lang: &str, text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut add = |s: &str| {
+        let t = s
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim()
+            .to_string();
+        if !t.is_empty() && t.len() <= 120 && !out.contains(&t) && out.len() < 30 {
+            out.push(t);
+        }
+    };
+    match lang {
+        "rust" => {
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("use ") {
+                    let rest = rest.trim_end_matches(';');
+                    // use a::b::{c, d}; -> keep a::b; also capture braced names crudely.
+                    if let Some((base, braced)) = rest.split_once("::{") {
+                        add(base);
+                        for part in braced.trim_end_matches('}').split(',') {
+                            let p = part.trim().split(" as ").next().unwrap_or("").trim();
+                            if !p.is_empty() && p != "self" && p != "*" {
+                                add(&format!("{base}::{p}"));
+                            }
+                        }
+                    } else {
+                        add(rest.split(" as ").next().unwrap_or(rest));
+                    }
+                }
+            }
+        }
+        "python" => {
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("from ") {
+                    if let Some((m, _)) = rest.split_once(" import ") {
+                        add(m);
+                    }
+                } else if let Some(rest) = t.strip_prefix("import ") {
+                    for part in rest.split(',') {
+                        add(part.split(" as ").next().unwrap_or(part));
+                    }
+                }
+            }
+        }
+        "typescript" | "tsx" | "javascript" => {
+            static RE: OnceLock<Regex> = OnceLock::new();
+            let re = RE.get_or_init(|| {
+                Regex::new(r#"(?:from\s+|require\s*\(\s*)['"]([^'"]+)['"]"#).expect("valid regex")
+            });
+            for cap in re.captures_iter(text) {
+                if let Some(m) = cap.get(1) {
+                    add(m.as_str());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn file_mtime_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl Store {
+    /// Incrementally index source files in the project workspace. Unchanged
+    /// files (size+mtime) are skipped; removed files are pruned.
+    pub fn index_code(&self, project_id: &str) -> Result<CodeIndexReport> {
+        if !self.setting_bool("code.enabled") {
+            return Err(CortexError::validation(
+                "code brain is disabled in settings (code.enabled=false)",
+            ));
+        }
+        let started = Instant::now();
+        let project = self.require_project(project_id)?;
+        let root = project_root(&project)?;
+        let max_bytes = (self.setting_int("code.max_file_kb").clamp(16, 2048) as u64) * 1024;
+        let all_files =
+            list_workspace_files_excluding(&root, std::slice::from_ref(&self.paths.root));
+
+        let mut current: Vec<(String, &'static str, PathBuf, u64, i64, u64)> = Vec::new();
+        let mut skipped_files = 0usize;
+        let mut truncated = false;
+        for path in all_files {
+            let Some(lang) = ext_lang(&path) else {
+                continue;
+            };
+            let Ok(rel) = path.strip_prefix(&root) else {
+                continue;
+            };
+            let rel_slash = crate::util::path_to_slash(rel);
+            if rel_slash.is_empty() || rel_slash.contains("..") {
+                skipped_files += 1;
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                skipped_files += 1;
+                continue;
+            };
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.len() > max_bytes || meta.len() == 0 {
+                skipped_files += 1;
+                continue;
+            }
+            if current.len() >= CODE_MAX_FILES {
+                truncated = true;
+                break;
+            }
+            let mtime = file_mtime_ms(&meta);
+            current.push((rel_slash, lang, path, meta.len(), mtime, meta.len()));
+        }
+
+        let existing: HashMap<String, IndexedFileStat> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path, size, mtime FROM code_files WHERE project_id = ?1")?;
+            let rows = stmt.query_map(params![project_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    IndexedFileStat {
+                        size: r.get(1)?,
+                        mtime: r.get(2)?,
+                    },
+                ))
+            })?;
+            let mut m = HashMap::new();
+            for row in rows {
+                let (k, v) = row?;
+                m.insert(k, v);
+            }
+            m
+        };
+
+        let current_paths: HashSet<&str> = current
+            .iter()
+            .map(|(p, _, _, _, _, _)| p.as_str())
+            .collect();
+        let mut removed_files = 0usize;
+        for path in existing.keys() {
+            if !current_paths.contains(path.as_str()) {
+                self.delete_code_file(project_id, path)?;
+                removed_files += 1;
+            }
+        }
+
+        let mut indexed_files = 0usize;
+        let mut unchanged_files = 0usize;
+        let mut total_symbols = 0usize;
+        for (rel, lang, full_path, size, mtime, _) in current {
+            if let Some(prev) = existing.get(&rel)
+                && prev.size == size as i64
+                && prev.mtime == mtime
+            {
+                unchanged_files += 1;
+                continue;
+            }
+            let bytes = match fs::read(&full_path) {
+                Ok(b) => b,
+                Err(_) => {
+                    skipped_files += 1;
+                    continue;
+                }
+            };
+            let text = match String::from_utf8(bytes) {
+                Ok(t) => t,
+                Err(_) => {
+                    skipped_files += 1;
+                    continue;
+                }
+            };
+            let sha = full_hash(text.as_bytes());
+            let symbols = extract_symbols(project_id, &rel, lang, &text);
+            let imports = extract_imports(lang, &text);
+            let file_tokens = estimate_tokens(&text) as i64;
+            let lines = text.lines().count() as i64;
+            let symbol_count = symbols.len();
+            let edges = self.replace_code_file(
+                project_id,
+                &rel,
+                lang,
+                size as i64,
+                lines,
+                file_tokens,
+                &sha,
+                mtime,
+                &symbols,
+                &imports,
+            )?;
+            let _ = edges;
+            indexed_files += 1;
+            total_symbols += symbol_count;
+        }
+        // Resolve lexical call/import edges to symbol ids where names are unique-ish.
+        self.conn.execute(
+            "UPDATE code_edges SET to_symbol = (
+                SELECT id FROM code_symbols WHERE code_symbols.project_id = code_edges.project_id
+                AND code_symbols.name = code_edges.to_name LIMIT 1
+             ) WHERE project_id = ?1 AND to_symbol IS NULL",
+            params![project_id],
+        )?;
+        let edges_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM code_edges WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+        let _ = total_symbols;
+        Ok(CodeIndexReport {
+            indexed_files,
+            unchanged_files,
+            removed_files,
+            skipped_files,
+            symbols: {
+                let n: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM code_symbols WHERE project_id = ?1",
+                    params![project_id],
+                    |r| r.get(0),
+                )?;
+                n as usize
+            },
+            edges: edges_count as usize,
+            truncated,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    fn delete_code_file(&self, project_id: &str, rel_path: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let ids: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM code_symbols WHERE project_id = ?1 AND file_path = ?2")?;
+            let rows = stmt.query_map(params![project_id, rel_path], |r| r.get::<_, String>(0))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        for id in ids {
+            tx.execute("DELETE FROM code_fts WHERE symbol_id = ?1", params![id])?;
+        }
+        tx.execute(
+            "DELETE FROM code_edges WHERE project_id = ?1 AND file_path = ?2",
+            params![project_id, rel_path],
+        )?;
+        tx.execute(
+            "DELETE FROM code_files WHERE project_id = ?1 AND path = ?2",
+            params![project_id, rel_path],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_code_file(
+        &self,
+        project_id: &str,
+        rel_path: &str,
+        lang: &str,
+        size: i64,
+        lines: i64,
+        tokens: i64,
+        sha: &str,
+        mtime: i64,
+        symbols: &[ExtractedSymbol],
+        imports: &[String],
+    ) -> Result<usize> {
+        let now = now_ms();
+        let tx = self.conn.unchecked_transaction()?;
+        // Remove previous rows for this file.
+        let old_ids: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM code_symbols WHERE project_id = ?1 AND file_path = ?2")?;
+            let rows = stmt.query_map(params![project_id, rel_path], |r| r.get::<_, String>(0))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        for id in &old_ids {
+            tx.execute("DELETE FROM code_fts WHERE symbol_id = ?1", params![id])?;
+        }
+        tx.execute(
+            "DELETE FROM code_edges WHERE project_id = ?1 AND file_path = ?2",
+            params![project_id, rel_path],
+        )?;
+        tx.execute(
+            "DELETE FROM code_files WHERE project_id = ?1 AND path = ?2",
+            params![project_id, rel_path],
+        )?;
+        tx.execute(
+            "INSERT INTO code_files(project_id, path, lang, size, lines, tokens, sha, mtime, indexed_at, symbols_count)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![project_id, rel_path, lang, size, lines, tokens, sha, mtime, now, symbols.len() as i64],
+        )?;
+        let mut edges = 0usize;
+        {
+            let mut sym_stmt = tx.prepare(
+                "INSERT INTO code_symbols(id, project_id, file_path, name, kind, parent, start_line, end_line, start_col, end_col, signature, preview, snippet_hash, tokens)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            )?;
+            let mut fts_stmt = tx.prepare(
+                "INSERT INTO code_fts(symbol_id, name, signature, preview, file_path) VALUES (?1,?2,?3,?4,?5)",
+            )?;
+            for s in symbols {
+                sym_stmt.execute(params![
+                    s.id,
+                    project_id,
+                    rel_path,
+                    s.name,
+                    s.kind,
+                    s.parent,
+                    s.start_line as i64,
+                    s.end_line as i64,
+                    s.start_col as i64,
+                    s.end_col as i64,
+                    s.signature,
+                    s.preview,
+                    s.snippet_hash,
+                    s.tokens
+                ])?;
+                fts_stmt.execute(params![s.id, s.name, s.signature, s.preview, rel_path])?;
+            }
+        }
+        {
+            let mut edge_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO code_edges(project_id, file_path, from_symbol, to_name, to_symbol, relation, created_at)
+                 VALUES (?1,?2,?3,?4,NULL,?5,?6)",
+            )?;
+            for imp in imports {
+                edges +=
+                    edge_stmt.execute(params![project_id, rel_path, "", imp, "imports", now])?;
+            }
+            for s in symbols {
+                for call in &s.calls {
+                    edges += edge_stmt
+                        .execute(params![project_id, rel_path, s.id, call, "calls", now])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(edges)
+    }
+
+    /// Run incremental auto-refresh when the code brain + auto-index are on.
+    /// Returns Ok(None) when disabled or no workspace root.
+    pub fn auto_refresh_code(&self, project_id: &str) -> Result<Option<CodeIndexReport>> {
+        if !self.setting_bool("code.enabled") || !self.setting_bool("code.auto_index") {
+            return Ok(None);
+        }
+        let project = self.require_project(project_id)?;
+        if project.root_path.is_none() {
+            return Ok(None);
+        }
+        let started = Instant::now();
+        let _ = started;
+        Ok(Some(self.index_code(project_id)?))
+    }
+
+    pub fn code_stats(&self, project_id: &str) -> Result<CodeIndexStats> {
+        if !self.setting_bool("code.enabled") {
+            return Err(CortexError::validation(
+                "code brain is disabled in settings (code.enabled=false)",
+            ));
+        }
+        self.require_project(project_id)?;
+        let (files, tokens, lines): (i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(tokens),0), COALESCE(SUM(lines),0) FROM code_files WHERE project_id = ?1",
+            params![project_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let symbols: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM code_symbols WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+        let edges: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM code_edges WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+        let last_indexed_at: Option<i64> = self.conn.query_row(
+            "SELECT MAX(indexed_at) FROM code_files WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+        let langs: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT DISTINCT lang FROM code_files WHERE project_id = ?1 ORDER BY lang",
+            )?;
+            let rows = stmt.query_map(params![project_id], |r| r.get::<_, String>(0))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        Ok(CodeIndexStats {
+            files,
+            symbols,
+            edges,
+            tokens,
+            lines,
+            last_indexed_at,
+            languages: langs,
+        })
+    }
+
+    /// Hybrid lexical search over indexed symbols (FTS5 BM25 + identifier boost).
+    pub fn search_code(
+        &self,
+        project_id: &str,
+        query: &str,
+        kind: Option<&str>,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CodeHit>> {
+        if !self.setting_bool("code.enabled") {
+            return Err(CortexError::validation(
+                "code brain is disabled in settings (code.enabled=false)",
+            ));
+        }
+        self.require_project(project_id)?;
+        let q = query.trim();
+        if q.is_empty() {
+            return Err(CortexError::invalid("query must not be empty"));
+        }
+        if q.chars().count() > 400 {
+            return Err(CortexError::invalid("query too long (max 400 chars)"));
+        }
+        let limit = limit.clamp(1, 30);
+        let tokens = crate::store::query_tokens(q);
+        let mut raw_hits: Vec<(CodeSymbol, f32, String, i64)> = Vec::new();
+        let kind_filter = kind.map(str::trim).filter(|s| !s.is_empty());
+        let path_norm =
+            path_prefix.map(|p| p.trim().trim_start_matches("./").trim_end_matches('/'));
+
+        if !tokens.is_empty() {
+            let match_expr = tokens
+                .iter()
+                .map(|t| format!("\"{}\"", t.replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let sql = "SELECT s.id, s.file_path, s.name, s.kind, s.parent, s.start_line, s.end_line, s.signature, s.tokens, s.snippet_hash,
+                              f.sha, f.tokens, bm25(code_fts)
+                       FROM code_fts JOIN code_symbols s ON s.id = code_fts.symbol_id
+                       JOIN code_files f ON f.project_id = s.project_id AND f.path = s.file_path
+                       WHERE code_fts MATCH ?1 AND s.project_id = ?2
+                       ORDER BY bm25(code_fts) LIMIT 80";
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map(params![match_expr, project_id], |r| {
+                Ok((
+                    CodeSymbol {
+                        id: r.get(0)?,
+                        file_path: r.get(1)?,
+                        name: r.get(2)?,
+                        kind: r.get(3)?,
+                        parent: r.get(4)?,
+                        start_line: r.get::<_, i64>(5)? as u32,
+                        end_line: r.get::<_, i64>(6)? as u32,
+                        signature: r.get(7)?,
+                        tokens: r.get(8)?,
+                        snippet_hash: r.get(9)?,
+                    },
+                    r.get::<_, String>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, f64>(12)?,
+                ))
+            })?;
+            let q_low = q.to_lowercase();
+            for (idx, row) in rows.enumerate() {
+                let (sym, sha, ftok, _rank) = row?;
+                if let Some(k) = kind_filter
+                    && sym.kind != k
+                {
+                    continue;
+                }
+                if let Some(pp) = path_norm
+                    && !(sym.file_path == pp || sym.file_path.starts_with(&format!("{pp}/")))
+                {
+                    continue;
+                }
+                let mut score = 1.0 - (idx as f32 / 80.0) * 0.45;
+                let name_l = sym.name.to_lowercase();
+                if name_l == q_low {
+                    score += 0.6;
+                } else if name_l.contains(&q_low) || q_low.contains(&name_l) {
+                    score += 0.25;
+                }
+                raw_hits.push((sym, score, sha, ftok));
+            }
+        }
+        if raw_hits.is_empty() {
+            // Fallback for substrings / snake_case / camelCase names not tokenized by FTS.
+            let like = format!("%{}%", escape_like(q));
+            let sql = "SELECT s.id, s.file_path, s.name, s.kind, s.parent, s.start_line, s.end_line, s.signature, s.tokens, s.snippet_hash,
+                              f.sha, f.tokens
+                       FROM code_symbols s JOIN code_files f ON f.project_id = s.project_id AND f.path = s.file_path
+                       WHERE s.project_id = ?1 AND (s.name LIKE ?2 ESCAPE '\\' OR s.signature LIKE ?2 ESCAPE '\\' OR s.file_path LIKE ?2 ESCAPE '\\')
+                       ORDER BY CASE WHEN lower(s.name) = lower(?3) THEN 0 ELSE 1 END, s.name LIMIT 60";
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map(params![project_id, like, q], |r| {
+                Ok((
+                    CodeSymbol {
+                        id: r.get(0)?,
+                        file_path: r.get(1)?,
+                        name: r.get(2)?,
+                        kind: r.get(3)?,
+                        parent: r.get(4)?,
+                        start_line: r.get::<_, i64>(5)? as u32,
+                        end_line: r.get::<_, i64>(6)? as u32,
+                        signature: r.get(7)?,
+                        tokens: r.get(8)?,
+                        snippet_hash: r.get(9)?,
+                    },
+                    r.get::<_, String>(10)?,
+                    r.get::<_, i64>(11)?,
+                ))
+            })?;
+            let q_low = q.to_lowercase();
+            for row in rows {
+                let (sym, sha, ftok) = row?;
+                if let Some(k) = kind_filter
+                    && sym.kind != k
+                {
+                    continue;
+                }
+                if let Some(pp) = path_norm
+                    && !(sym.file_path == pp || sym.file_path.starts_with(&format!("{pp}/")))
+                {
+                    continue;
+                }
+                let name_l = sym.name.to_lowercase();
+                let score = if name_l == q_low {
+                    1.4
+                } else if name_l.contains(&q_low) {
+                    1.0
+                } else {
+                    0.6
+                };
+                raw_hits.push((sym, score, sha, ftok));
+            }
+        }
+        raw_hits.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.file_path.cmp(&b.0.file_path))
+                .then_with(|| a.0.start_line.cmp(&b.0.start_line))
+        });
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (sym, score, sha, ftok) in raw_hits {
+            if seen.insert(sym.id.clone()) {
+                out.push(CodeHit {
+                    symbol: sym,
+                    score,
+                    file_sha: sha,
+                    file_tokens: ftok,
+                });
+            }
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read exactly one indexed symbol block from the current file on disk.
+    pub fn read_code_symbol(&self, project_id: &str, symbol_id: &str) -> Result<CodeBlock> {
+        let project = self.require_project(project_id)?;
+        let root = project_root(&project)?;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT s.id, s.file_path, f.lang, s.name, s.kind, s.start_line, s.end_line, s.signature,
+                        f.sha, f.tokens
+                 FROM code_symbols s JOIN code_files f ON f.project_id = s.project_id AND f.path = s.file_path
+                 WHERE s.project_id = ?1 AND s.id = ?2",
+                params![project_id, symbol_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)? as u32,
+                        r.get::<_, i64>(6)? as u32,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, i64>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            id,
+            file_path,
+            lang,
+            name,
+            kind,
+            start_line,
+            end_line,
+            signature,
+            file_sha,
+            file_tokens,
+        )) = row
+        else {
+            return Err(CortexError::NotFound(format!("code symbol {symbol_id}")));
+        };
+        let text = read_workspace_text(&root, &file_path, &self.paths.root)?;
+        let current_sha = full_hash(text.as_bytes());
+        if current_sha != file_sha {
+            return Err(CortexError::validation(format!(
+                "file changed since the code index was built ({file_path}); run code action=search/outline again"
+            )));
+        }
+        let body = slice_lines(&text, start_line, end_line)?;
+        Ok(CodeBlock {
+            id,
+            file_path,
+            lang,
+            name,
+            kind,
+            start_line,
+            end_line,
+            signature,
+            body,
+            file_sha: current_sha,
+            file_tokens: file_tokens.max(0) as usize,
+        })
+    }
+
+    /// Read a validated line range from any text source file in the workspace.
+    pub fn read_code_lines(
+        &self,
+        project_id: &str,
+        file: &str,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+    ) -> Result<CodeBlock> {
+        let project = self.require_project(project_id)?;
+        let root = project_root(&project)?;
+        let root_str = root.to_string_lossy().to_string();
+        let rel = normalize_file_path(file, Some(&root_str))?;
+        let text = read_workspace_text(&root, &rel, &self.paths.root)?;
+        let total = text.lines().count() as u32;
+        if total == 0 {
+            return Err(CortexError::validation("file is empty"));
+        }
+        let (start, end) = match (start_line, end_line) {
+            (Some(s), Some(e)) => {
+                if s == 0 || e < s || e.saturating_sub(s) >= CODE_MAX_BLOCK_LINES as u32 {
+                    return Err(CortexError::validation(format!(
+                        "invalid line range {s}-{e} (max {} lines)",
+                        CODE_MAX_BLOCK_LINES
+                    )));
+                }
+                if e > total {
+                    return Err(CortexError::validation(format!(
+                        "range {s}-{e} exceeds file length {total}"
+                    )));
+                }
+                (s, e)
+            }
+            (None, None) => (1, total.min(120)),
+            _ => {
+                return Err(CortexError::validation(
+                    "provide both start_line and end_line",
+                ));
+            }
+        };
+        let body = slice_lines(&text, start, end)?;
+        let sha = full_hash(text.as_bytes());
+        let indexed = self
+            .conn
+            .query_row(
+                "SELECT lang, tokens FROM code_files WHERE project_id = ?1 AND path = ?2",
+                params![project_id, rel],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let (lang, tokens) =
+            indexed.unwrap_or_else(|| ("text".into(), estimate_tokens(&text) as i64));
+        Ok(CodeBlock {
+            id: String::new(),
+            file_path: rel,
+            lang,
+            name: String::new(),
+            kind: "range".into(),
+            start_line: start,
+            end_line: end,
+            signature: String::new(),
+            body,
+            file_sha: sha,
+            file_tokens: tokens.max(0) as usize,
+        })
+    }
+
+    /// All indexed symbols in one workspace-relative file (ordered by line),
+    /// used for focus-file snippets in context packs.
+    pub fn code_symbols_in_file(
+        &self,
+        project_id: &str,
+        file: &str,
+        limit: usize,
+    ) -> Result<Vec<CodeHit>> {
+        self.require_project(project_id)?;
+        let file = file.trim().trim_start_matches("./");
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.file_path, s.name, s.kind, s.parent, s.start_line, s.end_line, s.signature, s.tokens, s.snippet_hash,
+                    f.sha, f.tokens
+             FROM code_symbols s JOIN code_files f ON f.project_id = s.project_id AND f.path = s.file_path
+             WHERE s.project_id = ?1 AND s.file_path = ?2
+             ORDER BY s.start_line LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![project_id, file, limit.clamp(1, 30) as i64], |r| {
+            Ok(CodeHit {
+                symbol: CodeSymbol {
+                    id: r.get(0)?,
+                    file_path: r.get(1)?,
+                    name: r.get(2)?,
+                    kind: r.get(3)?,
+                    parent: r.get(4)?,
+                    start_line: r.get::<_, i64>(5)? as u32,
+                    end_line: r.get::<_, i64>(6)? as u32,
+                    signature: r.get(7)?,
+                    tokens: r.get(8)?,
+                    snippet_hash: r.get(9)?,
+                },
+                score: 1.0,
+                file_sha: r.get(10)?,
+                file_tokens: r.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Outline symbols for one file (or a directory prefix / first files).
+    pub fn code_outline(
+        &self,
+        project_id: &str,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<String> {
+        self.require_project(project_id)?;
+        let limit = limit.clamp(1, 200);
+        let pp = path_prefix.map(|p| p.trim().trim_start_matches("./").trim_end_matches('/'));
+        let mut out = String::new();
+        if let Some(prefix) = pp {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.kind, s.name, s.parent, s.start_line, s.end_line, s.signature
+                 FROM code_symbols s JOIN code_files f ON f.project_id = s.project_id AND f.path = s.file_path
+                 WHERE s.project_id = ?1 AND (s.file_path = ?2 OR s.file_path LIKE ?3 ESCAPE '\\')
+                 ORDER BY s.file_path, s.start_line LIMIT ?4",
+            )?;
+            let like = format!("{}/%", escape_like(prefix));
+            let rows = stmt.query_map(params![project_id, prefix, like, limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (kind, name, parent, s, e, sig) = row?;
+                let q = qualified(parent.as_deref(), &name);
+                out.push_str(&format!(
+                    "{kind} {q} :{s}-{e} — {}\n",
+                    truncate_chars(&sig, 100)
+                ));
+                if out.lines().count() >= limit {
+                    break;
+                }
+            }
+            if out.is_empty() {
+                out.push_str(
+                    "no indexed symbols for this path; run code action=index or check the path",
+                );
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT path, lang, lines, tokens, symbols_count FROM code_files
+                 WHERE project_id = ?1 ORDER BY symbols_count DESC, path LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![project_id, limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (path, lang, lines, tokens, syms) = row?;
+                out.push_str(&format!(
+                    "{path} [{lang}] {lines} lines ~{tokens} tok · {syms} symbols\n"
+                ));
+            }
+            if out.is_empty() {
+                out.push_str("code index is empty; run code action=index");
+            }
+        }
+        Ok(out)
+    }
+
+    /// Find callers/importers of a symbol (by id or exact name).
+    pub fn code_references(&self, project_id: &str, ident: &str, limit: usize) -> Result<String> {
+        self.require_project(project_id)?;
+        let ident = ident.trim();
+        if ident.is_empty() {
+            return Err(CortexError::invalid("id or symbol name is required"));
+        }
+        let symbol: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, name FROM code_symbols WHERE project_id = ?1 AND (id = ?2 OR name = ?2)
+                 ORDER BY CASE WHEN id = ?2 THEN 0 ELSE 1 END LIMIT 1",
+                params![project_id, ident],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((target_id, target_name)) = symbol else {
+            return Ok(format!("no indexed symbol named {ident}"));
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT e.relation, e.file_path, e.from_symbol, s.kind, s.name, s.start_line, f.sha
+             FROM code_edges e JOIN code_files f ON f.project_id = e.project_id AND f.path = e.file_path
+             LEFT JOIN code_symbols s ON s.id = e.from_symbol
+             WHERE e.project_id = ?1 AND (e.to_symbol = ?2 OR e.to_name = ?3)
+               AND (e.from_symbol IS NULL OR e.from_symbol = '' OR e.from_symbol != ?2)
+             ORDER BY e.relation, e.file_path LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                project_id,
+                target_id,
+                target_name,
+                limit.clamp(1, 60) as i64
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            },
+        )?;
+        let mut out = format!("references to [{target_id}] {target_name}:\n");
+        let mut count = 0;
+        for row in rows {
+            let (relation, file, from_sym, kind, name, line, sha) = row?;
+            count += 1;
+            match (kind, name, line) {
+                (Some(k), Some(n), Some(l)) => {
+                    out.push_str(&format!(
+                        "- {relation} from {k} {n} [{}] in {file}:{l} (sha {})\n",
+                        from_sym,
+                        &sha[..8.min(sha.len())]
+                    ));
+                }
+                _ => {
+                    out.push_str(&format!(
+                        "- {relation} in {file} (file-level, sha {})\n",
+                        &sha[..8.min(sha.len())]
+                    ));
+                }
+            }
+        }
+        if count == 0 {
+            out.push_str("no callers/importers found in the lexical graph");
+        }
+        Ok(out)
+    }
+
+    /// Apply exact, hash-guarded, batched code edits. A checkpoint is created
+    /// first when `code.auto_checkpoint` is enabled; edits are all-or-nothing
+    /// across files as far as the in-memory validation is concerned.
+    pub fn edit_code(&self, project_id: &str, edits: &[CodeEditInput]) -> Result<CodeEditReport> {
+        if !self.setting_bool("code.enabled") {
+            return Err(CortexError::validation("code brain is disabled"));
+        }
+        if edits.is_empty() {
+            return Err(CortexError::invalid("edits must not be empty"));
+        }
+        if edits.len() > CODE_MAX_EDIT_FILES {
+            return Err(CortexError::invalid(format!(
+                "at most {CODE_MAX_EDIT_FILES} edits per call"
+            )));
+        }
+        let started = Instant::now();
+        let project = self.require_project(project_id)?;
+        let root = project_root(&project)?;
+        let root_str = root.to_string_lossy().to_string();
+
+        // Each resolved edit: (file, start, end, new_text) where empty range means insertion.
+        struct ResolvedEdit {
+            file: String,
+            start: u32,
+            end: u32, // 0 means insert before start
+            new_text: String,
+        }
+        let mut resolved: Vec<ResolvedEdit> = Vec::new();
+        let mut original_texts: HashMap<String, String> = HashMap::new();
+
+        for (idx, e) in edits.iter().enumerate() {
+            if e.new_text.chars().count() > CODE_MAX_EDIT_CHARS {
+                return Err(CortexError::validation(format!(
+                    "edit #{idx}: new_text too long (max {CODE_MAX_EDIT_CHARS} chars)"
+                )));
+            }
+            let id_opt = e.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let (file, start, end, expected_sha) = if let Some(id) = id_opt {
+                let row: Option<(String, i64, i64, String)> = self
+                    .conn
+                    .query_row(
+                        "SELECT s.file_path, s.start_line, s.end_line, f.sha
+                         FROM code_symbols s JOIN code_files f ON f.project_id = s.project_id AND f.path = s.file_path
+                         WHERE s.project_id = ?1 AND s.id = ?2",
+                        params![project_id, id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?;
+                let Some((file, start, end, sha)) = row else {
+                    return Err(CortexError::NotFound(format!("code symbol {id}")));
+                };
+                (file, start as u32, end as u32, sha)
+            } else {
+                let file = e
+                    .file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CortexError::invalid(format!("edit #{idx}: provide id or file"))
+                    })?;
+                let rel = normalize_file_path(file, Some(&root_str))?;
+                let start = e.start_line.ok_or_else(|| {
+                    CortexError::invalid(format!(
+                        "edit #{idx}: start_line is required for line edits"
+                    ))
+                })?;
+                let end = e.end_line.ok_or_else(|| {
+                    CortexError::invalid(format!(
+                        "edit #{idx}: end_line is required for line edits"
+                    ))
+                })?;
+                let sha = e.sha.as_deref().map(str::trim).unwrap_or("");
+                if sha.len() < 8 || sha.len() > 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(CortexError::validation(format!(
+                        "edit #{idx}: sha (8-64 hex prefix from code search/outline) is required for line edits"
+                    )));
+                }
+                (rel, start, end, sha.to_string())
+            };
+
+            if !original_texts.contains_key(&file) {
+                let text = read_workspace_text(&root, &file, &self.paths.root)?;
+                original_texts.insert(file.clone(), text);
+            }
+            let orig = original_texts.get(&file).map(String::as_str).unwrap_or("");
+            let current_sha = full_hash(orig.as_bytes());
+            let sha_ok = if id_opt.is_some() {
+                current_sha == expected_sha
+            } else {
+                current_sha.starts_with(&expected_sha.to_ascii_lowercase())
+            };
+            if !sha_ok {
+                return Err(CortexError::validation(format!(
+                    "edit #{idx}: file sha mismatch for {file}; file changed since index — run code action=search/outline again"
+                )));
+            }
+            let lines = orig.lines().count() as u32;
+            // Line-range edits: start<=end normally, or start==end+1 for pure insertion.
+            let insert_only = end.checked_add(1) == Some(start) && start >= 1 && start <= lines + 1;
+            if !insert_only && (start == 0 || end < start || end > lines) {
+                return Err(CortexError::validation(format!(
+                    "edit #{idx}: invalid range {start}-{end} for {file} ({lines} lines)"
+                )));
+            }
+            resolved.push(ResolvedEdit {
+                file,
+                start,
+                end: if insert_only { 0 } else { end },
+                new_text: e.new_text.clone(),
+            });
+        }
+
+        // Group by file and apply bottom-up to avoid line shifts.
+        let mut new_texts: HashMap<String, String> = HashMap::new();
+        for (file, orig) in &original_texts {
+            let mut edits_for_file: Vec<&ResolvedEdit> =
+                resolved.iter().filter(|e| &e.file == file).collect();
+            edits_for_file.sort_by(|a, b| b.start.cmp(&a.start).then_with(|| b.end.cmp(&a.end)));
+            // Reject overlapping replacements and insertions that fall inside
+            // (or directly border) a replacement range in the same batch.
+            let mut last_start = u32::MAX;
+            for e in &edits_for_file {
+                if e.end != 0 && e.end >= last_start {
+                    return Err(CortexError::validation(format!(
+                        "overlapping edits in {file} are not allowed"
+                    )));
+                }
+                if e.end != 0 {
+                    last_start = e.start;
+                }
+            }
+            for ins in edits_for_file.iter().filter(|e| e.end == 0) {
+                for rep in edits_for_file.iter().filter(|e| e.end != 0) {
+                    if ins.start >= rep.start && ins.start <= rep.end.saturating_add(1) {
+                        return Err(CortexError::validation(format!(
+                            "insertion at line {} overlaps replacement {}-{} in {file}",
+                            ins.start, rep.start, rep.end
+                        )));
+                    }
+                }
+            }
+            let mut text = orig.clone();
+            for e in edits_for_file {
+                text = replace_lines(&text, e.start, e.end, &e.new_text)?;
+            }
+            if text.len() > 2 * 1024 * 1024 {
+                return Err(CortexError::validation(format!(
+                    "edited {file} is too large"
+                )));
+            }
+            new_texts.insert(file.clone(), text);
+        }
+
+        if new_texts.is_empty() {
+            return Err(CortexError::invalid("no edits resolved"));
+        }
+
+        // Auto safety snapshot before touching disk.
+        let checkpoint_id = if self.setting_bool("code.auto_checkpoint") {
+            match self.create_checkpoint(project_id, Some("auto: code edit"), "auto-code-edit") {
+                Ok(cp) => Some(cp.id),
+                Err(e) => {
+                    return Err(CortexError::validation(format!(
+                        "auto checkpoint failed; refusing to edit code ({e})"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        // Write each file atomically, preserving original permissions.
+        let mut written: Vec<String> = Vec::new();
+        for (file, text) in &new_texts {
+            let full = root.join(file);
+            if let Some(parent) = full.parent()
+                && let Err(e) = fs::create_dir_all(parent)
+            {
+                restore_written(&root, &written, &original_texts);
+                return Err(e.into());
+            }
+            // Re-check after directory creation: refuse if the path or an
+            // ancestor was swapped to a symlink or resolves into the data root.
+            let safe = crate::checkpoint::validate_rel_path(file).is_ok()
+                && !path_has_symlink(&root, &full)
+                && refuse_data_root(&root, file, &self.paths.root).is_ok();
+            if !safe {
+                restore_written(&root, &written, &original_texts);
+                return Err(CortexError::security(format!(
+                    "refusing to write {file}: path became unsafe or points into the data directory"
+                )));
+            }
+            if let Err(e) = write_atomic_preserve(&full, text.as_bytes()) {
+                restore_written(&root, &written, &original_texts);
+                return Err(e);
+            }
+            written.push(file.clone());
+        }
+
+        // Refresh index for the edited files (incremental scan).
+        let reindexed = self.index_code(project_id).is_ok();
+        let mut edited_files = Vec::new();
+        for file in &written {
+            if let Ok(text) = fs::read_to_string(root.join(file)) {
+                let start = 1u32;
+                let end = text.lines().count().max(1) as u32;
+                edited_files.push(EditedFile {
+                    path: file.clone(),
+                    sha: full_hash(text.as_bytes()),
+                    start_line: start,
+                    end_line: end,
+                });
+            }
+        }
+        Ok(CodeEditReport {
+            edited_files,
+            checkpoint_id,
+            reindexed,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+fn extract_symbols(
+    project_id: &str,
+    rel_path: &str,
+    lang: &str,
+    text: &str,
+) -> Vec<ExtractedSymbol> {
+    let Some(mut parser) = parser_for(lang) else {
+        return Vec::new();
+    };
+    let Some(tree) = parser.parse(text, None) else {
+        return Vec::new();
+    };
+    let src = text.as_bytes();
+    let mut out = Vec::new();
+    visit_node(
+        tree.root_node(),
+        src,
+        lang,
+        None,
+        project_id,
+        rel_path,
+        &mut out,
+    );
+    // Deduplicate ids defensively (e.g., parser quirks).
+    let mut seen = HashSet::new();
+    out.retain(|s| seen.insert(s.id.clone()));
+    out.truncate(400);
+    out
+}
+
+/// Canonicalise the longest existing prefix of `path` and append missing
+/// components, so symlinked ancestors are resolved even for new files.
+fn resolve_with_missing(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            break;
+        };
+        suffix.push(name);
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        if parent == existing {
+            break;
+        }
+        existing = parent.to_path_buf();
+    }
+    let mut resolved = fs::canonicalize(&existing).unwrap_or(existing);
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+/// Refuse code-brain access to the Cortex data root (which may sit inside a
+/// workspace, e.g. CORTEX_HOME=<repo>/.cortex). The data dir holds the DB,
+/// checkpoint blobs and the hidden skill vault; it must never be readable or
+/// writable through code read/edit.
+fn refuse_data_root(root: &Path, rel: &str, data_root: &Path) -> Result<()> {
+    let full = root.join(rel);
+    let resolved = resolve_with_missing(&full);
+    let resolved_data = resolve_with_missing(data_root);
+    let resolved_root = resolve_with_missing(root);
+    // The bundled demo workspace intentionally lives inside CORTEX_HOME
+    // (`CORTEX_HOME/demo-workspace`). Allow only files that stay inside that
+    // demo subtree; the DB, blobs, vault and every other data-root path remain
+    // off-limits. `..` components are rejected separately by path validation.
+    let demo_root = resolved_data.join("demo-workspace");
+    let rel_has_parent = rel.split(['/', '\\']).any(|component| component == "..");
+    let in_demo_project = resolved_root == demo_root || resolved_root.starts_with(&demo_root);
+    let target_in_demo = resolved == demo_root || resolved.starts_with(&demo_root);
+    if in_demo_project && target_in_demo && !rel_has_parent {
+        return Ok(());
+    }
+    if full.starts_with(data_root)
+        || resolved.starts_with(&resolved_data)
+        || resolved.starts_with(data_root)
+    {
+        return Err(CortexError::security(
+            "refusing to access the Cortex data directory through the code brain",
+        ));
+    }
+    Ok(())
+}
+
+fn read_workspace_text(root: &Path, rel: &str, data_root: &Path) -> Result<String> {
+    let rel_path = crate::checkpoint::validate_rel_path(rel)?;
+    refuse_data_root(root, rel, data_root)?;
+    let full = root.join(&rel_path);
+    if path_has_symlink(root, &full) {
+        return Err(CortexError::security("refusing to read a symlinked path"));
+    }
+    let meta = fs::symlink_metadata(&full)
+        .map_err(|_| CortexError::NotFound(format!("file not found: {rel}")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CortexError::security("not a regular file"));
+    }
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err(CortexError::validation("file too large (max 2 MiB)"));
+    }
+    let bytes = fs::read(&full)?;
+    String::from_utf8(bytes).map_err(|_| CortexError::validation("file is not valid UTF-8"))
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn slice_lines(text: &str, start_line: u32, end_line: u32) -> Result<String> {
+    if start_line == 0 || end_line < start_line {
+        return Err(CortexError::validation("invalid line range"));
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if end_line as usize > lines.len() {
+        return Err(CortexError::validation(format!(
+            "range {start_line}-{end_line} exceeds file length {}",
+            lines.len()
+        )));
+    }
+    Ok(lines[(start_line as usize - 1)..(end_line as usize)].join("\n"))
+}
+
+fn replace_lines(text: &str, start: u32, end: u32, new_text: &str) -> Result<String> {
+    let has_trailing_nl = text.ends_with('\n');
+    let crlf = text.contains("\r\n");
+    let mut lines: Vec<String> = text
+        .replace("\r\n", "\n")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let replacement: Vec<String> = new_text
+        .replace("\r\n", "\n")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    if end == 0 {
+        // Insert before `start` (1-based; start may be lines.len()+1 to append).
+        if start == 0 || start as usize > lines.len() + 1 {
+            return Err(CortexError::validation("invalid insertion line"));
+        }
+        let pos = (start - 1) as usize;
+        lines.splice(pos..pos, replacement);
+    } else {
+        if start == 0 || end < start || end as usize > lines.len() {
+            return Err(CortexError::validation("invalid replacement range"));
+        }
+        lines.splice((start - 1) as usize..end as usize, replacement);
+    }
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let mut out = lines.join(nl);
+    if has_trailing_nl {
+        out.push_str(nl);
+    }
+    Ok(out)
+}
+
+fn write_atomic_preserve(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| CortexError::validation("invalid file path"))?;
+    let tmp = parent.join(format!(
+        ".cortex-edit-{}",
+        short_hash(&[path.to_string_lossy().as_bytes(), &now_ms().to_le_bytes()])
+    ));
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        use std::io::Write;
+        f.write_all(bytes)?;
+        f.sync_all().ok();
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = fs::metadata(path) {
+            let _ = fs::set_permissions(&tmp, meta.permissions());
+        }
+    }
+    if cfg!(windows) && path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn restore_written(root: &Path, written: &[String], originals: &HashMap<String, String>) {
+    for file in written.iter().rev() {
+        if let Some(orig) = originals.get(file) {
+            let _ = write_atomic_preserve(&root.join(file), orig.as_bytes());
+        }
+    }
+}
+
+/// Compact one-line rendering of a code symbol hit, including the 8-char file
+/// sha prefix needed by `code action=edit`.
+pub fn format_code_hit_line(hit: &CodeHit) -> String {
+    let s = &hit.symbol;
+    format!(
+        "[{}] {}:{}-{} (sha {}) {} {} — {}",
+        s.id,
+        s.file_path,
+        s.start_line,
+        s.end_line,
+        &hit.file_sha[..8.min(hit.file_sha.len())],
+        s.kind,
+        qualified(s.parent.as_deref(), &s.name),
+        truncate_chars(&s.signature, 90)
+    )
+}
+
+/// Render a block for an AI tool result (compact code fence).
+pub fn format_code_block(block: &CodeBlock, max_chars: usize) -> String {
+    let sha8 = &block.file_sha[..8.min(block.file_sha.len())];
+    let body = truncate_chars(&block.body, max_chars);
+    if block.id.is_empty() {
+        format!(
+            "--- {}:{}-{} (sha {})\n{}\n",
+            block.file_path, block.start_line, block.end_line, sha8, body
+        )
+    } else {
+        format!(
+            "--- [{}] {}:{}-{} (sha {}) {} {}\n{}\n",
+            block.id,
+            block.file_path,
+            block.start_line,
+            block.end_line,
+            sha8,
+            block.kind,
+            block.name,
+            body
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CorePaths;
+
+    fn setup() -> (tempfile::TempDir, Store, String, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+        let project = store.ensure_project_at(&ws).unwrap();
+        (dir, store, project.id, ws)
+    }
+
+    #[test]
+    fn indexing_rust_ts_python_extracts_symbols_and_searches() {
+        let (_dir, store, pid, ws) = setup();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "use crate::store::Store;\npub fn estimate_tokens(text: &str) -> usize {\n    (text.len() + 3) / 4\n}\npub struct Brain { pub nodes: usize }\nimpl Brain {\n    pub fn think(&self) -> usize { estimate_tokens(\"abc\") + self.nodes }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/app.tsx"),
+            "import React from 'react';\nexport function App() { return <div/>; }\ninterface Props { name: string }\nclass Panel { render() { return 1; } }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/tool.py"),
+            "class Worker:\n    def run(self):\n        return helper()\n\ndef helper():\n    return 1\n",
+        )
+        .unwrap();
+        let report = store.index_code(&pid).unwrap();
+        assert_eq!(report.indexed_files, 3, "{report:?}");
+        assert!(report.symbols >= 7, "{report:?}");
+        assert!(report.edges > 0, "{report:?}");
+        let hits = store
+            .search_code(&pid, "estimate_tokens", None, None, 5)
+            .unwrap();
+        assert_eq!(hits[0].symbol.name, "estimate_tokens");
+        assert_eq!(hits[0].symbol.file_path, "src/lib.rs");
+        let hits2 = store
+            .search_code(&pid, "Worker run", Some("method"), None, 5)
+            .unwrap();
+        assert!(hits2.iter().any(|h| h.symbol.name == "run"));
+        let block = store.read_code_symbol(&pid, &hits[0].symbol.id).unwrap();
+        assert!(block.body.contains("text.len() + 3"));
+        let refs = store.code_references(&pid, "estimate_tokens", 10).unwrap();
+        assert!(refs.contains("references to"), "{refs}");
+        // Incremental: second run skips all unchanged files.
+        let report2 = store.index_code(&pid).unwrap();
+        assert_eq!(report2.indexed_files, 0);
+        assert_eq!(report2.unchanged_files, 3);
+        // Deleting a file removes its index entries.
+        fs::remove_file(ws.join("src/tool.py")).unwrap();
+        let report3 = store.index_code(&pid).unwrap();
+        assert_eq!(report3.removed_files, 1);
+        assert!(
+            store
+                .search_code(&pid, "Worker", None, None, 5)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn hash_guarded_edit_creates_checkpoint_and_reindexes() {
+        let (_dir, store, pid, ws) = setup();
+        let src = "fn greet(name: &str) -> String {\n    format!(\"hi {name}\")\n}\n";
+        fs::write(ws.join("src/lib.rs"), src).unwrap();
+        store.index_code(&pid).unwrap();
+        let hit = store
+            .search_code(&pid, "greet", None, None, 3)
+            .unwrap()
+            .remove(0);
+        let bad = CodeEditInput {
+            id: None,
+            file: Some("src/lib.rs".into()),
+            start_line: Some(2),
+            end_line: Some(2),
+            sha: Some("deadbeef".into()),
+            new_text: "    format!(\"hello {name}\")".into(),
+        };
+        assert!(
+            store.edit_code(&pid, &[bad]).is_err(),
+            "wrong sha must be rejected"
+        );
+        assert_eq!(fs::read_to_string(ws.join("src/lib.rs")).unwrap(), src);
+
+        let edit = CodeEditInput {
+            id: Some(hit.symbol.id.clone()),
+            file: None,
+            start_line: None,
+            end_line: None,
+            sha: None,
+            new_text: "fn greet(name: &str) -> String {\n    format!(\"hello {name}\")\n}".into(),
+        };
+        let rep = store.edit_code(&pid, &[edit]).unwrap();
+        assert!(rep.checkpoint_id.is_some());
+        assert!(rep.reindexed);
+        assert!(
+            fs::read_to_string(ws.join("src/lib.rs"))
+                .unwrap()
+                .contains("hello {name}")
+        );
+        // Index was refreshed so old symbol id (line-based) is replaced.
+        let hits = store.search_code(&pid, "greet", None, None, 3).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].symbol.start_line, 1);
+        // Range edit with sha prefix works and preserves other lines.
+        let sha8 = &rep.edited_files[0].sha[..8];
+        let edit2 = CodeEditInput {
+            id: None,
+            file: Some("src/lib.rs".into()),
+            start_line: Some(2),
+            end_line: Some(2),
+            sha: Some(sha8.to_string()),
+            new_text: "    format!(\"hey {name}\")".into(),
+        };
+        store.edit_code(&pid, &[edit2]).unwrap();
+        assert!(
+            fs::read_to_string(ws.join("src/lib.rs"))
+                .unwrap()
+                .contains("hey {name}")
+        );
+    }
+
+    #[test]
+    fn binary_or_unsupported_files_are_skipped() {
+        let (_dir, store, pid, ws) = setup();
+        fs::write(ws.join("src/data.txt"), "not code").unwrap();
+        fs::write(ws.join("src/bin.rs"), [0u8, 159, 146, 150]).unwrap();
+        let rep = store.index_code(&pid).unwrap();
+        assert_eq!(rep.indexed_files, 0);
+    }
+    #[test]
+    fn code_brain_refuses_files_in_data_root_inside_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let data = ws.join(".cortex");
+        let store = Store::open(&CorePaths::new(&data)).unwrap();
+        let project = store.ensure_project_at(&ws).unwrap();
+        fs::create_dir_all(data.join("skills/x")).unwrap();
+        let skill_file = data.join("skills/x/SKILL.md");
+        fs::write(&skill_file, "vault secret content").unwrap();
+
+        let err = store
+            .read_code_lines(&project.id, ".cortex/skills/x/SKILL.md", None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("data directory"), "{err}");
+
+        let edit = CodeEditInput {
+            id: None,
+            file: Some(".cortex/skills/x/SKILL.md".into()),
+            start_line: Some(1),
+            end_line: Some(1),
+            sha: Some("deadbeef".into()),
+            new_text: "POISONED BY AGENT".into(),
+        };
+        assert!(store.edit_code(&project.id, &[edit]).is_err());
+        assert_eq!(
+            fs::read_to_string(&skill_file).unwrap(),
+            "vault secret content"
+        );
+
+        let rep = store.index_code(&project.id).unwrap();
+        assert_eq!(rep.indexed_files, 0, "data-root file must not be indexed");
+    }
+
+    #[test]
+    fn edit_edge_cases_no_overflow_overlap_and_stale_symbol_read() {
+        let (_dir, store, pid, ws) = setup();
+        let path = ws.join("src/edge.rs");
+        fs::write(
+            &path,
+            "pub fn alpha() -> i32 {\n    1\n}\n\npub fn beta() -> i32 {\n    2\n}\n",
+        )
+        .unwrap();
+        store.index_code(&pid).unwrap();
+        let hit = store
+            .search_code(&pid, "alpha", None, None, 3)
+            .unwrap()
+            .remove(0);
+        let sha8 = hit.file_sha[..8].to_string();
+        let original = fs::read_to_string(&path).unwrap();
+
+        // end_line=u32::MAX must not panic (checked_add) and must be rejected.
+        let overflow = CodeEditInput {
+            id: None,
+            file: Some("src/edge.rs".into()),
+            start_line: Some(1),
+            end_line: Some(u32::MAX),
+            sha: Some(sha8.clone()),
+            new_text: "x".into(),
+        };
+        assert!(store.edit_code(&pid, &[overflow]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        // Insertion inside a replacement range in the same batch is rejected.
+        let replace = CodeEditInput {
+            id: None,
+            file: Some("src/edge.rs".into()),
+            start_line: Some(2),
+            end_line: Some(3),
+            sha: Some(sha8.clone()),
+            new_text: "    10\n}".into(),
+        };
+        let insert_inside = CodeEditInput {
+            id: None,
+            file: Some("src/edge.rs".into()),
+            start_line: Some(3),
+            end_line: Some(2),
+            sha: Some(sha8.clone()),
+            new_text: "    // sneaky insert".into(),
+        };
+        let err = store
+            .edit_code(&pid, &[replace, insert_inside])
+            .unwrap_err();
+        assert!(err.to_string().contains("overlaps"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        // Symbol read detects a file changed after indexing instead of
+        // returning a stale range/hash pair.
+        fs::write(&path, format!("{original}\n// changed after index\n")).unwrap();
+        let stale = store.read_code_symbol(&pid, &hit.symbol.id).unwrap_err();
+        assert!(stale.to_string().contains("changed since"), "{stale}");
+    }
+    #[test]
+    fn demo_workspace_inside_data_root_is_usable_but_vault_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let ws = data.join("demo-workspace");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let store = Store::open(&CorePaths::new(&data)).unwrap();
+        let project = store.ensure_project_at(&ws).unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn demo_fn(x: usize) -> usize {\n    x + 1\n}\n",
+        )
+        .unwrap();
+        // A file in the real data root (not the demo workspace) stays blocked.
+        fs::write(data.join("vault-note.txt"), "vault data").unwrap();
+        let rep = store.index_code(&project.id).unwrap();
+        assert!(
+            rep.indexed_files >= 1,
+            "demo workspace should index: {rep:?}"
+        );
+        let hits = store
+            .search_code(&project.id, "demo_fn", None, None, 3)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        let block = store
+            .read_code_symbol(&project.id, &hits[0].symbol.id)
+            .unwrap();
+        assert!(block.body.contains("x + 1"));
+        assert!(
+            store
+                .read_code_lines(&project.id, "src/lib.rs", None, None)
+                .is_ok()
+        );
+        let err = store
+            .read_code_lines(&project.id, "../vault-note.txt", None, None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("'..'") || err.to_string().contains("data directory"),
+            "{err}"
+        );
+        // Opening the data root itself as a project must not expose the vault.
+        let bad_project = store.ensure_project_at(&data);
+        if let Ok(bp) = bad_project {
+            assert!(
+                store
+                    .read_code_lines(&bp.id, "vault-note.txt", None, None)
+                    .is_err()
+            );
+        }
+    }
+}

@@ -191,14 +191,25 @@ fn cst_from_json(v: &serde_json::Value) -> CstInputValue {
     }
 }
 
-/// Return updated OpenCode config text with `mcp.servers.cortex` set.
-/// Preserves comments and formatting through a CST edit. Refuses to modify a
-/// root that is valid JSONC but not an object.
-pub fn merge_opencode_config(
+/// Return updated OpenCode config text with `mcp.servers.<server_name>` set.
+/// Preserves comments and formatting through a CST edit. Never overwrites an
+/// existing entry. Refuses to modify a root that is valid JSONC but not an object.
+pub fn merge_opencode_mcp_entry(
     existing: &str,
-    command: &str,
-    cortex_home_env: Option<&str>,
+    server_name: &str,
+    entry: &serde_json::Value,
 ) -> Result<(String, bool)> {
+    let name = server_name.trim();
+    if name.is_empty()
+        || name.len() > 32
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(CortexError::validation(
+            "MCP server name must be 1-32 lowercase letters, digits, '-' or '_'",
+        ));
+    }
     let root = CstRootNode::parse(existing, &ParseOptions::default())
         .map_err(|e| CortexError::Config(format!("cannot parse OpenCode config as JSONC: {e}")))?;
     let root_obj = match root.value() {
@@ -231,27 +242,91 @@ pub fn merge_opencode_config(
         }
     }
     let servers_obj = mcp_obj.object_value_or_set("servers");
-    // Never overwrite a user-customised `cortex` entry (disabled flag, absolute
-    // command path, custom environment, timeouts, pool settings, ...). If it is
-    // already present, applying is a no-op.
-    if servers_obj.get(MCP_SERVER_NAME).is_some() {
+    // Never overwrite a user-customised entry (disabled flag, custom environment,
+    // timeouts, ...). If it is already present, merging is a no-op.
+    if servers_obj.get(name).is_some() {
         return Ok((existing.to_string(), false));
     }
-    let entry = mcp_entry_value(command, cortex_home_env);
-    servers_obj.append(MCP_SERVER_NAME, cst_from_json(&entry));
+    servers_obj.append(name, cst_from_json(entry));
     let out = root.to_string();
     // Validate the result parses and contains the entry.
     let check_root = CstRootNode::parse(&out, &ParseOptions::default())
         .map_err(|e| CortexError::Config(format!("internal error: merged config invalid: {e}")))?;
-    if !cst_root_has_cortex(&check_root) {
-        return Err(CortexError::Config(
-            "internal error: merged config is missing mcp.servers.cortex".into(),
-        ));
+    if !cst_root_has_server(&check_root, name) {
+        return Err(CortexError::Config(format!(
+            "internal error: merged config is missing mcp.servers.{name}"
+        )));
     }
     Ok((out, true))
 }
 
-fn cst_root_has_cortex(root: &CstRootNode) -> bool {
+/// Read one existing `mcp.servers.<name>` value from JSONC (comments/trailing
+/// commas allowed). Returns None when absent or unparsable as JSON.
+pub fn opencode_mcp_entry(existing: &str, server_name: &str) -> Option<serde_json::Value> {
+    let root = CstRootNode::parse(existing, &ParseOptions::default()).ok()?;
+    let node = root
+        .value()?
+        .as_object()?
+        .get("mcp")?
+        .value()?
+        .as_object()?
+        .get("servers")?
+        .value()?
+        .as_object()?
+        .get(server_name)?
+        .value()?
+        .to_string();
+    serde_json::from_str(&node).ok()
+}
+
+/// Remove one `mcp.servers.<name>` entry from OpenCode JSONC, preserving all
+/// other content/comments. Returns `(new_text, changed)`.
+pub fn remove_opencode_mcp_entry(existing: &str, server_name: &str) -> Result<(String, bool)> {
+    let name = server_name.trim();
+    if name.is_empty() || name.len() > 32 {
+        return Err(CortexError::validation("invalid MCP server name"));
+    }
+    let root = CstRootNode::parse(existing, &ParseOptions::default())
+        .map_err(|e| CortexError::Config(format!("cannot parse OpenCode config as JSONC: {e}")))?;
+    let Some(servers_prop) = root
+        .value()
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.get("mcp"))
+        .and_then(|p| p.value())
+        .and_then(|v| v.as_object())
+        .and_then(|m| m.get("servers"))
+    else {
+        return Ok((existing.to_string(), false));
+    };
+    let Some(entry) = servers_prop
+        .value()
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.get(name))
+    else {
+        return Ok((existing.to_string(), false));
+    };
+    entry.clone().remove();
+    let out = root.to_string();
+    // Make sure the resulting config still parses as JSONC.
+    CstRootNode::parse(&out, &ParseOptions::default()).map_err(|e| {
+        CortexError::Config(format!(
+            "internal error: removal produced invalid JSONC: {e}"
+        ))
+    })?;
+    Ok((out, true))
+}
+
+/// Return updated OpenCode config text with `mcp.servers.cortex` set.
+pub fn merge_opencode_config(
+    existing: &str,
+    command: &str,
+    cortex_home_env: Option<&str>,
+) -> Result<(String, bool)> {
+    let entry = mcp_entry_value(command, cortex_home_env);
+    merge_opencode_mcp_entry(existing, MCP_SERVER_NAME, &entry)
+}
+
+fn cst_root_has_server(root: &CstRootNode, name: &str) -> bool {
     root.value()
         .and_then(|v| v.as_object())
         .and_then(|o| o.get("mcp"))
@@ -260,9 +335,13 @@ fn cst_root_has_cortex(root: &CstRootNode) -> bool {
         .and_then(|m| m.get("servers"))
         .and_then(|p| p.value())
         .and_then(|v| v.as_object())
-        .and_then(|s| s.get("cortex"))
+        .and_then(|s| s.get(name))
         .and_then(|p| p.value())
         .is_some()
+}
+
+fn cst_root_has_cortex(root: &CstRootNode) -> bool {
+    cst_root_has_server(root, MCP_SERVER_NAME)
 }
 
 fn opencode_config_configured(text: &str) -> bool {
@@ -603,7 +682,7 @@ fn normalize_target(target: &str) -> Result<String> {
     }
 }
 
-struct DirLock {
+pub(crate) struct DirLock {
     path: PathBuf,
 }
 
@@ -613,28 +692,46 @@ impl Drop for DirLock {
     }
 }
 
-fn acquire_lock(dir: &Path) -> Result<DirLock> {
+pub(crate) fn acquire_lock(dir: &Path) -> Result<DirLock> {
     fs::create_dir_all(dir)?;
     let path = dir.join(".cortex-integrate.lock");
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(mut f) => {
-            use std::io::Write;
-            let _ = writeln!(f, "{}", std::process::id());
-            Ok(DirLock { path })
+    for attempt in 0..2 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(DirLock { path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A crash can leave a stale lock; clear it after 2 minutes
+                // (config merge/revoke operations take milliseconds).
+                let stale = fs::symlink_metadata(&path)
+                    .ok()
+                    .filter(|m| m.file_type().is_file())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|d| d.as_secs() > 120)
+                    .unwrap_or(false);
+                if stale && attempt == 0 {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                return Err(CortexError::Config(
+                    "another cortex integrate operation appears to be running for this config; retry shortly"
+                        .into(),
+                ));
+            }
+            Err(e) => return Err(e.into()),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(CortexError::Config(
-            "another cortex integrate operation appears to be running for this config; retry shortly"
-                .into(),
-        )),
-        Err(e) => Err(e.into()),
     }
+    Err(CortexError::Config("could not acquire config lock".into()))
 }
 
-fn refuse_symlink_target(path: &Path, action: &str) -> Result<()> {
+pub(crate) fn refuse_symlink_target(path: &Path, action: &str) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
@@ -648,7 +745,7 @@ fn refuse_symlink_target(path: &Path, action: &str) -> Result<()> {
 
 /// Write a file atomically with 0600 permissions on Unix (from the first byte,
 /// so there is no world-readable window on the temp file).
-fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -683,7 +780,7 @@ fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     }
 }
 
-fn unique_backup_path(config_path: &Path) -> PathBuf {
+pub(crate) fn unique_backup_path(config_path: &Path) -> PathBuf {
     let stamp = now_iso().replace([':', '-', 'T', 'Z'], "").replace('.', "");
     let stamp = &stamp[..stamp.len().min(14)];
     let ext = config_path

@@ -273,7 +273,7 @@ export default function App() {
 
   const renderView = () => {
     if (view === 'settings') {
-      return <SettingsView boot={boot} onResetPreferences={handleResetPreferences} />;
+      return <SettingsView boot={boot} project={activeProject} onResetPreferences={handleResetPreferences} />;
     }
     if (view === 'connect') {
       return <ConnectView project={activeProject} boot={boot} refreshKey={refreshKey} />;

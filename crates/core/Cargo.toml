@@ -17,8 +17,14 @@ ignore.workspace = true
 walkdir.workspace = true
 url.workspace = true
 regex.workspace = true
+sha2.workspace = true
 getrandom.workspace = true
 jsonc-parser.workspace = true
+tree-sitter.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-typescript.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-python.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

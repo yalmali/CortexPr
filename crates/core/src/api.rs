@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::mcp::tool_list_tokens;
+use crate::mcp::{tool_definitions_for, tool_list_tokens_for};
 use crate::model::{Edge, Node, NodeKind, Project, ProjectStats, SEMANTIC_RELATION, SearchHit};
 use crate::store::Store;
 use crate::util::collapse_ws;
@@ -37,8 +37,8 @@ pub fn boot(store: &Store, version: &str) -> Result<Boot> {
         embedding_model: crate::embed::EMBEDDING_MODEL.to_string(),
         embedding_dim: crate::embed::EMBEDDING_DIM,
         projects,
-        mcp_tool_count: 7,
-        mcp_tool_tokens: tool_list_tokens(),
+        mcp_tool_count: tool_definitions_for(store).len(),
+        mcp_tool_tokens: tool_list_tokens_for(store),
     })
 }
 

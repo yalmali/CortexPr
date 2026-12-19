@@ -2,6 +2,8 @@
 
 All numbers below were measured in this workspace on **18 December 2026** on Linux (14 GiB RAM, Rust 1.100.1, debug builds unless noted). They are engineering sanity checks on the prototype, not independent production benchmarks. Token figures are estimates (`ceil(chars/4)`) unless stated otherwise. Re-run with your own data before making cost decisions.
 
+**Historical sections 1–7 below describe v0.1 (7 tools, 49 tests, f32 embeddings).** Phase 3 measurements (19 December 2026, release binary) are in the **P3-1 … P3-7** sections at the end of this file.
+
 ## 1. MCP server end-to-end (debug binary, temp data dir)
 
 Scenario: OpenCode-style MCP client spawns `cortex mcp` in a temp workspace; calls `initialize`, `tools/list`, `remember` (source, fact, invalid verified claim, dead end), `context_pack`, `checkpoint`, `verify` (fail → auto-rollback), `hygiene`.
@@ -70,3 +72,82 @@ Built-in 20-query bilingual (10 EN + 10 TR) golden set over 20 synthetic dev not
 - Token counts are estimates, not tokenizer counts for a specific model.
 - Latency was measured on tiny datasets (single-user prototype); performance at 10k–100k nodes requires the planned benchmarks (column-projected queries, ANN vector index, incremental snapshots).
 - The independent research/audit findings (user's OpenCode usage, token/Go/DeepSeek economics, halo/accuracy/context/quality research, security audit) live in `` and ``; numbers there are from those reports and their cited sources, not from this prototype.
+
+---
+
+# Phase 3 measurements (19 December 2026, working tree)
+
+All figures below were measured on this Linux workspace with release binaries unless stated; they are engineering checks, not independent benchmarks. Token numbers use the shared `chars/4` estimator unless labelled; they are not tiktoken/o200k counts.
+
+## P3-1. Rendered MCP catalog (real `tools/list` response, stdio)
+
+| Settings state | Tools | JSON bytes | chars/4 tokens (est.) |
+|---|---:|---:|---:|
+| Default (code/skill/extensions enabled) | 11 | 7,785 | 1,947 |
+| `code.enabled=false` | 10 | 6,294 | 1,574 |
+| + `skills.enabled=false` | 9 | 5,668 | 1,417 |
+| + `extensions.enabled=false` | 8 | 5,301 | 1,326 |
+| `tools.dynamic_catalog=false` (all modules hidden) | 11 | 7,785 | 1,947 |
+
+Disabling the three optional modules removes 2,484 JSON bytes (~621 estimated tokens) from the catalog and `tools/call` rejects hidden tools with `-32602`. In OpenCode Code Mode the marginal per-request cost is only the namespace row (R17 measured ~2–9 tokens for the 7-tool v0.1 version); the 11-tool catalog was **not** re-measured with o200k. Default catalog grew by 3,615 bytes over v0.1 (4,170 → 7,785) because the three feature tools were added. Values are the exact compact wire lines (`serde_json` output of the JSON-RPC response), not pretty/spaced re-serializations.
+
+## P3-2. Real skill scan on this machine (read-only; temp DB)
+
+`cortex skills scan` scanned 6 roots in **14–103 ms** across runs: **54 `SKILL.md` files** indexed, **16 categories**, catalog estimate **~4,366 tokens** (sum of `name + description` over unique enabled skills, chars/4; R14 separately measured 41 skills ≈3,397 tokens), bodies total **~105,705 tokens**, 0 managed/hidden initially.
+
+Routing examples from the real installed set:
+- Task `"debug a failing test crash and find the root cause"` → suggested `systematic-debugging` (803-token body) as one compact card (~3 lines), no body loaded.
+- Task `"inspect hello_world in src/lib.rs"` with a 1-line Rust file → context pack contained the code snippet and **no** suggested skill (after replacing naive substring matching with stopword-filtered word-aware matching, which eliminated a false suggestion such as `built-in-browser` from the token "in").
+- Task `"review the frontend React CSS layout for accessibility"` → suggested `caveman-review`, `orca-computer-use`, `built-in-browser` in this corpus; `impeccable` did not rank in the top 3. This is a real limitation of description-only hashed-embedding routing and is tracked as pending routing-quality tuning (body keywords / richer routing text).
+
+## P3-3. Code brain on this repository (`cortex code index`)
+
+| Metric | Result |
+|---|---|
+| Indexed files | 61 (Rust, TypeScript, TSX; README and other non-code skipped) |
+| Lines / token baseline | 36,553 lines, ~336,350 tokens (full-file baseline) |
+| Symbols / edges | 1,000 symbols, 6,712 edges (lexical calls + imports) |
+| Index time | 242 ms (release warm run; first cold run earlier measured 712 ms) |
+| Symbol search `build_context_pack` | returned `[s_…] crates/core/src/context.rs:129-143 (sha d9a42ff6) method Store.build_context_pack` + next hit; no full file read |
+| Unit tests | 45 passed (includes incremental reindex skip, removed-file pruning, symbol extraction for Rust/TS/TSX/JS/Python, hash-guarded edits, checkpoint creation, int8 quantized decode/cosine error <0.02) |
+| Integration tests | 27 passed (v0.1 invariants unchanged) + 2 API/demo + 7 Phase 3 tests (dynamic catalog/settings/batch remember/preview; code MCP flow + snippet savings; skills router/vault/savings; storage optimizer on 1 and 120 legacy embeddings; ext-describe redaction/skill sanitization/size limits/root-pruning; zero-item pack savings guard) = 45 + 2 + 27 + 7 = **81 tests** |
+
+Release binary sizes: `cortex` **13,708,008 bytes**, `cortex-desktop` **17,093,864 bytes** (v0.1: 11,148,136 bytes; growth ≈5.95 MB from tree-sitter grammars, sha2 and new commands). `cortex-desktop` with a temp `CORTEX_HOME` demo profile stayed alive for 8 s with empty stderr/stdout and exit code 124 (timeout), matching the v0.1 smoke test.
+
+## P3-4. Context pack + savings ledger (demo DB, budget 1200)
+
+`cortex pack "fix WAL concurrency bug in context pack" --budget 1200` on the 44-node demo project:
+- Rendered pack: **4,406 bytes / 4,370 chars**, **~1,093 tokens** (estimate), 12 chosen memory items, 18 omitted; the savings ledger recorded `context_pack` baseline **~2,575 tokens** (all memory title+content) vs used **~1,093** → gross = net **~1,482 tokens** for that call. This baseline does not include real cache/billing effects and is labelled `estimated`.
+- MCP smoke test with a 2-file workspace: one `context_pack` call returned the `## Code Snippets` block for the focus file and `## Suggested Skills` cards within the 900-token budget; a `remember(items=[2])` call saved both items in one call and reported per-item status; `settings`, `ext`, `code` and `skill` tools answered with compact text. Stdout contained only 7 JSON-RPC responses; stderr was empty.
+- Preview safety: a Phase 3 integration test confirms `context_pack(preview=true)` leaves both `context_packs` count and savings event count unchanged, and a normal call increments each.
+
+## P3-5. Storage optimizer (int8 embeddings)
+
+- Encoded size per 384-d embedding: legacy f32 **1,536 bytes** → quantized version-2 format **389 bytes** (−74.7% per vector). Unit test measured max cosine error across sample sentence pairs <0.02; legacy f32 blobs and quantized blobs both decode.
+- Integration test with 120 legacy f32 embeddings (replacing new blobs, checkpointing WAL): `optimize_storage()` requantized all 120, `db_bytes_after < db_bytes_before` and saved **>50,000 bytes** after `VACUUM` + WAL truncation; a second optimize requantized 0. The report now includes honest `vacuumed` and `walTruncated` flags plus a signed `savedBytes`; v2→v3 migration propagates requantization errors instead of bumping the schema version on failure. (Theoretical blob reduction = 120 × 1,147 = 137,640 bytes; SQLite page/free-list effects determine the actual file shrink.)
+- The 44-node demo DB under schema v3 measured 364,544 bytes across `cortex.db*` files immediately after demo seed; a later `optimize` run (after CLI accesses grew the WAL) reported DB 397,312 → 397,312 bytes, 44 embeddings total, 0 requantized (already int8). FTS5 contentless tables, auto-summary removal and prompt-format compression from R23 are **not** implemented yet.
+
+## P3-6. Frontend build & UI checks
+
+- `npm run build`: TypeScript strict pass; production JS **1,087.69 kB** (gzip **286.90 kB**), CSS **93.79 kB** (gzip **17.72 kB**); no external assets; mock bridge is excluded from the production bundle.
+- Playwright Chromium (software WebGL, dev mock bridge) exercised: Overview savings card with recent events + Reset ledger; Settings General (Compact storage result "DB 280 KB → 216 KB", single H1 after nested-view fix); Features (14 toggles, dependency-disabled rows + note, toggle persisted, reset-to-default), Skills (8 mock skills, scan report, body dialog via shared Modal with focus moved inside and Esc closing, category edit, adopt confirm shown/cancelled, search "debug" → 2 results), Code Brain (stats, search "tokens" → 2 results, Read block, Outline), Extensions (DeskDive pinned plan with SHA-256 and no shell pipe, confirm → install → integrate, custom MCP add → 3 cards, delete confirmation modal), tab ARIA `tabpanel`/ArrowRight keyboard navigation, tab persistence across reload, command palette "Settings: Extensions" and Overview "Skill router" shortcut opening the right tab, and TR language switch (tabs `Genel | Özellikler | Beceriler | Kod Beyni | Eklentiler`, localized savings disclaimer). **0 console errors/warnings, 0 page errors.** Screenshots: `docs/screenshots/p3-*.png`.
+- Independently verified by the A2 closure audit in a temp environment: the real `cortex ext install deskdive --yes` pipeline end-to-end (downloaded the pinned Linux x86_64 asset, size 8,261,995 B + SHA-256 41d382b7…a459b verified, `tar` extraction worked, `--version` returned `deskdive 0.4.0`, binary installed under `CORTEX_HOME/extensions/deskdive/0.4.0/`); MCP `ext describe` redaction/blocking PoC; demo-workspace read allowed while `../vault-note.txt`, symlink-to-vault and data-root-as-project are refused; `cargo test --workspace` 81/81 pass.
+- Still not verified in this environment: native WebKitGTK rendering/CSP of the new panels, a real Tauri IPC walkthrough of the new commands with a live webview, a live OpenCode session picking up the merged `mcp.servers.deskdive` entry / real desktop control, and any real provider prompt-cache behaviour (intentionally not implemented).
+
+## P3-7. How to re-run
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release -p cortex-gui -p cortex-cli
+npm --prefix apps/desktop run build
+# temp-DB spot checks
+CORTEX_HOME=$(mktemp -d) ./target/release/cortex demo
+CORTEX_HOME=<temp> ./target/release/cortex settings list
+CORTEX_HOME=<temp> ./target/release/cortex skills scan && ./target/release/cortex skills stats
+./target/release/cortex --data-dir <temp> --project-dir . code index && code stats
+./target/release/cortex --data-dir <temp> --project-dir <demo-root> pack "<task>" --budget 1200
+./target/release/cortex --data-dir <temp> savings
+./target/release/cortex --data-dir <temp> optimize
+```

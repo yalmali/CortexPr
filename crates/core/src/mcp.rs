@@ -36,11 +36,14 @@ struct ContextPackArgs {
     budget_tokens: Option<u32>,
     #[serde(default)]
     focus_files: Vec<String>,
+    /// Build the pack without recording analytics or the savings ledger.
+    #[serde(default)]
+    preview: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct RememberArgs {
+struct RememberItem {
     kind: String,
     #[serde(default)]
     title: String,
@@ -64,6 +67,85 @@ struct RememberArgs {
     contradicts_ids: Vec<String>,
     #[serde(default)]
     meta: Option<Value>,
+}
+
+impl RememberItem {
+    fn into_input(self) -> RememberInput {
+        RememberInput {
+            kind: Some(self.kind),
+            title: self.title,
+            content: self.content,
+            summary: self.summary,
+            status: self.status,
+            confidence: self.confidence,
+            source_url: self.source_url,
+            file_path: self.file_path,
+            tags: self.tags,
+            evidence_ids: self.evidence_ids,
+            contradicts_ids: self.contradicts_ids,
+            meta: self.meta,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RememberArgs {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    confidence: Option<f64>,
+    #[serde(default)]
+    source_url: Option<String>,
+    #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    evidence_ids: Vec<String>,
+    #[serde(default)]
+    contradicts_ids: Vec<String>,
+    #[serde(default)]
+    meta: Option<Value>,
+    /// Batch mode: save up to 50 items in one call.
+    #[serde(default)]
+    items: Vec<RememberItem>,
+}
+
+impl RememberArgs {
+    fn into_items(self) -> std::result::Result<Vec<RememberItem>, String> {
+        if !self.items.is_empty() {
+            if self.items.len() > 50 {
+                return Err("items is limited to 50 entries per call".into());
+            }
+            return Ok(self.items);
+        }
+        let Some(kind) = self.kind.filter(|s| !s.trim().is_empty()) else {
+            return Err("provide kind+content or a non-empty items[]".into());
+        };
+        Ok(vec![RememberItem {
+            kind,
+            title: self.title.unwrap_or_default(),
+            content: self.content.unwrap_or_default(),
+            summary: self.summary,
+            status: self.status,
+            confidence: self.confidence,
+            source_url: self.source_url,
+            file_path: self.file_path,
+            tags: self.tags,
+            evidence_ids: self.evidence_ids,
+            contradicts_ids: self.contradicts_ids,
+            meta: self.meta,
+        }])
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,20 +203,112 @@ struct HygieneArgs {
     action: String,
 }
 
-/// Tool definitions returned by `tools/list`. Descriptions and schemas are kept
-/// terse on purpose: every byte here is paid for in the host's context when it
-/// does not use Code Mode.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeArgs {
+    action: String,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    start_line: Option<u32>,
+    #[serde(default)]
+    end_line: Option<u32>,
+    #[serde(default)]
+    sha: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    max_chars: Option<u32>,
+    #[serde(default)]
+    new_text: Option<String>,
+    #[serde(default)]
+    edits: Vec<CodeEditArg>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeEditArg {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    start_line: Option<u32>,
+    #[serde(default)]
+    end_line: Option<u32>,
+    #[serde(default)]
+    sha: Option<String>,
+    new_text: String,
+}
+
+impl CodeEditArg {
+    fn into_input(self) -> crate::code_index::CodeEditInput {
+        crate::code_index::CodeEditInput {
+            id: self.id,
+            file: self.file,
+            start_line: self.start_line,
+            end_line: self.end_line,
+            sha: self.sha,
+            new_text: self.new_text,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillArgs {
+    action: String,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsArgs {
+    action: String,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtArgs {
+    action: String,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// Every tool the server can expose. `tool_definitions_for` filters this by
+/// feature flags; descriptions and schemas stay terse because every byte is
+/// paid for in the host's context when Code Mode is not used.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "context_pack",
-            "description": "Budgeted context pack for a task: relevant facts, decisions, dead ends, files, claims. Start here.",
+            "description": "Budgeted context pack for a task: memories, dead ends, files, relevant code snippets and suggested skills. Start here.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "One-line goal + relevant file paths." },
                     "budget_tokens": { "type": "integer", "minimum": 300, "maximum": 8000, "default": 1200 },
-                    "focus_files": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative paths to prioritise." }
+                    "focus_files": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative paths to prioritise." },
+                    "preview": { "type": "boolean", "default": false, "description": "Do not record analytics or savings." }
                 },
                 "required": ["task"],
                 "additionalProperties": false
@@ -143,7 +317,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "remember",
-            "description": "Save durable project knowledge. verified/derived needs source_url or evidence_ids.",
+            "description": "Save durable project knowledge (single or items[]). verified/derived needs source_url or evidence_ids.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -158,9 +332,11 @@ pub fn tool_definitions() -> Vec<Value> {
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "evidence_ids": { "type": "array", "items": { "type": "string" }, "description": "Supporting node ids." },
                     "contradicts_ids": { "type": "array", "items": { "type": "string" }, "description": "Contradicted node ids." },
-                    "meta": { "type": "object", "description": "Structured extras, e.g. idea scores." }
+                    "meta": { "type": "object", "description": "Structured extras, e.g. idea scores." },
+                    "items": { "type": "array", "maxItems": 50, "description": "Batch: array of objects with the same fields (kind+content required).",
+                        "items": { "type": "object", "properties": { "kind": { "type": "string" }, "title": { "type": "string" }, "content": { "type": "string" }, "summary": { "type": "string" }, "status": { "type": "string" }, "confidence": { "type": "number" }, "source_url": { "type": "string" }, "file_path": { "type": "string" }, "tags": { "type": "array", "items": { "type": "string" } }, "evidence_ids": { "type": "array", "items": { "type": "string" } }, "contradicts_ids": { "type": "array", "items": { "type": "string" } }, "meta": { "type": "object" } }, "required": ["kind", "content"], "additionalProperties": false }
+                    }
                 },
-                "required": ["kind", "content"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false }
@@ -244,13 +420,122 @@ pub fn tool_definitions() -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true }
         }),
+        json!({
+            "name": "code",
+            "description": "Unified code brain: index|stats|search|read|outline|refs|edit. Search returns symbol ids, ranges and file sha for safe edits.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["index","stats","search","read","outline","refs","edit"] },
+                    "query": { "type": "string" },
+                    "id": { "type": "string", "description": "Symbol id or name." },
+                    "file": { "type": "string", "description": "Workspace-relative path." },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 },
+                    "sha": { "type": "string", "description": "8+ hex file sha prefix from search/outline." },
+                    "kind": { "type": "string", "description": "Symbol kind filter (function, method, struct, class...)." },
+                    "path": { "type": "string", "description": "File or directory prefix." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 30, "default": 8 },
+                    "max_chars": { "type": "integer", "minimum": 200, "maximum": 20000, "default": 6000 },
+                    "new_text": { "type": "string", "description": "Single edit replacement text." },
+                    "edits": { "type": "array", "maxItems": 12, "description": "Batch edits (each: id or file+start_line+end_line+sha, plus new_text).",
+                        "items": { "type": "object", "properties": { "id": { "type": "string" }, "file": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" }, "sha": { "type": "string" }, "new_text": { "type": "string" } }, "required": ["new_text"], "additionalProperties": false }
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+        }),
+        json!({
+            "name": "skill",
+            "description": "Skill router: search|tree|list|load|stats|sync. Only compact cards are listed; load a body only when useful.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["search","tree","list","load","stats","sync"] },
+                    "query": { "type": "string" },
+                    "category": { "type": "string", "description": "Category path prefix, e.g. coding/backend." },
+                    "id": { "type": "string", "description": "Skill id or name for load." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        }),
+        json!({
+            "name": "settings",
+            "description": "Read Cortex feature flags and settings (read-only; changes happen in the GUI/CLI).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list","get"] },
+                    "key": { "type": "string" },
+                    "category": { "type": "string" }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
+        json!({
+            "name": "ext",
+            "description": "List registered tool extensions and integrations (read-only; install/enable happens in the GUI/CLI).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list","describe"] },
+                    "id": { "type": "string" }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
     ]
 }
 
-/// Token estimate of the entire tools/list payload (for budget reporting).
-pub fn tool_list_tokens() -> usize {
+/// Tools advertised to a client for this store's settings. Disabled feature
+/// modules are hidden from `tools/list` (and rejected by `call_tool`).
+pub fn tool_definitions_for(store: &Store) -> Vec<Value> {
+    let all = tool_definitions();
+    if !store.setting_bool("tools.dynamic_catalog") {
+        return all;
+    }
+    let show_code = store.setting_bool("code.enabled");
+    let show_skill = store.setting_bool("skills.enabled");
+    let show_ext = store.setting_bool("extensions.enabled");
+    all.into_iter()
+        .filter(|t| match t.get("name").and_then(|n| n.as_str()) {
+            Some("code") => show_code,
+            Some("skill") => show_skill,
+            Some("ext") => show_ext,
+            _ => true,
+        })
+        .collect()
+}
+
+/// Number of tools when every feature module is enabled.
+pub fn all_tool_count() -> usize {
+    11
+}
+
+/// Token estimate of the full catalog (all feature modules).
+pub fn all_tool_list_tokens() -> usize {
     let payload = json!({ "tools": tool_definitions() });
     estimate_tokens(&payload.to_string())
+}
+
+/// Token estimate of the catalog advertised for this store.
+pub fn tool_list_tokens_for(store: &Store) -> usize {
+    let payload = json!({ "tools": tool_definitions_for(store) });
+    estimate_tokens(&payload.to_string())
+}
+
+/// Token estimate of the full tools/list payload (all modules enabled).
+pub fn tool_list_tokens() -> usize {
+    all_tool_list_tokens()
 }
 
 fn tool_result(text: String, is_error: bool) -> Value {
@@ -293,64 +578,69 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     ));
                 }
                 let budget = a.budget_tokens.map(|b| b as usize).unwrap_or(0);
-                let pack = store.build_context_pack(project_id, &a.task, budget, &a.focus_files)?;
+                let opts = crate::context::ContextPackOptions {
+                    record: !a.preview,
+                    ..Default::default()
+                };
+                let pack = store.build_context_pack_with(
+                    project_id,
+                    &a.task,
+                    budget,
+                    &a.focus_files,
+                    &opts,
+                )?;
                 Ok(pack.text)
             }),
         "remember" => parse_args::<RememberArgs>(args)
             .map_err(CortexError::invalid)
             .and_then(|a| {
-                let input = RememberInput {
-                    kind: Some(a.kind),
-                    title: a.title,
-                    content: a.content,
-                    summary: a.summary,
-                    status: a.status,
-                    confidence: a.confidence,
-                    source_url: a.source_url,
-                    file_path: a.file_path,
-                    tags: a.tags,
-                    evidence_ids: a.evidence_ids,
-                    contradicts_ids: a.contradicts_ids,
-                    meta: a.meta,
-                };
-                let outcome = store.remember(project_id, input)?;
-                let mut out = if outcome.deduped {
-                    format!(
-                        "deduped: existing [{}] {}/{} — {}",
-                        outcome.node.id,
-                        outcome.node.kind.as_str(),
-                        outcome.node.status,
-                        truncate_words(&sanitize_untrusted(&outcome.node.title).0, 100)
-                    )
-                } else {
-                    format!(
-                        "saved [{}] {}/{} conf={:.2} — {}",
-                        outcome.node.id,
-                        outcome.node.kind.as_str(),
-                        outcome.node.status,
-                        outcome.node.confidence.unwrap_or(0.5),
-                        truncate_words(&sanitize_untrusted(&outcome.node.title).0, 100)
-                    )
-                };
-                if outcome.redacted {
-                    out.push_str("\nnote: secret-like text was redacted before saving");
+                let items = a.into_items().map_err(CortexError::invalid)?;
+                if items.len() == 1 {
+                    let outcome = store.remember(project_id, items.into_iter().next().unwrap().into_input())?;
+                    return Ok(format_remember_outcome(&outcome));
                 }
-                if outcome.edges_added > 0 {
-                    out.push_str(&format!("\nedges: +{}", outcome.edges_added));
-                }
-                if !outcome.similar.is_empty() {
-                    out.push_str("\nsimilar:");
-                    for s in outcome.similar.iter().take(3) {
-                        out.push_str(&format!(
-                            "\n- [{}] {} ({:.2}) {}",
-                            s.id,
-                            s.kind,
-                            s.score,
-                            truncate_words(&s.title, 70)
-                        ));
+                let batch_len = items.len();
+                let mut out = String::new();
+                let mut saved = 0usize;
+                let mut failed = 0usize;
+                for item in items {
+                    match store.remember(project_id, item.into_input()) {
+                        Ok(o) => {
+                            saved += 1;
+                            out.push_str(&format_remember_outcome(&o));
+                            out.push('\n');
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            out.push_str(&format!("ERROR: {e}\n"));
+                        }
                     }
                 }
-                Ok(out)
+                if saved == 0 {
+                    return Err(CortexError::validation(format!(
+                        "no items were saved ({failed} error(s)): {}",
+                        truncate_chars(&out, 300)
+                    )));
+                }
+                let mut header = format!("batch: saved {saved}/{batch_len} item(s) in one call");
+                if failed > 0 {
+                    header.push_str(&format!(", {failed} failed"));
+                }
+                header.push('\n');
+                if saved >= 2 {
+                    // Estimated: `saved` avoided calls x 120 tok overhead vs one batch call.
+                    let baseline = saved * 120;
+                    let used = 120;
+                    store.record_savings(
+                        Some(project_id),
+                        "remember_batch",
+                        baseline,
+                        used,
+                        &format!("{saved} item(s) saved in 1 call (est. 120 tok/call overhead)"),
+                    )?;
+                }
+                out.insert_str(0, &header);
+                Ok(out.trim_end().to_string())
             }),
         "search" => parse_args::<SearchArgs>(args)
             .map_err(CortexError::invalid)
@@ -547,14 +837,357 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     "unknown hygiene action '{other}'; use scan or clean"
                 ))),
             }),
+        "code" => parse_args::<CodeArgs>(args)
+            .map_err(CortexError::invalid)
+            .and_then(|a| {
+                if !store.setting_bool("code.enabled") {
+                    return Err(CortexError::validation(
+                        "code brain is disabled in settings (code.enabled=false)",
+                    ));
+                }
+                match a.action.trim().to_ascii_lowercase().as_str() {
+                    "index" => {
+                        let rep = store.index_code(project_id)?;
+                        let mut out = format!(
+                            "indexed {} file(s), {} unchanged, {} removed, {} skipped; {} symbols, {} edges, {} ms",
+                            rep.indexed_files,
+                            rep.unchanged_files,
+                            rep.removed_files,
+                            rep.skipped_files,
+                            rep.symbols,
+                            rep.edges,
+                            rep.duration_ms
+                        );
+                        if rep.truncated {
+                            out.push_str("\nnote: file cap reached; indexing was truncated");
+                        }
+                        Ok(out)
+                    }
+                    "stats" => {
+                        let st = store.code_stats(project_id)?;
+                        Ok(format!(
+                            "code index: {} files, {} lines, ~{} tok, {} symbols, {} edges; languages: {}; last indexed: {}",
+                            st.files,
+                            st.lines,
+                            st.tokens,
+                            st.symbols,
+                            st.edges,
+                            if st.languages.is_empty() { "none".to_string() } else { st.languages.join(", ") },
+                            st.last_indexed_at.map(iso_from_ms).unwrap_or_else(|| "never".into())
+                        ))
+                    }
+                    "search" => {
+                        let _ = store.auto_refresh_code(project_id)?;
+                        let query = a
+                            .query
+                            .as_deref()
+                            .filter(|q| !q.trim().is_empty())
+                            .ok_or_else(|| CortexError::invalid("query is required for code search"))?;
+                        let hits = store.search_code(
+                            project_id,
+                            query,
+                            a.kind.as_deref(),
+                            a.path.as_deref(),
+                            a.limit.unwrap_or(8) as usize,
+                        )?;
+                        if hits.is_empty() {
+                            return Ok("no matching symbols; try action=index or a different query".to_string());
+                        }
+                        // Baseline: opening each matched file in full; actual: the compact hit lines.
+                        let baseline: usize = {
+                            let mut seen = std::collections::HashSet::new();
+                            hits.iter()
+                                .filter(|h| seen.insert(h.symbol.file_path.clone()))
+                                .map(|h| h.file_tokens.max(0) as usize)
+                                .sum()
+                        };
+                        let out = hits.iter().map(crate::code_index::format_code_hit_line).collect::<Vec<_>>().join("\n");
+                        let used = estimate_tokens(&out);
+                        store.record_savings(
+                            Some(project_id),
+                            "code_search",
+                            baseline,
+                            used,
+                            &format!("{} symbol hit(s) vs full matched files", hits.len()),
+                        )?;
+                        Ok(out)
+                    }
+                    "read" => {
+                        let block = if let Some(id) = a.id.as_deref().filter(|s| !s.trim().is_empty()) {
+                            store.read_code_symbol(project_id, id.trim())?
+                        } else {
+                            let file = a
+                                .file
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .ok_or_else(|| CortexError::invalid("provide id or file for code read"))?;
+                            store.read_code_lines(project_id, file, a.start_line, a.end_line)?
+                        };
+                        let max_chars = a.max_chars.unwrap_or(6000).clamp(200, 20000) as usize;
+                        let out = crate::code_index::format_code_block(&block, max_chars);
+                        let used = estimate_tokens(&out);
+                        let baseline = block.file_tokens;
+                        let detail = if block.id.is_empty() {
+                            format!(
+                                "{}:{}-{} range vs full file",
+                                block.file_path, block.start_line, block.end_line
+                            )
+                        } else {
+                            format!(
+                                "{} symbol {}:{}-{} vs full file",
+                                block.name, block.file_path, block.start_line, block.end_line
+                            )
+                        };
+                        store.record_savings(
+                            Some(project_id),
+                            "code_read",
+                            baseline,
+                            used,
+                            &detail,
+                        )?;
+                        Ok(out)
+                    }
+                    "outline" => {
+                        let _ = store.auto_refresh_code(project_id)?;
+                        let out = store.code_outline(project_id, a.path.as_deref(), a.limit.unwrap_or(40) as usize)?;
+                        Ok(out)
+                    }
+                    "refs" => {
+                        let _ = store.auto_refresh_code(project_id)?;
+                        let ident = a
+                            .id
+                            .as_deref()
+                            .or(a.query.as_deref())
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| CortexError::invalid("provide id or query for references"))?;
+                        store.code_references(project_id, ident, a.limit.unwrap_or(30) as usize)
+                    }
+                    "edit" => {
+                        let mut edits: Vec<crate::code_index::CodeEditInput> =
+                            a.edits.into_iter().map(CodeEditArg::into_input).collect();
+                        if edits.is_empty()
+                            && let Some(new_text) = a.new_text {
+                                edits.push(crate::code_index::CodeEditInput {
+                                    id: a.id,
+                                    file: a.file,
+                                    start_line: a.start_line,
+                                    end_line: a.end_line,
+                                    sha: a.sha,
+                                    new_text,
+                                });
+                            }
+                        if edits.is_empty() {
+                            return Err(CortexError::invalid(
+                                "provide edits[] or new_text with id (or file+start_line+end_line+sha)",
+                            ));
+                        }
+                        let rep = store.edit_code(project_id, &edits)?;
+                        let mut out = format!("edited {} file(s), reindexed={}", rep.edited_files.len(), rep.reindexed);
+                        if let Some(cp) = &rep.checkpoint_id {
+                            out.push_str(&format!(", checkpoint [{cp}] (rollback via checkpoint tool if verify fails)"));
+                        }
+                        for f in &rep.edited_files {
+                            out.push_str(&format!(
+                                "\n- {} (sha {}, {} lines)",
+                                f.path,
+                                &f.sha[..8.min(f.sha.len())],
+                                f.end_line
+                            ));
+                        }
+                        out.push_str("\nNext: run tests/build, then call verify with result=pass (or fail + checkpoint_id to auto-rollback).");
+                        Ok(out)
+                    }
+                    other => Err(CortexError::invalid(format!(
+                        "unknown code action '{other}'; use index, stats, search, read, outline, refs or edit"
+                    ))),
+                }
+            }),
+        "skill" => parse_args::<SkillArgs>(args)
+            .map_err(CortexError::invalid)
+            .and_then(|a| {
+                if !store.setting_bool("skills.enabled") {
+                    return Err(CortexError::validation(
+                        "skill router is disabled in settings (skills.enabled=false)",
+                    ));
+                }
+                match a.action.trim().to_ascii_lowercase().as_str() {
+                    "search" => {
+                        let limit = a.limit.unwrap_or(8).clamp(1, 50) as usize;
+                        let hits = store.search_skills(
+                            a.query.as_deref().unwrap_or(""),
+                            a.category.as_deref(),
+                            limit,
+                        )?;
+                        Ok(crate::skills::format_skill_hits(&hits))
+                    }
+                    "tree" => store.skill_tree_text(),
+                    "list" => {
+                        let limit = a.limit.unwrap_or(30).clamp(1, 100) as usize;
+                        let mut hits = store.search_skills("", a.category.as_deref(), limit)?;
+                        hits.truncate(limit);
+                        Ok(crate::skills::format_skill_hits(&hits))
+                    }
+                    "load" => {
+                        let id = a
+                            .id
+                            .as_deref()
+                            .or(a.query.as_deref())
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| CortexError::invalid("id (skill id or name) is required for load"))?;
+                        let (_, body) = store.load_skill_body(id)?;
+                        Ok(body)
+                    }
+                    "stats" => {
+                        let st = store.skill_stats()?;
+                        Ok(format!(
+                            "skills: {} total, {} enabled ({} managed/hidden, {} host-visible), {} categories; catalog ~{} tok (managed-only ~{}), bodies ~{} tok",
+                            st.total,
+                            st.enabled,
+                            st.managed,
+                            st.host_visible,
+                            st.category_count,
+                            st.catalog_tokens_all,
+                            st.catalog_tokens_managed,
+                            st.body_tokens_total
+                        ))
+                    }
+                    "sync" => {
+                        let root = store.require_project(project_id)?.root_path.map(std::path::PathBuf::from);
+                        let rep = store.sync_skills(root.as_deref())?;
+                        Ok(format!(
+                            "skills synced: {} roots, {} files scanned, +{} added, {} updated, -{} removed, {} skipped ({} ms)",
+                            rep.roots, rep.scanned_files, rep.added, rep.updated, rep.removed, rep.skipped, rep.duration_ms
+                        ))
+                    }
+                    other => Err(CortexError::invalid(format!(
+                        "unknown skill action '{other}'; use search, tree, list, load, stats or sync"
+                    ))),
+                }
+            }),
+        "settings" => parse_args::<SettingsArgs>(args)
+            .map_err(CortexError::invalid)
+            .and_then(|a| match a.action.trim().to_ascii_lowercase().as_str() {
+                "list" => {
+                    let cat = a.category.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    let mut out = String::new();
+                    for s in store.list_settings()? {
+                        if let Some(c) = cat
+                            && s.category != c {
+                                continue;
+                            }
+                        out.push_str(&format!(
+                            "{}={} — {} [{}]\n",
+                            s.key,
+                            serde_json::to_string(&s.value).unwrap_or_else(|_| "null".into()),
+                            s.label,
+                            s.category
+                        ));
+                    }
+                    if out.is_empty() {
+                        Ok("no settings for that category".into())
+                    } else {
+                        Ok(out.trim_end().to_string())
+                    }
+                }
+                "get" => {
+                    let key = a
+                        .key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| CortexError::invalid("key is required for settings get"))?;
+                    let def = crate::settings::setting_def(key)
+                        .ok_or_else(|| CortexError::invalid(format!("unknown setting '{key}'")))?;
+                    let value = store.get_setting(key)?;
+                    Ok(format!(
+                        "{}={} ({}; default {}; {}) — {}: {}",
+                        def.key,
+                        serde_json::to_string(&value).unwrap_or_else(|_| "null".into()),
+                        def.kind.as_str(),
+                        serde_json::to_string(&def.default_value()).unwrap_or_else(|_| "null".into()),
+                        def.category,
+                        def.label,
+                        def.description
+                    ))
+                }
+                other => Err(CortexError::invalid(format!(
+                    "unknown settings action '{other}'; settings tool is read-only (use list or get)"
+                ))),
+            }),
+        "ext" => parse_args::<ExtArgs>(args)
+            .map_err(CortexError::invalid)
+            .and_then(|a| {
+                if !store.setting_bool("extensions.enabled") {
+                    return Err(CortexError::validation(
+                        "extension hub is disabled in settings (extensions.enabled=false)",
+                    ));
+                }
+                match a.action.trim().to_ascii_lowercase().as_str() {
+                    "list" => store.format_extensions_list(),
+                    "describe" => {
+                        let id = a
+                            .id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| CortexError::invalid("id is required for ext describe"))?;
+                        store.format_extension_detail(id)
+                    }
+                    other => Err(CortexError::invalid(format!(
+                        "unknown ext action '{other}'; use list or describe"
+                    ))),
+                }
+            }),
         other => {
-            return tool_error(format!("unknown tool '{other}'"));
+            return tool_error(format!("unknown tool '{}'", truncate_chars(other, 60)));
         }
     };
     match result {
         Ok(text) => tool_result(text, false),
         Err(e) => tool_error(e.to_string()),
     }
+}
+
+fn format_remember_outcome(outcome: &crate::model::RememberOutcome) -> String {
+    let mut out = if outcome.deduped {
+        format!(
+            "deduped: existing [{}] {}/{} — {}",
+            outcome.node.id,
+            outcome.node.kind.as_str(),
+            outcome.node.status,
+            truncate_words(&sanitize_untrusted(&outcome.node.title).0, 100)
+        )
+    } else {
+        format!(
+            "saved [{}] {}/{} conf={:.2} — {}",
+            outcome.node.id,
+            outcome.node.kind.as_str(),
+            outcome.node.status,
+            outcome.node.confidence.unwrap_or(0.5),
+            truncate_words(&sanitize_untrusted(&outcome.node.title).0, 100)
+        )
+    };
+    if outcome.redacted {
+        out.push_str("\nnote: secret-like text was redacted before saving");
+    }
+    if outcome.edges_added > 0 {
+        out.push_str(&format!("\nedges: +{}", outcome.edges_added));
+    }
+    if !outcome.similar.is_empty() {
+        out.push_str("\nsimilar:");
+        for s in outcome.similar.iter().take(3) {
+            let (safe_title, flagged) = sanitize_untrusted(&s.title);
+            out.push_str(&format!(
+                "\n- [{}] {} ({:.2}) {}{}",
+                s.id,
+                s.kind,
+                s.score,
+                if flagged { "⚠ " } else { "" },
+                truncate_words(&safe_title, 70)
+            ));
+        }
+    }
+    out
 }
 
 fn rpc_ok(id: Value, result: Value) -> Value {
@@ -604,7 +1237,7 @@ pub fn handle_rpc(store: &Store, project_id: &str, msg: &Value, version: &str) -
             ))
         }
         "ping" => Some(rpc_ok(id, json!({}))),
-        "tools/list" => Some(rpc_ok(id, json!({ "tools": tool_definitions() }))),
+        "tools/list" => Some(rpc_ok(id, json!({ "tools": tool_definitions_for(store) }))),
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned();
@@ -615,7 +1248,21 @@ pub fn handle_rpc(store: &Store, project_id: &str, msg: &Value, version: &str) -
                 .iter()
                 .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(name));
             if !known {
-                return Some(rpc_err(id, -32602, &format!("unknown tool '{name}'")));
+                return Some(rpc_err(
+                    id,
+                    -32602,
+                    &format!("unknown tool '{}'", truncate_chars(name, 60)),
+                ));
+            }
+            let available = tool_definitions_for(store)
+                .iter()
+                .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(name));
+            if !available {
+                return Some(rpc_err(
+                    id,
+                    -32602,
+                    "tool not available in current settings",
+                ));
             }
             Some(rpc_ok(id, call_tool(store, project_id, name, args)))
         }
@@ -644,7 +1291,11 @@ pub fn handle_rpc(store: &Store, project_id: &str, msg: &Value, version: &str) -
         "resources/templates/list" => Some(rpc_ok(id, json!({ "resourceTemplates": [] }))),
         "prompts/list" => Some(rpc_ok(id, json!({ "prompts": [] }))),
         "shutdown" => Some(rpc_ok(id, Value::Null)),
-        other => Some(rpc_err(id, -32601, &format!("method not found: {other}"))),
+        other => Some(rpc_err(
+            id,
+            -32601,
+            &format!("method not found: {}", truncate_chars(other, 80)),
+        )),
     }
 }
 
@@ -710,6 +1361,18 @@ pub fn serve_stdio(
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> Result<()> {
+    // Best-effort, read-only discovery of installed host skills at start.
+    if store.setting_bool("skills.enabled")
+        && store.setting_bool("skills.auto_scan")
+        && let Ok(project) = store.require_project(&project_id)
+    {
+        let root = project.root_path.as_deref().map(std::path::PathBuf::from);
+        let _ = store.sync_skills(root.as_deref());
+    }
+    // Local-only cache prewarm (SQLite pages, embeddings, FTS). No network.
+    if store.setting_bool("cache.local_prewarm") {
+        let _ = store.prewarm(&project_id);
+    }
     let mut raw = Vec::new();
     loop {
         match read_bounded_line(&mut input, &mut raw, MAX_LINE_BYTES)? {
@@ -774,13 +1437,14 @@ mod tests {
     #[test]
     fn tool_list_is_compact_seven_tools() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 11);
+        assert_eq!(all_tool_count(), 11);
         for t in &tools {
             let desc = t["description"].as_str().unwrap();
             assert!(desc.len() < 220, "tool description too long: {desc}");
         }
         let tokens = tool_list_tokens();
-        assert!(tokens < 1600, "tools/list is too heavy: {tokens} tokens");
+        assert!(tokens < 3200, "tools/list is too heavy: {tokens} tokens");
     }
 
     #[test]
@@ -848,6 +1512,7 @@ mod tests {
     #[test]
     fn stdio_roundtrip() {
         let (_dir, store, pid) = test_store();
+        store.set_setting_str("skills.auto_scan", "false").unwrap();
         let ws = store.require_project(&pid).unwrap();
         let _ = ws;
         let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
@@ -859,12 +1524,13 @@ mod tests {
         let first: Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(first["id"], 1);
         let second: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(second["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(second["result"]["tools"].as_array().unwrap().len(), 11);
     }
 
     #[test]
     fn oversized_line_is_rejected_without_killing_the_stream() {
         let (_dir, store, pid) = test_store();
+        store.set_setting_str("skills.auto_scan", "false").unwrap();
         let mut input = Vec::new();
         input.extend(std::iter::repeat_n(b'x', MAX_LINE_BYTES + 128));
         input.push(b'\n');

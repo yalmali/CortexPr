@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result as AnyResult, bail};
 use clap::{Args, Parser, Subcommand};
 use cortex_core::checkpoint::VerifyOutcome;
+use cortex_core::code_index::{CodeEditInput, format_code_block, format_code_hit_line};
 use cortex_core::config::CorePaths;
 use cortex_core::demo::seed_demo;
 use cortex_core::hygiene::format_report_compact;
@@ -153,6 +154,40 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Feature flags and settings (list, get, set, reset)
+    Settings {
+        #[command(subcommand)]
+        action: SettingsAction,
+    },
+    /// Skill library: scan installed skills, inspect categories, search, adopt/restore
+    Skills {
+        #[command(subcommand)]
+        action: SkillsAction,
+    },
+    /// Unified code brain: index, search symbols/blocks, outline, refs, safe edits
+    Code {
+        #[command(subcommand)]
+        action: CodeAction,
+    },
+    /// Token savings ledger (estimates + deterministic counterfactuals)
+    Savings {
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long)]
+        reset: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extension hub (DeskDive built-in + custom MCP entries)
+    Ext {
+        #[command(subcommand)]
+        action: ExtAction,
+    },
+    /// Compact storage: requantize legacy embeddings and VACUUM (reports bytes before/after)
+    Optimize {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -240,6 +275,265 @@ enum SkillAction {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum SettingsAction {
+    /// List all settings and their current values
+    List {
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one setting
+    Get {
+        key: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change a setting value (bool/int/string validated against its schema)
+    Set {
+        key: String,
+        value: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset a setting to its default
+    Reset {
+        key: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SkillsAction {
+    /// Scan host skill folders (OpenCode, Claude Code, Agent Skills) into the registry
+    Scan {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List enabled skills, optionally filtered by category prefix or query
+    List {
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the nested category tree
+    Tree {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Registry statistics and catalog token estimates
+    Stats {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hybrid search over skills
+    Search {
+        query: String,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Load a skill body by id or name
+    Load {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move installed host skills into Cortex's hidden vault (requires --yes)
+    Adopt {
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore adopted skills from the vault back to their original host folders
+    Restore {
+        ids: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Override a skill's category (manual override; use with restore/disable)
+    Category {
+        id: String,
+        category: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable a skill in the router
+    Enable {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable a skill in the router
+    Disable {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum CodeAction {
+    /// Incrementally index source files in the workspace
+    Index {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Code index statistics
+    Stats {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search indexed symbols/blocks
+    Search {
+        query: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read one symbol block (--id) or a validated line range (--file --start --end)
+    Read {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        start: Option<u32>,
+        #[arg(long)]
+        end: Option<u32>,
+        #[arg(long, default_value_t = 6000)]
+        max_chars: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the symbol outline for a path or files overview
+    Outline {
+        path: Option<String>,
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find callers/importers of a symbol
+    Refs {
+        ident: String,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply hash-guarded edits (creates a checkpoint first by default)
+    Edit {
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        start: Option<u32>,
+        #[arg(long)]
+        end: Option<u32>,
+        #[arg(long)]
+        sha: Option<String>,
+        #[arg(long)]
+        new_text: Option<String>,
+        /// Read replacement text from a file
+        #[arg(long)]
+        text_file: Option<PathBuf>,
+        /// JSON array of edit objects
+        #[arg(long)]
+        edits_json: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ExtAction {
+    /// List registered extensions
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one extension
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what Install would execute (no changes)
+    Plan { id: String },
+    /// Install a built-in extension from its pinned, SHA-256-verified release asset (requires --yes)
+    Install {
+        id: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add (or verify) mcp.servers.<id> in OpenCode config (backup created)
+    Integrate {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove mcp.servers.<id> from OpenCode config (backup created)
+    Unintegrate {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register a custom MCP extension (never executed by Cortex; entry is merged on Integrate)
+    Add {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value = "")]
+        source_url: String,
+        /// JSON object: OpenCode-style MCP server entry
+        #[arg(long)]
+        entry: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a custom extension (must not be integrated)
+    Remove {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Enable {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Disable {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn main() {
     let cli = Cli::parse();
     init_tracing();
@@ -293,6 +587,8 @@ fn run(cli: Cli) -> AnyResult<()> {
                     "dataDir": store.paths().root,
                     "dbPath": store.paths().db_path,
                     "integrations": integrations,
+                    "mcpToolCount": cortex_core::mcp::tool_definitions_for(&store).len(),
+                    "mcpToolTokens": cortex_core::mcp::tool_list_tokens_for(&store),
                 }))?;
             } else {
                 println!("Cortex initialized");
@@ -452,6 +748,17 @@ fn run(cli: Cli) -> AnyResult<()> {
                     stats.checkpoints, stats.verifications, stats.verifications_failed
                 );
                 println!("DB size : {:.1} KB", stats.db_bytes as f64 / 1024.0);
+                let tool_count = cortex_core::mcp::tool_definitions_for(&store).len();
+                let tool_tokens = cortex_core::mcp::tool_list_tokens_for(&store);
+                println!(
+                    "MCP     : {} tools advertised (~{} tok est.); code={} skills={} extensions={} savings={}",
+                    tool_count,
+                    tool_tokens,
+                    store.setting_bool("code.enabled"),
+                    store.setting_bool("skills.enabled"),
+                    store.setting_bool("extensions.enabled"),
+                    store.setting_bool("savings.enabled"),
+                );
                 let open = integrations.iter().find(|i| i.target == "opencode");
                 if let Some(o) = open {
                     println!(
@@ -766,6 +1073,552 @@ fn run(cli: Cli) -> AnyResult<()> {
                 println!("skill written to {}", dest.display());
             }
         },
+        Command::Settings { action } => match action {
+            SettingsAction::List { category, json } => {
+                let mut list = store.list_settings()?;
+                if let Some(c) = category {
+                    list.retain(|s| s.category == c.trim());
+                }
+                if json {
+                    print_json(&serde_json::to_value(&list)?)?;
+                } else {
+                    for s in &list {
+                        println!(
+                            "{}={} — {} [{}] (default {})",
+                            s.key,
+                            serde_json::to_string(&s.value).unwrap_or_default(),
+                            s.label,
+                            s.category,
+                            serde_json::to_string(&s.default).unwrap_or_default()
+                        );
+                    }
+                }
+            }
+            SettingsAction::Get { key, json } => {
+                let def = cortex_core::settings::setting_def(&key)
+                    .ok_or_else(|| anyhow::anyhow!("unknown setting '{key}'"))?;
+                let value = store.get_setting(&key)?;
+                if json {
+                    print_json(&json!({
+                        "key": def.key, "value": value, "default": def.default_value(),
+                        "kind": def.kind.as_str(), "category": def.category,
+                        "label": def.label, "description": def.description
+                    }))?;
+                } else {
+                    println!(
+                        "{}={} ({}) — {}: {}",
+                        def.key,
+                        serde_json::to_string(&value).unwrap_or_default(),
+                        def.kind.as_str(),
+                        def.label,
+                        def.description
+                    );
+                }
+            }
+            SettingsAction::Set { key, value, json } => {
+                let new = store.set_setting_str(&key, &value)?;
+                if json {
+                    print_json(&json!({ "key": key, "value": new }))?;
+                } else {
+                    println!("{key}={}", serde_json::to_string(&new).unwrap_or_default());
+                }
+            }
+            SettingsAction::Reset { key, json } => {
+                let new = store.reset_setting(&key)?;
+                if json {
+                    print_json(&json!({ "key": key, "value": new }))?;
+                } else {
+                    println!(
+                        "{key}={} (default)",
+                        serde_json::to_string(&new).unwrap_or_default()
+                    );
+                }
+            }
+        },
+        Command::Skills { action } => match action {
+            SkillsAction::Scan { json } => {
+                let project = resolve_project(&store, cli.project_dir.clone())?;
+                let root = project.root_path.map(PathBuf::from);
+                let rep = store.sync_skills(root.as_deref())?;
+                if json {
+                    print_json(&serde_json::to_value(&rep)?)?;
+                } else {
+                    println!(
+                        "skills synced: {} roots, {} files scanned, +{} added, {} updated, -{} removed, {} skipped ({} ms)",
+                        rep.roots,
+                        rep.scanned_files,
+                        rep.added,
+                        rep.updated,
+                        rep.removed,
+                        rep.skipped,
+                        rep.duration_ms
+                    );
+                }
+            }
+            SkillsAction::List {
+                category,
+                query,
+                limit,
+                json,
+            } => {
+                let hits = store.search_skills(
+                    query.as_deref().unwrap_or(""),
+                    category.as_deref(),
+                    limit,
+                )?;
+                if json {
+                    print_json(&serde_json::to_value(&hits)?)?;
+                } else {
+                    print!("{}", cortex_core::skills::format_skill_hits(&hits));
+                    if !hits.is_empty() {
+                        println!();
+                    }
+                }
+            }
+            SkillsAction::Tree { json } => {
+                if json {
+                    print_json(&serde_json::to_value(store.skill_tree()?)?)?;
+                } else {
+                    print!("{}", store.skill_tree_text()?);
+                }
+            }
+            SkillsAction::Stats { json } => {
+                let stats = store.skill_stats()?;
+                if json {
+                    print_json(&serde_json::to_value(&stats)?)?;
+                } else {
+                    println!(
+                        "skills: {} total, {} enabled ({} managed/hidden, {} host-visible), {} categories",
+                        stats.total,
+                        stats.enabled,
+                        stats.managed,
+                        stats.host_visible,
+                        stats.category_count
+                    );
+                    println!(
+                        "catalog ~{} tok (all) / ~{} tok (managed only); bodies ~{} tok",
+                        stats.catalog_tokens_all,
+                        stats.catalog_tokens_managed,
+                        stats.body_tokens_total
+                    );
+                }
+            }
+            SkillsAction::Search {
+                query,
+                category,
+                limit,
+                json,
+            } => {
+                let hits = store.search_skills(&query, category.as_deref(), limit)?;
+                if json {
+                    print_json(&serde_json::to_value(&hits)?)?;
+                } else {
+                    print!("{}", cortex_core::skills::format_skill_hits(&hits));
+                    if !hits.is_empty() {
+                        println!();
+                    }
+                }
+            }
+            SkillsAction::Load { id, json } => {
+                let (skill, body) = store.load_skill_body(&id)?;
+                if json {
+                    print_json(&json!({ "skill": skill, "body": body }))?;
+                } else {
+                    print!("{body}");
+                    if !body.ends_with('\n') {
+                        println!();
+                    }
+                }
+            }
+            SkillsAction::Adopt { scope, yes, json } => {
+                if !yes {
+                    bail!(
+                        "refusing to adopt skills without --yes: this moves skill folders from host directories into Cortex's hidden vault (reversible with `cortex skills restore`)"
+                    );
+                }
+                let rep = store.adopt_skills(&scope)?;
+                if json {
+                    print_json(&serde_json::to_value(&rep)?)?;
+                } else {
+                    println!(
+                        "adopted {} skill(s), skipped {} (errors: {})",
+                        rep.changed,
+                        rep.skipped,
+                        rep.errors.len()
+                    );
+                    for line in rep.items.iter().take(20) {
+                        println!("  {line}");
+                    }
+                    for e in rep.errors.iter().take(10) {
+                        println!("  ! {e}");
+                    }
+                }
+            }
+            SkillsAction::Restore { ids, json } => {
+                let sel = if ids.is_empty() {
+                    None
+                } else {
+                    Some(ids.as_slice())
+                };
+                let rep = store.restore_skills(sel)?;
+                if json {
+                    print_json(&serde_json::to_value(&rep)?)?;
+                } else {
+                    println!("restored {} skill(s), skipped {}", rep.changed, rep.skipped);
+                    for e in rep.errors.iter().take(10) {
+                        println!("  ! {e}");
+                    }
+                }
+            }
+            SkillsAction::Category { id, category, json } => {
+                let skill = store.set_skill_category(&id, &category)?;
+                if json {
+                    print_json(&serde_json::to_value(&skill)?)?;
+                } else {
+                    println!(
+                        "{} [{}] → category {}",
+                        skill.name, skill.id, skill.category_path
+                    );
+                }
+            }
+            SkillsAction::Enable { id, json } => {
+                let skill = store.set_skill_enabled(&id, true)?;
+                if json {
+                    print_json(&serde_json::to_value(&skill)?)?;
+                } else {
+                    println!("enabled {} [{}]", skill.name, skill.id);
+                }
+            }
+            SkillsAction::Disable { id, json } => {
+                let skill = store.set_skill_enabled(&id, false)?;
+                if json {
+                    print_json(&serde_json::to_value(&skill)?)?;
+                } else {
+                    println!("disabled {} [{}]", skill.name, skill.id);
+                }
+            }
+        },
+        Command::Code { action } => {
+            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let pid = &project.id;
+            match action {
+                CodeAction::Index { json } => {
+                    let rep = store.index_code(pid)?;
+                    if json {
+                        print_json(&serde_json::to_value(&rep)?)?;
+                    } else {
+                        println!(
+                            "indexed {} file(s), {} unchanged, {} removed, {} skipped; {} symbols, {} edges ({} ms){}",
+                            rep.indexed_files,
+                            rep.unchanged_files,
+                            rep.removed_files,
+                            rep.skipped_files,
+                            rep.symbols,
+                            rep.edges,
+                            rep.duration_ms,
+                            if rep.truncated { " [truncated]" } else { "" }
+                        );
+                    }
+                }
+                CodeAction::Stats { json } => {
+                    let st = store.code_stats(pid)?;
+                    if json {
+                        print_json(&serde_json::to_value(&st)?)?;
+                    } else {
+                        println!(
+                            "code index: {} files, {} lines, ~{} tok, {} symbols, {} edges; languages: {}; last indexed: {}",
+                            st.files,
+                            st.lines,
+                            st.tokens,
+                            st.symbols,
+                            st.edges,
+                            if st.languages.is_empty() {
+                                "none".into()
+                            } else {
+                                st.languages.join(", ")
+                            },
+                            st.last_indexed_at
+                                .map(iso_from_ms)
+                                .unwrap_or_else(|| "never".into())
+                        );
+                    }
+                }
+                CodeAction::Search {
+                    query,
+                    kind,
+                    path,
+                    limit,
+                    json,
+                } => {
+                    let hits =
+                        store.search_code(pid, &query, kind.as_deref(), path.as_deref(), limit)?;
+                    if json {
+                        print_json(&serde_json::to_value(&hits)?)?;
+                    } else if hits.is_empty() {
+                        println!("no matching symbols");
+                    } else {
+                        for h in &hits {
+                            println!("{}", format_code_hit_line(h));
+                        }
+                    }
+                }
+                CodeAction::Read {
+                    id,
+                    file,
+                    start,
+                    end,
+                    max_chars,
+                    json,
+                } => {
+                    let block = if let Some(id) = id {
+                        store.read_code_symbol(pid, &id)?
+                    } else if let Some(file) = file {
+                        store.read_code_lines(pid, &file, start, end)?
+                    } else {
+                        bail!("provide --id or --file for code read");
+                    };
+                    if json {
+                        print_json(&serde_json::to_value(&block)?)?;
+                    } else {
+                        print!("{}", format_code_block(&block, max_chars));
+                    }
+                }
+                CodeAction::Outline { path, limit, json } => {
+                    let out = store.code_outline(pid, path.as_deref(), limit)?;
+                    if json {
+                        print_json(&json!({ "outline": out }))?;
+                    } else {
+                        print!("{out}");
+                    }
+                }
+                CodeAction::Refs { ident, limit, json } => {
+                    let out = store.code_references(pid, &ident, limit)?;
+                    if json {
+                        print_json(&json!({ "references": out }))?;
+                    } else {
+                        print!("{out}");
+                    }
+                }
+                CodeAction::Edit {
+                    id,
+                    file,
+                    start,
+                    end,
+                    sha,
+                    new_text,
+                    text_file,
+                    edits_json,
+                    json,
+                } => {
+                    let edits: Vec<CodeEditInput> = if let Some(raw) = edits_json {
+                        serde_json::from_str(&raw)
+                            .context("invalid --edits-json (expected a JSON array)")?
+                    } else {
+                        let text = match (new_text, text_file) {
+                            (Some(t), None) => t,
+                            (None, Some(p)) => std::fs::read_to_string(&p)
+                                .with_context(|| format!("cannot read {}", p.display()))?,
+                            _ => bail!(
+                                "provide exactly one of --new-text or --text-file (or use --edits-json)"
+                            ),
+                        };
+                        vec![CodeEditInput {
+                            id,
+                            file,
+                            start_line: start,
+                            end_line: end,
+                            sha,
+                            new_text: text,
+                        }]
+                    };
+                    let rep = store.edit_code(pid, &edits)?;
+                    if json {
+                        print_json(&serde_json::to_value(&rep)?)?;
+                    } else {
+                        println!(
+                            "edited {} file(s), reindexed={}",
+                            rep.edited_files.len(),
+                            rep.reindexed
+                        );
+                        if let Some(cp) = &rep.checkpoint_id {
+                            println!("checkpoint: {cp}");
+                        }
+                        for f in &rep.edited_files {
+                            println!("  {} (sha {})", f.path, &f.sha[..8.min(f.sha.len())]);
+                        }
+                    }
+                }
+            }
+        }
+        Command::Savings { limit, reset, json } => {
+            let project = resolve_project(&store, cli.project_dir.clone())?;
+            if reset {
+                let n = store.reset_savings(&project.id)?;
+                if json {
+                    print_json(&json!({ "reset": n }))?;
+                } else {
+                    println!("cleared {n} savings event(s) for {}", project.name);
+                }
+            } else {
+                let s = store.savings_summary(&project.id, limit)?;
+                if json {
+                    print_json(&serde_json::to_value(&s)?)?;
+                } else {
+                    println!("Cortex token savings — {} ({})", project.name, project.id);
+                    println!("  events            : {}", s.events);
+                    println!(
+                        "  baseline → used   : ~{} → ~{} tokens (gross saved ~{}, net ~{})",
+                        s.baseline_tokens, s.used_tokens, s.saved_tokens, s.net_saved_tokens
+                    );
+                    println!("  estimator         : {}", s.token_estimator);
+                    if !s.by_category.is_empty() {
+                        println!("  by category:");
+                        for c in &s.by_category {
+                            println!(
+                                "   - {:16} [{}] {} events: ~{} → ~{} (net ~{})",
+                                c.category,
+                                c.label,
+                                c.events,
+                                c.baseline_tokens,
+                                c.used_tokens,
+                                c.net_saved_tokens
+                            );
+                        }
+                    }
+                    if !s.computed.is_empty() {
+                        println!("  computed (current settings):");
+                        for c in &s.computed {
+                            println!(
+                                "   - {:24} [{}] saves ~{} tok — {}",
+                                c.item, c.label, c.saved_tokens, c.detail
+                            );
+                        }
+                    }
+                    println!("  note: {}", s.disclaimer);
+                }
+            }
+        }
+        Command::Ext { action } => {
+            let ipaths = IntegrationPaths::from_env();
+            match action {
+                ExtAction::List { json } => {
+                    let list = store.list_extensions()?;
+                    if json {
+                        print_json(&serde_json::to_value(&list)?)?;
+                    } else {
+                        for e in &list {
+                            println!(
+                                "[{}] {} · {} · {} · {}",
+                                e.id,
+                                e.name,
+                                e.status,
+                                if e.enabled { "enabled" } else { "disabled" },
+                                if e.builtin { "builtin" } else { "custom" }
+                            );
+                            if !e.description.is_empty() {
+                                println!("  {}", e.description);
+                            }
+                            if let Some(p) = &e.binary_path {
+                                println!("  binary: {p}");
+                            }
+                        }
+                    }
+                }
+                ExtAction::Show { id, json } => {
+                    if json {
+                        let e = store
+                            .get_extension(&id)?
+                            .ok_or_else(|| anyhow::anyhow!("extension '{id}'"))?;
+                        print_json(&serde_json::to_value(&e)?)?;
+                    } else {
+                        println!("{}", store.format_extension_detail(&id)?);
+                    }
+                }
+                ExtAction::Plan { id } => {
+                    println!("{}", store.extension_install_plan(&id)?);
+                }
+                ExtAction::Install { id, yes, json } => {
+                    if !yes {
+                        bail!(
+                            "refusing to run installer without --yes. Plan:\n{}",
+                            store.extension_install_plan(&id)?
+                        );
+                    }
+                    let rep = store.extension_install(&id)?;
+                    print_ext_report(&rep, json)?;
+                }
+                ExtAction::Integrate { id, json } => {
+                    let rep = store.extension_integrate(&ipaths, &id)?;
+                    print_ext_report(&rep, json)?;
+                }
+                ExtAction::Unintegrate { id, json } => {
+                    let rep = store.extension_remove_integration(&ipaths, &id)?;
+                    print_ext_report(&rep, json)?;
+                }
+                ExtAction::Add {
+                    id,
+                    name,
+                    description,
+                    source_url,
+                    entry,
+                    json,
+                } => {
+                    let entry: Value =
+                        serde_json::from_str(&entry).context("--entry must be valid JSON")?;
+                    let ext = store.add_custom_extension(
+                        &id,
+                        &name,
+                        &description,
+                        &source_url,
+                        &entry,
+                    )?;
+                    if json {
+                        print_json(&serde_json::to_value(&ext)?)?;
+                    } else {
+                        println!("registered extension [{}] {}", ext.id, ext.name);
+                    }
+                }
+                ExtAction::Remove { id, json } => {
+                    let removed = store.remove_custom_extension(&id)?;
+                    if json {
+                        print_json(&json!({ "removed": removed }))?;
+                    } else {
+                        println!("removed extension [{id}]");
+                    }
+                }
+                ExtAction::Enable { id, json } => {
+                    let ext = store.set_extension_enabled(&id, true)?;
+                    if json {
+                        print_json(&serde_json::to_value(&ext)?)?;
+                    } else {
+                        println!("enabled [{}]", ext.id);
+                    }
+                }
+                ExtAction::Disable { id, json } => {
+                    let ext = store.set_extension_enabled(&id, false)?;
+                    if json {
+                        print_json(&serde_json::to_value(&ext)?)?;
+                    } else {
+                        println!("disabled [{}]", ext.id);
+                    }
+                }
+            }
+        }
+        Command::Optimize { json } => {
+            let rep = store.optimize_storage()?;
+            if json {
+                print_json(&serde_json::to_value(&rep)?)?;
+            } else {
+                println!(
+                    "storage optimized: {} embedding(s) total, {} requantized to int8; DB {} → {} bytes (saved {})",
+                    rep.embeddings_total,
+                    rep.embeddings_requantized,
+                    rep.db_bytes_before,
+                    rep.db_bytes_after,
+                    rep.saved_bytes
+                );
+            }
+        }
         Command::Doctor { json } => {
             let project = resolve_project(&store, cli.project_dir.clone())?;
             let stats = store.stats(&project.id)?;
@@ -878,6 +1731,26 @@ fn run(cli: Cli) -> AnyResult<()> {
                     project.root_path.as_deref().unwrap_or("-")
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+fn print_ext_report(
+    rep: &cortex_core::extensions::ExtensionActionReport,
+    json: bool,
+) -> AnyResult<()> {
+    if json {
+        print_json(&serde_json::to_value(rep)?)?;
+    } else {
+        println!("{}", rep.message);
+        if let Some(b) = &rep.backup_path {
+            println!("  backup: {b}");
+        }
+        if let Some(o) = &rep.output
+            && !o.is_empty()
+        {
+            println!("  output: {o}");
         }
     }
     Ok(())

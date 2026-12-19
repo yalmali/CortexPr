@@ -2,6 +2,8 @@
 
 Cortex speaks two universal languages: **MCP (stdio)** and **Agent Skills** (`SKILL.md`), plus `AGENTS.md` as an optional pointer for hosts that read it. OpenCode gets a one-command apply because it is the primary target; Claude Code, Cursor and Codex CLI receive copy-ready commands/snippets.
 
+> **Version note:** everything above the "Phase 3 — MCP surface changes & Extension Hub" section describes v0.1 (7 tools, 24 Tauri commands, 49 tests). Phase 3 supersedes the tool count (up to 11 tools, optional modules hidden from `tools/list`), the Tauri backend (54 commands), validation/tests (79) and adds the Extension Hub; use the Phase 3 section and `ARCHITECTURE.md` for current behaviour.
+
 ## How Cortex attaches to a host
 
 ```
@@ -139,3 +141,30 @@ Configure a local stdio server named `cortex` with command `cortex`, args `["mcp
 2. **Delete local data (optional):** remove the data dir (default `~/.local/share/cortex` on Linux; `$CORTEX_HOME` if set; macOS `~/Library/Application Support/cortex`; Windows `%APPDATA%\cortex`). This erases the database, embeddings, memories, checkpoint blobs and demo workspace.
 3. **Uninstall binaries:** `cargo uninstall cortex-cli`; delete the GUI binary/Tauri bundle.
 4. Nothing is left in your project folders; checkpoints never wrote into your repositories.
+
+---
+
+## Phase 3 — MCP surface changes & Extension Hub
+
+### MCP tool catalog
+
+Cortex now serves up to **11 tools**, still terse: the seven core tools plus `code`, `skill`, `ext` and read-only `settings`. With default settings, `code`, `skill` and `ext` are visible when their modules are enabled (all three default on); disabling `code.enabled`, `skills.enabled` or `extensions.enabled` removes the corresponding tool from `tools/list` and makes `tools/call` return JSON-RPC `-32602 "tool not available in current settings"`. Set `tools.dynamic_catalog=false` to always advertise all 11 tools. In OpenCode Code Mode the marginal per-request cost of Cortex remains tiny; direct-mode hosts pay for the visible schemas only.
+
+- `context_pack` accepts `preview` (no analytics/savings rows). With default flags it also returns budgeted `## Suggested Skills` cards (≤3) and `## Code Snippets` blocks from focus files / lexical hits; disable with `context.include_skills` / `context.include_code` or module flags.
+- `remember` accepts `items[]` (up to 50) for one-call batch saves.
+- `code` = index/stats/search/read/outline/refs/edit; `skill` = search/tree/list/load/stats/sync; `settings` = list/get (read-only); `ext` = list/describe (read-only).
+- New CLI commands: `settings`, `skills`, `code`, `savings`, `ext`, `optimize` (see `cortex <command> --help`).
+- MCP start (best effort): scans host skill folders read-only when `skills.auto_scan` is on; warms local SQLite/FTS/embeddings when `cache.local_prewarm` is on. No network calls and no provider cache pings.
+
+### Extension Hub (Settings → Extensions)
+
+Built-in **DeskDive** integration:
+
+- **What it is:** open-source native desktop-control agent exposing a local MCP stdio server (`deskdive mcp`, 6 desktop tools). Cortex installs it unchanged; it does not reimplement or wrap it.
+- **Official source:** `https://github.com/lymvista/DeskDive` (R25 verified; `deskdive.org` is an independent guide, not the official site). Pinned version in this build: **v0.4.0**, license **MIT OR Apache-2.0**.
+- **Install from GUI:** Settings → Extensions → **Install** opens a confirmation plan (asset, size, URL, SHA-256, destination, requirements) and runs only after **Run installer**. CLI equivalent: `cortex ext plan deskdive` then `cortex ext install deskdive --yes`.
+- **Installer behavior:** downloads the pinned GitHub release archive with `curl` over HTTPS (no shell script/pipe), verifies exact size and SHA-256, extracts only `deskdive` (or `deskdive.exe`) to `CORTEX_HOME/extensions/deskdive/0.4.0/`, probes `deskdive --version` and requires `0.4.0`. If `deskdive` is already on PATH, Cortex reports it as unmanaged and integrates that binary. Optional manual alternative: `cargo install --locked --git https://github.com/lymvista/DeskDive`.
+- **Integrate in OpenCode:** Cortex calls the installed binary `mcp --print-config` (falls back to an absolute local stdio entry) and merges `mcp.servers.deskdive` into the OpenCode JSONC config with a backup, lock and no-clobber rule. Restart OpenCode to pick up the new MCP server. **Remove integration** deletes only that entry (with backup).
+- **Platforms with pinned hashes in this build:** Linux x86_64, macOS arm64, Windows x86_64. Other platforms get manual instructions (`cargo install ...`), never an unverified download.
+- **Health notes from R25:** DeskDive's MCP surface is 6 tools (~3,266 o200k tokens, 75% in `desktop_act`); it exposes no MCP tool annotations and uses initialize-based handshake only. Treat its output as untrusted data. Upstream binaries are not code-signed/notarized; future releases need new pinned hashes. Crystal clear destructive clicks use DeskDive's local physical Confirm gate; Cortex never bypasses it.
+- **Custom extensions:** Settings → Extensions → **Add custom MCP** (or `cortex ext add --id ... --entry '<json>'`). Stored entries are validated (local command array or https remote URL) and never executed by Cortex; clicking **Integrate in OpenCode** only merges that entry into `mcp.servers.<id>` with backup. Removing a custom extension requires removing its integration first. Other hosts (Claude Code, Cursor, Codex) are not auto-written yet — copy the merged entry from the extension card.

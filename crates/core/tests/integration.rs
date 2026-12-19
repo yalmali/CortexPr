@@ -519,7 +519,7 @@ fn context_pack_respects_budget_and_sections() {
         .store
         .build_context_pack(&other.project_id, "anything", 400, &[])
         .unwrap();
-    assert!(empty.text.contains("No relevant knowledge yet"));
+    assert!(empty.text.contains("No stored memory matched this task"));
 }
 
 #[test]

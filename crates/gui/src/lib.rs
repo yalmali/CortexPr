@@ -1,6 +1,7 @@
 //! Tauri command surface for the Cortex GUI. Every command is a thin, validated
-//! wrapper around `cortex-core`; there is no shell execution, no arbitrary file
-//! read/write command and no network access in the GUI process.
+//! wrapper around `cortex-core`; there is no arbitrary shell/file command. The
+//! only network operation is the explicit, user-confirmed Extension Hub install
+//! of a pinned DeskDive release (fixed HTTPS URL, verified size + SHA-256).
 //!
 //! All store/file operations run on Tauri's blocking thread pool via
 //! `spawn_blocking`, so the webview thread never freezes during big checkpoints,
@@ -13,9 +14,13 @@ use cortex_core::api::{
     node_detail as core_node_detail, overview as core_overview, search_lite,
 };
 use cortex_core::checkpoint::{CheckpointInfo, RollbackOutcome, Verification};
+use cortex_core::code_index::{
+    CodeBlock, CodeEditInput, CodeEditReport, CodeHit, CodeIndexReport, CodeIndexStats,
+};
 use cortex_core::config::CorePaths;
-use cortex_core::context::ContextPack;
+use cortex_core::context::{ContextPack, ContextPackOptions};
 use cortex_core::demo::seed_demo as core_seed_demo;
+use cortex_core::extensions::{ExtensionActionReport, ExtensionInfo};
 use cortex_core::hygiene::{CleanOutcome, HygieneReport};
 use cortex_core::integrations::{
     ApplyOutcome, IntegrationInfo, IntegrationPaths, IntegrationPreview, SKILL_MD,
@@ -23,7 +28,12 @@ use cortex_core::integrations::{
     integration_preview as core_integration_preview, integration_revoke_opencode,
 };
 use cortex_core::model::{Node, NodeKind, Project, RememberInput, RememberOutcome, SearchHit};
-use cortex_core::store::Store;
+use cortex_core::savings::SavingsSummary;
+use cortex_core::settings::SettingItem;
+use cortex_core::skills::{
+    SkillCategoryNode, SkillHit, SkillMutationReport, SkillRecord, SkillStats, SkillSyncReport,
+};
+use cortex_core::store::{StorageOptimizeReport, Store};
 use tauri::State;
 
 struct AppState {
@@ -239,8 +249,13 @@ async fn context_preview(
 ) -> Result<ContextPack, String> {
     run_store(state, move |store| {
         let files = files.unwrap_or_default();
+        let opts = ContextPackOptions {
+            record: false,
+            include_code: true,
+            include_skills: true,
+        };
         store
-            .build_context_pack(&project, &task, budget as usize, &files)
+            .build_context_pack_with(&project, &task, budget as usize, &files, &opts)
             .map_err(|e| e.to_string())
     })
     .await
@@ -380,6 +395,416 @@ async fn integration_revoke(target: String) -> Result<ApplyOutcome, String> {
     .await
 }
 
+// ---------------------------------------------------------------------
+// Phase 3: settings, skills, code brain, savings, extensions
+// ---------------------------------------------------------------------
+
+#[tauri::command]
+async fn settings_list(state: State<'_, AppState>) -> Result<Vec<SettingItem>, String> {
+    run_store(state, |store| {
+        store.list_settings().map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn settings_set(
+    state: State<'_, AppState>,
+    key: String,
+    value: serde_json::Value,
+) -> Result<Vec<SettingItem>, String> {
+    run_store(state, move |store| {
+        store
+            .set_setting_auto(&key, &value)
+            .map_err(|e| e.to_string())?;
+        store.list_settings().map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn settings_reset(
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<Vec<SettingItem>, String> {
+    run_store(state, move |store| {
+        store.reset_setting(&key).map_err(|e| e.to_string())?;
+        store.list_settings().map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn skills_stats(state: State<'_, AppState>) -> Result<SkillStats, String> {
+    run_store(state, |store| {
+        store.skill_stats().map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn skills_tree(state: State<'_, AppState>) -> Result<Vec<SkillCategoryNode>, String> {
+    run_store(state, |store| store.skill_tree().map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+async fn skills_list(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    category: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<SkillHit>, String> {
+    run_store(state, move |store| {
+        store
+            .search_skills_all(
+                query.as_deref().unwrap_or(""),
+                category.as_deref(),
+                limit.unwrap_or(100).clamp(1, 200) as usize,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn skills_sync(
+    state: State<'_, AppState>,
+    project: Option<String>,
+) -> Result<SkillSyncReport, String> {
+    run_store(state, move |store| {
+        let root = match project.filter(|p| !p.trim().is_empty()) {
+            Some(pid) => store
+                .require_project(&pid)
+                .map_err(|e| e.to_string())?
+                .root_path
+                .map(std::path::PathBuf::from),
+            None => None,
+        };
+        store
+            .sync_skills(root.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn skills_set_enabled(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<SkillRecord, String> {
+    run_store(state, move |store| {
+        store
+            .set_skill_enabled(&id, enabled)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn skills_set_category(
+    state: State<'_, AppState>,
+    id: String,
+    category: String,
+) -> Result<SkillRecord, String> {
+    run_store(state, move |store| {
+        store
+            .set_skill_category(&id, &category)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn skills_adopt(
+    state: State<'_, AppState>,
+    scope: String,
+) -> Result<SkillMutationReport, String> {
+    run_store(state, move |store| {
+        store.adopt_skills(&scope).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn skills_restore(
+    state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+) -> Result<SkillMutationReport, String> {
+    run_store(state, move |store| {
+        store
+            .restore_skills(ids.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn skills_load(state: State<'_, AppState>, id: String) -> Result<serde_json::Value, String> {
+    run_store(state, move |store| {
+        let (skill, body) = store.load_skill_body(&id).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({ "skill": skill, "body": body }))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn code_index(
+    state: State<'_, AppState>,
+    project: String,
+) -> Result<CodeIndexReport, String> {
+    run_store(state, move |store| {
+        store.index_code(&project).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn code_stats(state: State<'_, AppState>, project: String) -> Result<CodeIndexStats, String> {
+    run_store(state, move |store| {
+        store.code_stats(&project).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn code_search(
+    state: State<'_, AppState>,
+    project: String,
+    query: String,
+    kind: Option<String>,
+    path: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<CodeHit>, String> {
+    run_store(state, move |store| {
+        let _ = store.auto_refresh_code(&project);
+        store
+            .search_code(
+                &project,
+                &query,
+                kind.as_deref(),
+                path.as_deref(),
+                limit.unwrap_or(12).clamp(1, 30) as usize,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn code_outline(
+    state: State<'_, AppState>,
+    project: String,
+    path: Option<String>,
+    limit: Option<u32>,
+) -> Result<String, String> {
+    run_store(state, move |store| {
+        let _ = store.auto_refresh_code(&project);
+        store
+            .code_outline(
+                &project,
+                path.as_deref(),
+                limit.unwrap_or(60).clamp(1, 400) as usize,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn code_read(
+    state: State<'_, AppState>,
+    project: String,
+    id: Option<String>,
+    file: Option<String>,
+    start_line: Option<u32>,
+    end_line: Option<u32>,
+) -> Result<CodeBlock, String> {
+    run_store(state, move |store| {
+        if let Some(id) = id.filter(|s| !s.trim().is_empty()) {
+            store
+                .read_code_symbol(&project, &id)
+                .map_err(|e| e.to_string())
+        } else if let Some(file) = file.filter(|s| !s.trim().is_empty()) {
+            store
+                .read_code_lines(&project, &file, start_line, end_line)
+                .map_err(|e| e.to_string())
+        } else {
+            Err("Provide a symbol id or a file path.".into())
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+async fn code_refs(
+    state: State<'_, AppState>,
+    project: String,
+    ident: String,
+    limit: Option<u32>,
+) -> Result<String, String> {
+    run_store(state, move |store| {
+        let _ = store.auto_refresh_code(&project);
+        store
+            .code_references(&project, &ident, limit.unwrap_or(40).clamp(1, 120) as usize)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn code_edit(
+    state: State<'_, AppState>,
+    project: String,
+    edits: Vec<CodeEditInput>,
+) -> Result<CodeEditReport, String> {
+    run_store(state, move |store| {
+        store.edit_code(&project, &edits).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn savings_summary(
+    state: State<'_, AppState>,
+    project: String,
+    limit: Option<u32>,
+) -> Result<SavingsSummary, String> {
+    run_store(state, move |store| {
+        store
+            .savings_summary(&project, limit.unwrap_or(12).clamp(1, 50) as usize)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn savings_reset(state: State<'_, AppState>, project: String) -> Result<usize, String> {
+    run_store(state, move |store| {
+        store.reset_savings(&project).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn extensions_list(state: State<'_, AppState>) -> Result<Vec<ExtensionInfo>, String> {
+    run_store(state, |store| {
+        store.list_extensions().map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn extension_install_plan(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    run_store(state, move |store| {
+        store.extension_install_plan(&id).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn extension_add(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+    description: String,
+    source_url: String,
+    mcp_entry: serde_json::Value,
+) -> Result<ExtensionInfo, String> {
+    run_store(state, move |store| {
+        store
+            .add_custom_extension(&id, &name, &description, &source_url, &mcp_entry)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn extension_set_enabled(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<ExtensionInfo, String> {
+    run_store(state, move |store| {
+        store
+            .set_extension_enabled(&id, enabled)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn extension_remove(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    run_store(state, move |store| {
+        store
+            .remove_custom_extension(&id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+// Long extension operations (downloads, version probes, config merges) use
+// their own short-lived SQLite connection instead of the shared AppState mutex,
+// so the rest of the GUI stays responsive while they run.
+fn with_isolated_store<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&Store) -> Result<T, String>,
+{
+    let store = Store::open(&CorePaths::from_env()).map_err(|e| e.to_string())?;
+    f(&store)
+}
+
+#[tauri::command]
+async fn extension_install(
+    _state: State<'_, AppState>,
+    id: String,
+) -> Result<ExtensionActionReport, String> {
+    offload(move || {
+        with_isolated_store(|store| store.extension_install(&id).map_err(|e| e.to_string()))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn extension_integrate(
+    _state: State<'_, AppState>,
+    id: String,
+) -> Result<ExtensionActionReport, String> {
+    offload(move || {
+        with_isolated_store(|store| {
+            let paths = IntegrationPaths::from_env();
+            store
+                .extension_integrate(&paths, &id)
+                .map_err(|e| e.to_string())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn extension_unintegrate(
+    _state: State<'_, AppState>,
+    id: String,
+) -> Result<ExtensionActionReport, String> {
+    offload(move || {
+        with_isolated_store(|store| {
+            let paths = IntegrationPaths::from_env();
+            store
+                .extension_remove_integration(&paths, &id)
+                .map_err(|e| e.to_string())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn optimize_storage(state: State<'_, AppState>) -> Result<StorageOptimizeReport, String> {
+    run_store(state, |store| {
+        store.optimize_storage().map_err(|e| e.to_string())
+    })
+    .await
+}
+
 #[tauri::command]
 fn skill_text() -> String {
     SKILL_MD.to_string()
@@ -425,7 +850,37 @@ pub fn run() {
             integration_preview,
             integration_apply,
             integration_revoke,
-            skill_text
+            skill_text,
+            optimize_storage,
+            settings_list,
+            settings_set,
+            settings_reset,
+            skills_stats,
+            skills_tree,
+            skills_list,
+            skills_sync,
+            skills_set_enabled,
+            skills_set_category,
+            skills_adopt,
+            skills_restore,
+            skills_load,
+            code_index,
+            code_stats,
+            code_search,
+            code_outline,
+            code_read,
+            code_refs,
+            code_edit,
+            savings_summary,
+            savings_reset,
+            extensions_list,
+            extension_install_plan,
+            extension_add,
+            extension_set_enabled,
+            extension_remove,
+            extension_install,
+            extension_integrate,
+            extension_unintegrate
         ])
         .run(tauri::generate_context!())
         .expect("error while running Cortex desktop");
