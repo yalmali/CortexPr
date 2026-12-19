@@ -967,6 +967,124 @@ fn corrupted_blob_fails_rollback_instead_of_restoring_tampered_data() {
 }
 
 #[test]
+fn hygiene_scan_does_not_execute_repo_git_hooks() {
+    let f = fixture();
+    let pid = &f.project_id;
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&f.ws)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return;
+    }
+    fs::write(f.ws.join("src.rs"), "fn main() {}\n").unwrap();
+    let add = std::process::Command::new("git")
+        .args(["add", "src.rs"])
+        .current_dir(&f.ws)
+        .status()
+        .unwrap();
+    assert!(add.success());
+    // Change the file's mtime so `git status` would refresh and write the index,
+    // which is when repo-controlled post-index-change hooks fire.
+    let file = fs::File::options()
+        .write(true)
+        .open(f.ws.join("src.rs"))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+        .unwrap();
+    let marker = f._dir.path().join("hook-ran.marker");
+    let hook = f.ws.join(".git/hooks/post-index-change");
+    fs::remove_file(&hook).ok();
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&hook).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&hook, perms).unwrap();
+    }
+    let report = f.store.hygiene_scan(pid).unwrap();
+    assert!(
+        !marker.exists(),
+        "hygiene scan executed an untrusted repository hook"
+    );
+    assert!(report.scanned_files >= 1);
+}
+
+#[test]
+fn hygiene_clean_refuses_untrusted_git_metadata() {
+    // A `.git` directory that is not a real repository: git ls-files fails,
+    // and clean must fail closed instead of treating every file as untracked.
+    let f = fixture();
+    fs::create_dir_all(f.ws.join(".git")).unwrap();
+    fs::write(f.ws.join("junk.tmp"), "junk").unwrap();
+    fs::write(f.ws.join("tracked.orig"), "maybe tracked").unwrap();
+    let err = f.store.hygiene_clean_junk(&f.project_id);
+    assert!(err.is_err(), "clean must fail closed when git fails");
+    assert!(f.ws.join("junk.tmp").exists());
+    assert!(f.ws.join("tracked.orig").exists());
+
+    // A `.git` file (worktree pointer or attacker-controlled text) is refused.
+    let f2 = fixture();
+    fs::write(f2.ws.join(".git"), "gitdir: /nonexistent\n").unwrap();
+    fs::write(f2.ws.join("junk.tmp"), "junk").unwrap();
+    assert!(f2.store.hygiene_clean_junk(&f2.project_id).is_err());
+    assert!(f2.ws.join("junk.tmp").exists());
+
+    // A `.git` symlink is refused and never followed by scan either.
+    #[cfg(unix)]
+    {
+        let f3 = fixture();
+        let real = f3._dir.path().join("realrepo");
+        fs::create_dir_all(&real).unwrap();
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&real)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        let marker = f3._dir.path().join("symlink-hook.marker");
+        let hook = real.join(".git/hooks/post-index-change");
+        fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&hook).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&hook, perms).unwrap();
+        }
+        std::os::unix::fs::symlink(real.join(".git"), f3.ws.join(".git")).unwrap();
+        fs::write(f3.ws.join("junk.tmp"), "junk").unwrap();
+        assert!(f3.store.hygiene_scan(&f3.project_id).is_ok());
+        assert!(!marker.exists(), "scan must not follow a .git symlink");
+        assert!(f3.store.hygiene_clean_junk(&f3.project_id).is_err());
+        assert!(f3.ws.join("junk.tmp").exists());
+    }
+}
+
+#[test]
 fn hygiene_scan_does_not_execute_git_fsmonitor_hooks() {
     let f = fixture();
     let pid = &f.project_id;

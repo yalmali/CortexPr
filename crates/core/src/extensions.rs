@@ -646,6 +646,56 @@ fn trusted_tool(name: &str) -> Option<PathBuf> {
     find_binary(name)
 }
 
+/// Build the pinned HTTPS download command. `-q` must be the first option so
+/// curl ignores CURL_HOME / ~/.curlrc; redirects may not downgrade from https
+/// and curl refuses bodies larger than the pinned asset size.
+fn hardened_curl_command(curl: &Path, archive: &Path, url: &str, size: u64) -> Command {
+    let mut cmd = Command::new(curl);
+    cmd.args([
+        "-q",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--tlsv1.2",
+        "-fsSL",
+        "--max-time",
+        "300",
+        "--max-filesize",
+    ])
+    .arg(size.to_string())
+    .arg("-o")
+    .arg(archive)
+    .arg(url);
+    cmd
+}
+
+/// Strip tar env overrides (notably TAR_OPTIONS, which can inject options or
+/// exec hooks) from an extraction command before it runs.
+fn harden_tar_command(cmd: &mut Command) {
+    cmd.env_remove("TAR_OPTIONS");
+}
+
+/// Version probe for a freshly installed binary: clear the inherited
+/// environment (LD_PRELOAD, HOME, CURL_HOME, ...) and provide a minimal PATH.
+fn hardened_probe_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version");
+    cmd.env_clear();
+    #[cfg(windows)]
+    {
+        if let Ok(root) = std::env::var("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
+        cmd.env("PATH", r"C:\Windows\System32;C:\Windows");
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+    cmd
+}
+
 /// Build tar arguments with security options BEFORE the operation flags so
 /// GNU tar does not treat `--no-same-owner` as the archive name after `-f`.
 fn tar_extract_args(
@@ -1044,18 +1094,8 @@ impl Store {
                     spec.name, asset.url
                 ))
             })?;
-            let mut cmd = Command::new(curl);
-            cmd.args([
-                "--proto",
-                "=https",
-                "--tlsv1.2",
-                "-fsSL",
-                "--max-time",
-                "300",
-                "-o",
-            ])
-            .arg(&archive_path)
-            .arg(asset.url);
+            let mut cmd =
+                hardened_curl_command(&curl, &archive_path, asset.url, asset.size);
             let (st, out, err) = run_capture(&mut cmd, Duration::from_secs(330))?;
             match st {
                 Some(s) if s.success() => {}
@@ -1097,6 +1137,7 @@ impl Store {
                 &staging,
                 asset.archive_member,
             ));
+            harden_tar_command(&mut tar_cmd);
             let (tst, tout, terr) = run_capture(&mut tar_cmd, Duration::from_secs(60))?;
             match tst {
                 Some(s) if s.success() => {}
@@ -1155,8 +1196,7 @@ impl Store {
             }
             fs::rename(&staging, &final_dir)?;
             let bin = final_dir.join(asset.archive_member);
-            let mut probe = Command::new(&bin);
-            probe.arg("--version");
+            let mut probe = hardened_probe_command(&bin);
             let (pst, pout, perr) = run_capture(&mut probe, Duration::from_secs(10))?;
             let version_token = pout
                 .split(|c: char| c.is_whitespace() || c == ',' || c == '(' || c == ')')
@@ -2055,6 +2095,101 @@ mod tests {
             "tar extraction failed: {err}"
         );
         assert_eq!(fs::read(staging.join("deskdive")).unwrap(), b"binary-bytes");
+    }
+
+    #[test]
+    fn curl_command_hardens_config_redirects_and_size() {
+        let cmd = hardened_curl_command(
+            Path::new("/usr/bin/curl"),
+            Path::new("/tmp/archive"),
+            "https://example.invalid/a.tar.gz",
+            12345,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0], "-q", "curl -q must be first to ignore CURL_HOME/.curlrc");
+        assert!(args.contains(&"--proto".to_string()));
+        assert!(args.contains(&"--proto-redir".to_string()));
+        assert_eq!(args.iter().filter(|a| *a == "=https").count(), 2);
+        let i = args.iter().position(|a| a == "--max-filesize").unwrap();
+        assert_eq!(args[i + 1], "12345");
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://example.invalid/a.tar.gz")
+        );
+    }
+
+    #[test]
+    fn tar_extraction_ignores_hostile_tar_options() {
+        let Some(tar) = trusted_tool("tar") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("deskdive"), b"pinned-binary-bytes").unwrap();
+        fs::write(src.join("other"), b"other-member").unwrap();
+        let archive = dir.path().join("a.tar.gz");
+        let ok = Command::new(&tar)
+            .args(["-czf"])
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .args(["deskdive", "other"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "tar create failed");
+        let staging = dir.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        let marker = dir.path().join("tar-rce.marker");
+        let mut cmd = Command::new(&tar);
+        cmd.args(tar_extract_args(false, &archive, &staging, "deskdive"));
+        // Simulate a hostile inherited environment; hardening must remove it.
+        cmd.env(
+            "TAR_OPTIONS",
+            format!(
+                "--checkpoint=1 --checkpoint-action=exec=touch {}",
+                marker.display()
+            ),
+        );
+        harden_tar_command(&mut cmd);
+        let (status, _o, err) = run_capture(&mut cmd, Duration::from_secs(20)).unwrap();
+        assert!(
+            status.map(|s| s.success()).unwrap_or(false),
+            "tar extraction failed: {err}"
+        );
+        assert!(!marker.exists(), "TAR_OPTIONS was honoured");
+        assert_eq!(
+            fs::read(staging.join("deskdive")).unwrap(),
+            b"pinned-binary-bytes"
+        );
+        assert!(
+            !staging.join("other").exists(),
+            "only the pinned member may be extracted"
+        );
+    }
+
+    #[test]
+    fn probe_command_clears_inherited_environment() {
+        let cmd = hardened_probe_command(Path::new("/usr/bin/env"));
+        let mut has_path = false;
+        for (k, v) in cmd.get_envs() {
+            let key = k.to_string_lossy();
+            assert!(
+                !matches!(
+                    key.as_ref(),
+                    "LD_PRELOAD" | "LD_LIBRARY_PATH" | "HOME" | "CURL_HOME" | "TAR_OPTIONS"
+                ) || v.is_none(),
+                "host env var {key} leaked into probe"
+            );
+            if key == "PATH" && v.is_some() {
+                has_path = true;
+            }
+        }
+        assert!(has_path, "minimal PATH must be set for the probe");
     }
 
     #[test]

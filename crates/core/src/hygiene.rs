@@ -52,6 +52,21 @@ pub struct CleanOutcome {
 }
 
 impl Store {
+    /// Empty trusted hooks location for `core.hooksPath`: `/dev/null` on Unix;
+    /// a private empty directory on Windows (where NUL is not a directory).
+    fn safe_hooks_path(&self) -> Result<std::path::PathBuf> {
+        #[cfg(windows)]
+        {
+            let dir = self.paths.root.join("empty-git-hooks");
+            fs::create_dir_all(&dir)?;
+            Ok(dir)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(std::path::PathBuf::from("/dev/null"))
+        }
+    }
+
     /// Scan the project workspace for junk files, suspected secrets, sensitive
     /// files that are not git-ignored, and untracked files. Read-only.
     pub fn hygiene_scan(&self, project_id: &str) -> Result<HygieneReport> {
@@ -160,8 +175,9 @@ impl Store {
             .filter(|i| i.kind == "junk")
             .map(|i| i.path.clone())
             .collect();
-        if is_git_repo(&root) {
-            let all_untracked = git_untracked(&root);
+        if git_dir_state(&root) == GitDirState::Trusted {
+            let hooks = self.safe_hooks_path()?;
+            let all_untracked = git_untracked(&root, &hooks);
             if all_untracked.len() > 100 {
                 truncated = true;
             }
@@ -213,7 +229,24 @@ impl Store {
         let files = list_workspace_files_excluding(&root, std::slice::from_ref(&self.paths.root));
         // Never auto-delete files tracked by git: a tracked *.tmp/*.orig may be
         // intentional project content. Users can remove those explicitly.
-        let tracked = git_tracked(&root);
+        // Fail closed: if `.git` is untrusted (symlink/file) or git fails, do
+        // not guess which files are tracked — refuse and delete nothing.
+        let tracked = match git_dir_state(&root) {
+            GitDirState::Absent => HashSet::new(),
+            GitDirState::Untrusted => {
+                return Err(CortexError::security(
+                    "refusing to clean: .git is a symlink or non-directory (untrusted git metadata)",
+                ));
+            }
+            GitDirState::Trusted => {
+                let hooks = self.safe_hooks_path()?;
+                git_tracked(&root, &hooks).ok_or_else(|| {
+                    CortexError::validation(
+                        "refusing to clean: git ls-files failed, so tracked files cannot be determined (fail-closed)",
+                    )
+                })?
+            }
+        };
         let mut removed = Vec::new();
         let mut removed_total = 0usize;
         let mut failed = Vec::new();
@@ -328,25 +361,47 @@ fn is_probably_binary(path: &Path) -> bool {
     buf[..n].contains(&0)
 }
 
-fn is_git_repo(root: &Path) -> bool {
-    root.join(".git").exists()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitDirState {
+    Absent,
+    Trusted,
+    Untrusted,
 }
 
-fn git_untracked(root: &Path) -> Vec<String> {
-    let output = match Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=normal",
-        ])
-        .current_dir(root)
-        .output()
-    {
+/// Only a real `.git` directory is trusted. Symlinks, `.git` files (worktree
+/// pointers or attacker-controlled text) and unreadable metadata are refused.
+fn git_dir_state(root: &Path) -> GitDirState {
+    match fs::symlink_metadata(root.join(".git")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => GitDirState::Absent,
+        Ok(meta)
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() =>
+        {
+            GitDirState::Trusted
+        }
+        Ok(_) | Err(_) => GitDirState::Untrusted,
+    }
+}
+
+fn git_command(root: &Path, hooks_path: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root);
+    cmd.arg("--no-optional-locks");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
+    ]);
+    let mut hooks = std::ffi::OsString::from("core.hooksPath=");
+    hooks.push(hooks_path.as_os_str());
+    cmd.arg("-c").arg(hooks);
+    cmd
+}
+
+fn git_untracked(root: &Path, hooks_path: &Path) -> Vec<String> {
+    let mut cmd = git_command(root, hooks_path);
+    cmd.args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
+    let output = match cmd.output() {
         Ok(o) if o.status.success() => o,
         _ => return Vec::new(),
     };
@@ -369,26 +424,23 @@ fn git_untracked(root: &Path) -> Vec<String> {
     out
 }
 
-fn git_tracked(root: &Path) -> HashSet<String> {
-    if !is_git_repo(root) {
-        return HashSet::new();
-    }
-    let output = match Command::new("git")
-        .args(["-c", "core.fsmonitor=false", "ls-files", "-z"])
-        .current_dir(root)
-        .output()
-    {
+fn git_tracked(root: &Path, hooks_path: &Path) -> Option<HashSet<String>> {
+    let mut cmd = git_command(root, hooks_path);
+    cmd.args(["ls-files", "-z"]);
+    let output = match cmd.output() {
         Ok(o) if o.status.success() => o,
-        _ => return HashSet::new(),
+        _ => return None,
     };
     if output.stdout.len() > 16 * 1024 * 1024 {
-        return HashSet::new();
+        return None;
     }
-    String::from_utf8_lossy(&output.stdout)
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .collect()
+    Some(
+        String::from_utf8_lossy(&output.stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect(),
+    )
 }
 
 fn severity_rank(s: &str) -> u8 {

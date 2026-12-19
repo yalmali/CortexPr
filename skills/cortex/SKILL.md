@@ -32,7 +32,7 @@ Cortex is a local MCP server. Core tools: `context_pack`, `remember`, `search`, 
 ## 5. Safe changes: checkpoint → change → verify → keep or rollback
 - Before a non-code risky edit, call `checkpoint(action="create", label="fix <short name>")` and keep the id.
 - After checks call `verify(name=..., result="pass"|"fail"|"error", checkpoint_id=..., command=..., notes=...)`. On `fail` or `error` with a checkpoint id, Cortex **auto-rolls back**. Never continue on a failed step; retry from the rolled-back state.
-- On success record the outcome and continue. When finished call `hygiene(action="scan")`; use `hygiene(action="clean")` only for high-confidence junk files.
+- On success record the outcome and continue. When finished call `hygiene(action="scan")` (read-only). MCP hygiene cannot delete files; junk cleanup is an explicit user action via `cortex hygiene clean --yes` after reviewing the scan, or the GUI confirmation dialog.
 
 ## 6. Rolling context (`roll` tool, when enabled)
 - For long sessions, keep history in an append-only stream: append raw tool output/notes with `roll(action="append", stream=..., text=...)` (≤100 chunks/call, ≤16K chars each, ≤32K-token tail). Chunks are redacted/sanitized and structural markers are escaped.

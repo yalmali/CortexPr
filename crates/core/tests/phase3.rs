@@ -228,6 +228,22 @@ fn dynamic_catalog_settings_and_batch_remember() {
 }
 
 #[test]
+fn mcp_hygiene_is_scan_only_and_cannot_delete() {
+    let f = fixture();
+    fs::write(f.ws.join("junk.tmp"), "junk").unwrap();
+    let clean = call(&f.store, &f.pid, "hygiene", json!({"action": "clean"}));
+    assert_eq!(
+        clean["isError"], true,
+        "MCP hygiene must not delete files: {}",
+        text_of(&clean)
+    );
+    assert!(f.ws.join("junk.tmp").exists(), "file must not be deleted");
+    let scan = call(&f.store, &f.pid, "hygiene", json!({"action": "scan"}));
+    assert_eq!(scan["isError"], false, "{}", text_of(&scan));
+    assert!(text_of(&scan).contains("junk"));
+}
+
+#[test]
 fn code_tool_index_search_read_edit_and_context_snippets() {
     let f = fixture();
     fs::create_dir_all(f.ws.join("src")).unwrap();

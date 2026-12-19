@@ -435,16 +435,16 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hygiene",
-            "description": "Scan workspace for junk/secrets/untracked files; clean deletes only high-confidence junk files.",
+            "description": "Scan workspace for junk/secrets/untracked files (read-only). Cleaning junk is an explicit user action in the CLI (`cortex hygiene clean --yes`) or GUI confirmation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["scan","clean"] }
+                    "action": { "type": "string", "enum": ["scan"] }
                 },
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
         }),
         json!({
             "name": "code",
@@ -878,25 +878,11 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     let report = store.hygiene_scan(project_id)?;
                     Ok(format_report_compact(&report))
                 }
-                "clean" => {
-                    let outcome = store.hygiene_clean_junk(project_id)?;
-                    let mut out = format!(
-                        "cleaned {} junk file(s); failed {}",
-                        outcome.removed_count, outcome.failed.len()
-                    );
-                    for p in outcome.removed.iter().take(20) {
-                        out.push_str(&format!("\n- removed {p}"));
-                    }
-                    if outcome.removed_count > 20 {
-                        out.push_str(&format!("\n- … and {} more", outcome.removed_count - 20));
-                    }
-                    for f in &outcome.failed {
-                        out.push_str(&format!("\n- failed: {}", truncate_chars(f, 120)));
-                    }
-                    Ok(out)
-                }
+                "clean" => Err(CortexError::validation(
+                    "hygiene via MCP is scan-only; run `cortex hygiene clean --yes` or confirm in the GUI",
+                )),
                 other => Err(CortexError::invalid(format!(
-                    "unknown hygiene action '{other}'; use scan or clean"
+                    "unknown hygiene action '{other}'; use scan (clean is CLI/GUI only)"
                 ))),
             }),
         "code" => parse_args::<CodeArgs>(args)
