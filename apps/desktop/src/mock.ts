@@ -2044,42 +2044,61 @@ function mockSavingsSummary(projectId: string): SavingsSummary {
   const managed = skills.filter((s) => s.managed).length;
   if (skillsOn && managed > 0) {
     computed.push({
-      item: 'skills_hidden_in_vault', label: 'estimated', baselineTokens: managed * 46, activeTokens: 0, savedTokens: managed * 46,
+      item: 'skills_hidden_in_vault', label: 'potential', baselineTokens: managed * 46, activeTokens: 0, savedTokens: managed * 46,
       detail: `${managed} adopted skill(s) hidden from the host prefix; loaded on demand via skill tool`,
     });
   }
   const hidden = 11 - mockVisibleToolCount();
   if (hidden > 0) {
     computed.push({
-      item: 'tools_hidden_by_settings', label: 'measured_counterfactual', baselineTokens: hidden * 240, activeTokens: 0, savedTokens: hidden * 240,
+      item: 'tools_hidden_by_settings', label: 'potential', baselineTokens: hidden * 240, activeTokens: 0, savedTokens: hidden * 240,
       detail: `${12 - hidden}/12 tools advertised (chars/4 estimate)`,
     });
   }
+  const emptyBucket = (label: string) => ({ label, events: 0, baselineTokens: 0, usedTokens: 0, overheadTokens: 0, savedTokens: 0, netSavedTokens: 0 });
   if (mockSavingsCleared) {
     return {
       projectId, enabled, events: 0, baselineTokens: 0, usedTokens: 0, overheadTokens: 0, savedTokens: 0, netSavedTokens: 0,
-      byCategory: [], recent: [], computed,
-      tokenEstimator: 'chars/4 (estimate; not a model tokenizer)',
-      disclaimer: 'Estimated from local text sizes (saved = baseline - used; net = saved - overhead); cache effects and real provider billing are not included.',
+      measured: emptyBucket('measured-in-process'), potential: emptyBucket('potential'), observedBilled: emptyBucket('observed-billed'),
+      byCategory: [], recent: [], computed, estimatorId: 'chars/4@v1',
+      tokenEstimator: 'chars/4@v1 (estimate; not a model tokenizer)',
+      disclaimer: 'Three separate buckets, never summed: measured-in-process, potential, observed-billed. Signed estimates; provider billing not included.',
     };
   }
+  const byCategory: SavingsSummary['byCategory'] = [
+    { category: 'context_pack', label: 'measured-in-process', events: 10, baselineTokens: 21000, usedTokens: 5200, overheadTokens: 1600, savedTokens: 15800, netSavedTokens: 14200 },
+    { category: 'code_search', label: 'measured-in-process', events: 6, baselineTokens: 9200, usedTokens: 1800, overheadTokens: 300, savedTokens: 7400, netSavedTokens: 7100 },
+    { category: 'skill_route', label: 'potential', events: 4, baselineTokens: 7600, usedTokens: 1200, overheadTokens: 200, savedTokens: 6400, netSavedTokens: 6200 },
+    { category: 'code_read', label: 'measured-in-process', events: 2, baselineTokens: 6800, usedTokens: 2900, overheadTokens: 300, savedTokens: 3900, netSavedTokens: 3600 },
+    { category: 'remember_batch', label: 'potential', events: 2, baselineTokens: 3600, usedTokens: 1500, overheadTokens: 100, savedTokens: 2100, netSavedTokens: 2000 },
+  ];
+  const sumBucket = (label: string) => {
+    const rows = byCategory.filter((c) => c.label === label);
+    return {
+      label,
+      events: rows.reduce((s, c) => s + c.events, 0),
+      baselineTokens: rows.reduce((s, c) => s + c.baselineTokens, 0),
+      usedTokens: rows.reduce((s, c) => s + c.usedTokens, 0),
+      overheadTokens: rows.reduce((s, c) => s + c.overheadTokens, 0),
+      savedTokens: rows.reduce((s, c) => s + c.savedTokens, 0),
+      netSavedTokens: rows.reduce((s, c) => s + c.netSavedTokens, 0),
+    };
+  };
+  const measured = sumBucket('measured-in-process');
   return {
-    projectId, enabled, events: 24, baselineTokens: 48200, usedTokens: 14600, overheadTokens: 2500, savedTokens: 33600, netSavedTokens: 31100,
-    byCategory: [
-      { category: 'context_pack', label: 'estimated', events: 10, baselineTokens: 21000, usedTokens: 5200, overheadTokens: 1600, savedTokens: 15800, netSavedTokens: 14200 },
-      { category: 'code_search', label: 'estimated', events: 6, baselineTokens: 9200, usedTokens: 1800, overheadTokens: 300, savedTokens: 7400, netSavedTokens: 7100 },
-      { category: 'skill_route', label: 'estimated', events: 4, baselineTokens: 7600, usedTokens: 1200, overheadTokens: 200, savedTokens: 6400, netSavedTokens: 6200 },
-      { category: 'code_read', label: 'estimated', events: 2, baselineTokens: 6800, usedTokens: 2900, overheadTokens: 300, savedTokens: 3900, netSavedTokens: 3600 },
-      { category: 'remember_batch', label: 'estimated', events: 2, baselineTokens: 3600, usedTokens: 1500, overheadTokens: 100, savedTokens: 2100, netSavedTokens: 2000 },
-    ],
+    projectId, enabled, events: measured.events, baselineTokens: measured.baselineTokens, usedTokens: measured.usedTokens,
+    overheadTokens: measured.overheadTokens, savedTokens: measured.savedTokens, netSavedTokens: measured.netSavedTokens,
+    measured, potential: sumBucket('potential'), observedBilled: emptyBucket('observed-billed'),
+    byCategory,
     recent: [
-      { id: 24, projectId, category: 'context_pack', label: 'estimated', counterfactual: 'naive_all_memory_plus_used_files', baselineTokens: 2400, usedTokens: 612, savedTokens: 1788, overheadTokens: 0, netSavedTokens: 1788, valueDelivered: true, detail: 'pack vs baseline memory+files; 2 code snippet(s); 2 skill card(s)', createdAt: BASE_TIME - 2 * 60_000 },
-      { id: 23, projectId, category: 'skill_route', label: 'estimated', counterfactual: 'full_skill_bodies', baselineTokens: 1900, usedTokens: 86, savedTokens: 1814, overheadTokens: 0, netSavedTokens: 1814, valueDelivered: true, detail: '3 skill card(s) vs loading full bodies', createdAt: BASE_TIME - 2 * 60_000 },
-      { id: 22, projectId, category: 'code_search', label: 'estimated', counterfactual: 'full_matched_files', baselineTokens: 1800, usedTokens: 164, savedTokens: 1636, overheadTokens: 0, netSavedTokens: 1636, valueDelivered: true, detail: '3 symbol hit(s) vs full matched files', createdAt: BASE_TIME - 9 * 60_000 },
+      { id: 24, projectId, category: 'context_pack', label: 'measured-in-process', counterfactual: 'selected_items_full_content', baselineTokens: 2400, usedTokens: 612, savedTokens: 1788, overheadTokens: 40, netSavedTokens: 1748, valueDelivered: true, detail: '[est:chars/4@v1] pack vs selected-items baseline; 2 code snippet(s)', createdAt: BASE_TIME - 2 * 60_000 },
+      { id: 23, projectId, category: 'skill_route', label: 'potential', counterfactual: 'full_skill_bodies', baselineTokens: 1900, usedTokens: 86, savedTokens: 1814, overheadTokens: 0, netSavedTokens: 1814, valueDelivered: false, detail: '[est:chars/4@v1] 3 skill card(s) vs full bodies (potential)', createdAt: BASE_TIME - 2 * 60_000 },
+      { id: 22, projectId, category: 'code_search', label: 'measured-in-process', counterfactual: 'full_matched_files', baselineTokens: 1800, usedTokens: 164, savedTokens: 1636, overheadTokens: 0, netSavedTokens: 1636, valueDelivered: true, detail: '[est:chars/4@v1] 3 symbol hit(s) vs full matched files', createdAt: BASE_TIME - 9 * 60_000 },
     ],
     computed,
-    tokenEstimator: 'chars/4 (estimate; not a model tokenizer)',
-    disclaimer: 'Estimated from local text sizes (saved = baseline - used; net = saved - overhead); cache effects and real provider billing are not included. context_roll values are potential savings that require a host to prune/reuse the stable prefix.',
+    estimatorId: 'chars/4@v1',
+    tokenEstimator: 'chars/4@v1 (estimate; not a model tokenizer)',
+    disclaimer: 'Three separate buckets, never summed: measured-in-process (same estimator both sides), potential (host-dependent), observed-billed (absent = unknown). Signed estimates; provider billing not included.',
   };
 }
 

@@ -693,12 +693,16 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     // Estimated: `saved` avoided calls x 120 tok overhead vs one batch call.
                     let baseline = saved * 120;
                     let used = 120;
-                    store.record_savings(
+                    store.record_savings_ex(
                         Some(project_id),
                         "remember_batch",
                         baseline,
                         used,
-                        &format!("{saved} item(s) saved in 1 call (est. 120 tok/call overhead)"),
+                        0,
+                        crate::savings::LABEL_POTENTIAL,
+                        &format!(
+                            "{saved} item(s) saved in 1 call (potential: per-call framing estimate)"
+                        ),
                     )?;
                 }
                 out.insert_str(0, &header);

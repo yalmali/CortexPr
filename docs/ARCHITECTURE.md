@@ -237,7 +237,7 @@ Phase 3 turns Cortex from a memory + safety companion into a small orchestration
 | Table | Purpose |
 |---|---|
 | `settings(key, value, updated_at)` | Validated feature flags/settings as compact JSON scalars. |
-| `savings_events(...)` | Token savings ledger: project, category, `label` (`estimated` / `measured_counterfactual` / `observed`), counterfactual kind, baseline/used/saved/overhead/net tokens, `value_delivered`, bounded detail, timestamp. |
+| `savings_events(...)` | Token savings ledger: project, category, `label` (`measured-in-process` / `potential` / `observed-billed`; legacy labels normalized on read), counterfactual kind, baseline/used/saved/overhead/net tokens, `value_delivered`, bounded detail with `[est:chars/4@v1]`, timestamp. |
 | `skills(...)` | Skill registry: name, description, nested `category_path` (manual-override flag), tags, source path/kind/scope, managed-vault flag, enabled flag, content hash, body chars/tokens, origin path, use count, timestamps. |
 | `code_files(project_id, path, lang, size, lines, tokens, sha, mtime, indexed_at, symbols_count)` | Incremental file index keyed by `(project_id, path)`; `size+mtime` skips unchanged files; `sha` is BLAKE3 of content. |
 | `code_symbols(id, project_id, file_path, name, kind, parent, start_line, end_line, start_col, end_col, signature, preview, snippet_hash, tokens)` | Symbol/block table; ids are content-addressed short hashes including project, path, kind, qualified name and start line. |
@@ -251,7 +251,7 @@ Phase 3 turns Cortex from a memory + safety companion into a small orchestration
 | Module | Responsibility |
 |---|---|
 | `settings.rs` | Canonical `SETTINGS` definitions (bool/int with category, label, description, bounds, defaults), validated get/set/reset/list, `set_setting_auto` for CLI/GUI/MCP inputs. |
-| `savings.rs` | `record_savings` / `record_savings_ex`, per-project summary grouped by category+label, recent events, computed current-state savings (skills hidden in vault, hidden tool schema payload), honest token-estimator and disclaimer strings. |
+| `savings.rs` | `record_savings` / `record_savings_ex`, per-project summary grouped by category+label, three separate buckets (`measured-in-process`, `potential`, `observed-billed`; top-level totals = measured only), estimator id `chars/4@v1`, recent events, computed current-state **potential** entries, disclaimer. |
 | `skills.rs` | Built-in nested taxonomy (~20 categories, 2 levels built-in; manual category overrides accept up to 3 levels), frontmatter parser (quoted/literal/folded values, tag normalisation), deterministic keyword + hash-embedding classifier with deepest-specific-match preference, host root discovery (OpenCode, Claude Code, Agent Skills, project-local, `CORTEX_SKILLS_EXTRA`), incremental sync, hybrid search with word-aware lexical matching + embeddings, compact cards, hidden-vault adopt/restore, manual category override, enable/disable. |
 | `code_index.rs` | Incremental tree-sitter indexer (Rust, TypeScript, TSX, JavaScript, Python), symbol extractor (functions, methods, structs, classes, interfaces, enums, types, traits, modules, constants, macros, Rust impl/trait methods), import/call extraction, hybrid lexical search with BM25 + name boosts and LIKE fallback, block read, outline, references, hash-guarded batched edits with automatic checkpoint. |
 | `extensions.rs` | Built-in pinned DeskDive manifest (v0.4.0, official GitHub release assets with size + SHA-256 per platform), download/verify/extract/probe installer (no shell script), OpenCode MCP merge/remove, custom MCP entry validation/add/remove/enable, audit events, read-only formatters for MCP `ext`. |
@@ -284,17 +284,20 @@ Core: `context_pack`, `remember`, `search`, `link`, `checkpoint`, `verify`, `hyg
 
 Baseline/counterfactual rules (also returned in the ledger rows):
 
+Three buckets, never summed (P0-4): `measured-in-process`, `potential`, `observed-billed`. Every event stores estimator id `chars/4@v1` in its detail (`[est:chars/4@v1] ...`) and the summary reports `estimatorId`.
+
 | Category | Baseline | Actual | Label |
 |---|---|---|---|
-| `context_pack` | sum of all node title+content tokens + full text tokens of files represented in injected code snippets | rendered pack token estimate | estimated |
-| `skill_route` | sum of body tokens of suggested skills | skill-card block tokens (only recorded when baseline > actual) | estimated |
-| `code_search` | full tokens of distinct matched files | compact hit-card tokens | estimated |
-| `code_read` | full file token baseline of the block's file | rendered block tokens | estimated |
-| `remember_batch` | 120 tokens × saved items (per-call overhead estimate) | 120 tokens (one call) | estimated |
-| `tools_hidden_by_settings` (computed, not ledgered per request) | full 11-tool `tools/list` payload tokens | visible `tools/list` payload tokens | measured_counterfactual (deterministic chars/4 count of real JSON) |
-| `skills_hidden_in_vault` (computed) | estimate of `name: description` for managed skills | 0 (host no longer lists them) | estimated |
+| `context_pack` | full title+content tokens of the **selected** nodes only + full text tokens of files represented in injected code snippets (each file once; same estimator both sides) | rendered pack total split into returned content (`used_tokens`) + scaffolding (`overhead_tokens`), so `used + overhead == pack.tokens_est` and `net == baseline - pack.tokens_est` | measured-in-process |
+| `code_search` | full tokens of distinct matched files | compact hit-card tokens | measured-in-process |
+| `code_read` | full file token baseline of the block's file | rendered block tokens | measured-in-process |
+| `skill_route` | sum of body tokens of suggested skills | skill-card block tokens (only recorded when baseline > actual) | potential (unused card never realised) |
+| `context_roll` | uncompacted tail tokens | summary tokens | potential (requires host prefix reuse) |
+| `remember_batch` | 120 tokens × saved items (per-call framing estimate) | 120 tokens (one call) | potential |
+| `tools_hidden_by_settings` (computed, not ledgered per request) | full 12-tool `tools/list` payload tokens | visible `tools/list` payload tokens | potential (deterministic chars/4 count of real JSON) |
+| `skills_hidden_in_vault` (computed) | estimate of `name: description` for managed skills | 0 (host no longer lists them) | potential |
 
-No event is written when baseline is zero; in particular a pack that selects zero memory items writes no `context_pack` event for memory (only code-file baseline if snippets were actually included, and the skill-card event separately). The ledger stores a label per event; `by_category` keeps label splits, while `savingsSummary` top-level totals sum rows across labels and are always presented as estimates; deterministic `computed` savings (`measured_counterfactual` tool-catalog diff and estimated vault-hidden skills) are listed separately and never have zero-baseline events.
+`context_packs.naive_tokens_est` equals the ledger baseline for the same pack. Signed accounting (`saved = baseline - used`, `net = saved - overhead`) keeps negatives visible; potential events have `value_delivered=false`. Summary top-level `events/baseline/used/overhead/saved/net` are the **measured-in-process bucket only**; `measured`, `potential` and `observed_billed` buckets are reported separately (`by_category` keeps category+label rows; GUI total and category bars reconcile with the measured bucket). No event is written when the selected baseline is zero (zero-item pack/no-op = 0). The one-time maintenance pass normalizes pre-P0-4 rows: legacy labels map into buckets, legacy `context_pack` events matched to a stored pack row are recomputed from selected pack items (and pack rows aligned), and every detail is stamped with the estimator id.
 
 ### 2.4 Skill router and vault
 

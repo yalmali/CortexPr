@@ -7,6 +7,7 @@ use crate::error::{CortexError, Result};
 use crate::ids::new_id;
 use crate::model::{Node, NodeKind};
 use crate::redact::{redact_secrets, sanitize_untrusted};
+use crate::savings::{LABEL_MEASURED, LABEL_POTENTIAL};
 use crate::store::{Store, query_tokens};
 use crate::util::{collapse_ws, estimate_tokens, now_ms, truncate_chars, truncate_words};
 
@@ -292,18 +293,6 @@ impl Store {
             rusqlite::params![project_id],
             |r| r.get(0),
         )?;
-        let naive_tokens_est: usize = if node_count == 0 {
-            0
-        } else {
-            self.conn
-                .query_row(
-                    "SELECT COALESCE(SUM((LENGTH(title) + 3) / 4 + (LENGTH(content) + 3) / 4), 0) FROM nodes WHERE project_id = ?1",
-                    rusqlite::params![project_id],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                .max(0) as usize
-        };
         let pack_id = new_id("k")?;
         let created_at = now_ms();
 
@@ -326,13 +315,31 @@ impl Store {
             }
             text.push_str("\nRules: cite [id] for reused knowledge; UNVERIFIED/HYPOTHESIS items are unproven; never retry a confirmed dead end; save durable discoveries with `remember`.\n");
             let tokens_est = estimate_tokens(&text);
+            let baseline = code_files_tokens;
+            let content_tokens = skill_block.as_ref().map(|b| b.tokens).unwrap_or(0)
+                + if code_text.is_empty() {
+                    0
+                } else {
+                    estimate_tokens(&code_text)
+                };
+            let overhead_tokens = tokens_est.saturating_sub(content_tokens);
+            let used_tokens = tokens_est.saturating_sub(overhead_tokens);
             if opts.record {
-                self.record_context_pack(project_id, &pack_id, &task, budget, tokens_est, 0, &[])?;
+                self.record_context_pack(
+                    project_id,
+                    &pack_id,
+                    &task,
+                    budget,
+                    tokens_est,
+                    baseline,
+                    &[],
+                )?;
                 self.record_pack_savings(
                     project_id,
                     tokens_est,
-                    0,
-                    code_files_tokens,
+                    baseline,
+                    used_tokens,
+                    overhead_tokens,
                     code_snippet_count,
                     &skill_block,
                 )?;
@@ -343,7 +350,7 @@ impl Store {
                 task,
                 budget_tokens: budget,
                 tokens_est,
-                naive_tokens_est,
+                naive_tokens_est: baseline,
                 items_count: 0,
                 omitted_count: 0,
                 text,
@@ -675,6 +682,25 @@ impl Store {
             text.push_str(footer_rule);
             text.push('\n');
             let tokens_est = estimate_tokens(&text);
+            // Baseline = only the selected items' full content + represented
+            // code files (each file once), same estimator on both sides.
+            let selected_full_tokens: usize = chosen
+                .iter()
+                .map(|&i| {
+                    let node = &candidates[i].node;
+                    estimate_tokens(&node.title) + estimate_tokens(&node.content)
+                })
+                .sum();
+            let baseline = selected_full_tokens + code_files_tokens;
+            let content_tokens: usize = chosen.iter().map(|&i| candidates[i].tokens).sum::<usize>()
+                + skill_block.as_ref().map(|b| b.tokens).unwrap_or(0)
+                + if code_text.is_empty() {
+                    0
+                } else {
+                    estimate_tokens(&code_text)
+                };
+            let overhead_tokens = tokens_est.saturating_sub(content_tokens);
+            let used_tokens = tokens_est.saturating_sub(overhead_tokens);
             let items: Vec<(Option<String>, String, usize, f64)> = chosen
                 .iter()
                 .map(|&i| {
@@ -694,14 +720,15 @@ impl Store {
                     &task,
                     budget,
                     tokens_est,
-                    naive_tokens_est,
+                    baseline,
                     &items,
                 )?;
                 self.record_pack_savings(
                     project_id,
                     tokens_est,
-                    naive_tokens_est,
-                    code_files_tokens,
+                    baseline,
+                    used_tokens,
+                    overhead_tokens,
                     code_snippet_count,
                     &skill_block,
                 )?;
@@ -712,7 +739,7 @@ impl Store {
                 task,
                 budget_tokens: budget,
                 tokens_est,
-                naive_tokens_est,
+                naive_tokens_est: baseline,
                 items_count: chosen.len(),
                 omitted_count,
                 text,
@@ -724,6 +751,18 @@ impl Store {
         text.push_str(footer_rule);
         text.push('\n');
         let tokens_est = estimate_tokens(&text);
+        // No memory item was selected: never claim savings against all stored
+        // memories. Only code files actually represented in snippets count as a
+        // baseline here.
+        let baseline = code_files_tokens;
+        let content_tokens = skill_block.as_ref().map(|b| b.tokens).unwrap_or(0)
+            + if code_text.is_empty() {
+                0
+            } else {
+                estimate_tokens(&code_text)
+            };
+        let overhead_tokens = tokens_est.saturating_sub(content_tokens);
+        let used_tokens = tokens_est.saturating_sub(overhead_tokens);
         if opts.record {
             self.record_context_pack(
                 project_id,
@@ -731,17 +770,15 @@ impl Store {
                 &task,
                 budget,
                 tokens_est,
-                naive_tokens_est,
+                baseline,
                 &[],
             )?;
-            // No memory item was selected: never claim savings against all
-            // stored memories. Only code files actually represented in snippets
-            // count as a baseline here.
             self.record_pack_savings(
                 project_id,
                 tokens_est,
-                0,
-                code_files_tokens,
+                baseline,
+                used_tokens,
+                overhead_tokens,
                 code_snippet_count,
                 &skill_block,
             )?;
@@ -752,7 +789,7 @@ impl Store {
             task,
             budget_tokens: budget,
             tokens_est,
-            naive_tokens_est,
+            naive_tokens_est: baseline,
             items_count: 0,
             omitted_count,
             text,
@@ -761,24 +798,26 @@ impl Store {
         })
     }
 
-    /// Write savings ledger events for one context pack. Baseline is the naive
-    /// "load all memory + full text of represented code files" counterfactual;
-    /// actual is the rendered pack estimate. No event is written when baseline
-    /// is zero (an empty pack must never look like a big saving).
+    /// Write savings ledger events for one context pack. Baseline is the full
+    /// content of the selected nodes + represented code files only (never all
+    /// stored memory); actual is the rendered pack split into returned content
+    /// and scaffolding overhead. Skill cards are potential until a host proves
+    /// they were loaded.
+    #[allow(clippy::too_many_arguments)]
     fn record_pack_savings(
         &self,
         project_id: &str,
         pack_tokens: usize,
-        naive_memory_tokens: usize,
-        code_files_tokens: usize,
+        baseline: usize,
+        used_tokens: usize,
+        overhead_tokens: usize,
         code_snippets: usize,
         skill_block: &Option<crate::skills::SkillSuggestionBlock>,
     ) -> Result<()> {
-        let baseline = naive_memory_tokens + code_files_tokens;
-        if baseline > 0 {
+        if baseline > 0 && pack_tokens > 0 {
             let mut detail = format!(
-                "pack ~{} tok vs baseline memory+files ~{} tok",
-                pack_tokens, baseline
+                "pack ~{} tok vs selected-items baseline ~{} tok (content ~{} tok, overhead ~{} tok)",
+                pack_tokens, baseline, used_tokens, overhead_tokens
             );
             if code_snippets > 0 {
                 detail.push_str(&format!("; {} code snippet(s)", code_snippets));
@@ -786,23 +825,30 @@ impl Store {
             if let Some(b) = skill_block {
                 detail.push_str(&format!("; {} skill card(s)", b.suggested.len()));
             }
-            self.record_savings(
+            self.record_savings_ex(
                 Some(project_id),
                 "context_pack",
                 baseline,
-                pack_tokens,
+                used_tokens,
+                overhead_tokens,
+                LABEL_MEASURED,
                 &detail,
             )?;
         }
         if let Some(b) = skill_block
             && b.suggested_body_tokens > b.tokens
         {
-            self.record_savings(
+            self.record_savings_ex(
                 Some(project_id),
                 "skill_route",
                 b.suggested_body_tokens,
                 b.tokens,
-                &format!("{} skill card(s) vs loading full bodies", b.suggested.len()),
+                0,
+                LABEL_POTENTIAL,
+                &format!(
+                    "{} skill card(s) vs loading full bodies (potential; unused card is not realised)",
+                    b.suggested.len()
+                ),
             )?;
         }
         Ok(())

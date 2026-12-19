@@ -363,29 +363,38 @@ export function OverviewView({
                   <span className="p3-savings-cap">{t('p3.savings.ledger')}</span>
                 </div>
               </div>
-              {savings.byCategory.length > 0 && (
+              {savings.byCategory.some((c) => c.label === 'measured-in-process') && (
                 <div className="p3-savings-cats">
-                  {savings.byCategory.slice(0, 6).map((c) => {
-                    const max = Math.max(1, ...savings.byCategory.map((x) => Math.max(0, x.netSavedTokens)));
-                    const pct = Math.round((Math.max(0, c.netSavedTokens) / max) * 100);
-                    return (
-                      <div className="p3-savings-row" key={`${c.category}:${c.label}`}>
-                        <span className="p3-savings-cat">{opLabel(c.category)}</span>
-                        <span className="p3-savings-track" aria-hidden="true">
-                          <span style={{ width: `${pct}%` }} />
-                        </span>
-                        <span className="p3-savings-val">~{formatCompact(c.netSavedTokens, lang)}</span>
-                      </div>
-                    );
-                  })}
+                  {savings.byCategory
+                    .filter((c) => c.label === 'measured-in-process')
+                    .slice(0, 6)
+                    .map((c) => {
+                      const measuredRows = savings.byCategory.filter((x) => x.label === 'measured-in-process');
+                      const max = Math.max(1, ...measuredRows.map((x) => Math.max(0, x.netSavedTokens)));
+                      const pct = Math.round((Math.max(0, c.netSavedTokens) / max) * 100);
+                      return (
+                        <div className="p3-savings-row" key={`${c.category}:${c.label}`}>
+                          <span className="p3-savings-cat">{opLabel(c.category)}</span>
+                          <span className="p3-savings-track" aria-hidden="true">
+                            <span style={{ width: `${pct}%` }} />
+                          </span>
+                          <span className="p3-savings-val">~{formatCompact(c.netSavedTokens, lang)}</span>
+                        </div>
+                      );
+                    })}
                 </div>
+              )}
+              {savings.potential.events > 0 && (
+                <p className="p3-note">
+                  {t('p3.savings.potentialBucket')}: ~{formatCompact(savings.potential.netSavedTokens, lang)} ({formatNumber(savings.potential.events, lang)})
+                </p>
               )}
               {savings.computed.length > 0 && (
                 <ul className="p3-savings-computed">
                   {savings.computed.map((c) => (
                     <li key={c.item}>
                       <span>{computedLabel(c.item)}</span>
-                      <strong>~{formatNumber(c.savedTokens, lang)} tok</strong>
+                      <strong>~{formatNumber(c.savedTokens, lang)} tok · {t('p3.savings.potentialTag')}</strong>
                     </li>
                   ))}
                 </ul>
@@ -396,7 +405,10 @@ export function OverviewView({
                   <ul className="p3-savings-recent">
                     {savings.recent.slice(0, 4).map((event) => (
                       <li key={event.id}>
-                        <span className="p3-savings-cat">{opLabel(event.category)}</span>
+                        <span className="p3-savings-cat">
+                          {opLabel(event.category)}
+                          {event.label === 'potential' ? ` · ${t('p3.savings.potentialTag')}` : ''}
+                        </span>
                         <span className="p3-muted">{formatRelative(event.createdAt, lang)}</span>
                         <span className="p3-savings-val">~{formatCompact(event.netSavedTokens, lang)}</span>
                       </li>
@@ -404,7 +416,7 @@ export function OverviewView({
                   </ul>
                 </div>
               )}
-              {savings.byCategory.some((c) => c.category === 'context_roll') && (
+              {savings.potential.events > 0 && (
                 <p className="p3-note">{t('p3.savings.potentialNote')}</p>
               )}
               <p className="p3-note">{t('p3.savings.disclaimer')} · {t('p3.savings.estimator')}</p>

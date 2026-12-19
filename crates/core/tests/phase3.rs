@@ -378,7 +378,7 @@ fn code_tool_index_search_read_edit_and_context_snippets() {
     );
     assert!(
         s.recent.iter().any(|e| e.category == "context_pack"
-            && e.counterfactual == "naive_all_memory_plus_used_files")
+            && e.counterfactual == "selected_items_full_content")
     );
 }
 

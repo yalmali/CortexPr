@@ -1583,18 +1583,24 @@ fn run(cli: Cli) -> AnyResult<()> {
                     print_json(&serde_json::to_value(&s)?)?;
                 } else {
                     println!("Cortex token savings — {} ({})", project.name, project.id);
-                    println!("  events            : {}", s.events);
-                    println!(
-                        "  baseline → used   : ~{} → ~{} tokens (+overhead ~{}; saved ~{}, net ~{})",
-                        s.baseline_tokens,
-                        s.used_tokens,
-                        s.overhead_tokens,
-                        s.saved_tokens,
-                        s.net_saved_tokens
-                    );
                     println!("  estimator         : {}", s.token_estimator);
+                    let print_bucket = |name: &str, b: &cortex_core::savings::SavingsBucket| {
+                        println!(
+                            "  {:18}: {} events | baseline ~{} → used ~{} (+overhead ~{}; saved ~{}, net ~{})",
+                            name,
+                            b.events,
+                            b.baseline_tokens,
+                            b.used_tokens,
+                            b.overhead_tokens,
+                            b.saved_tokens,
+                            b.net_saved_tokens
+                        );
+                    };
+                    print_bucket("measured-in-process", &s.measured);
+                    print_bucket("potential", &s.potential);
+                    print_bucket("observed-billed", &s.observed_billed);
                     if !s.by_category.is_empty() {
-                        println!("  by category:");
+                        println!("  by category (never summed across buckets):");
                         for c in &s.by_category {
                             println!(
                                 "   - {:16} [{}] {} events: ~{} → ~{} (+overhead ~{}; saved ~{}, net ~{})",
@@ -1608,17 +1614,12 @@ fn run(cli: Cli) -> AnyResult<()> {
                                 c.net_saved_tokens
                             );
                         }
-                        if s.by_category.iter().any(|c| c.category == "context_roll") {
-                            println!(
-                                "   note: context_roll saved tokens are potential and require the host to prune/reuse the stable prefix; provider cache effects are not measured."
-                            );
-                        }
                     }
                     if !s.computed.is_empty() {
-                        println!("  computed (current settings):");
+                        println!("  computed (current settings; potential):");
                         for c in &s.computed {
                             println!(
-                                "   - {:24} [{}] saves ~{} tok — {}",
+                                "   - {:24} [{}] ~{} tok — {}",
                                 c.item, c.label, c.saved_tokens, c.detail
                             );
                         }

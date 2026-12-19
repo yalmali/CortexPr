@@ -661,7 +661,12 @@ impl Store {
             if done.is_some() {
                 return Ok(());
             }
-            self.rebuild_node_fts_folded()?;
+            let node_count: i64 =
+                self.conn
+                    .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
+            if node_count > 0 {
+                self.rebuild_node_fts_folded()?;
+            }
             self.normalize_savings_ledger_v2()?;
             self.conn.execute(
                 "INSERT INTO settings(key, value, updated_at) VALUES (?1, '1', ?2)
@@ -718,8 +723,150 @@ impl Store {
         Ok(())
     }
 
+    /// One-time legacy ledger normalization (P0-4): relabel into the three
+    /// buckets, recompute legacy context_pack baselines from selected pack
+    /// items, align `context_packs.naive_tokens_est`, and stamp the estimator
+    /// id into every detail string. Signed/negative values are preserved.
     fn normalize_savings_ledger_v2(&self) -> Result<()> {
-        // Implemented in P0-4 (savings ledger honesty).
+        use crate::savings::{
+            ESTIMATOR_ID, LABEL_MEASURED, LABEL_OBSERVED, LABEL_POTENTIAL,
+            normalize_savings_label,
+        };
+        struct PackRow {
+            id: String,
+            created_at: i64,
+            tokens_est: i64,
+        }
+        let packs: Vec<PackRow> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, created_at, tokens_est FROM context_packs ORDER BY created_at, id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(PackRow {
+                    id: r.get(0)?,
+                    created_at: r.get(1)?,
+                    tokens_est: r.get(2)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        let selected_tokens_for = |pack_id: &str| -> Result<i64> {
+            Ok(self.conn.query_row(
+                "SELECT COALESCE(SUM(CASE WHEN n.id IS NOT NULL THEN ((LENGTH(n.title)+3)/4 + (LENGTH(n.content)+3)/4) ELSE 0 END),0)
+                 FROM pack_items i LEFT JOIN nodes n ON n.id = i.node_id WHERE i.pack_id = ?1",
+                params![pack_id],
+                |r| r.get(0),
+            )?)
+        };
+        let events: Vec<(i64, String, String, i64, i64, i64, String, i64)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, category, label, baseline_tokens, used_tokens, overhead_tokens, detail, created_at
+                 FROM savings_events ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        let mut pack_used = vec![false; packs.len()];
+        for (id, category, raw_label, mut baseline, used, overhead, mut detail, created_at) in events {
+            let legacy = !matches!(
+                raw_label.as_str(),
+                LABEL_MEASURED | LABEL_POTENTIAL | LABEL_OBSERVED
+            );
+            let label: &'static str;
+            if category == "context_pack" && legacy {
+                let mut best: Option<(usize, i64)> = None;
+                for (i, p) in packs.iter().enumerate() {
+                    if pack_used[i] {
+                        continue;
+                    }
+                    let dt = (p.created_at - created_at).abs();
+                    if dt <= 5_000 && p.tokens_est == used {
+                        if best.map(|(_, bd)| dt < bd).unwrap_or(true) {
+                            best = Some((i, dt));
+                        }
+                    }
+                }
+                if let Some((pi, _)) = best {
+                    let selected = selected_tokens_for(&packs[pi].id)?;
+                    pack_used[pi] = true;
+                    baseline = selected;
+                    self.conn.execute(
+                        "UPDATE context_packs SET naive_tokens_est = ?1 WHERE id = ?2",
+                        params![baseline, packs[pi].id],
+                    )?;
+                    detail = format!(
+                        "recomputed: pack ~{used} tok vs selected-items baseline ~{baseline} tok"
+                    );
+                    label = LABEL_MEASURED;
+                } else {
+                    detail = format!(
+                        "legacy context_pack event without matching pack row (excluded from measured): {detail}"
+                    );
+                    label = LABEL_POTENTIAL;
+                }
+            } else if legacy {
+                label = match category.as_str() {
+                    "context_pack" | "code_search" | "code_read" => LABEL_MEASURED,
+                    _ => normalize_savings_label(&raw_label),
+                };
+            } else {
+                label = normalize_savings_label(&raw_label);
+            }
+            let saved = baseline - used;
+            let net = saved - overhead;
+            let delivered = i64::from(label != LABEL_POTENTIAL && net > 0);
+            let detail = if detail.starts_with("[est:") {
+                detail
+            } else {
+                format!("[est:{ESTIMATOR_ID}] {detail}")
+            };
+            let detail = truncate_chars(&detail, 240);
+            self.conn.execute(
+                "UPDATE savings_events SET label=?1, baseline_tokens=?2, used_tokens=?3, saved_tokens=?4, overhead_tokens=?5, net_saved_tokens=?6, value_delivered=?7, counterfactual=CASE WHEN category='context_pack' AND ?8='measured-in-process' AND counterfactual='naive_all_memory_plus_used_files' THEN 'selected_items_full_content' ELSE counterfactual END, detail=?9 WHERE id=?10",
+                params![
+                    label,
+                    baseline,
+                    used,
+                    saved,
+                    overhead,
+                    net,
+                    delivered,
+                    label,
+                    detail,
+                    id
+                ],
+            )?;
+        }
+        // Align every remaining legacy pack row with selected-items tokens.
+        for (i, p) in packs.iter().enumerate() {
+            if pack_used[i] {
+                continue;
+            }
+            let selected = selected_tokens_for(&p.id)?;
+            self.conn.execute(
+                "UPDATE context_packs SET naive_tokens_est = ?1 WHERE id = ?2",
+                params![selected, p.id],
+            )?;
+        }
         Ok(())
     }
 

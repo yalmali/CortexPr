@@ -1,11 +1,17 @@
 //! Token savings ledger.
 //!
-//! Every event compares a documented counterfactual baseline (what the agent
-//! would naively have loaded) with what Cortex actually returned. Numbers use
-//! the local `chars/4` estimator unless explicitly labelled
-//! `measured_counterfactual` (deterministic schema/byte counts) or `observed`
-//! (provider usage, not collected in v0.1). The UI/report always keeps that
-//! label visible so estimates are never presented as invoice savings.
+//! Three buckets are kept strictly separate and never summed:
+//! - `measured-in-process`: tokens Cortex itself returned vs the bounded
+//!   selected/withheld items (same `chars/4@v1` estimator on both sides);
+//! - `potential`: host-dependent avoided loads (rolling context, hidden tools,
+//!   unused skill cards) — not realised savings until the host proves it;
+//! - `observed-billed`: only from a host hook or a user-supplied export;
+//!   absent means unknown, never zero.
+//!
+//! Signed accounting is preserved (`saved = baseline - used`,
+//! `net = saved - overhead`): negatives stay visible instead of being clamped.
+
+use std::collections::BTreeMap;
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -13,6 +19,32 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::store::Store;
 use crate::util::{estimate_tokens, now_ms, truncate_chars};
+
+pub const ESTIMATOR_ID: &str = "chars/4@v1";
+pub const LABEL_MEASURED: &str = "measured-in-process";
+pub const LABEL_POTENTIAL: &str = "potential";
+pub const LABEL_OBSERVED: &str = "observed-billed";
+
+/// Normalize persisted/legacy labels into the three honest buckets.
+pub fn normalize_savings_label(label: &str) -> &'static str {
+    match label.to_ascii_lowercase().replace('_', "-").as_str() {
+        "measured-in-process" | "measured" => LABEL_MEASURED,
+        "observed-billed" | "observed" => LABEL_OBSERVED,
+        _ => LABEL_POTENTIAL,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SavingsBucket {
+    pub label: String,
+    pub events: i64,
+    pub baseline_tokens: i64,
+    pub used_tokens: i64,
+    pub overhead_tokens: i64,
+    pub saved_tokens: i64,
+    pub net_saved_tokens: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,22 +95,35 @@ pub struct ComputedSavings {
 pub struct SavingsSummary {
     pub project_id: String,
     pub enabled: bool,
+    /// Top-level totals are the measured-in-process bucket only; potential and
+    /// observed-billed buckets are reported separately and never summed in.
     pub events: i64,
     pub baseline_tokens: i64,
     pub used_tokens: i64,
     pub overhead_tokens: i64,
     pub saved_tokens: i64,
     pub net_saved_tokens: i64,
+    pub measured: SavingsBucket,
+    pub potential: SavingsBucket,
+    pub observed_billed: SavingsBucket,
     pub by_category: Vec<SavingsCategory>,
     pub recent: Vec<SavingsEvent>,
     pub computed: Vec<ComputedSavings>,
+    pub estimator_id: String,
     pub token_estimator: String,
     pub disclaimer: String,
 }
 
+fn empty_bucket(label: &str) -> SavingsBucket {
+    SavingsBucket {
+        label: label.to_string(),
+        ..Default::default()
+    }
+}
+
 fn counterfactual_for(category: &str) -> &'static str {
     match category {
-        "context_pack" => "naive_all_memory_plus_used_files",
+        "context_pack" => "selected_items_full_content",
         "code_search" => "full_matched_files",
         "code_read" => "full_file",
         "skill_route" => "full_skill_bodies",
@@ -106,7 +151,7 @@ impl Store {
             baseline_tokens,
             used_tokens,
             0,
-            "estimated",
+            LABEL_MEASURED,
             detail,
         )
     }
@@ -130,10 +175,7 @@ impl Store {
         if category.is_empty() {
             return Ok(());
         }
-        let label = match label {
-            "observed" | "measured_counterfactual" | "estimated" => label,
-            _ => "estimated",
-        };
+        let label = normalize_savings_label(label);
         let baseline = baseline_tokens as i64;
         let used = used_tokens as i64;
         let overhead = overhead_tokens as i64;
@@ -142,8 +184,13 @@ impl Store {
         let gross = baseline - used;
         let saved = gross;
         let net = gross - overhead;
-        let delivered = if net > 0 { 1 } else { 0 };
-        let detail = truncate_chars(&crate::redact::redact_secrets(detail).0, 240);
+        // Potential events have no host evidence yet: never mark as delivered.
+        let delivered = if label != LABEL_POTENTIAL && net > 0 { 1 } else { 0 };
+        let (clean_detail, _) = crate::redact::redact_secrets(detail);
+        let detail = truncate_chars(
+            &format!("[est:{ESTIMATOR_ID}] {clean_detail}"),
+            240,
+        );
         let _ = self.conn.execute(
             "INSERT INTO savings_events(project_id, category, label, counterfactual, baseline_tokens, used_tokens, saved_tokens, overhead_tokens, net_saved_tokens, value_delivered, detail, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -173,32 +220,13 @@ impl Store {
     pub fn savings_summary(&self, project_id: &str, recent_limit: usize) -> Result<SavingsSummary> {
         self.require_project(project_id)?;
         let enabled = self.setting_bool("savings.enabled");
-        let (events, baseline, used, saved, net, overhead): (i64, i64, i64, i64, i64, i64) =
-            self.conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(baseline_tokens),0), COALESCE(SUM(used_tokens),0),
-                        COALESCE(SUM(baseline_tokens - used_tokens),0),
-                        COALESCE(SUM(baseline_tokens - used_tokens - overhead_tokens),0),
-                        COALESCE(SUM(overhead_tokens),0)
-                 FROM savings_events WHERE project_id = ?1",
-                params![project_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
-            )?;
         let mut stmt = self.conn.prepare(
             "SELECT category, label, COUNT(*), COALESCE(SUM(baseline_tokens),0), COALESCE(SUM(used_tokens),0),
                     COALESCE(SUM(overhead_tokens),0),
                     COALESCE(SUM(baseline_tokens - used_tokens),0),
                     COALESCE(SUM(baseline_tokens - used_tokens - overhead_tokens),0)
              FROM savings_events WHERE project_id = ?1
-             GROUP BY category, label ORDER BY SUM(baseline_tokens - used_tokens - overhead_tokens) DESC, category",
+             GROUP BY category, label",
         )?;
         let rows = stmt.query_map(params![project_id], |r| {
             Ok(SavingsCategory {
@@ -212,9 +240,53 @@ impl Store {
                 net_saved_tokens: r.get(7)?,
             })
         })?;
-        let mut by_category = Vec::new();
+        // Fold legacy labels into the three buckets in Rust (also protects
+        // against rows written by an older process).
+        let mut merged: BTreeMap<(String, &'static str), SavingsCategory> = BTreeMap::new();
         for r in rows {
-            by_category.push(r?);
+            let row = r?;
+            let label = normalize_savings_label(&row.label);
+            let entry = merged
+                .entry((row.category.clone(), label))
+                .or_insert_with(|| SavingsCategory {
+                    category: row.category.clone(),
+                    label: label.to_string(),
+                    events: 0,
+                    baseline_tokens: 0,
+                    used_tokens: 0,
+                    overhead_tokens: 0,
+                    saved_tokens: 0,
+                    net_saved_tokens: 0,
+                });
+            entry.events += row.events;
+            entry.baseline_tokens += row.baseline_tokens;
+            entry.used_tokens += row.used_tokens;
+            entry.overhead_tokens += row.overhead_tokens;
+            entry.saved_tokens += row.saved_tokens;
+            entry.net_saved_tokens += row.net_saved_tokens;
+        }
+        let mut by_category: Vec<SavingsCategory> = merged.into_values().collect();
+        by_category.sort_by(|a, b| {
+            b.net_saved_tokens
+                .cmp(&a.net_saved_tokens)
+                .then_with(|| a.category.cmp(&b.category))
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        let mut measured = empty_bucket(LABEL_MEASURED);
+        let mut potential = empty_bucket(LABEL_POTENTIAL);
+        let mut observed_billed = empty_bucket(LABEL_OBSERVED);
+        for c in &by_category {
+            let bucket = match normalize_savings_label(&c.label) {
+                LABEL_MEASURED => &mut measured,
+                LABEL_OBSERVED => &mut observed_billed,
+                _ => &mut potential,
+            };
+            bucket.events += c.events;
+            bucket.baseline_tokens += c.baseline_tokens;
+            bucket.used_tokens += c.used_tokens;
+            bucket.overhead_tokens += c.overhead_tokens;
+            bucket.saved_tokens += c.saved_tokens;
+            bucket.net_saved_tokens += c.net_saved_tokens;
         }
 
         let mut stmt = self.conn.prepare(
@@ -227,18 +299,20 @@ impl Store {
              FROM savings_events WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![project_id, recent_limit.clamp(1, 50) as i64], |r| {
+            let label: String = r.get(3)?;
+            let positive: bool = r.get::<_, i64>(10)? != 0;
             Ok(SavingsEvent {
                 id: r.get(0)?,
                 project_id: r.get(1)?,
                 category: r.get(2)?,
-                label: r.get(3)?,
+                value_delivered: positive && normalize_savings_label(&label) != LABEL_POTENTIAL,
+                label,
                 counterfactual: r.get(4)?,
                 baseline_tokens: r.get(5)?,
                 used_tokens: r.get(6)?,
                 saved_tokens: r.get(7)?,
                 overhead_tokens: r.get(8)?,
                 net_saved_tokens: r.get(9)?,
-                value_delivered: r.get::<_, i64>(10)? != 0,
                 detail: r.get(11)?,
                 created_at: r.get(12)?,
             })
@@ -259,7 +333,7 @@ impl Store {
                     .sum();
                 computed.push(ComputedSavings {
                     item: "skills_hidden_in_vault".into(),
-                    label: "estimated".into(),
+                    label: LABEL_POTENTIAL.into(),
                     baseline_tokens: hidden as i64,
                     active_tokens: 0,
                     saved_tokens: hidden as i64,
@@ -278,7 +352,7 @@ impl Store {
         if active_tokens < all_tokens {
             computed.push(ComputedSavings {
                 item: "tools_hidden_by_settings".into(),
-                label: "measured_counterfactual".into(),
+                label: LABEL_POTENTIAL.into(),
                 baseline_tokens: all_tokens as i64,
                 active_tokens: active_tokens as i64,
                 saved_tokens: (all_tokens - active_tokens) as i64,
@@ -289,17 +363,21 @@ impl Store {
         Ok(SavingsSummary {
             project_id: project_id.to_string(),
             enabled,
-            events,
-            baseline_tokens: baseline,
-            used_tokens: used,
-            overhead_tokens: overhead,
-            saved_tokens: saved,
-            net_saved_tokens: net,
+            events: measured.events,
+            baseline_tokens: measured.baseline_tokens,
+            used_tokens: measured.used_tokens,
+            overhead_tokens: measured.overhead_tokens,
+            saved_tokens: measured.saved_tokens,
+            net_saved_tokens: measured.net_saved_tokens,
+            measured,
+            potential,
+            observed_billed,
             by_category,
             recent,
             computed,
-            token_estimator: "chars/4 (estimate; not a model tokenizer)".into(),
-            disclaimer: "Estimated from local text sizes (signed: saved = baseline - used; net = saved - overhead); cache effects and real provider billing are not included. context_roll values are potential savings that require a host to prune/reuse the stable prefix.".into(),
+            estimator_id: ESTIMATOR_ID.into(),
+            token_estimator: format!("{ESTIMATOR_ID} (estimate; not a model tokenizer)"),
+            disclaimer: "Three separate buckets, never summed: measured-in-process (Cortex returned vs withheld items, same chars/4@v1 estimator), potential (rolling context, hidden tools/skills — host-dependent), observed-billed (only from a host hook or user-supplied export; absent = unknown, never 0). Signed: saved = baseline - used; net = saved - overhead; negative net stays visible. Cache effects and provider billing are not included.".into(),
         })
     }
 
@@ -342,7 +420,7 @@ mod tests {
                 1000,
                 250,
                 100,
-                "estimated",
+                "measured-in-process",
                 "overhead",
             )
             .unwrap();
@@ -394,6 +472,6 @@ mod tests {
             .find(|c| c.item == "tools_hidden_by_settings")
             .expect("computed tool savings");
         assert!(item.saved_tokens > 0);
-        assert_eq!(item.label, "measured_counterfactual");
+        assert_eq!(item.label, "potential");
     }
 }

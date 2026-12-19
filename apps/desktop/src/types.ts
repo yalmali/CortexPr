@@ -566,6 +566,16 @@ export interface ComputedSavings {
   detail: string;
 }
 
+export interface SavingsBucket {
+  label: string;
+  events: number;
+  baselineTokens: number;
+  usedTokens: number;
+  overheadTokens: number;
+  savedTokens: number;
+  netSavedTokens: number;
+}
+
 export interface SavingsSummary {
   projectId: string;
   enabled: boolean;
@@ -575,9 +585,13 @@ export interface SavingsSummary {
   overheadTokens: number;
   savedTokens: number;
   netSavedTokens: number;
+  measured: SavingsBucket;
+  potential: SavingsBucket;
+  observedBilled: SavingsBucket;
   byCategory: SavingsCategory[];
   recent: SavingsEvent[];
   computed: ComputedSavings[];
+  estimatorId: string;
   tokenEstimator: string;
   disclaimer: string;
 }

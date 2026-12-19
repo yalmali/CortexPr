@@ -1199,11 +1199,13 @@ impl Store {
         let detail = format!(
             "stream={stream} block={block_seq} chunks={chunks_compacted} mode={mode} raw_tail={total_tail_tokens}tok"
         );
-        self.record_savings(
+        self.record_savings_ex(
             Some(project_id),
             "context_roll",
             source_tokens.max(0) as usize,
             summary_tokens,
+            0,
+            crate::savings::LABEL_POTENTIAL,
             &detail,
         )?;
         let blocks_after = block_count as usize + 1;
