@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::config::{home_dir, restrict_file, user_config_root};
 use crate::error::{CortexError, Result};
-use crate::util::now_iso;
+use crate::util::{now_iso, truncate_chars};
 
 pub const SKILL_MD: &str = include_str!("../../../skills/cortex/SKILL.md");
 pub const CORTEX_SKILL_NAME: &str = "cortex";
@@ -26,6 +26,31 @@ pub struct IntegrationPaths {
     pub home: PathBuf,
     pub cortex_home_env: Option<String>,
     pub command: String,
+    /// Canonical project root to bind with `--project-dir` (project-scoped
+    /// OpenCode config). `None` keeps the legacy global config behaviour.
+    pub project_root: Option<PathBuf>,
+}
+
+/// Prefer the absolute running CLI binary over a bare `cortex` name that may
+/// not be on the host's PATH. GUI binaries look for a sibling `cortex`.
+fn resolve_cli_command() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        let canonical = exe.canonicalize().unwrap_or(exe);
+        let stem = canonical
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if stem.eq_ignore_ascii_case("cortex") {
+            return canonical.to_string_lossy().to_string();
+        }
+        if let Some(dir) = canonical.parent() {
+            let sibling = dir.join(if cfg!(windows) { "cortex.exe" } else { "cortex" });
+            if sibling.is_file() {
+                return sibling.to_string_lossy().to_string();
+            }
+        }
+    }
+    "cortex".to_string()
 }
 
 impl IntegrationPaths {
@@ -36,12 +61,14 @@ impl IntegrationPaths {
         let command = std::env::var("CORTEX_BIN")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "cortex".to_string());
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(resolve_cli_command);
         Self {
             config_root: user_config_root(),
             home: home_dir(),
             cortex_home_env,
             command,
+            project_root: None,
         }
     }
 
@@ -51,7 +78,32 @@ impl IntegrationPaths {
             home: home.into(),
             cortex_home_env: None,
             command: "cortex".to_string(),
+            project_root: None,
         }
+    }
+
+    pub fn with_project_root(mut self, project_root: impl Into<PathBuf>) -> Self {
+        self.project_root = Some(project_root.into());
+        self
+    }
+
+    /// MCP command vector used for both the config entry and the self-test.
+    pub fn mcp_command_vector(&self) -> Vec<String> {
+        let mut cmd = vec![self.command.clone(), "mcp".to_string()];
+        if let Some(root) = &self.project_root {
+            let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+            cmd.push("--project-dir".to_string());
+            cmd.push(canonical.to_string_lossy().to_string());
+        }
+        cmd
+    }
+
+    pub fn mcp_entry(&self) -> serde_json::Value {
+        mcp_entry_value_for_project(
+            &self.command,
+            self.cortex_home_env.as_deref(),
+            self.project_root.as_deref(),
+        )
     }
 
     /// Directory that holds OpenCode's global config and skills.
@@ -81,6 +133,21 @@ impl IntegrationPaths {
         {
             return PathBuf::from(explicit.trim());
         }
+        // Project scope: OpenCode documents <repo>/.opencode/opencode.json(c)
+        // and <repo>/opencode.json(c); prefer an existing file, otherwise
+        // create .opencode/opencode.jsonc so two repos never share a binding.
+        if let Some(root) = &self.project_root {
+            let candidates = [
+                root.join(".opencode").join("opencode.jsonc"),
+                root.join(".opencode").join("opencode.json"),
+                root.join("opencode.jsonc"),
+                root.join("opencode.json"),
+            ];
+            if let Some(found) = candidates.iter().find(|p| p.exists()) {
+                return found.clone();
+            }
+            return candidates[0].clone();
+        }
         let dir = self.opencode_config_dir();
         let jsonc = dir.join("opencode.jsonc");
         let json = dir.join("opencode.json");
@@ -94,6 +161,9 @@ impl IntegrationPaths {
     }
 
     pub fn opencode_skill_path(&self) -> PathBuf {
+        if let Some(root) = &self.project_root {
+            return self.opencode_project_skill_path(root);
+        }
         self.opencode_config_dir()
             .join("skills")
             .join(CORTEX_SKILL_NAME)
@@ -129,6 +199,15 @@ pub struct IntegrationInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SelfTestReport {
+    pub ok: bool,
+    pub tools: usize,
+    pub command: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ApplyOutcome {
     pub target: String,
     pub applied: bool,
@@ -138,6 +217,8 @@ pub struct ApplyOutcome {
     pub message: String,
     pub changed: bool,
     pub diff_summary: Vec<String>,
+    /// Spawned `initialize` + `tools/list` check against the configured command.
+    pub self_test: Option<SelfTestReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,13 +240,23 @@ pub struct IntegrationPreview {
 }
 
 pub fn mcp_entry_value(command: &str, cortex_home_env: Option<&str>) -> serde_json::Value {
+    mcp_entry_value_for_project(command, cortex_home_env, None)
+}
+
+/// Build the OpenCode `mcp.servers.cortex` entry. When a project root is
+/// given, `--project-dir <canonical root>` binds the MCP process to that
+/// repository regardless of the host's working directory. No env-based arg
+/// injection (`CORTEX_MCP_ARGS`) is supported.
+pub fn mcp_entry_value_for_project(
+    command: &str,
+    cortex_home_env: Option<&str>,
+    project_root: Option<&Path>,
+) -> serde_json::Value {
     let mut command_vec = vec![json!(command), json!("mcp")];
-    if let Ok(extra) = std::env::var("CORTEX_MCP_ARGS") {
-        for a in extra.split_whitespace() {
-            if !a.is_empty() {
-                command_vec.push(json!(a));
-            }
-        }
+    if let Some(root) = project_root {
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        command_vec.push(json!("--project-dir"));
+        command_vec.push(json!(canonical.to_string_lossy().to_string()));
     }
     let mut entry = serde_json::Map::new();
     entry.insert("type".into(), json!("local"));
@@ -322,7 +413,17 @@ pub fn merge_opencode_config(
     command: &str,
     cortex_home_env: Option<&str>,
 ) -> Result<(String, bool)> {
-    let entry = mcp_entry_value(command, cortex_home_env);
+    merge_opencode_config_for(existing, command, cortex_home_env, None)
+}
+
+/// Like `merge_opencode_config` but binds a project root via `--project-dir`.
+pub fn merge_opencode_config_for(
+    existing: &str,
+    command: &str,
+    cortex_home_env: Option<&str>,
+    project_root: Option<&Path>,
+) -> Result<(String, bool)> {
+    let entry = mcp_entry_value_for_project(command, cortex_home_env, project_root);
     merge_opencode_mcp_entry(existing, MCP_SERVER_NAME, &entry)
 }
 
@@ -366,7 +467,7 @@ fn opencode_status(paths: &IntegrationPaths) -> (IntegrationInfo, Option<String>
     let configured = exists && opencode_config_configured(&existing);
     let skill_path = paths.opencode_skill_path();
     let skill_installed = skill_path.exists();
-    let entry = mcp_entry_value(&paths.command, paths.cortex_home_env.as_deref());
+    let entry = paths.mcp_entry();
     let snippet =
         serde_json::to_string_pretty(&json!({ "mcp": { "servers": { "cortex": entry } } }))
             .unwrap_or_default();
@@ -471,8 +572,24 @@ pub fn make_diff_preview(before: &str, after: &str, max_lines: usize) -> String 
     }
 }
 
+fn shell_join(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
     let command = paths.command.as_str();
+    let command_vector = paths.mcp_command_vector();
+    let args_rest: Vec<String> = command_vector.iter().skip(1).cloned().collect();
+    let cli_invocation = shell_join(&command_vector);
     let env_prefix = paths
         .cortex_home_env
         .as_deref()
@@ -507,14 +624,19 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
 
     let claude_snippet = serde_json::to_string_pretty(&json!({
         "mcpServers": {
-            "cortex": { "command": command, "args": ["mcp"] }
+            "cortex": { "command": command, "args": args_rest }
         }
     }))
     .unwrap_or_default();
     let cursor_snippet = claude_snippet.clone();
+    let codex_args = args_rest
+        .iter()
+        .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
     let codex_snippet =
-        format!("[mcp_servers.cortex]\ncommand = \"{command}\"\nargs = [\"mcp\"]\n");
-    let claude_cmd = format!("{env_prefix}claude mcp add --scope user cortex -- {command} mcp");
+        format!("[mcp_servers.cortex]\ncommand = \"{command}\"\nargs = [{codex_args}]\n");
+    let claude_cmd = format!("{env_prefix}claude mcp add --scope user cortex -- {cli_invocation}");
     let claude_skill_cmd = format!(
         "mkdir -p {} && cortex skill export --target claude-code",
         claude_skill
@@ -602,8 +724,12 @@ pub fn integration_preview(paths: &IntegrationPaths, target: &str) -> Result<Int
             } else {
                 "{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n".to_string()
             };
-            let (after, changed) =
-                merge_opencode_config(&before, &paths.command, paths.cortex_home_env.as_deref())?;
+            let (after, changed) = merge_opencode_config_for(
+                &before,
+                &paths.command,
+                paths.cortex_home_env.as_deref(),
+                paths.project_root.as_deref(),
+            )?;
             let configured = opencode_config_configured(&before);
             let skill_path = paths.opencode_skill_path();
             let skill_installed = skill_path.exists();
@@ -611,6 +737,14 @@ pub fn integration_preview(paths: &IntegrationPaths, target: &str) -> Result<Int
                 .map(|s| s == SKILL_MD)
                 .unwrap_or(false);
             let mut diff_summary = Vec::new();
+            if let Some(root) = &paths.project_root {
+                diff_summary.push(format!(
+                    "Bind MCP server to project {} with --project-dir (project-scoped config; absolute binary {})",
+                    root.display(),
+                    paths.command
+                ));
+            }
+            diff_summary.extend(integration_warnings(paths));
             if !exists {
                 diff_summary.push(format!("Create {}", config_path.display()));
             }
@@ -639,7 +773,7 @@ pub fn integration_preview(paths: &IntegrationPaths, target: &str) -> Result<Int
                 skill_path: Some(skill_path.display().to_string()),
                 skill_installed,
                 snippet: serde_json::to_string_pretty(&json!({
-                    "mcp": { "servers": { "cortex": mcp_entry_value(&paths.command, paths.cortex_home_env.as_deref()) } }
+                    "mcp": { "servers": { "cortex": paths.mcp_entry() } }
                 }))?,
                 diff_summary,
                 resulting_config: None,
@@ -801,6 +935,141 @@ pub(crate) fn unique_backup_path(config_path: &Path) -> PathBuf {
     base
 }
 
+/// Non-fatal warnings for project binding: binding `$HOME` or applying from a
+/// different host cwd is allowed but made explicit.
+fn integration_warnings(paths: &IntegrationPaths) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(root) = &paths.project_root else {
+        return out;
+    };
+    let root_c = root.canonicalize().unwrap_or_else(|_| root.clone());
+    if let Ok(home) = paths.home.canonicalize()
+        && home == root_c
+    {
+        out.push(
+            "warning: project root is $HOME; a project-scoped config here binds the home directory"
+                .into(),
+        );
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_c = cwd.canonicalize().unwrap_or(cwd);
+        if cwd_c != root_c {
+            out.push(format!(
+                "warning: host cwd ({}) differs from bound project root ({}); --project-dir binds this repo and the MCP server warns on a mismatched cwd",
+                cwd_c.display(),
+                root_c.display()
+            ));
+        }
+    }
+    out
+}
+
+/// Spawn the configured MCP command, send `initialize` + `tools/list`, and
+/// verify that Cortex answers and advertises at least its core tools.
+pub fn run_mcp_self_test(paths: &IntegrationPaths) -> SelfTestReport {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let vector = paths.mcp_command_vector();
+    let mut cmd = Command::new(&vector[0]);
+    cmd.args(&vector[1..]);
+    if let Some(home) = &paths.cortex_home_env {
+        cmd.env("CORTEX_HOME", home);
+    }
+    if let Some(root) = &paths.project_root {
+        cmd.current_dir(root);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return SelfTestReport {
+                ok: false,
+                tools: 0,
+                command: vector.clone(),
+                error: Some(format!("failed to spawn {}: {e}", vector[0])),
+            };
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let requests = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+        );
+        let _ = stdin.write_all(requests.as_bytes());
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let out = child.wait_with_output();
+        let _ = tx.send(out);
+    });
+    let output = match rx.recv_timeout(Duration::from_secs(12)) {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            return SelfTestReport {
+                ok: false,
+                tools: 0,
+                command: vector.clone(),
+                error: Some(format!("self-test I/O error: {e}")),
+            };
+        }
+        Err(_) => {
+            return SelfTestReport {
+                ok: false,
+                tools: 0,
+                command: vector.clone(),
+                error: Some("self-test timed out after 12s".into()),
+            };
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut init_ok = false;
+    let mut tools = 0usize;
+    let mut has_context_pack = false;
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        match v.get("id").and_then(|i| i.as_u64()) {
+            Some(1) => {
+                init_ok = v
+                    .pointer("/result/serverInfo/name")
+                    .and_then(|n| n.as_str())
+                    == Some("cortex");
+            }
+            Some(2) => {
+                if let Some(arr) = v.pointer("/result/tools").and_then(|t| t.as_array()) {
+                    tools = arr.len();
+                    has_context_pack = arr.iter().any(|t| {
+                        t.get("name").and_then(|n| n.as_str()) == Some("context_pack")
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    let ok = output.status.success() && init_ok && tools > 0 && has_context_pack;
+    SelfTestReport {
+        ok,
+        tools,
+        command: vector,
+        error: if ok {
+            None
+        } else {
+            let tail = String::from_utf8_lossy(&output.stderr);
+            Some(format!(
+                "initialize_ok={init_ok} tools={tools} context_pack={has_context_pack} status={:?} stderr={}",
+                output.status.code(),
+                truncate_chars(tail.trim(), 200)
+            ))
+        },
+    }
+}
+
 /// Apply an integration. Currently auto-apply is implemented for OpenCode:
 /// writes a timestamped backup when the config changes, updates only
 /// `mcp.servers.cortex` via CST (never overwriting an existing cortex entry),
@@ -822,6 +1091,7 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
             ),
             changed: false,
             diff_summary: vec![preview.diff_summary.join("; ")],
+            self_test: None,
         });
     }
 
@@ -843,8 +1113,12 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
     } else {
         "{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n".to_string()
     };
-    let (after, changed) =
-        merge_opencode_config(&before, &paths.command, paths.cortex_home_env.as_deref())?;
+    let (after, changed) = merge_opencode_config_for(
+        &before,
+        &paths.command,
+        paths.cortex_home_env.as_deref(),
+        paths.project_root.as_deref(),
+    )?;
     let config_changed = changed || !exists;
     let mut backup_path: Option<PathBuf> = None;
     if exists && config_changed {
@@ -868,6 +1142,13 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
     }
 
     let mut diff_summary = Vec::new();
+    if let Some(root) = &paths.project_root {
+        diff_summary.push(format!(
+            "Bound MCP server to project {} via --project-dir (project-scoped config)",
+            root.display()
+        ));
+    }
+    diff_summary.extend(integration_warnings(paths));
     diff_summary.push(if !exists {
         format!("Created {}", config_path.display())
     } else if config_changed {
@@ -883,6 +1164,19 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
     } else {
         format!("Skill already up to date at {}", skill_path.display())
     });
+    let self_test = run_mcp_self_test(paths);
+    diff_summary.push(if self_test.ok {
+        format!(
+            "MCP self-test ok: initialize + tools/list returned {} tool(s) using {}",
+            self_test.tools,
+            self_test.command.join(" ")
+        )
+    } else {
+        format!(
+            "warning: MCP self-test failed: {}",
+            self_test.error.as_deref().unwrap_or("unknown error")
+        )
+    });
     let any_change = config_changed || skill_written;
     Ok(ApplyOutcome {
         target: "opencode".into(),
@@ -897,6 +1191,7 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
         },
         changed: any_change,
         diff_summary,
+        self_test: Some(self_test),
     })
 }
 
@@ -954,6 +1249,7 @@ pub fn integration_revoke_opencode(paths: &IntegrationPaths) -> Result<ApplyOutc
         diff_summary: vec![format!(
             "config changed: {changed}, skill removed: {skill_removed}"
         )],
+        self_test: None,
     })
 }
 

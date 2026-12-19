@@ -1475,6 +1475,28 @@ fn rpc_err(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+/// Server instructions, plus a non-fatal warning when the host cwd differs
+/// from the project bound with `--project-dir` (a global/mis-scoped entry).
+fn server_instructions_for(store: &Store, project_id: &str) -> String {
+    let mut out = SERVER_INSTRUCTIONS.to_string();
+    if let Ok(project) = store.require_project(project_id)
+        && let Some(root) = project.root_path.as_deref()
+        && let Ok(cwd) = std::env::current_dir()
+        && let (Ok(cwd_c), Ok(root_c)) = (
+            cwd.canonicalize(),
+            std::path::Path::new(root).canonicalize(),
+        )
+        && cwd_c != root_c
+    {
+        out.push_str(&format!(
+            "\n\nWarning: host cwd ({}) differs from the bound project root ({}); context_pack and writes go to the bound project.",
+            cwd_c.display(),
+            root_c.display()
+        ));
+    }
+    out
+}
+
 /// Handle a single JSON-RPC message. Returns `None` for notifications and
 /// for lifecycle messages that do not expect a reply.
 pub fn handle_rpc(store: &Store, project_id: &str, msg: &Value, version: &str) -> Option<Value> {
@@ -1509,7 +1531,7 @@ pub fn handle_rpc(store: &Store, project_id: &str, msg: &Value, version: &str) -
                         "prompts": { "listChanged": false }
                     },
                     "serverInfo": { "name": SERVER_NAME, "version": version },
-                    "instructions": SERVER_INSTRUCTIONS
+                    "instructions": server_instructions_for(store, project_id)
                 }),
             ))
         }

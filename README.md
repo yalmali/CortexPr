@@ -115,10 +115,11 @@ This creates the local database under your OS data dir and registers the current
 cortex integrate opencode            # preview the diff
 cortex integrate opencode --apply    # merge MCP server + install skill (backup first)
 ```
-- Finds your OpenCode config (`OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`, then `opencode.jsonc` or `opencode.json` in `~/.config/opencode`) and adds `mcp.servers.cortex` = `{ "type": "local", "command": ["cortex", "mcp"] }` with a comment-preserving CST edit. If the config changes, a timestamped `.bak-cortex-*` backup is written first; other settings and comments are untouched, and an existing customised `cortex` entry is left untouched.
-- Installs the compact skill at `~/.config/opencode/skills/cortex/SKILL.md`.
+- Writes **project-scoped** OpenCode config (`<repo>/.opencode/opencode.jsonc`, or merges an existing project `opencode.json(c)`) with `mcp.servers.cortex` = `{ "type": "local", "command": ["/absolute/path/to/cortex", "mcp", "--project-dir", "<canonical repo>"] }` via a comment-preserving CST edit. Two repos therefore keep separate bindings instead of fighting over one global entry. The running CLI binary is resolved to an absolute path (`CORTEX_BIN` overrides it); `CORTEX_MCP_ARGS` is no longer read.
+- Installs the compact skill at `<repo>/.opencode/skills/cortex/SKILL.md` (global `~/.config/opencode/skills/cortex/SKILL.md` only when no project root is bound).
+- Runs a spawn self-test (`initialize` + `tools/list`) against the configured command and reports the tool count. Binding `$HOME` or applying from a different cwd prints a warning (never refused); the MCP `initialize` instructions also warn when the host cwd differs from the bound project root.
+- If the config changes, a timestamped `.bak-cortex-*` backup is written first; other settings and comments are untouched, and an existing customised `cortex` entry is left untouched.
 - Restart OpenCode or open a new session. Make sure the OpenCode agent you use allows the `cortex` skill (e.g. add `{ "action": "skill", "resource": "cortex", "effect": "allow" }` to its `permissions`).
-- If `cortex` is not on OpenCode's `PATH`, set `CORTEX_BIN=/absolute/path/to/cortex` before `cortex integrate opencode --apply`, or edit the `command` array in the config.
 
 **Other hosts:** run `cortex integrate list` for copy-ready commands/snippets for Claude Code, Cursor and Codex CLI. `cortex integrate opencode --revoke` removes the entry and skill safely.
 

@@ -18,9 +18,9 @@ cortex mcp   ── auto-registers cwd as project (or CORTEX_PROJECT_DIR) ──
 Host model follows the lazily-loaded `cortex` skill protocol
 ```
 
-- The MCP server is started by the host in the workspace directory, so the active project is the host's working directory. Override with the `CORTEX_PROJECT_DIR` environment variable in the server config.
+- `cortex integrate opencode --apply` writes a project-scoped config and passes `--project-dir <canonical repo root>`, so the active project stays bound to the repo even if the host starts in another cwd; the MCP `initialize` instructions carry a warning when host cwd differs from that bound root. Without `--project-dir`, the active project is the host's working directory (or `CORTEX_PROJECT_DIR`).
 - If you use a non-default data directory (`CORTEX_HOME`), set it in the host MCP entry's `environment` so the child process opens the same database. `cortex integrate opencode --apply` does this automatically when `CORTEX_HOME` is set at apply time.
-- `cortex` must be on the host's `PATH`. If not, set `CORTEX_BIN=/absolute/path/to/cortex` before applying the integration, or edit the `command` array.
+- The integration records the absolute path of the running `cortex` binary (falling back to `cortex` only when no binary can be resolved); override with `CORTEX_BIN=/absolute/path/to/cortex` or edit the `command` array. `CORTEX_MCP_ARGS` is no longer read.
 
 ## Token footprint in the host
 
@@ -46,20 +46,21 @@ cortex integrate opencode --revoke   # removes only the cortex entry + skill
 ```
 
 What `--apply` does:
-1. Resolves the config path in this order: `$OPENCODE_CONFIG` → `$OPENCODE_CONFIG_DIR/opencode.jsonc|json` → `$XDG_CONFIG_HOME/opencode/opencode.jsonc|json` (or `~/.config/opencode`). Existing `opencode.jsonc` wins, then `opencode.json`; if neither exists it creates `opencode.jsonc` with the `$schema` line.
+1. Resolves the config path in this order: `$OPENCODE_CONFIG` → project-scoped `<repo>/.opencode/opencode.jsonc|json` or `<repo>/opencode.jsonc|json` (existing file wins; otherwise creates `<repo>/.opencode/opencode.jsonc` with the `$schema` line). Global `$OPENCODE_CONFIG_DIR/opencode.jsonc|json` → `$XDG_CONFIG_HOME/opencode/...` is used only when no project root is bound (e.g. GUI/legacy callers).
 2. Parses JSONC with a CST parser, refuses non-object roots, `mcp` or `mcp.servers` that are not objects.
 3. Sets `mcp.servers.cortex` to:
    ```jsonc
    "cortex": {
      "type": "local",
-     "command": ["cortex", "mcp"]
+     "command": ["/absolute/path/to/cortex", "mcp", "--project-dir", "/canonical/repo/root"]
      // "environment": { "CORTEX_HOME": "/your/custom/data/dir" }  // only when CORTEX_HOME is set
    }
    ```
-   It preserves existing comments and other servers (e.g. `headroom`). If `mcp.servers.cortex` already exists (for example disabled, with a custom absolute command path or custom environment), it is **left untouched**; the second apply is a no-op.
+   It preserves existing comments and other servers (e.g. `headroom`). If `mcp.servers.cortex` already exists (for example disabled, with a custom absolute command path or custom environment), it is **left untouched**; the second apply is a no-op. A warning (never a refusal) is added when the project root is `$HOME` or the host cwd differs from the bound root.
 4. If the config changes, creates a timestamped backup `<config>.bak-cortex-<timestamp>` (unique suffix if needed) before writing via an atomic temp file + rename. Files are written with `0600` permissions; symlinked config/skill targets are refused; a lock file prevents concurrent integrate edits.
 5. Validates the merged text parses and contains the entry.
-6. Installs/refreshes `~/.config/opencode/skills/cortex/SKILL.md` only when its content differs (atomic, `0600`). Status and preview text reflect whether the config/skill actually need changes.
+6. Installs/refreshes the bundled skill at `<repo>/.opencode/skills/cortex/SKILL.md` (or the global skill path when no project root is bound) only when its content differs (atomic, `0600`). Status and preview text reflect whether the config/skill actually need changes.
+7. Spawns the configured command and runs `initialize` + `tools/list` as a self-test; the result (tool count or failure reason) is included in `ApplyOutcome.selfTest` and printed by the CLI.
 
 **Skill visibility:** OpenCode only advertises skills allowed by the active agent's `permissions`. Add the skill to your agent if your config uses an allowlist, for example:
 ```jsonc
@@ -73,27 +74,27 @@ Do not use `cortex integrate` to rewrite agent permissions; keep that decision e
 
 **Code Mode:** Keep `codemode` enabled (default). In OpenCode 2.5+ MCP tools appear in the Code Mode catalog; setting `codemode:false` exposes full schemas directly and costs more tokens. `execute` must not be denied on your agent, otherwise MCP/Code Mode tools may be listed directly with their schemas (and cost far more).
 
-**Manual config:** if you prefer editing by hand, merge:
+**Manual config:** if you prefer editing by hand, merge into `<repo>/.opencode/opencode.jsonc`:
 ```jsonc
 {
   "mcp": {
     "servers": {
-      "cortex": { "type": "local", "command": ["cortex", "mcp"] }
+      "cortex": { "type": "local", "command": ["/absolute/path/to/cortex", "mcp", "--project-dir", "/absolute/path/to/repo"] }
     }
   }
 }
 ```
-and copy `skills/cortex/SKILL.md` (`cortex skill show`) to `~/.config/opencode/skills/cortex/SKILL.md`.
+and copy `skills/cortex/SKILL.md` (`cortex skill show`) to `<repo>/.opencode/skills/cortex/SKILL.md`.
 
-**Project-level override:** OpenCode project config (`<repo>/opencode.jsonc`) replaces a server entry of the same name entirely. Use a project-level `mcp.servers.cortex` only if you need project-specific `cwd`/`environment`/command; otherwise keep the global entry.
+**Project-level override:** OpenCode project config replaces a server entry of the same name entirely. `cortex integrate opencode --apply` now writes the project config by default so each repo has its own `--project-dir` binding; a project-level entry does not inherit a global one.
 
 **Plugin roadmap:** v0.1 uses MCP + skill so it is host-version resilient. A small optional V2 plugin (v0.2) can add automatic read-ledger hints, pre-edit checkpoints and session summaries without changing the MCP contract. The plugin should be fail-open, no shell/network access, and opt-in.
 
 ### Troubleshooting OpenCode
 | Symptom | Likely cause / fix |
 |---|---|
-| Tools not shown in new session | `cortex` not on PATH used by the GUI/launcher; set absolute `command[0]` or `CORTEX_BIN` then re-apply. Check `cortex integrate opencode` shows "configured". |
-| Skill missing | Agent permission allowlist hides skills; add `{ "action": "skill", "resource": "cortex", "effect": "allow" }`. Check the file exists at `~/.config/opencode/skills/cortex/SKILL.md`. |
+| Tools not shown in new session | The entry should contain an absolute `command[0]`; set `CORTEX_BIN` then re-apply, or edit the `command` array. Check `cortex integrate opencode` shows "configured" and its self-test reports tools. |
+| Skill missing | Agent permission allowlist hides skills; add `{ "action": "skill", "resource": "cortex", "effect": "allow" }`. Check `<repo>/.opencode/skills/cortex/SKILL.md` (project-scoped applies) exists. |
 | Tools are missing after adding a project config | A project-level `cortex` MCP entry replaces the global entry entirely and must repeat all required fields (`type`, `command`). |
 | Database not shared with GUI | Both must use the same `CORTEX_HOME` (or default data dir). Because `cortex integrate` leaves an existing `cortex` entry untouched, run `cortex integrate opencode --revoke` then `cortex integrate opencode --apply` with `CORTEX_HOME` exported, or edit the entry's `environment` manually. |
 | `cortex` command not found | `cargo install --path crates/cli` installs to `~/.cargo/bin`; ensure it is on PATH or set `CORTEX_BIN`. |

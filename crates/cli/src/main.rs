@@ -720,7 +720,15 @@ fn run(cli: Cli) -> AnyResult<()> {
             revoke,
             json,
         } => {
-            let ipaths = IntegrationPaths::from_env();
+            let mut ipaths = IntegrationPaths::from_env();
+            if target != "list" && target != "status" {
+                // Bind project-scoped OpenCode config + --project-dir to the
+                // resolved canonical project root.
+                let project = resolve_project(&store, cli.project_dir.clone())?;
+                if let Some(root) = project.root_path.as_deref() {
+                    ipaths = ipaths.with_project_root(PathBuf::from(root));
+                }
+            }
             if target == "list" || target == "status" {
                 let infos = integration_infos(&ipaths);
                 if json {
@@ -2192,6 +2200,16 @@ fn print_apply(outcome: &ApplyOutcome, json: bool) -> AnyResult<()> {
         }
         if let Some(s) = &outcome.skill_path {
             println!("  skill  : {s}");
+        }
+        if let Some(st) = &outcome.self_test {
+            if st.ok {
+                println!("  self-test: ok ({} tool(s))", st.tools);
+            } else {
+                println!(
+                    "  self-test: FAILED — {}",
+                    st.error.as_deref().unwrap_or("unknown error")
+                );
+            }
         }
         for line in &outcome.diff_summary {
             println!("  - {line}");
