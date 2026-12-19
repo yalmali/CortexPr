@@ -1,9 +1,11 @@
 # Cortex — Çalışma Durumu / Done-Doing-Next
 
-**Son güncelleme:** 19 Aralık 2026, 16:40 TRT
+**Son güncelleme:** 19 Aralık 2026, 17:10 TRT
 **Çalışma kökü:** `cortex` · **Kod:** `cortex/` · **Araştırma:** `research-notes/`
 
 Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir şeyin kanıtı test/komut/rapor satırıyla aynı dosyada veya bağlantılı dosyada bulunur.
+
+**Faz 6 planı (onay bekliyor):** `docs/PHASE6-PLAN.md` — OpenCode entegrasyon testi, kendi kullanımımız ve 4 denetim + 5 ekosistem araştırma ajanının bulgularıyla önceliklendirilmiş P0/P1/P2 yol haritası. Araştırma sentezi: `31-ekosistem-arastirmasi-ve-faz6-sentezi.md`; cortex.io/Petal Labs: R30.
 
 ## v0.1 (tamamlandı ve donduruldu — commit `28745e0`)
 - Rust core: SQLite WAL (schema v2), truth ledger, context pack, checkpoint/rollback + auto-rollback, hijyen, redaction, 7 MCP aracı + skill, OpenCode CST entegrasyonu, CLI, eval/demo.
