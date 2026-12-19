@@ -330,7 +330,7 @@ No event is written when baseline is zero; in particular a pack that selects zer
 
 ### 2.8 GUI Phase 3
 
-Tauri backend now registers 54 validated async commands (`spawn_blocking`): the 24 v0.1 commands plus 30 new ones — `optimize_storage`, settings (3), skills (9), code (7), savings (2), extensions (8). `context_preview` now builds with `record: false` so previewing packs no longer writes analytics or savings events.
+Tauri backend now registers 63 validated async commands (`spawn_blocking`): the 24 v0.1 commands plus 30 Phase 3 commands — `optimize_storage`, settings (3), skills (9), code (7), savings (2), extensions (8) — plus 8 rolling commands and `roll_decide`. (The Phase 3 snapshot had 54; docs updated after a 19 Dec 2026 audit counted 63.) `context_preview` now builds with `record: false` so previewing packs no longer writes analytics or savings events.
 
 The desktop window enforces a 1100 px minimum width (responsive below that is best-effort only). Settings UI has five tabs: **General** (existing preferences, local data + Compact storage button, about), **Features** (grouped toggles/sliders bound to real settings with reset), **Skills** (stats, scan, two-step confirmed vault adopt/restore, category tree, search, enable switches, category editor, body viewer), **Code Brain** (stats, index button, search with kind/path filters, symbol cards, block reader, outline, refs), **Extensions** (cards, install plan confirmation, install via pinned verifier, integrate/unintegrate, enable switch, custom MCP form). Overview adds a **Token savings** card labelled "Estimates (chars/4)" with net/gross/events, category bars, computed static savings and disclaimer. The EN/TR dictionaries cover all new UI strings.
 

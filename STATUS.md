@@ -1,11 +1,11 @@
 # Cortex — Çalışma Durumu / Done-Doing-Next
 
-**Son güncelleme:** 19 Aralık 2026, 19:35 TRT
+**Son güncelleme:** 19 Aralık 2026, 21:55 TRT
 **Çalışma kökü:** `cortex` · **Kod:** `cortex/` · **Araştırma:** `research-notes/`
 
 Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir şeyin kanıtı test/komut/rapor satırıyla aynı dosyada veya bağlantılı dosyada bulunur.
 
-**Faz 6 planı (onay bekliyor):** `docs/PHASE6-PLAN.md` v3 — OpenCode entegrasyon testi, kendi kullanımımız, 4 denetim + **42 araştırma raporu (F1–F42)** ile 30+ araştırma ajanının bulgularından birleşik P0/P1/P2 yol haritası. Tam raporlar: `phase6-research2/`; sentezler: `30-…`, `31-…`, `32-…`, **`33-ucuncu-dalga-tam-ekosistem-arastirmasi-ve-faz6-plan-v3.md`**. Kapsanan isimli projeler: cortex.io, Petal Labs, ruflo, Moss, BeadHub/bdh, CoCo, GraphRAG Zero, ICM Architect, Pokee Isaac, Songe + 24 ekosistem kategorisi.
+**Faz 6 planı (aktif):** `docs/PHASE6-PLAN.md` **v4** — v3'ün bağımsız karşıt denetimi (R34: farklı modellerle 6 denetim + kod doğrulaması) ve R35 takip kontrolleri sonrası kanıta dayalı, küçültülmüş yol haritası: P0 ölçülmüş güven/dürüstlük düzeltmeleri (git hook, fail-closed temizlik, defter, pack truth, skill default-off, hijyen, TR normalizasyon, yedek) → P1 (roll CAS, katalog snapshot, pinli OpenCode V2 plugin, FTS, eval, A/B, masaüstü kapısı, CI) → P2 kapıya bağlı / düşürülenler. v1–v3 geçmişi git'te (`b587763`). Dayanaklar: `phase6-research2/` (F1–F42); sentezler R30–R33; **`34-faz6-plan-v3-yeniden-sorgulama-ve-akli-yurutme.md`**, **`35-faz6-plan-v4-uygulama-plani.md`**. Yol haritası: `docs/ROADMAP.md` üstündeki “Next — Phase 6 Plan v4” bölümü. **Kod değişikliği bu turda yapılmadı; yalnız plan/belge güncellendi.**
 
 ## v0.1 (tamamlandı ve donduruldu — commit `28745e0`)
 - Rust core: SQLite WAL (schema v2), truth ledger, context pack, checkpoint/rollback + auto-rollback, hijyen, redaction, 7 MCP aracı + skill, OpenCode CST entegrasyonu, CLI, eval/demo.
@@ -57,7 +57,7 @@ Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir �
 | Eklenti merkezi + DeskDive | **Bitti** | `crates/core/src/extensions.rs` + `extensions`/`extension_events`; R25 doğrulaması: resmî kaynak `github.com/lymvista/DeskDive` (deskdive.org resmî değil), v0.4.0, MIT OR Apache-2.0; pinli GitHub release asset (linux-x86_64/macos-arm64/windows-x86_64) URL+boyut+SHA-256; onay planı → `curl` HTTPS (shell yok) → boyut+SHA-256 doğrula → tek üye `tar` ile çıkar → `--version` probu → `CORTEX_HOME/extensions/deskdive/0.4.0/`; OpenCode `mcp.servers.deskdive` CST merge/remove (yedek+kilit+no-clobber); özel MCP ekleme/doğrulama/silme; `ext` MCP salt-okunur; CLI `ext`; GUI Settings → Extensions (plan onayı, kur, entegre et/kaldır, özel form) |
 | Storage optimizer | **Bitti (kısmi: R23 P0'ın int8 kısmı)** | `embed.rs` int8 format v2 (389 B / 384d vs 1,536 B f32, −%74,7); eski f32 okunabilir; v2→v3 migration + `optimize_storage` (requantize + VACUUM + WAL checkpoint); CLI `cortex optimize`; GUI "Compact storage"; test: 120 legacy embedding'de >50 KB geri kazanım; FTS5 contentless + otomatik özet kaldırma **yapılmadı** |
 | Cache keep-alive kararı (R26) | **Bitti — ping uygulanmadı** | Kanıt R26: sağlayıcı ping'i yalnız Anthropic'te belgeli ve çoğu sağlayıcıda gereksiz/zararlı; `cache.local_prewarm` (varsayılan açık) yalnız SQLite/FTS/embedding yerel ısıtma (`Store::prewarm`, MCP başlangıcı); sağlayıcı ping aracı yok |
-| GUI (Faz 3) | **Bitti** | Tauri 54 komut (24 eski + 30 yeni); Settings 5 sekme (General+Compact storage, Features, Skills, Code Brain, Extensions); Overview tasarruf kartı; EN+TR sözlük; Playwright mock turu: tüm sekmeler + etkileşimler + TR geçişi **0 konsol/page hatası**; ekran görüntüleri `docs/screenshots/p3-*.png` |
+| GUI (Faz 3) | **Bitti** | Faz 3'te Tauri 54 komut (24 eski + 30 yeni; bugün 63 — Faz 4/5 rolling + roll_decide eklendi, denetimde doğrulandı); Settings 5 sekme (General+Compact storage, Features, Skills, Code Brain, Extensions); Overview tasarruf kartı; EN+TR sözlük; Playwright mock turu: tüm sekmeler + etkileşimler + TR geçişi **0 konsol/page hatası**; ekran görüntüleri `docs/screenshots/p3-*.png` |
 | Skill protokolü | **Bitti** | `skills/cortex/SKILL.md` 11 araç, toplu remember, kod beyni, skill kartları, salt-okunur sınırlar, ≤2–3 çağrı hedefi |
 | Dokümantasyon | **Bitti** | `README.md`, `docs/ARCHITECTURE.md`, `SECURITY.md`, `INTEGRATIONS.md`, `MEASUREMENTS.md`, `ROADMAP.md` Faz 3 bölümleriyle güncellendi |
 

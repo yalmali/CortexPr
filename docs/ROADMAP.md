@@ -1,6 +1,15 @@
 # Roadmap
 
-This roadmap combines the v0.1 prototype and Phase 3 working tree with the research findings in `` (29 research notes R01–R29, 3 independent audits with Phase 2 re-audits) and ``. Priorities may change after the independent audits and user feedback. Everything in v0.1 and the Phase 3 section below is implemented and tested; later items are plans, not promises.
+This roadmap combines the v0.1 prototype and Phases 3–5 with the research findings in `` (R01–R35, 42 Phase 6 reports, independent audits) and ``. Everything in v0.1 and the Phase 3–5 sections below is implemented and tested; later items are plans, not promises.
+
+## Next — Phase 6 Plan v4 (19 Dec 2026)
+
+**Authoritative plan:** [`docs/PHASE6-PLAN.md`](PHASE6-PLAN.md) v4 — evidence-based revision after the independent adversarial review of v3 (`34-faz6-plan-v3-yeniden-sorgulama-ve-akli-yurutme.md`, `35-faz6-plan-v4-uygulama-plani.md`). Phase 6 v4 supersedes the overlapping items in the “v0.2 (next)” list below where they conflict.
+
+- **P0 — small measured trust fixes (do first):** Git hook suppression (`core.hooksPath`, `--no-optional-locks`) + `.git` symlink check; `hygiene clean` fail-closed and removed from MCP destructive actions; installer env hardening; docs-truth gate (63 Tauri commands, catalog/skill sizes); onboarding absolute binary + `--project-dir` + spawn self-test; honest savings ledger (selected-items baseline, overhead, potential vs measured, no-op=0); context pack truth (active `roll_decisions`, `sourced` vs `verified`, zero-memory header, no imperative footer, `pack_items` cleanup); `skills.suggest=false` + margin gate; split hygiene secret reporter; Turkish `ı/İ` normalization; `cortex backup` (`VACUUM INTO`).
+- **P1 — next, evidence-backed:** roll attribution + `expected_active` CAS (schema v7 when needed); `tools/list` snapshot at initialize; one pinned fail-open OpenCode V2 plugin (limited hooks only); contentless FTS5 + stable seq after backup; deterministic eval v1; RRF/graph only by A/B; desktop release gate (Tauri `AppManifest`, `freezePrototype`, WebKit/bwrap doctor); basic CI regression (cargo-deny/zizmor/golden DB fixtures/proptest).
+- **P2 — gated:** full bitemporal/conflict truth model, full CHDP-1 leasing/fencing/handoff, MCP 2026-07-28, provider `usage.v2`, graph/ANN/SAG2/cluster/blink retrieval, dream-diff/forget ladder, portable export manifest, universal host adapter, Squeeze, review/rules plane, packaging distribution.
+- **Dropped from v3:** T0–T3 capability registry, tool-definition hash/re-approval, universal `cortex hook` adapter, review/rules + docs link checker, writer-thread architecture, Turkish fold column, five-rung forget ladder, current-year MCP migration, `usage.v2` as P0, Tauri 2.13 bump, `WEBKIT_FORCE_SANDBOX` forcing, “WebKit sandbox default off” claim.
 
 ## v0.1 — Local-first brain for vibe coders (current)
 
@@ -49,11 +58,13 @@ Implemented on top of v0.1 (`cortex/` working tree, not yet committed/tagged/rel
 - **Extension hub:** SQLite `extensions` + `extension_events`, built-in pinned DeskDive v0.4.0 manifest (official GitHub repo, MIT OR Apache-2.0, per-platform URL/size/SHA-256), confirmed install via HTTPS curl + size/SHA-256 verify + single-member extract + `--version` probe into `CORTEX_HOME/extensions/deskdive/0.4.0/` (no curl|sh, no PATH change), OpenCode JSONC CST merge/remove with backup/no-clobber, custom MCP entry add/validate/remove/enable, read-only `ext` MCP tool, CLI `ext`, GUI Settings → Extensions; R25 DeskDive verification documented (deskdive.org is not official).
 - **Storage optimizer:** int8 quantized embedding blob format (389 vs 1,536 bytes per 384-d vector, legacy f32 still decodable), automatic v2→v3 requantization + VACUUM on migration, `optimize_storage` CLI/GUI "Compact storage", test proves >50 KB reclaimed on 120 legacy embeddings.
 - **Cache decision:** R26 evaluated; no provider prompt-cache ping implemented. `cache.local_prewarm` (default on) warms SQLite/FTS/embeddings locally at MCP start only.
-- **GUI:** Settings rebuilt with 5 tabs (General + Compact storage, Features, Skills, Code Brain, Extensions), Overview savings card, 54 Tauri commands, Playwright mock walkthrough with 0 console/page errors and TR screenshots; release binary 17,093,864 bytes.
+- **GUI:** Settings rebuilt with 5 tabs (General + Compact storage, Features, Skills, Code Brain, Extensions), Overview savings card, 54 Tauri commands at Phase 3 (63 today after rolling/decision commands), Playwright mock walkthrough with 0 console/page errors and TR screenshots; release binary at Phase 3 was 17,093,864 bytes.
 
 **Phase 3 explicit non-goals / deferred:** FTS5 contentless tables and auto-summary removal (R23 P0 remainder), full body/keyword skill routing, LSP/Go/JSON/YAML code indexing, automatic Claude Code/Cursor/Codex extension config writers, signed extension catalog/updater, OpenCode plugin auto-install for skill hiding, provider prompt-cache ping, and real end-to-end DeskDive download test (manifest values sourced from R25's primary verification).
 
-## v0.2 — Depth, speed and trust hardening (next)
+## v0.2 — Depth, speed and trust hardening (deferred; Phase 6 v4 first)
+
+> Phase 6 Plan v4 is the current next step. This list is the longer-term backlog; several items (encrypted export, signed updater, SBOM/reproducible builds, full host adapters, packaging) are P2/gated in v4 and should not start before the P0/P1 trust fixes.
 
 **Security & robustness (P0 from audit)**
 - Address every Critical/High finding from the independent security audit; add regression tests/property tests for path/manifest/JSONC logic.
