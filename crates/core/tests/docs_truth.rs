@@ -20,7 +20,9 @@ fn read_doc(rel: &str) -> String {
 }
 
 fn parse_num(s: &str) -> usize {
-    s.replace(',', "").parse().unwrap_or_else(|_| panic!("bad number {s}"))
+    s.replace(',', "")
+        .parse()
+        .unwrap_or_else(|_| panic!("bad number {s}"))
 }
 
 fn payload_bytes(tools: &[serde_json::Value]) -> usize {
@@ -46,11 +48,13 @@ fn documented_tauri_command_count_matches_code() {
     assert!(actual > 0);
 
     let arch = read_doc("docs/ARCHITECTURE.md");
-    let arch_n = parse_num(&find_capture(&arch, r"registers (\d[\d,]*) validated async commands")[0]);
+    let arch_n =
+        parse_num(&find_capture(&arch, r"registers (\d[\d,]*) validated async commands")[0]);
     assert_eq!(arch_n, actual, "ARCHITECTURE command count is stale");
 
     let sec = read_doc("docs/SECURITY.md");
-    let sec_n = parse_num(&find_capture(&sec, r"call only the (\d[\d,]*) commands registered by")[0]);
+    let sec_n =
+        parse_num(&find_capture(&sec, r"call only the (\d[\d,]*) commands registered by")[0]);
     assert_eq!(sec_n, actual, "SECURITY command count is stale");
 
     let road = read_doc("docs/ROADMAP.md");
@@ -103,12 +107,24 @@ fn documented_tool_catalog_bytes_match_code() {
     );
     assert_eq!(parse_num(&caps[0]), all.len());
     assert_eq!(parse_num(&caps[1]), all_bytes, "README 12-tool bytes stale");
-    assert_eq!(parse_num(&caps[2]), all_tokens, "README 12-tool tokens stale");
+    assert_eq!(
+        parse_num(&caps[2]),
+        all_tokens,
+        "README 12-tool tokens stale"
+    );
     assert_eq!(parse_num(&caps[3]), no_roll.len());
-    assert_eq!(parse_num(&caps[4]), no_roll_bytes, "README 11-tool bytes stale");
+    assert_eq!(
+        parse_num(&caps[4]),
+        no_roll_bytes,
+        "README 11-tool bytes stale"
+    );
     assert_eq!(parse_num(&caps[5]), core.len());
     assert_eq!(parse_num(&caps[6]), core_bytes, "README 8-tool bytes stale");
-    assert_eq!(parse_num(&caps[7]), core_tokens, "README 8-tool tokens stale");
+    assert_eq!(
+        parse_num(&caps[7]),
+        core_tokens,
+        "README 8-tool tokens stale"
+    );
 }
 
 #[test]
@@ -128,7 +144,19 @@ fn documented_skill_size_matches_bundled_skill() {
         &arch,
         r"`skills/cortex/SKILL\.md` \(([\d,]+) bytes, ~([\d,]+) chars/4 tokens; description ~(\d+) chars/4 tokens\)",
     );
-    assert_eq!(parse_num(&caps[0]), bytes, "ARCHITECTURE SKILL.md bytes stale");
-    assert_eq!(parse_num(&caps[1]), tokens, "ARCHITECTURE SKILL.md tokens stale");
-    assert_eq!(parse_num(&caps[2]), desc_tokens, "ARCHITECTURE description tokens stale");
+    assert_eq!(
+        parse_num(&caps[0]),
+        bytes,
+        "ARCHITECTURE SKILL.md bytes stale"
+    );
+    assert_eq!(
+        parse_num(&caps[1]),
+        tokens,
+        "ARCHITECTURE SKILL.md tokens stale"
+    );
+    assert_eq!(
+        parse_num(&caps[2]),
+        desc_tokens,
+        "ARCHITECTURE description tokens stale"
+    );
 }

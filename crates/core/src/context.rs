@@ -285,10 +285,7 @@ impl Store {
             }
         }
         let extra_reserved = skill_block.as_ref().map(|b| b.tokens + 2).unwrap_or(0)
-            + decision_block
-                .as_ref()
-                .map(|d| d.tokens + 2)
-                .unwrap_or(0)
+            + decision_block.as_ref().map(|d| d.tokens + 2).unwrap_or(0)
             + if code_text.is_empty() {
                 0
             } else {
@@ -715,13 +712,7 @@ impl Store {
                 .collect();
             if opts.record {
                 self.record_context_pack(
-                    project_id,
-                    &pack_id,
-                    &task,
-                    budget,
-                    tokens_est,
-                    baseline,
-                    &items,
+                    project_id, &pack_id, &task, budget, tokens_est, baseline, &items,
                 )?;
                 self.record_pack_savings(
                     project_id,
@@ -901,14 +892,12 @@ fn build_active_decisions_block(
         let (stream, seq, key, raw_text) = row;
         let (safe_text, _) = sanitize_untrusted(&collapse_ws(&raw_text));
         let label = match key {
-            Some(k) if !k.trim().is_empty() => format!("{}#{} {}", stream, seq, truncate_words(&k, 32)),
+            Some(k) if !k.trim().is_empty() => {
+                format!("{}#{} {}", stream, seq, truncate_words(&k, 32))
+            }
             _ => format!("{}#{}", stream, seq),
         };
-        let line = format!(
-            "- [{}] {}\n",
-            label,
-            truncate_words(&safe_text, 180)
-        );
+        let line = format!("- [{}] {}\n", label, truncate_words(&safe_text, 180));
         if estimate_tokens(&text) + estimate_tokens(&line) > cap_tokens && count > 0 {
             break;
         }

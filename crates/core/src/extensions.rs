@@ -1094,8 +1094,7 @@ impl Store {
                     spec.name, asset.url
                 ))
             })?;
-            let mut cmd =
-                hardened_curl_command(&curl, &archive_path, asset.url, asset.size);
+            let mut cmd = hardened_curl_command(&curl, &archive_path, asset.url, asset.size);
             let (st, out, err) = run_capture(&mut cmd, Duration::from_secs(330))?;
             match st {
                 Some(s) if s.success() => {}
@@ -2109,7 +2108,10 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args[0], "-q", "curl -q must be first to ignore CURL_HOME/.curlrc");
+        assert_eq!(
+            args[0], "-q",
+            "curl -q must be first to ignore CURL_HOME/.curlrc"
+        );
         assert!(args.contains(&"--proto".to_string()));
         assert!(args.contains(&"--proto-redir".to_string()));
         assert_eq!(args.iter().filter(|a| *a == "=https").count(), 2);

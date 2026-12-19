@@ -1,6 +1,6 @@
 # Cortex — Çalışma Durumu / Done-Doing-Next
 
-**Son güncelleme:** 19 Aralık 2026, 21:55 TRT
+**Son güncelleme:** 19 Aralık 2026, 23:05 TRT
 **Çalışma kökü:** `cortex` · **Kod:** `cortex/` · **Araştırma:** `research-notes/`
 
 Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir şeyin kanıtı test/komut/rapor satırıyla aynı dosyada veya bağlantılı dosyada bulunur.

@@ -233,7 +233,8 @@ fn mcp_hygiene_is_scan_only_and_cannot_delete() {
     fs::write(f.ws.join("junk.tmp"), "junk").unwrap();
     let clean = call(&f.store, &f.pid, "hygiene", json!({"action": "clean"}));
     assert_eq!(
-        clean["isError"], true,
+        clean["isError"],
+        true,
         "MCP hygiene must not delete files: {}",
         text_of(&clean)
     );
@@ -377,8 +378,10 @@ fn code_tool_index_search_read_edit_and_context_snippets() {
             .any(|c| c.category == "code_search" && c.net_saved_tokens > 0)
     );
     assert!(
-        s.recent.iter().any(|e| e.category == "context_pack"
-            && e.counterfactual == "selected_items_full_content")
+        s.recent
+            .iter()
+            .any(|e| e.category == "context_pack"
+                && e.counterfactual == "selected_items_full_content")
     );
 }
 

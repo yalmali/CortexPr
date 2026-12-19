@@ -87,12 +87,16 @@ fn safe_defaults_disable_suggestions_and_cap_two() {
     );
     assert_eq!(f.store.setting_int("skills.max_suggestions"), 2);
     assert!(
-        f.store.set_setting_str("skills.max_suggestions", "3").is_err(),
+        f.store
+            .set_setting_str("skills.max_suggestions", "3")
+            .is_err(),
         "max suggestions must be capped at 2"
     );
     seed_skills(&f);
     seed_memory(&f);
-    f.store.set_setting_str("context.include_code", "false").unwrap();
+    f.store
+        .set_setting_str("context.include_code", "false")
+        .unwrap();
     for task in [
         "debug crash root cause failure",
         "review frontend React CSS layout for accessibility",
@@ -112,7 +116,9 @@ fn margin_gate_suppresses_ambiguous_candidates_and_clear_match_caps_at_two() {
     let f = fixture();
     seed_skills(&f);
     seed_memory(&f);
-    f.store.set_setting_str("context.include_code", "false").unwrap();
+    f.store
+        .set_setting_str("context.include_code", "false")
+        .unwrap();
     f.store.set_setting_str("skills.suggest", "true").unwrap();
 
     // Negative task still gets no cards.
@@ -128,8 +134,16 @@ fn margin_gate_suppresses_ambiguous_candidates_and_clear_match_caps_at_two() {
         .suggest_skill_block("debug failing crash root cause test", 3)
         .unwrap()
         .expect("clear debugging skill should be suggested");
-    assert!(block.text.contains("systematic-debugging"), "{}", block.text);
-    assert!(block.suggested.len() <= 2, "cap 2 cards: {:?}", block.suggested);
+    assert!(
+        block.text.contains("systematic-debugging"),
+        "{}",
+        block.text
+    );
+    assert!(
+        block.suggested.len() <= 2,
+        "cap 2 cards: {:?}",
+        block.suggested
+    );
 
     // Two near-identical skills: low margin => no-card (precision over recall).
     let host2 = f._dir.path().join("ambiguous-skills");
@@ -159,7 +173,12 @@ fn margin_gate_suppresses_ambiguous_candidates_and_clear_match_caps_at_two() {
     );
     let pack = f
         .store
-        .build_context_pack(&f.pid, "debug crash failure root cause hypothesis", 900, &[])
+        .build_context_pack(
+            &f.pid,
+            "debug crash failure root cause hypothesis",
+            900,
+            &[],
+        )
         .unwrap();
     assert!(
         !pack.text.contains("Suggested Skills"),

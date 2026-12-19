@@ -185,12 +185,13 @@ impl Store {
         let saved = gross;
         let net = gross - overhead;
         // Potential events have no host evidence yet: never mark as delivered.
-        let delivered = if label != LABEL_POTENTIAL && net > 0 { 1 } else { 0 };
+        let delivered = if label != LABEL_POTENTIAL && net > 0 {
+            1
+        } else {
+            0
+        };
         let (clean_detail, _) = crate::redact::redact_secrets(detail);
-        let detail = truncate_chars(
-            &format!("[est:{ESTIMATOR_ID}] {clean_detail}"),
-            240,
-        );
+        let detail = truncate_chars(&format!("[est:{ESTIMATOR_ID}] {clean_detail}"), 240);
         let _ = self.conn.execute(
             "INSERT INTO savings_events(project_id, category, label, counterfactual, baseline_tokens, used_tokens, saved_tokens, overhead_tokens, net_saved_tokens, value_delivered, detail, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",

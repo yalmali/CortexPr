@@ -406,9 +406,7 @@ enum GitDirState {
 fn git_dir_state(root: &Path) -> GitDirState {
     match fs::symlink_metadata(root.join(".git")) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => GitDirState::Absent,
-        Ok(meta)
-            if meta.file_type().is_dir() && !meta.file_type().is_symlink() =>
-        {
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
             GitDirState::Trusted
         }
         Ok(_) | Err(_) => GitDirState::Untrusted,
@@ -634,9 +632,7 @@ fn plausible_secret_value(value: &str, min_len: usize, min_entropy: f32) -> bool
     let has_lower = value.chars().any(|c| c.is_ascii_lowercase());
     let has_upper = value.chars().any(|c| c.is_ascii_uppercase());
     let has_digit = value.chars().any(|c| c.is_ascii_digit());
-    let has_symbol = value
-        .chars()
-        .any(|c| !c.is_ascii_alphanumeric());
+    let has_symbol = value.chars().any(|c| !c.is_ascii_alphanumeric());
     let classes = usize::from(has_lower)
         + usize::from(has_upper)
         + usize::from(has_digit)
@@ -753,8 +749,7 @@ pub fn format_report_compact(report: &HygieneReport) -> String {
             truncate_chars(&issue.path, 64),
             truncate_chars(detail_short, 64)
         );
-        if estimate_tokens(&out) + estimate_tokens(&secret_block) + estimate_tokens(&line) + 8
-            > 150
+        if estimate_tokens(&out) + estimate_tokens(&secret_block) + estimate_tokens(&line) + 8 > 150
         {
             hidden_secret += 1;
             continue;

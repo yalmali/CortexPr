@@ -73,9 +73,11 @@ fn thirty_public_corpus_secrets_have_full_recall() {
         let rel = format!("sample_{i:02}.txt");
         let line = if secret.starts_with("-----BEGIN") {
             format!("{secret}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n")
-        } else if *name == "bearer" || *name == "basic" {
-            format!("{secret}\n")
-        } else if secret.contains('=') || secret.contains(':') {
+        } else if *name == "bearer"
+            || *name == "basic"
+            || secret.contains('=')
+            || secret.contains(':')
+        {
             format!("{secret}\n")
         } else {
             format!("const TOKEN: &str = \"{secret}\";\n")
@@ -154,17 +156,18 @@ fn test_paths_inline_allow_and_grouping_cap_output() {
         .unwrap();
     }
     let report2 = f2.store.hygiene_scan(&f2.pid).unwrap();
-    let groups: Vec<_> = report2.issues.iter().filter(|i| i.kind == "secret").collect();
+    let groups: Vec<_> = report2
+        .issues
+        .iter()
+        .filter(|i| i.kind == "secret")
+        .collect();
     assert_eq!(groups.len(), 10, "one grouped issue per file");
     for g in &groups {
         assert!(!g.cleanable);
         assert!(g.detail.contains("finding"), "{}", g.detail);
     }
     let compact = format_report_compact(&report2);
-    let secret_lines: Vec<&str> = compact
-        .lines()
-        .filter(|l| l.contains("(secret"))
-        .collect();
+    let secret_lines: Vec<&str> = compact.lines().filter(|l| l.contains("(secret")).collect();
     assert!(
         secret_lines.len() <= 5,
         "secret compact output exceeds 5 lines:\n{compact}"

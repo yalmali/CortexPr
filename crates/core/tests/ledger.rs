@@ -28,7 +28,9 @@ fn fixture() -> Fixture {
 #[test]
 fn context_pack_ledger_matches_pack_row_and_uses_selected_baseline() {
     let f = fixture();
-    f.store.set_setting_str("context.include_code", "false").unwrap();
+    f.store
+        .set_setting_str("context.include_code", "false")
+        .unwrap();
     let relevant = f
         .store
         .remember(
@@ -117,7 +119,10 @@ fn context_pack_ledger_matches_pack_row_and_uses_selected_baseline() {
         .expect("context_pack event");
     assert_eq!(event.label, "measured-in-process");
     assert_eq!(event.baseline_tokens as usize, expected_baseline);
-    assert_eq!(event.baseline_tokens as usize, packs[0]["naiveTokensEst"].as_u64().unwrap() as usize);
+    assert_eq!(
+        event.baseline_tokens as usize,
+        packs[0]["naiveTokensEst"].as_u64().unwrap() as usize
+    );
     assert_eq!(
         event.used_tokens + event.overhead_tokens,
         pack.tokens_est as i64,
@@ -158,7 +163,9 @@ fn context_pack_ledger_matches_pack_row_and_uses_selected_baseline() {
 #[test]
 fn potential_and_observed_buckets_are_not_counted_as_measured() {
     let f = fixture();
-    f.store.set_setting_str("context.include_code", "false").unwrap();
+    f.store
+        .set_setting_str("context.include_code", "false")
+        .unwrap();
     f.store.set_setting_str("skills.suggest", "true").unwrap();
     let host = f._dir.path().join("host-skills");
     let dir = host.join("systematic-debugging");
@@ -223,10 +230,7 @@ fn potential_and_observed_buckets_are_not_counted_as_measured() {
     assert_eq!(summary.measured.saved_tokens, unmeasured_sum);
     assert_eq!(summary.saved_tokens, summary.measured.saved_tokens);
     assert!(
-        summary
-            .computed
-            .iter()
-            .all(|c| c.label == "potential"),
+        summary.computed.iter().all(|c| c.label == "potential"),
         "computed hidden-tool/skill entries are potential: {:?}",
         summary.computed
     );
@@ -279,7 +283,10 @@ fn overhead_and_negative_net_are_visible_and_totals_reconcile() {
     assert_eq!(s.measured.saved_tokens, -20);
     assert_eq!(s.measured.overhead_tokens, 30);
     assert_eq!(s.measured.net_saved_tokens, -50);
-    assert!(s.measured.net_saved_tokens < 0, "negative net must stay visible");
+    assert!(
+        s.measured.net_saved_tokens < 0,
+        "negative net must stay visible"
+    );
     assert!(
         s.recent.iter().all(|e| !e.value_delivered),
         "negative/no-op events deliver no value: {:?}",

@@ -1009,11 +1009,7 @@ fn hygiene_scan_does_not_execute_repo_git_hooks() {
     let marker = f._dir.path().join("hook-ran.marker");
     let hook = f.ws.join(".git/hooks/post-index-change");
     fs::remove_file(&hook).ok();
-    fs::write(
-        &hook,
-        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-    )
-    .unwrap();
+    fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1194,7 +1190,13 @@ fn turkish_dotless_and_dotted_i_round_trip_in_queries_and_index() {
         "Kullanıcı tercihleri",
         "Kullanıcı kısayolu ve İSTANBUL notları",
     );
-    remember(&f.store, pid, "fact", "IŞIK ayarı", "Işık teması varsayılan");
+    remember(
+        &f.store,
+        pid,
+        "fact",
+        "IŞIK ayarı",
+        "Işık teması varsayılan",
+    );
 
     for q in ["kullanici", "kullanıcı", "KULLANICI"] {
         let hits = f.store.hybrid_search(pid, q, None, 5).unwrap();
@@ -1272,8 +1274,20 @@ fn legacy_raw_fts_rows_are_rebuilt_with_turkish_fold_once() {
 fn backup_via_vacuum_into_is_integrity_checked_and_restorable() {
     let f = fixture();
     let pid = &f.project_id;
-    remember(&f.store, pid, "fact", "Backup fact", "WAL pages are included in VACUUM INTO backups.");
-    remember(&f.store, pid, "decision", "Keep backups simple", "Use VACUUM INTO with integrity check.");
+    remember(
+        &f.store,
+        pid,
+        "fact",
+        "Backup fact",
+        "WAL pages are included in VACUUM INTO backups.",
+    );
+    remember(
+        &f.store,
+        pid,
+        "decision",
+        "Keep backups simple",
+        "Use VACUUM INTO with integrity check.",
+    );
     let pack = f
         .store
         .build_context_pack(pid, "backup WAL pages", 600, &[])
@@ -1313,11 +1327,9 @@ fn backup_via_vacuum_into_is_integrity_checked_and_restorable() {
     // Existing destination is never overwritten.
     assert!(f.store.backup_to(&dest).is_err());
 
-    let conn = rusqlite::Connection::open_with_flags(
-        &dest,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
+    let conn =
+        rusqlite::Connection::open_with_flags(&dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
     let integrity: String = conn
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .unwrap();
@@ -1329,7 +1341,12 @@ fn backup_via_vacuum_into_is_integrity_checked_and_restorable() {
     fs::create_dir_all(&restored_data).unwrap();
     fs::copy(&dest, restored_data.join("cortex.db")).unwrap();
     let restored = Store::open(&CorePaths::new(&restored_data)).unwrap();
-    let project = restored.list_projects().unwrap().into_iter().next().unwrap();
+    let project = restored
+        .list_projects()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
     let stats = restored.stats(&project.id).unwrap();
     assert_eq!(stats.total_nodes, 2);
     assert_eq!(stats.context_packs, 1);

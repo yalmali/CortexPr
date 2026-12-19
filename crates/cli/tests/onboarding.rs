@@ -116,7 +116,11 @@ fn mcp_session(
 #[test]
 fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
     let iso = isolated();
-    let out = run_cli(&iso, &iso.repo_a, &["integrate", "opencode", "--apply", "--json"]);
+    let out = run_cli(
+        &iso,
+        &iso.repo_a,
+        &["integrate", "opencode", "--apply", "--json"],
+    );
     assert!(
         out.status.success(),
         "apply failed: {}",
@@ -147,11 +151,11 @@ fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
     );
     assert_eq!(command[1], "mcp");
     let args: Vec<&str> = command.iter().map(|v| v.as_str().unwrap()).collect();
-    let i = args.iter().position(|a| *a == "--project-dir").expect("--project-dir");
-    assert_eq!(
-        Path::new(args[i + 1]).canonicalize().unwrap(),
-        repo_a_canon
-    );
+    let i = args
+        .iter()
+        .position(|a| *a == "--project-dir")
+        .expect("--project-dir");
+    assert_eq!(Path::new(args[i + 1]).canonicalize().unwrap(), repo_a_canon);
     assert!(
         !args.contains(&"--evil-cli-arg"),
         "CORTEX_MCP_ARGS must not be honoured: {args:?}"
@@ -160,15 +164,27 @@ fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
         entry["environment"]["CORTEX_HOME"],
         iso.data.canonicalize().unwrap().display().to_string()
     );
-    assert!(iso.repo_a.join(".opencode/skills/cortex/SKILL.md").is_file());
+    assert!(
+        iso.repo_a
+            .join(".opencode/skills/cortex/SKILL.md")
+            .is_file()
+    );
     assert!(
         !iso.home.join(".config/opencode/opencode.jsonc").exists(),
         "global config must stay untouched for project-scoped apply"
     );
 
     // A second repo gets its own binding without fighting the first one.
-    let out_b = run_cli(&iso, &iso.repo_b, &["integrate", "opencode", "--apply", "--json"]);
-    assert!(out_b.status.success(), "{}", String::from_utf8_lossy(&out_b.stderr));
+    let out_b = run_cli(
+        &iso,
+        &iso.repo_b,
+        &["integrate", "opencode", "--apply", "--json"],
+    );
+    assert!(
+        out_b.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
     let entry_b = entry_from_config(&iso.repo_b);
     let cmd_b = entry_b["command"].as_array().unwrap();
     let args_b: Vec<&str> = cmd_b.iter().map(|v| v.as_str().unwrap()).collect();
@@ -232,7 +248,10 @@ fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
     let stats = store.stats(&repo_project.id).unwrap();
     assert_eq!(stats.total_nodes, 1, "{stats:?}");
     assert_eq!(stats.context_packs, 1, "{stats:?}");
-    assert!(stats.context_tokens_naive > 0, "pack recorded on bound project");
+    assert!(
+        stats.context_tokens_naive > 0,
+        "pack recorded on bound project"
+    );
 }
 
 #[test]

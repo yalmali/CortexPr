@@ -36,15 +36,16 @@ pub struct IntegrationPaths {
 fn resolve_cli_command() -> String {
     if let Ok(exe) = std::env::current_exe() {
         let canonical = exe.canonicalize().unwrap_or(exe);
-        let stem = canonical
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let stem = canonical.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         if stem.eq_ignore_ascii_case("cortex") {
             return canonical.to_string_lossy().to_string();
         }
         if let Some(dir) = canonical.parent() {
-            let sibling = dir.join(if cfg!(windows) { "cortex.exe" } else { "cortex" });
+            let sibling = dir.join(if cfg!(windows) {
+                "cortex.exe"
+            } else {
+                "cortex"
+            });
             if sibling.is_file() {
                 return sibling.to_string_lossy().to_string();
             }
@@ -575,7 +576,9 @@ pub fn make_diff_preview(before: &str, after: &str, max_lines: usize) -> String 
 fn shell_join(args: &[String]) -> String {
     args.iter()
         .map(|a| {
-            if a.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
+            if a.chars()
+                .any(|c| c.is_whitespace() || c == '\'' || c == '"')
+            {
                 format!("'{}'", a.replace('\'', "'\\''"))
             } else {
                 a.clone()
@@ -1044,9 +1047,9 @@ pub fn run_mcp_self_test(paths: &IntegrationPaths) -> SelfTestReport {
             Some(2) => {
                 if let Some(arr) = v.pointer("/result/tools").and_then(|t| t.as_array()) {
                     tools = arr.len();
-                    has_context_pack = arr.iter().any(|t| {
-                        t.get("name").and_then(|n| n.as_str()) == Some("context_pack")
-                    });
+                    has_context_pack = arr
+                        .iter()
+                        .any(|t| t.get("name").and_then(|n| n.as_str()) == Some("context_pack"));
                 }
             }
             _ => {}

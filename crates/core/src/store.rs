@@ -661,9 +661,9 @@ impl Store {
             if done.is_some() {
                 return Ok(());
             }
-            let node_count: i64 =
-                self.conn
-                    .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
+            let node_count: i64 = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
             if node_count > 0 {
                 self.rebuild_node_fts_folded()?;
             }
@@ -693,9 +693,9 @@ impl Store {
     fn rebuild_node_fts_folded(&self) -> Result<()> {
         let mut rows: Vec<(String, String, String, String)> = Vec::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, title, content, COALESCE(summary, '') FROM nodes",
-            )?;
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, title, content, COALESCE(summary, '') FROM nodes")?;
             let iter = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -729,8 +729,7 @@ impl Store {
     /// id into every detail string. Signed/negative values are preserved.
     fn normalize_savings_ledger_v2(&self) -> Result<()> {
         use crate::savings::{
-            ESTIMATOR_ID, LABEL_MEASURED, LABEL_OBSERVED, LABEL_POTENTIAL,
-            normalize_savings_label,
+            ESTIMATOR_ID, LABEL_MEASURED, LABEL_OBSERVED, LABEL_POTENTIAL, normalize_savings_label,
         };
         struct PackRow {
             id: String,
@@ -762,7 +761,8 @@ impl Store {
                 |r| r.get(0),
             )?)
         };
-        let events: Vec<(i64, String, String, i64, i64, i64, String, i64)> = {
+        type LegacyEventRow = (i64, String, String, i64, i64, i64, String, i64);
+        let events: Vec<LegacyEventRow> = {
             let mut stmt = self.conn.prepare(
                 "SELECT id, category, label, baseline_tokens, used_tokens, overhead_tokens, detail, created_at
                  FROM savings_events ORDER BY id",
@@ -786,7 +786,9 @@ impl Store {
             out
         };
         let mut pack_used = vec![false; packs.len()];
-        for (id, category, raw_label, mut baseline, used, overhead, mut detail, created_at) in events {
+        for (id, category, raw_label, mut baseline, used, overhead, mut detail, created_at) in
+            events
+        {
             let legacy = !matches!(
                 raw_label.as_str(),
                 LABEL_MEASURED | LABEL_POTENTIAL | LABEL_OBSERVED
@@ -799,10 +801,11 @@ impl Store {
                         continue;
                     }
                     let dt = (p.created_at - created_at).abs();
-                    if dt <= 5_000 && p.tokens_est == used {
-                        if best.map(|(_, bd)| dt < bd).unwrap_or(true) {
-                            best = Some((i, dt));
-                        }
+                    if dt <= 5_000
+                        && p.tokens_est == used
+                        && best.map(|(_, bd)| dt < bd).unwrap_or(true)
+                    {
+                        best = Some((i, dt));
                     }
                 }
                 if let Some((pi, _)) = best {
@@ -1548,7 +1551,10 @@ impl Store {
         self.get_node_scoped(project_id, node_id)?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM node_fts WHERE node_id = ?1", params![node_id])?;
-        tx.execute("DELETE FROM pack_items WHERE node_id = ?1", params![node_id])?;
+        tx.execute(
+            "DELETE FROM pack_items WHERE node_id = ?1",
+            params![node_id],
+        )?;
         tx.execute(
             "DELETE FROM nodes WHERE id = ?1 AND project_id = ?2",
             params![node_id, project_id],
@@ -2468,22 +2474,24 @@ impl Store {
         if let (Ok(dest_dir), Ok(db_path), Ok(live_dir)) = (
             std::fs::canonicalize(check_parent),
             std::fs::canonicalize(&self.paths.db_path),
-            std::fs::canonicalize(self.paths.db_path.parent().unwrap_or_else(|| Path::new("."))),
-        ) {
-            if dest_dir == live_dir && dest.file_name() == db_path.file_name() {
-                return Err(CortexError::validation(
-                    "backup destination must differ from the live database",
-                ));
-            }
+            std::fs::canonicalize(
+                self.paths
+                    .db_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new(".")),
+            ),
+        ) && dest_dir == live_dir
+            && dest.file_name() == db_path.file_name()
+        {
+            return Err(CortexError::validation(
+                "backup destination must differ from the live database",
+            ));
         }
         self.vacuum_into(dest)?;
         let outcome = (|| -> Result<BackupReport> {
-            let conn = Connection::open_with_flags(
-                dest,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?;
-            let integrity: String =
-                conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            let conn =
+                Connection::open_with_flags(dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
             if integrity != "ok" {
                 return Err(CortexError::Config(format!(
                     "backup integrity_check failed: {integrity}"
