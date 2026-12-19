@@ -354,10 +354,13 @@ impl Store {
         }
 
         let query = format!("{} {}", task, focus_files.join(" "));
+        let rrf_enabled = self.setting_bool("retrieval.rrf");
+        let rrf_k = self.setting_int("retrieval.rrf_k").clamp(1, 1000) as f32;
         let qvec = embed_text(&query);
         let fts_ids = self.fts_candidates(project_id, &query, 250);
         let fts_len = fts_ids.len();
         let mut lexical: HashMap<String, f32> = HashMap::new();
+        let mut lex_ranks: HashMap<String, usize> = HashMap::new();
         for (idx, id) in fts_ids.iter().enumerate() {
             let score = if fts_len <= 1 {
                 1.0
@@ -365,6 +368,7 @@ impl Store {
                 1.0 - (idx as f32 / (fts_len - 1) as f32) * 0.7
             };
             lexical.insert(id.clone(), score);
+            lex_ranks.insert(id.clone(), idx + 1);
         }
         struct LiteNode {
             id: String,
@@ -425,6 +429,23 @@ impl Store {
         let task_lower = task.to_lowercase();
         let focus_lower: Vec<String> = focus_files.iter().map(|f| normalize_lower(f)).collect();
         let query_tokens = query_tokens(&query);
+        let sem_ranks: HashMap<String, usize> = if rrf_enabled {
+            let mut order: Vec<usize> = (0..lite.len()).collect();
+            order.sort_by(|&a, &b| {
+                lite[b]
+                    .sem
+                    .partial_cmp(&lite[a].sem)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| lite[a].id.cmp(&lite[b].id))
+            });
+            let mut map = HashMap::new();
+            for (idx, &i) in order.iter().enumerate() {
+                map.insert(lite[i].id.clone(), idx + 1);
+            }
+            map
+        } else {
+            HashMap::new()
+        };
 
         let mut scored: Vec<(usize, f32)> = Vec::new();
         for (i, node) in lite.iter().enumerate() {
@@ -439,7 +460,15 @@ impl Store {
             }
             let sem = node.sem;
             let lex = node.lex;
-            let mut score = 0.42 * lex + 0.58 * sem;
+            let mut score = if rrf_enabled {
+                Store::rrf_normalized(
+                    rrf_k,
+                    lex_ranks.get(&node.id).copied(),
+                    sem_ranks.get(&node.id).copied(),
+                )
+            } else {
+                0.42 * lex + 0.58 * sem
+            };
             score += match node.kind {
                 NodeKind::DeadEnd => 0.12,
                 NodeKind::Decision => 0.055,

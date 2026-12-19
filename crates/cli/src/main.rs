@@ -148,10 +148,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run the built-in bilingual retrieval evaluation (Recall@5, MRR, pack recall)
+    /// Run the deterministic retrieval eval (fixed weights, or --ab vs RRF)
     Eval {
         #[arg(long)]
         json: bool,
+        /// A/B fixed weights vs RRF on the frozen fixture suite
+        #[arg(long)]
+        ab: bool,
     },
     /// Create (or reuse) the safe demo workspace + populated brain for exploring the GUI
     Demo {
@@ -2138,7 +2141,34 @@ fn run(cli: Cli) -> AnyResult<()> {
                 );
             }
         }
-        Command::Eval { json } => {
+        Command::Eval { json, ab } => {
+            if ab {
+                let report = cortex_core::eval::run_builtin_retrieval_ab()?;
+                if json {
+                    print_json(&serde_json::to_value(&report)?)?;
+                } else {
+                    println!(
+                        "Cortex retrieval eval A/B (fixed weights vs RRF k=60, frozen fixtures)"
+                    );
+                    println!(
+                        "  baseline : {}/{} fixtures, Recall@5 {:.3}, MRR {:.3}",
+                        report.baseline.passed,
+                        report.baseline.queries,
+                        report.baseline.recall_at_5,
+                        report.baseline.mrr
+                    );
+                    println!(
+                        "  RRF      : {}/{} fixtures, Recall@5 {:.3}, MRR {:.3}",
+                        report.rrf.passed,
+                        report.rrf.queries,
+                        report.rrf.recall_at_5,
+                        report.rrf.mrr
+                    );
+                    println!("  kept     : {}", report.kept);
+                    println!("  note     : {}", report.note);
+                }
+                return Ok(());
+            }
             let report = cortex_core::eval::run_builtin_retrieval_eval()?;
             if json {
                 print_json(&serde_json::to_value(&report)?)?;

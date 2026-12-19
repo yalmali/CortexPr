@@ -1803,6 +1803,20 @@ impl Store {
         }
     }
 
+    /// Reciprocal Rank Fusion normalized to [0, 1] (both rank-1 gives 1.0).
+    pub fn rrf_normalized(k: f32, lex_rank: Option<usize>, sem_rank: Option<usize>) -> f32 {
+        let k = k.max(1.0);
+        let mut total = 0.0f32;
+        if let Some(r) = lex_rank {
+            total += 1.0 / (k + r as f32);
+        }
+        if let Some(r) = sem_rank {
+            total += 1.0 / (k + r as f32);
+        }
+        let max = 2.0 / (k + 1.0);
+        (total / max).clamp(0.0, 1.0)
+    }
+
     pub fn hybrid_search(
         &self,
         project_id: &str,
@@ -1821,10 +1835,13 @@ impl Store {
             )));
         }
         let limit = limit.clamp(1, 50);
+        let rrf_enabled = self.setting_bool("retrieval.rrf");
+        let rrf_k = self.setting_int("retrieval.rrf_k").clamp(1, 1000) as f32;
         let qvec = embed_text(query);
         let fts_ids = self.fts_candidates(project_id, query, 200);
         let fts_len = fts_ids.len();
         let mut lexical: HashMap<&str, f32> = HashMap::new();
+        let mut lex_ranks: HashMap<&str, usize> = HashMap::new();
         for (idx, id) in fts_ids.iter().enumerate() {
             let score = if fts_len <= 1 {
                 1.0
@@ -1832,10 +1849,11 @@ impl Store {
                 1.0 - (idx as f32 / (fts_len - 1) as f32) * 0.7
             };
             lexical.insert(id.as_str(), score);
+            lex_ranks.insert(id.as_str(), idx + 1);
         }
         // Stream lightweight rows + raw (quantized) embedding blobs; score the
         // blob directly without decoding to Vec<f32> or loading full nodes.
-        let mut scored: Vec<(String, f32, f32, f32)> = Vec::new();
+        let mut raw: Vec<(String, f32, f32)> = Vec::new();
         if let Some(want_kind) = kind {
             let mut stmt = self.conn.prepare(
                 "SELECT n.id, n.kind, e.dim, e.vector FROM nodes n
@@ -1865,8 +1883,7 @@ impl Store {
                 if lex <= 0.0 && sem < 0.12 {
                     continue;
                 }
-                let score = (0.45 * lex + 0.55 * sem).clamp(0.0, 1.0);
-                scored.push((id, score, lex, sem));
+                raw.push((id, lex, sem));
             }
         } else {
             let mut stmt = self.conn.prepare(
@@ -1893,6 +1910,31 @@ impl Store {
                 if lex <= 0.0 && sem < 0.12 {
                     continue;
                 }
+                raw.push((id, lex, sem));
+            }
+        }
+        let mut scored: Vec<(String, f32, f32, f32)> = Vec::with_capacity(raw.len());
+        if rrf_enabled {
+            let mut order: Vec<usize> = (0..raw.len()).collect();
+            order.sort_by(|&a, &b| {
+                raw[b]
+                    .2
+                    .partial_cmp(&raw[a].2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| raw[a].0.cmp(&raw[b].0))
+            });
+            let mut sem_ranks: HashMap<String, usize> = HashMap::new();
+            for (idx, &i) in order.iter().enumerate() {
+                sem_ranks.insert(raw[i].0.clone(), idx + 1);
+            }
+            for (id, lex, sem) in raw {
+                let lr = lex_ranks.get(id.as_str()).copied();
+                let sr = sem_ranks.get(&id).copied();
+                let score = Self::rrf_normalized(rrf_k, lr, sr);
+                scored.push((id, score, lex, sem));
+            }
+        } else {
+            for (id, lex, sem) in raw {
                 let score = (0.45 * lex + 0.55 * sem).clamp(0.0, 1.0);
                 scored.push((id, score, lex, sem));
             }

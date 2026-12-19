@@ -138,14 +138,65 @@ pub fn fixture_hash() -> String {
     full_hash(FIXTURE_JSON.as_bytes())
 }
 
-/// Run the frozen deterministic retrieval evaluation in a throwaway database.
+/// Run the frozen deterministic retrieval evaluation in a throwaway database
+/// with the default fixed lexical/semantic weights.
 pub fn run_builtin_retrieval_eval() -> Result<EvalReport> {
+    run_eval_variant(false)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalAbReport {
+    pub baseline: EvalReport,
+    pub rrf: EvalReport,
+    pub recall_non_regression: bool,
+    pub mrr_non_regression: bool,
+    pub fixture_improvement: bool,
+    pub kept: bool,
+    pub note: String,
+}
+
+/// A/B the fixed weights against RRF (k default 60) on the frozen fixture suite.
+/// RRF is only "kept" when Recall@5 and MRR do not regress AND strict fixture
+/// pass count improves; it remains opt-in via `retrieval.rrf` regardless.
+pub fn run_builtin_retrieval_ab() -> Result<EvalAbReport> {
+    let baseline = run_eval_variant(false)?;
+    let rrf = run_eval_variant(true)?;
+    let recall_non_regression = rrf.recall_at_5 >= baseline.recall_at_5;
+    let mrr_non_regression = rrf.mrr >= baseline.mrr;
+    let fixture_improvement = rrf.passed > baseline.passed;
+    let kept = recall_non_regression && mrr_non_regression && fixture_improvement;
+    let note = format!(
+        "baseline: {}/{} fixtures, Recall@5 {:.3}, MRR {:.3}; RRF(k=60): {}/{} fixtures, Recall@5 {:.3}, MRR {:.3}; kept={} (requires no Recall/MRR regression and strict fixture improvement; flag retrieval.rrf stays opt-in)",
+        baseline.passed,
+        baseline.queries,
+        baseline.recall_at_5,
+        baseline.mrr,
+        rrf.passed,
+        rrf.queries,
+        rrf.recall_at_5,
+        rrf.mrr,
+        kept
+    );
+    Ok(EvalAbReport {
+        baseline,
+        rrf,
+        recall_non_regression,
+        mrr_non_regression,
+        fixture_improvement,
+        kept,
+        note,
+    })
+}
+
+fn run_eval_variant(rrf_enabled: bool) -> Result<EvalReport> {
     let started = Instant::now();
     let suite = eval_fixtures()?;
     let dir = std::env::temp_dir().join(format!("cortex-eval-{}", new_id("t")?));
     let result = (|| -> Result<EvalReport> {
         let paths = CorePaths::new(dir.join("data"));
         let store = Store::open(&paths)?;
+        store.set_setting_str("retrieval.rrf", if rrf_enabled { "true" } else { "false" })?;
         let ws = dir.join("workspace");
         fs::create_dir_all(&ws)?;
         let project = store.ensure_project_at(&ws)?;

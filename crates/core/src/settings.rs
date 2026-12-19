@@ -100,6 +100,22 @@ pub const SETTINGS: &[SettingDef] = &[
         true
     ),
     bool_setting!(
+        "retrieval.rrf",
+        "context",
+        "RRF hybrid fusion (A/B experiment)",
+        "Use Reciprocal Rank Fusion instead of fixed lexical/semantic weights in search and context packs. Off by default: keep only if frozen eval A/B shows non-regression + improvement.",
+        false
+    ),
+    int_setting!(
+        "retrieval.rrf_k",
+        "context",
+        "RRF smoothing constant k",
+        "Reciprocal Rank Fusion k constant (default 60 is a baseline to beat, not a law).",
+        60,
+        1,
+        1000
+    ),
+    bool_setting!(
         "code.enabled",
         "code",
         "Code brain",
