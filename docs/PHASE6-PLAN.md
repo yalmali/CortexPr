@@ -84,6 +84,8 @@ Evidence tags used below: `[M]` measured in this repo/machine · `[P]` primary s
 - **Host/review surfaces:** universal `cortex hook` adapter for Claude/Codex/Cursor, Squeeze, artifact spill, review/rules plane/diff_scope, docs/link checker, browser/computer-use adapters, desktop distribution (notarization/Authenticode/Homebrew/updater signing), pooled daemon, multi-device sync (Loro/iroh). Drop unless a real user problem appears.
 - **Formal/fuzz:** Kani spike, cargo-fuzz campaigns, cargo-mutants, Miri, Playwright+axe. Scheduled, not PR gates; adopt only with a clear failure mode.
 
+**Post-P1 trigger log (20 Dec 2026):** `usage.v2` opened from the real OpenCode SQLite export and implemented as read-only `cortex usage` (38-row fixture, local price table, cost/session reconciliation; live snapshot 18.7k rows in 0.46 s); the frozen-eval retrieval gap was closed by semantic-noise-floor + relative-BM25 precision gates with the fixture hash unchanged (14/14) and RRF still `kept=false`; truth model, CHDP-1, MCP 2026-07-28 (host auto-probe falls back to legacy 2025-11-25), memory/learning, portability, packaging/review surfaces and formal/fuzz remain gated with no trigger. See `STATUS.md` and `docs/ARCHITECTURE.md` §5.
+
 ---
 
 ## 5. Dropped from v3 (do not build)

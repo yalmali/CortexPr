@@ -1,0 +1,1011 @@
+{
+  "version": 1,
+  "description": "OpenCode SQLite usage normalizer fixtures: 38 raw rows across session_message (v2) and legacy message surfaces with dedupe/conflict/missing/invalid cases, 3 projects, synthetic $/token price reconciliation and session aggregate drift.",
+  "prices": {
+    "version": 1,
+    "as_of": "2026-12-20",
+    "source": "Cortex test fixture prices (USD per million tokens; reasoning billed at output rate unless reasoning_per_million is set)",
+    "entries": [
+      {
+        "provider": "p1",
+        "model": "m-cheap",
+        "input_per_million": 1.0,
+        "output_per_million": 2.0,
+        "cache_read_per_million": 0.1,
+        "cache_write_per_million": 0.5
+      },
+      {
+        "provider": "p2",
+        "model": "m-expensive",
+        "input_per_million": 10.0,
+        "output_per_million": 20.0,
+        "cache_read_per_million": 1.0,
+        "cache_write_per_million": 5.0
+      }
+    ]
+  },
+  "sessions_v2": [
+    {
+      "id": "ses_alpha",
+      "directory": "/work/alpha",
+      "aggregate": {
+        "cost": 12.565582999999998,
+        "tokens_input": 1005493,
+        "tokens_output": 2001815,
+        "tokens_reasoning": 300,
+        "tokens_cache_read": 3017000,
+        "tokens_cache_write": 600
+      }
+    },
+    {
+      "id": "ses_beta",
+      "directory": "/work/beta",
+      "aggregate": {
+        "cost": 0.5812,
+        "tokens_input": 4300,
+        "tokens_output": 1800,
+        "tokens_reasoning": 500,
+        "tokens_cache_read": 4000,
+        "tokens_cache_write": 1050
+      }
+    },
+    {
+      "id": "ses_noagg",
+      "directory": "/work/alpha",
+      "aggregate": null
+    }
+  ],
+  "sessions_legacy": [
+    {
+      "id": "ses_old",
+      "directory": "/work/legacy",
+      "aggregate": {
+        "cost": 0.04020000000000001,
+        "tokens_input": 2151,
+        "tokens_output": 531,
+        "tokens_reasoning": 100,
+        "tokens_cache_read": 1500,
+        "tokens_cache_write": 0
+      }
+    }
+  ],
+  "rows": [
+    {
+      "surface": "session_message",
+      "id": "m01",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000000,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 1000,
+          "output": 200,
+          "reasoning": 0,
+          "cache": {
+            "read": 5000,
+            "write": 100
+          }
+        },
+        "cost": 0.001,
+        "finish": "tool-calls"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m02",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000001,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 100,
+          "output": 50,
+          "reasoning": 300,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 0.0001,
+        "finish": "stop"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m03",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000002,
+      "data": {
+        "model": {
+          "providerID": "p2",
+          "id": "m-expensive"
+        },
+        "tokens": {
+          "input": 2000,
+          "output": 1000,
+          "reasoning": 0,
+          "cache": {
+            "read": 10000,
+            "write": 500
+          }
+        },
+        "cost": 0.05,
+        "finish": "stop"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m04",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000003,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 0.0,
+        "finish": "stop"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m05",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000004,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "cost": 0.01,
+        "finish": "error"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m06",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000005,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": "100",
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 0.0
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m07",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000006,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": -1,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 0.0
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m08",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000007,
+      "data": {
+        "tokens": {
+          "input": 500,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 0.0005
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m09",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000008,
+      "data": {
+        "providerID": "p1",
+        "modelID": "m-cheap",
+        "variant": "high",
+        "tokens": {
+          "input": 300,
+          "output": 100,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 0.0002
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m10",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000009,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 400,
+          "output": 50,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        }
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m11",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000010,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 10,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": "bad"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m12",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000011,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 100
+        },
+        "cost": 0.0001
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m13",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000012,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 1000000,
+          "output": 2000000,
+          "reasoning": 0,
+          "cache": {
+            "read": 3000000,
+            "write": 0
+          }
+        },
+        "cost": 12.5
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m14",
+      "session_id": "ses_alpha",
+      "type": "user",
+      "time_created": 1700000000013,
+      "data": {
+        "text": "hello"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m15",
+      "session_id": "ses_alpha",
+      "type": "synthetic",
+      "time_created": 1700000000014,
+      "data": {
+        "text": "summary"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m16",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000015,
+      "data": {
+        "model": {
+          "providerID": "p3",
+          "id": "m-unpriced"
+        },
+        "tokens": {
+          "input": 700,
+          "output": 300,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 0.001
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m17",
+      "session_id": "ses_beta",
+      "type": "assistant",
+      "time_created": 1700000000016,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 800,
+          "output": 200,
+          "reasoning": 0,
+          "cache": {
+            "read": 2000,
+            "write": 0
+          }
+        },
+        "cost": 0.0008,
+        "finish": "tool-calls"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m18",
+      "session_id": "ses_beta",
+      "type": "assistant",
+      "time_created": 1700000000017,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 400,
+          "output": 100,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 0.0004,
+        "finish": "stop"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m19",
+      "session_id": "ses_beta",
+      "type": "assistant",
+      "time_created": 1700000000018,
+      "data": {
+        "model": {
+          "providerID": "p2",
+          "id": "m-expensive"
+        },
+        "tokens": {
+          "input": 3000,
+          "output": 1500,
+          "reasoning": 500,
+          "cache": {
+            "read": 2000,
+            "write": 1000
+          }
+        },
+        "cost": 0.08,
+        "finish": "stop"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m20",
+      "session_id": "ses_beta",
+      "type": "assistant",
+      "time_created": 1700000000019,
+      "data": {
+        "model": {
+          "providerID": "p2",
+          "id": "m-expensive"
+        },
+        "cost": 0.02,
+        "finish": "error"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m21",
+      "session_id": "ses_beta",
+      "type": "user",
+      "time_created": 1700000000020,
+      "data": {
+        "text": "hi"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "dup_01",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000021,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 250,
+          "output": 50,
+          "reasoning": 0,
+          "cache": {
+            "read": 1000,
+            "write": 0
+          }
+        },
+        "cost": 0.00025
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "dup_02",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000022,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 123,
+          "output": 45,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 0.000123
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m24",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000023,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 1000,
+            "write": 0
+          }
+        },
+        "cost": 1e-05
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m25",
+      "session_id": "ses_alpha",
+      "type": "assistant",
+      "time_created": 1700000000024,
+      "data": {
+        "model": {
+          "providerID": "p2",
+          "id": "m-expensive"
+        },
+        "tokens": {
+          "input": 10,
+          "output": 20,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 0.0123,
+        "finish": "stop"
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m26",
+      "session_id": "ses_noagg",
+      "type": "assistant",
+      "time_created": 1700000000025,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 10,
+          "output": 5,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 1e-05
+      }
+    },
+    {
+      "surface": "session_message",
+      "id": "m27",
+      "session_id": "ses_noagg",
+      "type": "assistant",
+      "time_created": 1700000000026,
+      "data": {
+        "model": {
+          "providerID": "p1",
+          "id": "m-cheap",
+          "variant": "low"
+        },
+        "tokens": {
+          "input": 20,
+          "output": 5,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 2e-05
+      }
+    },
+    {
+      "surface": "message",
+      "id": "l01",
+      "session_id": "ses_old",
+      "time_created": 1700000000027,
+      "data": {
+        "role": "assistant",
+        "providerID": "p1",
+        "modelID": "m-cheap",
+        "variant": "low",
+        "tokens": {
+          "input": 100,
+          "output": 20,
+          "reasoning": 0,
+          "cache": {
+            "read": 500,
+            "write": 0
+          },
+          "total": 620
+        },
+        "cost": 0.0001,
+        "finish": "stop"
+      }
+    },
+    {
+      "surface": "message",
+      "id": "l02",
+      "session_id": "ses_old",
+      "time_created": 1700000000028,
+      "data": {
+        "role": "assistant",
+        "providerID": "p2",
+        "modelID": "m-expensive",
+        "tokens": {
+          "input": 2000,
+          "output": 500,
+          "reasoning": 100,
+          "cache": {
+            "read": 1000,
+            "write": 0
+          },
+          "total": 3600
+        },
+        "cost": 0.04,
+        "finish": "stop"
+      }
+    },
+    {
+      "surface": "message",
+      "id": "l03",
+      "session_id": "ses_old",
+      "time_created": 1700000000029,
+      "data": {
+        "role": "assistant",
+        "providerID": "p1",
+        "modelID": "m-cheap",
+        "cost": 0.01,
+        "finish": "error"
+      }
+    },
+    {
+      "surface": "message",
+      "id": "l04",
+      "session_id": "ses_old",
+      "time_created": 1700000000030,
+      "data": {
+        "role": "user",
+        "text": "hello"
+      }
+    },
+    {
+      "surface": "message",
+      "id": "dup_01",
+      "session_id": "ses_alpha",
+      "time_created": 1700000000031,
+      "data": {
+        "role": "assistant",
+        "providerID": "p1",
+        "modelID": "m-cheap",
+        "variant": "low",
+        "tokens": {
+          "input": 250,
+          "output": 50,
+          "reasoning": 0,
+          "cache": {
+            "read": 1000,
+            "write": 0
+          },
+          "total": 1300
+        },
+        "cost": 0.00025
+      }
+    },
+    {
+      "surface": "message",
+      "id": "dup_02",
+      "session_id": "ses_alpha",
+      "time_created": 1700000000032,
+      "data": {
+        "role": "assistant",
+        "providerID": "p1",
+        "modelID": "m-cheap",
+        "variant": "low",
+        "tokens": {
+          "input": 999,
+          "output": 45,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "total": 1044
+        },
+        "cost": 0.009
+      }
+    },
+    {
+      "surface": "message",
+      "id": "l07",
+      "session_id": "ses_alpha",
+      "time_created": 1700000000033,
+      "data": {
+        "role": "assistant",
+        "providerID": "p2",
+        "modelID": "m-expensive",
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "total": 0
+        },
+        "cost": 0.0
+      }
+    },
+    {
+      "surface": "message",
+      "id": "l08",
+      "session_id": "ses_old",
+      "time_created": 1700000000034,
+      "data": {
+        "role": "assistant",
+        "providerID": "p1",
+        "modelID": "m-cheap",
+        "tokens": {
+          "input": 50,
+          "output": 10,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "total": 60
+        }
+      }
+    },
+    {
+      "surface": "message",
+      "id": "l09",
+      "session_id": "ses_old",
+      "time_created": 1700000000035,
+      "data": {
+        "role": "assistant",
+        "model": {
+          "providerID": "p2",
+          "id": "m-expensive",
+          "variant": "max"
+        },
+        "tokens": {
+          "input": 1,
+          "output": 1,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "total": 2
+        },
+        "cost": 0.0001
+      }
+    },
+    {
+      "surface": "message",
+      "id": "l10",
+      "session_id": "ses_old",
+      "time_created": 1700000000036,
+      "data": {
+        "role": "assistant",
+        "providerID": "p1",
+        "modelID": "m-cheap",
+        "tokens": {
+          "input": -5,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "cost": 0.0
+      }
+    },
+    {
+      "surface": "message",
+      "id": "l11",
+      "session_id": "ses_old",
+      "time_created": 1700000000037,
+      "data": {
+        "role": "assistant",
+        "providerID": "p1",
+        "modelID": "m-cheap",
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "total": 0
+        },
+        "cost": 0.0
+      }
+    }
+  ],
+  "expected": {
+    "surfaces": [
+      "session_message",
+      "message"
+    ],
+    "normalized_messages": 26,
+    "skips": {
+      "duplicate_ids": 2,
+      "duplicate_conflicts": 1,
+      "missing_tokens": 3,
+      "invalid_tokens": 3,
+      "missing_model": 1,
+      "missing_cost": 3
+    },
+    "totals": {
+      "messages": 26,
+      "input_tokens": 1011874,
+      "output_tokens": 2004156,
+      "reasoning_tokens": 900,
+      "cache_read_tokens": 3022500,
+      "cache_write_tokens": 1600,
+      "total_tokens": 6041030,
+      "reported_cost_usd": 12.687012999999997,
+      "reported_cost_messages": 23,
+      "missing_cost_messages": 3,
+      "computed_cost_usd": 5.469962999999999,
+      "priced_messages": 24,
+      "unpriced_messages": 2,
+      "cache_hit_ratio": 0.7491868626954269
+    },
+    "projects": [
+      {
+        "project_dir": "/work/alpha",
+        "sessions": 2
+      },
+      {
+        "project_dir": "/work/beta",
+        "sessions": 1
+      },
+      {
+        "project_dir": "/work/legacy",
+        "sessions": 1
+      }
+    ],
+    "models": [
+      {
+        "provider": "p1",
+        "model": "m-cheap",
+        "variants": [
+          "high",
+          "low"
+        ],
+        "messages": 18
+      },
+      {
+        "provider": "p2",
+        "model": "m-expensive",
+        "variants": [
+          "max"
+        ],
+        "messages": 6
+      },
+      {
+        "provider": "p3",
+        "model": "m-unpriced",
+        "variants": [],
+        "messages": 1
+      },
+      {
+        "provider": "unknown",
+        "model": "unknown",
+        "variants": [],
+        "messages": 1
+      }
+    ],
+    "reconciliation": {
+      "compared_sessions": 3,
+      "matched_sessions": 2,
+      "mismatched_sessions": 1,
+      "sessions_without_aggregate": 1,
+      "sessions_with_messages": 4,
+      "delta": {
+        "input_tokens": -100,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": -50,
+        "total_tokens": -150,
+        "cost_usd": -0.5
+      },
+      "example_session": "ses_beta"
+    },
+    "cost_reconciliation": {
+      "compared_messages": 21,
+      "reported_cost_usd": 12.685512999999997,
+      "computed_cost_usd": 5.469383,
+      "delta_usd": 7.216129999999997,
+      "priced_messages_missing_cost": 3,
+      "unpriced_messages_with_reported_cost": 2
+    },
+    "filter_alpha": {
+      "normalized_messages": 18,
+      "skips": {
+        "duplicate_ids": 2,
+        "duplicate_conflicts": 1,
+        "missing_tokens": 1,
+        "invalid_tokens": 2,
+        "missing_model": 1,
+        "missing_cost": 2
+      },
+      "totals": {
+        "messages": 18,
+        "input_tokens": 1005523,
+        "output_tokens": 2001825,
+        "reasoning_tokens": 300,
+        "cache_read_tokens": 3017000,
+        "cache_write_tokens": 600,
+        "total_tokens": 6025248,
+        "reported_cost_usd": 12.565612999999997,
+        "reported_cost_messages": 16,
+        "missing_cost_messages": 2,
+        "computed_cost_usd": 5.357672999999998,
+        "priced_messages": 16,
+        "unpriced_messages": 2,
+        "cache_hit_ratio": 0.7500267866709526
+      },
+      "projects": [
+        "/work/alpha"
+      ]
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "as_of": "2026-12-20",
+  "source": "Local snapshot from the OpenCode model catalog (`models` output on 2026-12-20); USD per million tokens; unknown models remain unpriced",
+  "entries": [
+    {
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "input_per_million": 0.15,
+      "output_per_million": 0.6,
+      "cache_read_per_million": 0.003,
+      "cache_write_per_million": 0.0
+    },
+    {
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash-fast",
+      "input_per_million": 0.3,
+      "output_per_million": 1.2,
+      "cache_read_per_million": 0.006,
+      "cache_write_per_million": 0.0
+    },
+    {
+      "provider": "opencode-go",
+      "model": "minimax-m4",
+      "input_per_million": 0.8,
+      "output_per_million": 3.1,
+      "cache_read_per_million": 0.05,
+      "cache_write_per_million": 0.0
+    },
+    {
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "input_per_million": 0.15,
+      "output_per_million": 0.6,
+      "cache_read_per_million": 0.003,
+      "cache_write_per_million": 0.0
+    },
+    {
+      "provider": "deepseek",
+      "model": "deepseek-v4-pro",
+      "input_per_million": 0.66,
+      "output_per_million": 1.98,
+      "cache_read_per_million": 0.022,
+      "cache_write_per_million": 0.0
+    }
+  ]
+}

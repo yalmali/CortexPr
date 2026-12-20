@@ -1,0 +1,1024 @@
+//! P2 `usage.v2`: read-only normalizer for host-provided billed usage exports.
+//!
+//! Trigger: a real OpenCode local SQLite usage database exists. This module
+//! reads the two OpenCode storage surfaces (`session_message` v2 and legacy
+//! `message`), deduplicates overlapping message ids, normalizes tokens/cost
+//! per provider+model, reconciles against session aggregate columns and
+//! against a local price table, and reports all of it as **observed billed
+//! usage**. It never writes to the host database, never calls the network, and
+//! never sums observed billed usage with Cortex's measured/potential buckets.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{CortexError, Result};
+
+pub const DEFAULT_PRICES_JSON: &str = include_str!("../fixtures/prices-v1.json");
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PriceEntry {
+    pub provider: String,
+    pub model: String,
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    #[serde(default)]
+    pub cache_read_per_million: f64,
+    #[serde(default)]
+    pub cache_write_per_million: f64,
+    /// Defaults to `output_per_million` when omitted (reasoning tokens are
+    /// commonly billed at the output rate).
+    #[serde(default)]
+    pub reasoning_per_million: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PriceTable {
+    pub version: u32,
+    #[serde(default)]
+    pub as_of: String,
+    #[serde(default)]
+    pub source: String,
+    pub entries: Vec<PriceEntry>,
+}
+
+impl PriceTable {
+    pub fn builtin() -> Result<Self> {
+        Self::from_json_str(DEFAULT_PRICES_JSON)
+    }
+
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path).map_err(|e| {
+            CortexError::validation(format!("cannot read price table {}: {e}", path.display()))
+        })?;
+        Self::from_json_str(&text)
+    }
+
+    pub fn from_json_str(text: &str) -> Result<Self> {
+        let table: PriceTable = serde_json::from_str(text)
+            .map_err(|e| CortexError::validation(format!("invalid price table: {e}")))?;
+        table.validate()?;
+        Ok(table)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.version == 0 {
+            return Err(CortexError::validation("price table version must be >= 1"));
+        }
+        let mut seen = BTreeSet::new();
+        for e in &self.entries {
+            if e.provider.trim().is_empty() || e.model.trim().is_empty() {
+                return Err(CortexError::validation(
+                    "price table entry requires non-empty provider and model",
+                ));
+            }
+            let rates = [
+                e.input_per_million,
+                e.output_per_million,
+                e.cache_read_per_million,
+                e.cache_write_per_million,
+                e.reasoning_per_million.unwrap_or(0.0),
+            ];
+            if rates.iter().any(|r| !r.is_finite() || *r < 0.0) {
+                return Err(CortexError::validation(format!(
+                    "price table entry {}/{} has invalid rate",
+                    e.provider, e.model
+                )));
+            }
+            if !seen.insert((e.provider.clone(), e.model.clone())) {
+                return Err(CortexError::validation(format!(
+                    "duplicate price table entry {}/{}",
+                    e.provider, e.model
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn find(&self, provider: &str, model: &str) -> Option<&PriceEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.provider == provider && e.model == model)
+    }
+}
+
+impl PriceEntry {
+    pub fn compute_cost_usd(&self, tokens: &TokenCounts) -> f64 {
+        let reasoning_rate = self
+            .reasoning_per_million
+            .unwrap_or(self.output_per_million);
+        (tokens.input as f64 * self.input_per_million
+            + tokens.output as f64 * self.output_per_million
+            + tokens.reasoning as f64 * reasoning_rate
+            + tokens.cache_read as f64 * self.cache_read_per_million
+            + tokens.cache_write as f64 * self.cache_write_per_million)
+            / 1_000_000.0
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenCounts {
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+impl TokenCounts {
+    pub fn total(&self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.reasoning)
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+
+    fn add_assign(&mut self, other: &Self) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.reasoning = self.reasoning.saturating_add(other.reasoning);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecord {
+    pub message_id: String,
+    pub session_id: String,
+    pub project_dir: Option<String>,
+    pub surface: String,
+    pub provider: String,
+    pub model: String,
+    pub variant: Option<String>,
+    pub timestamp_ms: i64,
+    pub tokens: TokenCounts,
+    pub reported_cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSkips {
+    pub duplicate_ids: u64,
+    pub duplicate_conflicts: u64,
+    pub missing_tokens: u64,
+    pub invalid_tokens: u64,
+    pub missing_model: u64,
+    pub missing_cost: u64,
+    pub malformed_rows: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotals {
+    pub messages: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub reported_cost_usd: f64,
+    pub reported_cost_messages: u64,
+    pub missing_cost_messages: u64,
+    pub computed_cost_usd: f64,
+    pub priced_messages: u64,
+    pub unpriced_messages: u64,
+    /// `cache_read / (input + cache_read)` for this group (0 when empty).
+    pub cache_hit_ratio: f64,
+}
+
+impl UsageTotals {
+    fn add_record(&mut self, record: &UsageRecord, price: Option<&PriceEntry>) {
+        self.messages += 1;
+        self.input_tokens = self.input_tokens.saturating_add(record.tokens.input);
+        self.output_tokens = self.output_tokens.saturating_add(record.tokens.output);
+        self.reasoning_tokens = self
+            .reasoning_tokens
+            .saturating_add(record.tokens.reasoning);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(record.tokens.cache_read);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(record.tokens.cache_write);
+        self.total_tokens = self.total_tokens.saturating_add(record.tokens.total());
+        if let Some(cost) = record.reported_cost_usd {
+            self.reported_cost_usd += cost;
+            self.reported_cost_messages += 1;
+        } else {
+            self.missing_cost_messages += 1;
+        }
+        if let Some(entry) = price {
+            self.computed_cost_usd += entry.compute_cost_usd(&record.tokens);
+            self.priced_messages += 1;
+        } else {
+            self.unpriced_messages += 1;
+        }
+    }
+
+    fn finish(&mut self) {
+        let denom = self.input_tokens.saturating_add(self.cache_read_tokens);
+        self.cache_hit_ratio = if denom > 0 {
+            self.cache_read_tokens as f64 / denom as f64
+        } else {
+            0.0
+        };
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageProjectRow {
+    pub project_dir: String,
+    pub sessions: usize,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageModelRow {
+    pub provider: String,
+    pub model: String,
+    pub variants: Vec<String>,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDelta {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+}
+
+impl UsageDelta {
+    fn is_zero(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.reasoning_tokens == 0
+            && self.cache_read_tokens == 0
+            && self.cache_write_tokens == 0
+            && self.total_tokens == 0
+            && self.cost_usd.abs() <= 1e-9
+    }
+
+    fn add_assign(&mut self, other: &Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.cost_usd += other.cost_usd;
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAggregateMismatch {
+    pub session_id: String,
+    pub project_dir: Option<String>,
+    pub normalized_messages: u64,
+    pub delta: UsageDelta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageReconciliation {
+    pub sessions_with_messages: u64,
+    pub compared_sessions: u64,
+    pub matched_sessions: u64,
+    pub mismatched_sessions: u64,
+    pub sessions_without_aggregate: u64,
+    /// Sum of `normalized - session aggregate` across compared sessions.
+    pub delta: UsageDelta,
+    pub examples: Vec<SessionAggregateMismatch>,
+    pub examples_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostReconciliation {
+    pub compared_messages: u64,
+    pub reported_cost_usd: f64,
+    pub computed_cost_usd: f64,
+    /// `reported - computed` on priced messages that also carry reported cost.
+    pub delta_usd: f64,
+    pub priced_messages_missing_cost: u64,
+    pub unpriced_messages_with_reported_cost: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriceTableInfo {
+    pub version: u32,
+    pub as_of: String,
+    pub source: String,
+    pub entries: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageReport {
+    pub source: String,
+    pub surfaces: Vec<String>,
+    pub project_filter: Option<String>,
+    pub price_table: PriceTableInfo,
+    pub skips: UsageSkips,
+    pub totals: UsageTotals,
+    pub projects: Vec<UsageProjectRow>,
+    pub models: Vec<UsageModelRow>,
+    pub reconciliation: UsageReconciliation,
+    pub cost_reconciliation: CostReconciliation,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SessionAggregate {
+    cost: f64,
+    tokens: TokenCounts,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SessionInfo {
+    directory: Option<String>,
+    aggregate: Option<SessionAggregate>,
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        [table],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    let mut cols = Vec::new();
+    for r in rows {
+        cols.push(r?);
+    }
+    Ok(cols)
+}
+
+fn load_sessions(
+    conn: &Connection,
+    table: &str,
+    infos: &mut HashMap<String, SessionInfo>,
+) -> Result<bool> {
+    if !table_exists(conn, table)? {
+        return Ok(false);
+    }
+    let cols = table_columns(conn, table)?;
+    let has = |name: &str| cols.iter().any(|c| c == name);
+    if !has("id") || !has("directory") {
+        return Ok(true);
+    }
+    let agg_cols = [
+        "cost",
+        "tokens_input",
+        "tokens_output",
+        "tokens_reasoning",
+        "tokens_cache_read",
+        "tokens_cache_write",
+    ];
+    let select_cols: Vec<String> = agg_cols
+        .iter()
+        .map(|c| {
+            if has(c) {
+                (*c).to_string()
+            } else {
+                "NULL".to_string()
+            }
+        })
+        .collect();
+    let sql = format!(
+        "SELECT id, directory, {} FROM {table}",
+        select_cols.join(", ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<f64>>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+            r.get::<_, Option<i64>>(4)?,
+            r.get::<_, Option<i64>>(5)?,
+            r.get::<_, Option<i64>>(6)?,
+            r.get::<_, Option<i64>>(7)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, directory, cost, ti, to, tr, tcr, tcw) = row?;
+        let entry = infos.entry(id).or_default();
+        if entry.directory.is_none()
+            && let Some(dir) = directory
+            && !dir.trim().is_empty()
+        {
+            entry.directory = Some(dir);
+        }
+        if entry.aggregate.is_none() {
+            let all_null = cost.is_none()
+                && ti.is_none()
+                && to.is_none()
+                && tr.is_none()
+                && tcr.is_none()
+                && tcw.is_none();
+            if !all_null {
+                let to_u64 = |v: Option<i64>| -> u64 { v.unwrap_or(0).max(0) as u64 };
+                entry.aggregate = Some(SessionAggregate {
+                    cost: cost.unwrap_or(0.0).max(0.0),
+                    tokens: TokenCounts {
+                        input: to_u64(ti),
+                        output: to_u64(to),
+                        reasoning: to_u64(tr),
+                        cache_read: to_u64(tcr),
+                        cache_write: to_u64(tcw),
+                    },
+                });
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn normalize_path_for_compare(raw: &str) -> String {
+    let p = Path::new(raw);
+    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canon
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+struct Filter {
+    normalized: String,
+    cache: HashMap<String, bool>,
+}
+
+impl Filter {
+    fn new(path: &Path) -> Self {
+        Self {
+            normalized: normalize_path_for_compare(&path.to_string_lossy()),
+            cache: HashMap::new(),
+        }
+    }
+
+    fn matches(&mut self, dir: Option<&str>) -> bool {
+        let Some(dir) = dir else {
+            return false;
+        };
+        if let Some(hit) = self.cache.get(dir) {
+            return *hit;
+        }
+        let hit = normalize_path_for_compare(dir) == self.normalized;
+        self.cache.insert(dir.to_string(), hit);
+        hit
+    }
+}
+
+fn parse_token_counts(value: &Value) -> std::result::Result<TokenCounts, ()> {
+    let obj = value.as_object().ok_or(())?;
+    let get = |key: &str| -> std::result::Result<u64, ()> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(0),
+            Some(v) => v.as_u64().ok_or(()),
+        }
+    };
+    let input = get("input")?;
+    let output = get("output")?;
+    let reasoning = get("reasoning")?;
+    let (cache_read, cache_write) = match obj.get("cache") {
+        Some(Value::Object(cache)) => {
+            let get_c = |key: &str| -> std::result::Result<u64, ()> {
+                match cache.get(key) {
+                    None | Some(Value::Null) => Ok(0),
+                    Some(v) => v.as_u64().ok_or(()),
+                }
+            };
+            (get_c("read")?, get_c("write")?)
+        }
+        Some(Value::Null) | None => (get("cache_read")?, get("cache_write")?),
+        Some(_) => return Err(()),
+    };
+    Ok(TokenCounts {
+        input,
+        output,
+        reasoning,
+        cache_read,
+        cache_write,
+    })
+}
+
+fn parse_reported_cost(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(n)) => n.as_f64().filter(|c| c.is_finite() && *c >= 0.0),
+        _ => None,
+    }
+}
+
+fn parse_model(data: &Value) -> (String, String, Option<String>) {
+    let model_obj = data.get("model").and_then(|m| m.as_object());
+    let provider = model_obj
+        .and_then(|m| m.get("providerID"))
+        .or_else(|| data.get("providerID"))
+        .or_else(|| data.get("provider"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("unknown");
+    let model = model_obj
+        .and_then(|m| m.get("id"))
+        .or_else(|| data.get("modelID"))
+        .or_else(|| data.get("model"))
+        .and_then(|v| if v.is_string() { v.as_str() } else { None })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("unknown");
+    let variant = model_obj
+        .and_then(|m| m.get("variant"))
+        .or_else(|| data.get("variant"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string());
+    (provider.to_string(), model.to_string(), variant)
+}
+
+fn parse_fields(
+    surface: &str,
+    message_id: &str,
+    session_id: &str,
+    project_dir: Option<&str>,
+    time_created: i64,
+    data: &Value,
+) -> std::result::Result<UsageRecord, &'static str> {
+    let obj = data.as_object().ok_or("invalid_tokens")?;
+    let tokens_value = match obj.get("tokens") {
+        None | Some(Value::Null) => return Err("missing_tokens"),
+        Some(v) => v,
+    };
+    let tokens = parse_token_counts(tokens_value).map_err(|_| "invalid_tokens")?;
+    let (provider, model, variant) = parse_model(data);
+    let reported_cost_usd = parse_reported_cost(obj.get("cost"));
+    let timestamp_ms = if time_created > 0 {
+        time_created
+    } else {
+        obj.get("time")
+            .and_then(|t| t.get("created"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+    };
+    Ok(UsageRecord {
+        message_id: message_id.to_string(),
+        session_id: session_id.to_string(),
+        project_dir: project_dir.map(|s| s.to_string()),
+        surface: surface.to_string(),
+        provider,
+        model,
+        variant,
+        timestamp_ms,
+        tokens,
+        reported_cost_usd,
+    })
+}
+
+fn same_usage(a: &UsageRecord, b: &UsageRecord) -> bool {
+    a.session_id == b.session_id
+        && a.provider == b.provider
+        && a.model == b.model
+        && a.variant == b.variant
+        && a.tokens == b.tokens
+        && match (a.reported_cost_usd, b.reported_cost_usd) {
+            (Some(x), Some(y)) => (x - y).abs() <= 1e-12,
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+fn build_report(
+    records: &[UsageRecord],
+    skips: UsageSkips,
+    surfaces: Vec<String>,
+    sessions: &HashMap<String, SessionInfo>,
+    prices: &PriceTable,
+    project_filter: Option<String>,
+) -> UsageReport {
+    let mut totals = UsageTotals::default();
+    let mut projects: HashMap<String, (BTreeSet<String>, UsageTotals)> = HashMap::new();
+    let mut models: HashMap<(String, String), (BTreeSet<String>, UsageTotals)> = HashMap::new();
+    let mut by_session: HashMap<String, (u64, TokenCounts, f64)> = HashMap::new();
+
+    for record in records {
+        let price = prices.find(&record.provider, &record.model);
+        totals.add_record(record, price);
+        let project_dir = record
+            .project_dir
+            .clone()
+            .unwrap_or_else(|| "(unknown)".to_string());
+        let p = projects.entry(project_dir).or_default();
+        p.0.insert(record.session_id.clone());
+        p.1.add_record(record, price);
+        let m = models
+            .entry((record.provider.clone(), record.model.clone()))
+            .or_default();
+        if let Some(variant) = &record.variant {
+            m.0.insert(variant.clone());
+        }
+        m.1.add_record(record, price);
+        let s = by_session
+            .entry(record.session_id.clone())
+            .or_insert_with(|| (0, TokenCounts::default(), 0.0));
+        s.0 += 1;
+        s.1.add_assign(&record.tokens);
+        s.2 += record.reported_cost_usd.unwrap_or(0.0);
+    }
+    totals.finish();
+
+    let mut project_rows: Vec<UsageProjectRow> = projects
+        .into_iter()
+        .map(|(project_dir, (sessions, mut totals))| {
+            totals.finish();
+            UsageProjectRow {
+                project_dir,
+                sessions: sessions.len(),
+                totals,
+            }
+        })
+        .collect();
+    project_rows.sort_by(|a, b| {
+        b.totals
+            .total_tokens
+            .cmp(&a.totals.total_tokens)
+            .then_with(|| a.project_dir.cmp(&b.project_dir))
+    });
+
+    let mut model_rows: Vec<UsageModelRow> = models
+        .into_iter()
+        .map(|((provider, model), (variants, mut totals))| {
+            totals.finish();
+            UsageModelRow {
+                provider,
+                model,
+                variants: variants.into_iter().collect(),
+                totals,
+            }
+        })
+        .collect();
+    model_rows.sort_by(|a, b| {
+        b.totals
+            .total_tokens
+            .cmp(&a.totals.total_tokens)
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+
+    let mut reconciliation = UsageReconciliation {
+        sessions_with_messages: 0,
+        compared_sessions: 0,
+        matched_sessions: 0,
+        mismatched_sessions: 0,
+        sessions_without_aggregate: 0,
+        delta: UsageDelta::default(),
+        examples: Vec::new(),
+        examples_truncated: false,
+    };
+    let mut session_ids: Vec<&String> = by_session.keys().collect();
+    session_ids.sort();
+    const MAX_EXAMPLES: usize = 10;
+    for sid in session_ids {
+        let (messages, tokens, reported_cost) = &by_session[sid];
+        reconciliation.sessions_with_messages += 1;
+        let agg = sessions.get(sid).and_then(|info| info.aggregate.as_ref());
+        let Some(agg) = agg else {
+            reconciliation.sessions_without_aggregate += 1;
+            continue;
+        };
+        reconciliation.compared_sessions += 1;
+        let delta = UsageDelta {
+            input_tokens: tokens.input as i64 - agg.tokens.input as i64,
+            output_tokens: tokens.output as i64 - agg.tokens.output as i64,
+            reasoning_tokens: tokens.reasoning as i64 - agg.tokens.reasoning as i64,
+            cache_read_tokens: tokens.cache_read as i64 - agg.tokens.cache_read as i64,
+            cache_write_tokens: tokens.cache_write as i64 - agg.tokens.cache_write as i64,
+            total_tokens: tokens.total() as i64 - agg.tokens.total() as i64,
+            cost_usd: *reported_cost - agg.cost,
+        };
+        reconciliation.delta.add_assign(&delta);
+        if delta.is_zero() {
+            reconciliation.matched_sessions += 1;
+        } else {
+            reconciliation.mismatched_sessions += 1;
+            if reconciliation.examples.len() < MAX_EXAMPLES {
+                reconciliation.examples.push(SessionAggregateMismatch {
+                    session_id: sid.clone(),
+                    project_dir: sessions.get(sid).and_then(|s| s.directory.clone()),
+                    normalized_messages: *messages,
+                    delta,
+                });
+            } else {
+                reconciliation.examples_truncated = true;
+            }
+        }
+    }
+
+    let mut cost_reconciliation = CostReconciliation {
+        compared_messages: 0,
+        reported_cost_usd: 0.0,
+        computed_cost_usd: 0.0,
+        delta_usd: 0.0,
+        priced_messages_missing_cost: 0,
+        unpriced_messages_with_reported_cost: 0,
+    };
+    for record in records {
+        let Some(entry) = prices.find(&record.provider, &record.model) else {
+            if record.reported_cost_usd.is_some() {
+                cost_reconciliation.unpriced_messages_with_reported_cost += 1;
+            }
+            continue;
+        };
+        let Some(reported) = record.reported_cost_usd else {
+            cost_reconciliation.priced_messages_missing_cost += 1;
+            continue;
+        };
+        cost_reconciliation.compared_messages += 1;
+        cost_reconciliation.reported_cost_usd += reported;
+        cost_reconciliation.computed_cost_usd += entry.compute_cost_usd(&record.tokens);
+    }
+    cost_reconciliation.delta_usd =
+        cost_reconciliation.reported_cost_usd - cost_reconciliation.computed_cost_usd;
+
+    UsageReport {
+        source: "opencode-sqlite".to_string(),
+        surfaces,
+        project_filter,
+        price_table: PriceTableInfo {
+            version: prices.version,
+            as_of: prices.as_of.clone(),
+            source: prices.source.clone(),
+            entries: prices.entries.len(),
+        },
+        skips,
+        totals,
+        projects: project_rows,
+        models: model_rows,
+        reconciliation,
+        cost_reconciliation,
+        note: "Observed billed usage only (read-only host export); never summed with measured-in-process or potential savings. Cost delta = reported - computed on priced messages that carry reported cost; unknown models stay unpriced.".to_string(),
+    }
+}
+
+/// Read an OpenCode SQLite usage database read-only and build a normalized,
+/// reconciled report. The host database is never modified.
+pub fn read_opencode_usage(
+    db_path: &Path,
+    filter_project: Option<&Path>,
+    prices: &PriceTable,
+) -> Result<UsageReport> {
+    if !db_path.is_file() {
+        return Err(CortexError::validation(format!(
+            "OpenCode database not found: {}",
+            db_path.display()
+        )));
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
+        CortexError::validation(format!(
+            "cannot open OpenCode database read-only at {}: {e}",
+            db_path.display()
+        ))
+    })?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+
+    let has_v2 = table_exists(&conn, "session_message")?;
+    let has_legacy = table_exists(&conn, "message")?;
+    if !has_v2 && !has_legacy {
+        return Err(CortexError::validation(
+            "not an OpenCode usage database: missing session_message and message tables",
+        ));
+    }
+    let mut sessions: HashMap<String, SessionInfo> = HashMap::new();
+    let has_v2_sessions = load_sessions(&conn, "session_v2", &mut sessions)?;
+    let has_legacy_sessions = load_sessions(&conn, "session", &mut sessions)?;
+    let _ = (has_v2_sessions, has_legacy_sessions);
+
+    let mut filter = filter_project.map(Filter::new);
+    let session_included = |session_id: &str, filter: &mut Option<Filter>| -> bool {
+        match filter {
+            None => true,
+            Some(f) => {
+                let dir = sessions
+                    .get(session_id)
+                    .and_then(|s| s.directory.as_deref());
+                f.matches(dir)
+            }
+        }
+    };
+
+    let mut surfaces = Vec::new();
+    if has_v2 {
+        surfaces.push("session_message".to_string());
+    }
+    if has_legacy {
+        surfaces.push("message".to_string());
+    }
+    let mut skips = UsageSkips::default();
+    let mut records: Vec<UsageRecord> = Vec::new();
+    let mut seen: HashMap<String, Option<UsageRecord>> = HashMap::new();
+
+    if has_v2 {
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, type, time_created, data FROM session_message WHERE type = 'assistant'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, session_id, _kind, time_created, data_text) = row?;
+            if !session_included(&session_id, &mut filter) {
+                continue;
+            }
+            let data: Value = match serde_json::from_str(&data_text) {
+                Ok(v) => v,
+                Err(_) => {
+                    skips.malformed_rows += 1;
+                    continue;
+                }
+            };
+            let project_dir = sessions
+                .get(&session_id)
+                .and_then(|s| s.directory.as_deref());
+            let parsed = parse_fields(
+                "session_message",
+                &id,
+                &session_id,
+                project_dir,
+                time_created,
+                &data,
+            );
+            match parsed {
+                Ok(record) => {
+                    if seen.contains_key(&id) {
+                        skips.duplicate_ids += 1;
+                        if let Some(Some(prev)) = seen.get(&id)
+                            && !same_usage(prev, &record)
+                        {
+                            skips.duplicate_conflicts += 1;
+                        }
+                        continue;
+                    }
+                    if record.provider == "unknown" || record.model == "unknown" {
+                        skips.missing_model += 1;
+                    }
+                    if record.reported_cost_usd.is_none() {
+                        skips.missing_cost += 1;
+                    }
+                    seen.insert(id, Some(record.clone()));
+                    records.push(record);
+                }
+                Err("missing_tokens") => {
+                    seen.entry(id).or_insert(None);
+                    skips.missing_tokens += 1;
+                }
+                Err("invalid_tokens") => {
+                    seen.entry(id).or_insert(None);
+                    skips.invalid_tokens += 1;
+                }
+                Err(_) => {
+                    skips.malformed_rows += 1;
+                }
+            }
+        }
+    }
+
+    if has_legacy {
+        let mut stmt = conn.prepare("SELECT id, session_id, time_created, data FROM message")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, session_id, time_created, data_text) = row?;
+            if !session_included(&session_id, &mut filter) {
+                continue;
+            }
+            let data: Value = match serde_json::from_str(&data_text) {
+                Ok(v) => v,
+                Err(_) => {
+                    skips.malformed_rows += 1;
+                    continue;
+                }
+            };
+            if data.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+                continue;
+            }
+            let project_dir = sessions
+                .get(&session_id)
+                .and_then(|s| s.directory.as_deref());
+            if seen.contains_key(&id) {
+                skips.duplicate_ids += 1;
+                if let Some(Some(prev)) = seen.get(&id)
+                    && let Ok(candidate) = parse_fields(
+                        "message",
+                        &id,
+                        &session_id,
+                        project_dir,
+                        time_created,
+                        &data,
+                    )
+                    && !same_usage(prev, &candidate)
+                {
+                    skips.duplicate_conflicts += 1;
+                }
+                continue;
+            }
+            let parsed = parse_fields(
+                "message",
+                &id,
+                &session_id,
+                project_dir,
+                time_created,
+                &data,
+            );
+            match parsed {
+                Ok(record) => {
+                    if record.provider == "unknown" || record.model == "unknown" {
+                        skips.missing_model += 1;
+                    }
+                    if record.reported_cost_usd.is_none() {
+                        skips.missing_cost += 1;
+                    }
+                    seen.insert(id, Some(record.clone()));
+                    records.push(record);
+                }
+                Err("missing_tokens") => {
+                    seen.insert(id, None);
+                    skips.missing_tokens += 1;
+                }
+                Err("invalid_tokens") => {
+                    seen.insert(id, None);
+                    skips.invalid_tokens += 1;
+                }
+                Err(_) => {
+                    skips.malformed_rows += 1;
+                }
+            }
+        }
+    }
+
+    Ok(build_report(
+        &records,
+        skips,
+        surfaces,
+        &sessions,
+        prices,
+        filter_project.map(|p| p.display().to_string()),
+    ))
+}
+
+/// Default OpenCode database path for this platform (read-only source).
+pub fn default_opencode_db_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("OPENCODE_DB") {
+        let p = PathBuf::from(explicit);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    let base = if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        PathBuf::from(xdg)
+    } else {
+        PathBuf::from(std::env::var_os("HOME")?).join(".local/share")
+    };
+    Some(base.join("opencode/opencode.db"))
+}

@@ -16,6 +16,7 @@ use cortex_core::mcp::serve_stdio;
 use cortex_core::model::{NodeKind, Project, RememberInput, SearchHit};
 use cortex_core::opencode_plugin::{install_opencode_plugin, remove_opencode_plugin};
 use cortex_core::store::Store;
+use cortex_core::usage::{PriceTable, UsageReport, default_opencode_db_path, read_opencode_usage};
 use cortex_core::util::iso_from_ms;
 use serde_json::{Value, json};
 
@@ -182,6 +183,17 @@ enum Command {
         limit: usize,
         #[arg(long)]
         reset: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Observed billed usage report (P2 usage.v2): read-only OpenCode SQLite import, local price table, reconciliation
+    Usage {
+        /// OpenCode SQLite database path (default: $OPENCODE_DB or ~/.local/share/opencode/opencode.db)
+        #[arg(long)]
+        opencode_db: Option<PathBuf>,
+        /// Override the built-in local price table (JSON)
+        #[arg(long)]
+        prices: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -1687,6 +1699,30 @@ fn run(cli: Cli) -> AnyResult<()> {
                 }
             }
         }
+        Command::Usage {
+            opencode_db,
+            prices,
+            json,
+        } => {
+            let db_path = match opencode_db {
+                Some(p) => p,
+                None => default_opencode_db_path().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "cannot determine OpenCode database path; pass --opencode-db <path>"
+                    )
+                })?,
+            };
+            let price_table = match prices {
+                Some(p) => PriceTable::from_path(&p)?,
+                None => PriceTable::builtin()?,
+            };
+            let report = read_opencode_usage(&db_path, cli.project_dir.as_deref(), &price_table)?;
+            if json {
+                print_json(&serde_json::to_value(&report)?)?;
+            } else {
+                print_usage_report(&report, &db_path);
+            }
+        }
         Command::Ext { action } => {
             let ipaths = IntegrationPaths::from_env();
             match action {
@@ -2308,6 +2344,163 @@ fn print_ext_report(
 fn print_json(v: &Value) -> AnyResult<()> {
     println!("{}", serde_json::to_string_pretty(v)?);
     Ok(())
+}
+
+fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn print_usage_report(report: &UsageReport, db_path: &std::path::Path) {
+    println!(
+        "Cortex usage — observed billed (read-only OpenCode SQLite: {})",
+        db_path.display()
+    );
+    println!(
+        "  source          : {} (surfaces: {}; filter: {})",
+        report.source,
+        report.surfaces.join(", "),
+        report.project_filter.as_deref().unwrap_or("all projects")
+    );
+    println!(
+        "  price table     : v{} as of {} ({} entries)",
+        report.price_table.version,
+        if report.price_table.as_of.is_empty() {
+            "unknown"
+        } else {
+            &report.price_table.as_of
+        },
+        report.price_table.entries
+    );
+    let s = &report.skips;
+    println!(
+        "  normalized rows : {} assistant messages | skipped: duplicate={} (conflicts={}), missing_tokens={}, invalid_tokens={}, missing_model={}, missing_cost={}, malformed={}",
+        group_digits(report.totals.messages),
+        s.duplicate_ids,
+        s.duplicate_conflicts,
+        s.missing_tokens,
+        s.invalid_tokens,
+        s.missing_model,
+        s.missing_cost,
+        s.malformed_rows
+    );
+    let t = &report.totals;
+    println!(
+        "  tokens          : total {} (input {}; output {}; reasoning {}; cache read {}; cache write {}) | cache hit ratio {:.1}%",
+        group_digits(t.total_tokens),
+        group_digits(t.input_tokens),
+        group_digits(t.output_tokens),
+        group_digits(t.reasoning_tokens),
+        group_digits(t.cache_read_tokens),
+        group_digits(t.cache_write_tokens),
+        t.cache_hit_ratio * 100.0
+    );
+    println!(
+        "  reported cost   : ${:.4} on {} message(s) ({} missing cost)",
+        t.reported_cost_usd,
+        group_digits(t.reported_cost_messages),
+        t.missing_cost_messages
+    );
+    println!(
+        "  list-price est  : ${:.4} on {} priced message(s) ({} unpriced)",
+        t.computed_cost_usd,
+        group_digits(t.priced_messages),
+        t.unpriced_messages
+    );
+    let c = &report.cost_reconciliation;
+    println!(
+        "  cost reconcile  : {} compared | reported ${:.4} vs computed ${:.4} | delta ${:+.4} | {} priced missing cost | {} unpriced with reported cost",
+        c.compared_messages,
+        c.reported_cost_usd,
+        c.computed_cost_usd,
+        c.delta_usd,
+        c.priced_messages_missing_cost,
+        c.unpriced_messages_with_reported_cost
+    );
+    let r = &report.reconciliation;
+    println!(
+        "  session reconcile: {} compared, {} matched, {} mismatched, {} without aggregate | delta cost ${:+.4}, tokens {:+.0}",
+        r.compared_sessions,
+        r.matched_sessions,
+        r.mismatched_sessions,
+        r.sessions_without_aggregate,
+        r.delta.cost_usd,
+        r.delta.total_tokens as f64
+    );
+    for ex in r.examples.iter().take(3) {
+        println!(
+            "    - [{}] {}: {} msg, delta cost ${:+.4}, tokens {:+.0} (input {:+.0}, cache_write {:+.0})",
+            ex.session_id,
+            ex.project_dir.as_deref().unwrap_or("(unknown)"),
+            ex.normalized_messages,
+            ex.delta.cost_usd,
+            ex.delta.total_tokens as f64,
+            ex.delta.input_tokens as f64,
+            ex.delta.cache_write_tokens as f64
+        );
+    }
+    if r.examples_truncated || r.examples.len() > 3 {
+        println!(
+            "    ... {} mismatched session(s) total; use --json for bounded examples",
+            r.mismatched_sessions
+        );
+    }
+    println!(
+        "  projects (top {} by total tokens):",
+        report.projects.len().min(10)
+    );
+    for row in report.projects.iter().take(10) {
+        println!(
+            "   - {}: {} session(s), {} msg, {} tokens, reported ${:.4}, computed ${:.4}",
+            row.project_dir,
+            row.sessions,
+            group_digits(row.totals.messages),
+            group_digits(row.totals.total_tokens),
+            row.totals.reported_cost_usd,
+            row.totals.computed_cost_usd
+        );
+    }
+    if report.projects.len() > 10 {
+        println!(
+            "   ... {} more project group(s); use --json",
+            report.projects.len() - 10
+        );
+    }
+    println!(
+        "  models (top {} by total tokens):",
+        report.models.len().min(10)
+    );
+    for row in report.models.iter().take(10) {
+        let variants = if row.variants.is_empty() {
+            "-".to_string()
+        } else {
+            row.variants.join(",")
+        };
+        println!(
+            "   - {}/{} [{}]: {} msg, {} tokens, reported ${:.4}, computed ${:.4}",
+            row.provider,
+            row.model,
+            variants,
+            group_digits(row.totals.messages),
+            group_digits(row.totals.total_tokens),
+            row.totals.reported_cost_usd,
+            row.totals.computed_cost_usd
+        );
+    }
+    if report.models.len() > 10 {
+        println!(
+            "   ... {} more model group(s); use --json",
+            report.models.len() - 10
+        );
+    }
+    println!("  note            : {}", report.note);
 }
 
 fn indent(text: &str, spaces: usize) -> String {

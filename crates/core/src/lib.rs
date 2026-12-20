@@ -27,6 +27,7 @@ pub mod savings;
 pub mod settings;
 pub mod skills;
 pub mod store;
+pub mod usage;
 pub mod util;
 
 pub use config::CorePaths;
