@@ -78,9 +78,20 @@ pub struct GraphEdge {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphData {
+    /// Number of nodes in the payload (capped at [`GRAPH_MAX_NODES`]).
+    pub shown: usize,
+    /// Number of nodes the project actually holds.
+    pub total: usize,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
 }
+
+/// Upper bound for nodes in one brain-map payload. The renderer draws an
+/// instanced scene, so a bounded, explicitly reported view keeps the JSON
+/// payload and the frame time predictable on large projects. 3 000 nodes keep
+/// the serialized payload around 1.35 MB at the worst case measured
+/// (25k-node project, 120-char summaries) — see `crates/core/tests/perf_graph.rs`.
+pub const GRAPH_MAX_NODES: usize = 3_000;
 
 /// Deterministic 3D position inside a stylised brain volume. Nodes cluster in
 /// anatomically inspired regions by kind; mirrored hemispheres are chosen by a
@@ -117,51 +128,136 @@ pub fn brain_position(id: &str, kind: NodeKind) -> [f32; 3] {
 
 pub fn graph_data(store: &Store, project_id: &str) -> Result<GraphData> {
     store.require_project(project_id)?;
-    let nodes = store.all_nodes(project_id)?;
-    let edges = store.all_edges(project_id)?;
-    let mut degree: HashMap<&str, u32> = HashMap::new();
-    for e in &edges {
-        *degree.entry(e.from_id.as_str()).or_insert(0) += 1;
-        *degree.entry(e.to_id.as_str()).or_insert(0) += 1;
+    // Light rows only: the old path loaded every node's full `content` and
+    // `meta` (a 25k-node project serialized megabytes of memory text into the
+    // webview). The summary falls back to a short SQL prefix instead.
+    let total: i64 = store.conn().query_row(
+        "SELECT COUNT(*) FROM nodes WHERE project_id = ?1",
+        rusqlite::params![project_id],
+        |r| r.get(0),
+    )?;
+    let total = total.max(0) as usize;
+    let mut stmt = store.conn().prepare(
+        "SELECT id, kind, title,
+                COALESCE(summary, substr(content, 1, 240)),
+                status, COALESCE(confidence, 0.5), file_path, source_url,
+                importance, access_count, created_at, updated_at, tags
+         FROM nodes
+         WHERE project_id = ?1
+         ORDER BY importance DESC, updated_at DESC, id
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![project_id, GRAPH_MAX_NODES as i64], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, f64>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, f64>(8)?,
+            r.get::<_, i64>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, i64>(11)?,
+            r.get::<_, String>(12)?,
+        ))
+    })?;
+    let mut graph_nodes: Vec<GraphNode> = Vec::new();
+    for row in rows {
+        let (
+            id,
+            kind_str,
+            title,
+            summary,
+            status,
+            confidence,
+            file_path,
+            source_url,
+            importance,
+            access_count,
+            created_at,
+            updated_at,
+            tags_json,
+        ) = row?;
+        let kind = NodeKind::parse(&kind_str).unwrap_or(NodeKind::Note);
+        // Summary prefix only: the brain map shows a short line per node and
+        // the full text is available through `node_detail`.
+        let summary = summary
+            .map(|s| crate::util::truncate_words(&collapse_ws(&s), 120))
+            .unwrap_or_default();
+        let pos = brain_position(&id, kind);
+        graph_nodes.push(GraphNode {
+            id,
+            kind: kind.as_str().to_string(),
+            title,
+            summary,
+            status,
+            confidence,
+            region: kind.region().to_string(),
+            pos,
+            importance,
+            degree: 0,
+            tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+            file_path,
+            source_url,
+            created_at,
+            updated_at,
+            access_count,
+        });
     }
-    let graph_nodes: Vec<GraphNode> = nodes
-        .iter()
-        .map(|n| GraphNode {
-            id: n.id.clone(),
-            kind: n.kind.as_str().to_string(),
-            title: n.title.clone(),
-            summary: n
-                .summary
-                .clone()
-                .unwrap_or_else(|| crate::util::truncate_words(&collapse_ws(&n.content), 180)),
-            status: n.status.clone(),
-            confidence: n.confidence.unwrap_or(0.5),
-            region: n.kind.region().to_string(),
-            pos: brain_position(&n.id, n.kind),
-            importance: n.importance,
-            degree: *degree.get(n.id.as_str()).unwrap_or(&0),
-            tags: n.tags.clone(),
-            file_path: n.file_path.clone(),
-            source_url: n.source_url.clone(),
-            created_at: n.created_at,
-            updated_at: n.updated_at,
-            access_count: n.access_count,
-        })
-        .collect();
+    drop(stmt);
+
+    // Only edges whose endpoints are both visible; degree is computed on the
+    // visible subgraph so the renderer shows what it actually draws.
+    let mut edge_stmt = store.conn().prepare(
+        "WITH kept(id) AS (
+             SELECT id FROM nodes WHERE project_id = ?1
+             ORDER BY importance DESC, updated_at DESC, id LIMIT ?2
+         )
+         SELECT e.id, e.from_id, e.to_id, e.relation, e.weight, e.note
+         FROM edges e
+         JOIN kept kf ON kf.id = e.from_id
+         JOIN kept kt ON kt.id = e.to_id
+         WHERE e.project_id = ?1",
+    )?;
+    let edge_rows =
+        edge_stmt.query_map(rusqlite::params![project_id, GRAPH_MAX_NODES as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+    let mut degree: HashMap<String, u32> = HashMap::new();
+    let mut edges: Vec<(i64, String, String, String, f64, Option<String>)> = Vec::new();
+    for row in edge_rows {
+        let (id, from_id, to_id, relation, weight, note) = row?;
+        *degree.entry(from_id.clone()).or_insert(0) += 1;
+        *degree.entry(to_id.clone()).or_insert(0) += 1;
+        edges.push((id, from_id, to_id, relation, weight, note));
+    }
+    for node in &mut graph_nodes {
+        node.degree = degree.get(&node.id).copied().unwrap_or(0);
+    }
 
     // If a project grows huge, keep the strongest edges so the renderer stays
     // fluid; explicit links always win over semantic similarity edges.
     let max_edges = 12_000usize;
     let mut graph_edges: Vec<GraphEdge> = edges
-        .iter()
-        .map(|e| GraphEdge {
-            id: e.id,
-            source: e.from_id.clone(),
-            target: e.to_id.clone(),
-            relation: e.relation.clone(),
-            weight: e.weight,
-            semantic: e.relation == SEMANTIC_RELATION,
-            note: e.note.clone(),
+        .into_iter()
+        .map(|(id, from_id, to_id, relation, weight, note)| GraphEdge {
+            id,
+            source: from_id,
+            target: to_id,
+            semantic: relation == SEMANTIC_RELATION,
+            relation,
+            weight,
+            note,
         })
         .collect();
     if graph_edges.len() > max_edges {
@@ -177,6 +273,8 @@ pub fn graph_data(store: &Store, project_id: &str) -> Result<GraphData> {
         graph_edges.truncate(max_edges);
     }
     Ok(GraphData {
+        shown: graph_nodes.len(),
+        total,
         nodes: graph_nodes,
         edges: graph_edges,
     })
