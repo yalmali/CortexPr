@@ -24,6 +24,7 @@ pub const MAX_TITLE_CHARS: usize = 300;
 pub const MAX_CONTENT_CHARS: usize = 32_000;
 pub const MAX_SUMMARY_CHARS: usize = 1_000;
 pub const MAX_QUERY_CHARS: usize = 800;
+pub const MAX_SEARCH_LIMIT: usize = 25;
 const SEMANTIC_EDGE_THRESHOLD: f32 = 0.34;
 /// Minimum cosine for a semantic-only candidate (no lexical FTS hit) to enter
 /// search results or a context pack. Signed feature-hash embeddings produce a
@@ -1869,7 +1870,7 @@ impl Store {
                 "query too long (max {MAX_QUERY_CHARS} chars)"
             )));
         }
-        let limit = limit.clamp(1, 50);
+        let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
         let rrf_enabled = self.setting_bool("retrieval.rrf");
         let rrf_k = self.setting_int("retrieval.rrf_k").clamp(1, 1000) as f32;
         let qvec = embed_text(query);
