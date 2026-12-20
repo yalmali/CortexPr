@@ -268,12 +268,15 @@ pub struct SettingItem {
 
 impl Store {
     fn stored_setting(&self, key: &str) -> Result<Option<Value>> {
+        use rusqlite::OptionalExtension;
         let raw: Option<String> = self
             .conn
             .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
                 r.get(0)
             })
-            .ok();
+            .optional()?;
+        // Corrupt/edited JSON falls back to the safe default, but real database
+        // errors are propagated instead of being silently hidden.
         match raw {
             Some(text) => Ok(serde_json::from_str(&text).ok()),
             None => Ok(None),

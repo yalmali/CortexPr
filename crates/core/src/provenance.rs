@@ -147,6 +147,9 @@ fn confined_file(root: &str, reference: &str) -> Option<(std::path::PathBuf, fs:
         .split(['/', '\\'])
         .filter(|c| !c.is_empty() && *c != ".")
     {
+        if cfg!(windows) && crate::util::windows_component_invalid(component).is_some() {
+            return None;
+        }
         current.push(component);
         let meta = fs::symlink_metadata(&current).ok()?;
         if meta.file_type().is_symlink() {
@@ -254,6 +257,18 @@ fn stored_metadata(stored: &str) -> Option<(u64, u128, &str)> {
     Some((len, mtime, hash))
 }
 
+/// On Windows, writes within the filesystem timestamp tick (NTFS ~15 ms;
+/// FAT/exFAT up to 2 s) can keep the stored mtime even though content and size
+/// changed. Near the stored timestamp, require a content-hash check instead of
+/// trusting the metadata fast path.
+fn recent_windows_timestamp(mtime: u128) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let now_ns = u128::from(crate::util::now_ms().max(0) as u64).saturating_mul(1_000_000);
+    now_ns.saturating_sub(mtime) < 3_000_000_000
+}
+
 /// True when a stored fingerprint no longer matches the file on disk (or the
 /// file can no longer be fingerprinted). Nodes without a stored fingerprint are
 /// never reported stale. Unchanged size+mtime avoids re-reading the file; when
@@ -263,7 +278,7 @@ pub fn file_changed(root_path: Option<&str>, file_path: &str, stored: &str) -> b
         return true;
     };
     if let Some((len, mtime, stored_hash)) = stored_metadata(stored) {
-        if meta.len() == len && mtime_ns(&meta) == mtime {
+        if meta.len() == len && mtime_ns(&meta) == mtime && !recent_windows_timestamp(mtime) {
             return false;
         }
         let Ok(bytes) = fs::read(&path) else {
@@ -305,6 +320,29 @@ mod tests {
         assert!(compute_provenance(Some(&root), "", Some("ok.rs\0")).is_none());
         let good = compute_provenance(Some(&root), "", Some("ok.rs")).unwrap();
         assert_eq!(good.grade, "resolved");
+    }
+
+    #[test]
+    fn windows_reserved_device_refs_never_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let prov = compute_provenance(Some(&root), "Check `src/CON.txt`.", None).unwrap();
+        assert_eq!(prov.grade, "unverifiable");
+        assert_eq!(prov.dead_refs, vec!["src/CON.txt".to_string()]);
+    }
+
+    #[test]
+    fn rapid_same_size_rewrite_is_stale_even_when_timestamp_tick_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let path = dir.path().join("rapid.rs");
+        fs::write(&path, "let a = 1;\n").unwrap();
+        let fp = file_fingerprint(Some(&root), "rapid.rs").unwrap();
+        fs::write(&path, "let a = 2;\n").unwrap();
+        assert!(
+            file_changed(Some(&root), "rapid.rs", &fp),
+            "same-size same-tick rewrite must be detected as changed"
+        );
     }
 
     #[test]

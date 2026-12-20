@@ -399,7 +399,7 @@ class BrainEngine {
   private raycaster = new THREE.Raycaster();
   private pointer = new THREE.Vector2(-10, -10);
   private pointerClient = { x: -999, y: -999 };
-  private clock = new THREE.Clock();
+  private readonly timer = new THREE.Timer();
   private elapsed = 0;
   private raf = 0;
   private disposed = false;
@@ -713,6 +713,7 @@ class BrainEngine {
 
     this.resizeObs = new ResizeObserver(() => this.resize());
     this.resizeObs.observe(container);
+    this.timer.connect(document);
     this.resize();
     this.raf = requestAnimationFrame(this.frame);
   }
@@ -855,6 +856,7 @@ class BrainEngine {
     if (this.disposed) return;
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    this.timer.dispose();
     this.resizeObs.disconnect();
     const dom = this.renderer.domElement;
     dom.removeEventListener('pointermove', this.onPointerMove);
@@ -1390,7 +1392,8 @@ class BrainEngine {
     this.raf = requestAnimationFrame(this.frame);
     if (document.hidden) return;
 
-    const dt = Math.min(0.05, this.clock.getDelta());
+    this.timer.update(nowMs);
+    const dt = clamp(this.timer.getDelta(), 0, 0.05);
     this.elapsed += dt * (this.reducedMotion ? 0.45 : 1);
 
     // Camera tween (intro / focus / reset)
@@ -1408,7 +1411,7 @@ class BrainEngine {
       this.controls.autoRotate = true;
     }
 
-    this.controls.update();
+    this.controls.update(dt);
 
     // Hover raycast (only when the pointer moved).
     if (this.hoverDirty && !this.dragging) {
@@ -1463,7 +1466,7 @@ class BrainEngine {
 
     this.updateOverlay();
 
-    this.composer.render();
+    this.composer.render(dt);
 
     // Adaptive quality: drop pixel ratio a notch if the frame budget is exceeded.
     this.frameAccum += dt;

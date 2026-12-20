@@ -5,6 +5,7 @@ export function cx(...parts: Array<string | false | null | undefined>): string {
 }
 
 export function clamp(v: number, min: number, max: number): number {
+  if (!Number.isFinite(v)) return min;
   return Math.min(max, Math.max(min, v));
 }
 
@@ -40,7 +41,7 @@ export function normalizeError(err: unknown): string {
 }
 
 export function hexToRgba(hex: string, alpha: number): string {
-  const clean = hex.replace('#', '');
+  const clean = hex.trim().replace(/^#/, '');
   const full =
     clean.length === 3
       ? clean
@@ -48,8 +49,8 @@ export function hexToRgba(hex: string, alpha: number): string {
           .map((c) => c + c)
           .join('')
       : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return `rgba(139,148,176,${alpha})`;
   const num = Number.parseInt(full, 16);
-  if (Number.isNaN(num)) return `rgba(139,148,176,${alpha})`;
   const r = (num >> 16) & 255;
   const g = (num >> 8) & 255;
   const b = num & 255;
@@ -62,8 +63,10 @@ export function shortId(id: string): string {
 }
 
 export function truncate(text: string, max: number): string {
+  if (!Number.isFinite(max)) return max > 0 ? text : '';
+  if (max <= 0) return '';
   if (text.length <= max) return text;
-  return `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+  return `${text.slice(0, Math.max(0, Math.floor(max) - 1)).trimEnd()}…`;
 }
 
 export function parseTags(input: string): string[] {
@@ -114,9 +117,12 @@ export function formatCompact(n: number, lang: string): string {
 }
 
 export function formatBytes(bytes: number, lang = 'en'): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (!Number.isFinite(bytes) || bytes < 1) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const i = Math.max(
+    0,
+    Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024))),
+  );
   const value = bytes / 1024 ** i;
   const digits = value >= 100 || i === 0 ? 0 : value >= 10 ? 1 : 2;
   return `${new Intl.NumberFormat(localeOf(lang), {
@@ -126,6 +132,7 @@ export function formatBytes(bytes: number, lang = 'en'): string {
 }
 
 export function formatRelative(ts: number, lang: string, now = Date.now()): string {
+  if (!Number.isFinite(ts) || !Number.isFinite(now)) return '';
   const diffSec = Math.round((ts - now) / 1000);
   const abs = Math.abs(diffSec);
   const rtf = new Intl.RelativeTimeFormat(localeOf(lang), { numeric: 'auto' });

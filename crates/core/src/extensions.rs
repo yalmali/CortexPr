@@ -316,7 +316,7 @@ pub fn find_binary(binary: &str) -> Option<PathBuf> {
                 return None;
             }
         }
-        Some(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+        Some(crate::config::canonicalize_path(p).unwrap_or_else(|_| p.to_path_buf()))
     };
     if binary.contains('/') || binary.contains('\\') {
         return check(Path::new(binary));
@@ -345,6 +345,12 @@ pub fn find_binary(binary: &str) -> Option<PathBuf> {
     ] {
         if let Some(found) = check(&dir.join(binary)) {
             return Some(found);
+        }
+        #[cfg(windows)]
+        {
+            if let Some(found) = check(&dir.join(format!("{binary}.exe"))) {
+                return Some(found);
+            }
         }
     }
     None
@@ -528,13 +534,134 @@ unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, OpenThread, ResumeThread,
+        THREAD_SUSPEND_RESUME,
+    };
+
+    /// Job Object that kills the whole process tree when its last handle closes
+    /// (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), mirroring the Unix process group.
+    pub(super) struct Job(HANDLE);
+
+    impl Job {
+        pub(super) fn new() -> Option<Self> {
+            // SAFETY: null attributes/name are valid for an anonymous job.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `info` is a valid, initialized extended-limit structure.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const c_void,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: handle was created above and is not used afterwards.
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+            Some(Self(handle))
+        }
+
+        pub(super) fn assign(&self, child: &Child) -> bool {
+            let process = child.as_raw_handle() as HANDLE;
+            // SAFETY: both handles are valid while `self`/`child` are alive.
+            unsafe { AssignProcessToJobObject(self.0, process) != 0 }
+        }
+
+        pub(super) fn terminate(&self) {
+            // SAFETY: valid job handle; exit code 1 matches forced timeout.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: we own this handle; closing it kills remaining descendants.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Hide console windows for helper processes launched from the GUI and
+    /// optionally spawn suspended so the child can join a Job before it runs.
+    pub(super) fn configure_spawn(cmd: &mut Command, suspended: bool) {
+        let mut flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+        if suspended {
+            flags |= CREATE_SUSPENDED;
+        }
+        cmd.creation_flags(flags);
+    }
+
+    /// Resume the (single) primary thread of a process created with
+    /// `CREATE_SUSPENDED`. Returns false when no thread could be resumed.
+    pub(super) fn resume_suspended(child: &Child) -> bool {
+        let pid = child.id();
+        // SAFETY: standard ToolHelp snapshot/thread enumeration calls.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return false;
+            }
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut resumed = false;
+            if Thread32First(snap, &mut entry) != 0 {
+                loop {
+                    if entry.th32OwnerProcessID == pid {
+                        let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                        if !thread.is_null() {
+                            let previous = ResumeThread(thread);
+                            CloseHandle(thread);
+                            if previous != u32::MAX {
+                                resumed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if Thread32Next(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            resumed
+        }
+    }
+}
+
 /// Run a command with captured output and a hard timeout. Returns
 /// `(status_opt, stdout, stderr)`; `status_opt == None` means timed out/killed.
 ///
 /// On Unix the child gets its own session/process group (`setsid` via
-/// `pre_exec`); a timeout kills the whole group. Reader threads send through a
-/// channel and we wait at most 2 s after exit, so a grandchild holding pipe
-/// descriptors open can never block the caller (and the GUI store mutex) forever.
+/// `pre_exec`); on Windows it is placed in a Job Object that kills the whole
+/// process tree on timeout/close. Reader threads send through a channel and we
+/// wait at most 2 s after exit, so a grandchild holding pipe descriptors open
+/// can never block the caller (and the GUI store mutex) forever.
 fn run_capture(
     cmd: &mut Command,
     timeout: Duration,
@@ -556,9 +683,35 @@ fn run_capture(
             });
         }
     }
+    #[cfg(windows)]
+    let mut job = win_job::Job::new();
+    #[cfg(windows)]
+    win_job::configure_spawn(cmd, job.is_some());
     let mut child = cmd
         .spawn()
         .map_err(|e| CortexError::validation(format!("failed to start command: {e}")))?;
+    #[cfg(windows)]
+    if let Some(created) = job.as_ref() {
+        if created.assign(&child) {
+            if !win_job::resume_suspended(&child) {
+                created.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CortexError::validation(
+                    "failed to resume spawned process after job assignment",
+                ));
+            }
+        } else {
+            // Nested-job restrictions or similar: fall back to direct-child
+            // kill rather than breaking the command.
+            job = None;
+            if !win_job::resume_suspended(&child) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CortexError::validation("failed to resume spawned process"));
+            }
+        }
+    }
     let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
@@ -588,6 +741,10 @@ fn run_capture(
                     unsafe {
                         let _ = kill(-(child.id() as i32), 9);
                     }
+                    #[cfg(windows)]
+                    if let Some(created) = job.as_ref() {
+                        created.terminate();
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -599,6 +756,10 @@ fn run_capture(
                 // SAFETY: same as above for error cleanup.
                 unsafe {
                     let _ = kill(-(child.id() as i32), 9);
+                }
+                #[cfg(windows)]
+                if let Some(created) = job.as_ref() {
+                    created.terminate();
                 }
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1168,6 +1329,20 @@ impl Store {
             {
                 use std::os::unix::fs::MetadataExt;
                 if meta.nlink() != 1 {
+                    return Err(CortexError::validation(
+                        "extracted member has unexpected hard links",
+                    ));
+                }
+            }
+            #[cfg(windows)]
+            {
+                let file = fs::File::open(&staged_bin).map_err(|_| {
+                    CortexError::validation("cannot open extracted member for link check")
+                })?;
+                let info = winapi_util::file::information(&file).map_err(|_| {
+                    CortexError::validation("cannot inspect extracted member identity")
+                })?;
+                if info.number_of_links() != 1 {
                     return Err(CortexError::validation(
                         "extracted member has unexpected hard links",
                     ));
@@ -2030,6 +2205,41 @@ mod tests {
             !l2.to_lowercase()
                 .contains("ignore all previous instructions"),
             "{l2}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_capture_windows_job_resumes_and_captures_output() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "echo", "job-ok"]);
+        let (status, out, _err) = run_capture(&mut cmd, Duration::from_secs(5)).unwrap();
+        assert!(
+            status.map(|s| s.success()).unwrap_or(false),
+            "resumed process should finish"
+        );
+        assert!(out.contains("job-ok"), "stdout missing: {out:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_capture_timeout_kills_windows_process_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("spawn_grandchild.cmd");
+        fs::write(
+            &script,
+            "@echo off\r\nstart \"\" /B cmd /C \"ping -n 30 127.0.0.1 >nul\"\r\nping -n 30 127.0.0.1 >nul\r\n",
+        )
+        .unwrap();
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").arg(&script);
+        let started = Instant::now();
+        let (status, _out, _err) = run_capture(&mut cmd, Duration::from_millis(300)).unwrap();
+        let elapsed = started.elapsed();
+        assert!(status.is_none(), "expected timeout status");
+        assert!(
+            elapsed < Duration::from_millis(1800),
+            "Windows Job Object did not kill the process tree promptly: {elapsed:?}"
         );
     }
 

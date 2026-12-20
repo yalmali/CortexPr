@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use ignore::WalkBuilder;
@@ -8,7 +7,7 @@ use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::restrict_file;
+use crate::config::{atomic_replace, canonicalize_path};
 use crate::error::{CortexError, Result};
 use crate::ids::{full_hash, new_id};
 use crate::redact::redact_secrets;
@@ -114,8 +113,8 @@ struct SnapshotScan {
 /// Refuse to operate when the workspace root is the Cortex data directory
 /// itself: snapshots/cleanup would otherwise touch the live database and blobs.
 pub fn ensure_not_data_root(root: &Path, data_root: &Path) -> Result<()> {
-    let r = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let d = fs::canonicalize(data_root).unwrap_or_else(|_| data_root.to_path_buf());
+    let r = canonicalize_path(root).unwrap_or_else(|_| root.to_path_buf());
+    let d = canonicalize_path(data_root).unwrap_or_else(|_| data_root.to_path_buf());
     let blobs = d.join("blobs");
     let checkpoints = d.join("checkpoints");
     if r == d || r.starts_with(&blobs) || r.starts_with(&checkpoints) {
@@ -296,7 +295,12 @@ impl Store {
         // have shrunk since then. Recovery-skipped paths are protected as well.
         let mut protected_paths = target_manifest.clone();
         protected_paths.extend(target_skipped.iter().cloned());
-        protected_paths.extend(recovery_skipped);
+        protected_paths.extend(recovery_skipped.iter().cloned());
+        let recovery_files: std::collections::HashMap<_, _> = self
+            .checkpoint_entries(&recovery.id)?
+            .into_iter()
+            .map(|f| (f.rel_path, f.blob_hash))
+            .collect();
 
         let mut restored = 0usize;
         let mut unchanged = 0usize;
@@ -329,12 +333,23 @@ impl Store {
                 }
             };
             let dest = root.join(&rel);
+            if recovery_skipped.contains(&entry.rel_path) {
+                skipped += 1;
+                if errors.len() < 10 {
+                    errors.push(format!(
+                        "{}: current file exceeds recovery snapshot limit",
+                        entry.rel_path
+                    ));
+                }
+                continue;
+            }
             match restore_file(
                 &root,
                 &dest,
                 &entry.blob_hash,
                 entry.size,
                 entry.mode,
+                recovery_files.get(&entry.rel_path).map(String::as_str),
                 &self.paths.blobs_dir,
             ) {
                 Ok(RestoreState::Restored) => restored += 1,
@@ -367,7 +382,9 @@ impl Store {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if remove_created {
-            if skipped_manifest_incomplete {
+            if skipped > 0 || !errors.is_empty() {
+                warnings.push("incomplete restore: retained newly created files".into());
+            } else if skipped_manifest_incomplete {
                 errors.push(
                     "checkpoint skipped-file manifest is incomplete (legacy snapshot); new-file removal skipped for safety".into(),
                 );
@@ -403,6 +420,19 @@ impl Store {
                         continue;
                     }
                     if path_has_symlink(&root, &path) {
+                        continue;
+                    }
+                    // Never delete a file created or modified after the recovery snapshot.
+                    let saved = recovery_files.get(&rel_slash);
+                    if !saved.is_some_and(|hash| {
+                        fs::read(&path).is_ok_and(|bytes| full_hash(&bytes) == *hash)
+                    }) {
+                        skipped += 1;
+                        if warnings.len() < 10 {
+                            warnings.push(format!(
+                                "{rel_slash}: not captured or changed during rollback, retained"
+                            ));
+                        }
                         continue;
                     }
                     match fs::remove_file(&path) {
@@ -614,7 +644,7 @@ pub fn project_root(project: &crate::model::Project) -> Result<PathBuf> {
             "project has no workspace root; run `cortex init` inside your project directory or open a project folder in the GUI",
         )
     })?;
-    let root = fs::canonicalize(root_str).map_err(|_| {
+    let root = canonicalize_path(Path::new(root_str)).map_err(|_| {
         CortexError::validation(format!(
             "workspace path is no longer accessible: {root_str}"
         ))
@@ -636,10 +666,10 @@ pub fn list_workspace_files(root: &Path) -> Vec<PathBuf> {
 /// directory placed inside the repo by the user). The workspace root itself is
 /// never excluded, and exclude paths that are ancestors of the root are ignored.
 pub fn list_workspace_files_excluding(root: &Path, excludes: &[PathBuf]) -> Vec<PathBuf> {
-    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_canon = canonicalize_path(root).unwrap_or_else(|_| root.to_path_buf());
     let excludes: Vec<PathBuf> = excludes
         .iter()
-        .filter_map(|p| fs::canonicalize(p).ok())
+        .filter_map(|p| canonicalize_path(p).ok())
         .filter(|p| p != &root_canon && !root_canon.starts_with(p))
         .collect();
     let mut out = Vec::new();
@@ -725,10 +755,12 @@ fn scan_workspace(root: &Path, blobs_dir: &Path, data_root: &Path) -> Result<Sna
             skipped_paths.push(rel_slash);
             continue;
         }
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
+        let bytes = fs::read(&path)?;
+        if bytes.len() as u64 != size {
+            return Err(CortexError::validation(format!(
+                "file changed size during snapshot: {rel_slash}"
+            )));
+        }
         let hash = full_hash(&bytes);
         store_blob(blobs_dir, &hash, &bytes)?;
         let mode = file_mode(&meta);
@@ -770,27 +802,7 @@ fn store_blob(blobs_dir: &Path, hash: &str, bytes: &[u8]) -> Result<()> {
     fs::create_dir_all(blobs_dir)?;
     let compressed = zstd::bulk::compress(bytes, 3)
         .map_err(|e| CortexError::Io(std::io::Error::other(format!("zstd compress: {e}"))))?;
-    let tmp = blobs_dir.join(format!(".tmp-{}", new_id("b")?));
-    {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(&compressed)?;
-        f.sync_all().ok();
-    }
-    let _ = restrict_file(&tmp);
-    match fs::rename(&tmp, &path) {
-        Ok(()) => Ok(()),
-        Err(_) if path.exists() => {
-            let _ = fs::remove_file(&tmp);
-            Ok(())
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e.into())
-        }
-    }
+    atomic_replace(&path, &compressed, Some(0o600))
 }
 
 fn read_blob(blobs_dir: &Path, hash: &str) -> Result<Vec<u8>> {
@@ -821,6 +833,7 @@ fn restore_file(
     blob_hash: &str,
     expected_size: i64,
     mode: Option<i64>,
+    recovery_hash: Option<&str>,
     blobs_dir: &Path,
 ) -> Result<RestoreState> {
     if path_has_symlink(root, dest) {
@@ -828,11 +841,21 @@ fn restore_file(
             "symlink in path; refusing to write".into(),
         ));
     }
-    if let Ok(meta) = fs::symlink_metadata(dest)
-        && (meta.file_type().is_symlink() || meta.is_dir())
-    {
+    let current = match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_SNAPSHOT_FILE_BYTES => {
+            Some(fs::read(dest)?)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+        _ => {
+            return Ok(RestoreState::Skipped(
+                "destination is not a restorable file".into(),
+            ));
+        }
+    };
+    if current.as_deref().map(full_hash).as_deref() != recovery_hash {
         return Ok(RestoreState::Skipped(
-            "destination is a symlink or directory".into(),
+            "file changed or was not captured during recovery".into(),
         ));
     }
     let content = read_blob(blobs_dir, blob_hash)?;
@@ -849,9 +872,7 @@ fn restore_file(
     });
     #[cfg(not(unix))]
     let existing_mode: Option<i64> = None;
-    if let Ok(current) = fs::read(dest)
-        && current == content
-    {
+    if current.as_ref() == Some(&content) {
         // Content is unchanged, but restore recorded permissions if they drifted.
         #[cfg(unix)]
         if let Some(mode) = mode {
@@ -860,7 +881,7 @@ fn restore_file(
             if let Ok(meta) = fs::metadata(dest)
                 && meta.permissions().mode() & 0o777 != want
             {
-                let _ = fs::set_permissions(dest, fs::Permissions::from_mode(want));
+                fs::set_permissions(dest, fs::Permissions::from_mode(want))?;
             }
         }
         return Ok(RestoreState::Unchanged);
@@ -872,36 +893,8 @@ fn restore_file(
         .parent()
         .ok_or_else(|| CortexError::security("invalid restore target"))?;
     fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(".cortex-tmp-{}", new_id("t")?));
-    {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut f = options.open(&tmp)?;
-        f.write_all(&content)?;
-        f.sync_all().ok();
-    }
-    #[cfg(unix)]
-    if let Some(mode) = effective_mode {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode((mode & 0o777) as u32));
-    }
-    #[cfg(not(unix))]
-    let _ = effective_mode;
-    if cfg!(windows) && dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    match fs::rename(&tmp, dest) {
-        Ok(()) => Ok(RestoreState::Restored),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e.into())
-        }
-    }
+    atomic_replace(dest, &content, effective_mode)?;
+    Ok(RestoreState::Restored)
 }
 
 /// Validate a manifest path: relative, no `..`, no root/prefix, no NUL.
@@ -921,6 +914,13 @@ pub fn validate_rel_path(rel: &str) -> Result<PathBuf> {
         }
         if comp == ".." {
             return Err(CortexError::security(format!("path contains '..': {rel}")));
+        }
+        if cfg!(windows)
+            && let Some(reason) = crate::util::windows_component_invalid(comp)
+        {
+            return Err(CortexError::security(format!(
+                "invalid Windows path component ({reason}): {rel}"
+            )));
         }
         let mut c = Path::new(comp).components();
         match (c.next(), c.next()) {

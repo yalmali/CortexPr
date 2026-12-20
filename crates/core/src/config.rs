@@ -129,7 +129,8 @@ pub fn default_data_dir() -> PathBuf {
             std::env::var("USERPROFILE")
                 .ok()
                 .filter(|h| !h.trim().is_empty())
-        });
+        })
+        .or_else(windows_home_from_drive);
     let Some(home) = home else {
         // Never silently write into the current directory (which may be a repo).
         return std::env::temp_dir().join("cortex-data");
@@ -154,8 +155,22 @@ pub fn user_config_root() -> PathBuf {
     {
         return PathBuf::from(v);
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".config")
+    home_dir().join(".config")
+}
+
+fn windows_home_from_drive() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let drive = std::env::var("HOMEDRIVE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())?;
+        let path = std::env::var("HOMEPATH")
+            .ok()
+            .filter(|v| !v.trim().is_empty())?;
+        Some(format!("{}{}", drive.trim(), path.trim()))
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 pub fn home_dir() -> PathBuf {
@@ -168,6 +183,9 @@ pub fn home_dir() -> PathBuf {
         && !h.trim().is_empty()
     {
         return PathBuf::from(h);
+    }
+    if let Some(home) = windows_home_from_drive() {
+        return PathBuf::from(home);
     }
     PathBuf::from(".")
 }
@@ -199,9 +217,49 @@ pub fn restrict_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Strip the Windows verbatim prefix (`\\?\` / `\\?\UNC\`) from a path so it
+/// matches ordinary user-supplied paths when persisted, compared or shown.
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+        let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+        if units.starts_with(&unc) {
+            let mut out: Vec<u16> = r"\\".encode_utf16().collect();
+            out.extend_from_slice(&units[unc.len()..]);
+            return PathBuf::from(std::ffi::OsString::from_wide(&out));
+        }
+        if units.starts_with(&verbatim) && units.len() > verbatim.len() {
+            return PathBuf::from(std::ffi::OsString::from_wide(&units[verbatim.len()..]));
+        }
+    }
+    path
+}
+
+/// Prevent console-subsystem helpers spawned from the GUI from flashing a
+/// console window on Windows. No-op on other platforms.
+pub fn hide_console_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// Canonicalize a path, normalizing away the Windows verbatim prefix.
+pub fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(strip_verbatim_prefix)
+}
+
 /// Resolve an existing workspace directory, following symlinks once at the root.
 pub fn resolve_workspace(path: &Path) -> Result<PathBuf> {
-    let canonical = std::fs::canonicalize(path).map_err(|e| {
+    let canonical = canonicalize_path(path).map_err(|e| {
         CortexError::InvalidInput(format!("workspace path is not accessible: {}", e))
     })?;
     if !canonical.is_dir() {
@@ -210,4 +268,92 @@ pub fn resolve_workspace(path: &Path) -> Result<PathBuf> {
         ));
     }
     Ok(canonical)
+}
+
+/// Write a private sibling and replace in one rename. Never unlink the
+/// destination first. Flush and permission errors leave the original intact.
+pub(crate) fn atomic_replace(path: &Path, bytes: &[u8], mode: Option<i64>) -> Result<()> {
+    use std::fs;
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| CortexError::validation("invalid file path"))?;
+    let tmp = parent.join(format!(".cortex-tmp-{}", crate::ids::new_id("w")?));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = options.open(&tmp)?;
+    let mut write_result = file.write_all(bytes);
+    #[cfg(unix)]
+    if write_result.is_ok()
+        && let Some(mode) = mode
+    {
+        use std::os::unix::fs::PermissionsExt;
+        write_result = file.set_permissions(fs::Permissions::from_mode((mode & 0o777) as u32));
+    }
+    if write_result.is_ok() {
+        write_result = file.sync_all();
+    }
+    // Close the handle before cleanup (Windows cannot unlink an open file),
+    // even when an earlier write/permission/sync step failed.
+    drop(file);
+    let result = match write_result {
+        Ok(()) => fs::rename(&tmp, path),
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(result?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_existing_and_cleanup_failed_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("file");
+        std::fs::write(&target, b"old").unwrap();
+        atomic_replace(&target, b"new", None).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let occupied = dir.path().join("occupied");
+        std::fs::create_dir(&occupied).unwrap();
+        assert!(atomic_replace(&occupied, b"no", None).is_err());
+        assert!(occupied.is_dir());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strips_windows_verbatim_prefixes_including_non_utf8_units() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\İ\repo")),
+            PathBuf::from(r"C:\Users\İ\repo")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        let mut wide: Vec<u16> = r"\\?\C:\data\".encode_utf16().collect();
+        wide.push(0xD800); // unpaired surrogate: not valid UTF-8/UTF-16 scalar
+        let raw = PathBuf::from(OsString::from_wide(&wide));
+        let stripped = strip_verbatim_prefix(raw);
+        assert_eq!(
+            stripped.as_os_str().encode_wide().collect::<Vec<u16>>(),
+            r"C:\data\"
+                .encode_utf16()
+                .chain(std::iter::once(0xD800))
+                .collect::<Vec<u16>>()
+        );
+    }
 }

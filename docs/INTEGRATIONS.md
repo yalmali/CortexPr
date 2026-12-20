@@ -37,6 +37,18 @@ _Historical v0.1 footprint (see the version note above). Current 12-tool figures
 
 Design choices behind the low footprint: 7 tools instead of dozens; terse descriptions and schemas; no per-request rule injection; `status` allowed values documented via actionable validation errors rather than a long schema description; one skill with references only if needed.
 
+## Windows support
+
+- Default data dir: `%APPDATA%\cortex` (set `CORTEX_HOME` to override and keep CLI/MCP/GUI on the same database).
+- Long-path canonicalisation strips `\\?\` / `\\?\UNC\` prefixes in UTF-16 units, so persisted project paths match ordinary Windows paths; re-opening a project remains stable.
+- Directory junctions and symlinks are refused as data roots, skill/config targets, archive members and workspace traversal points; checkpoints/hygiene never descend into them.
+- `cortex integrate opencode --apply --revoke` works from PowerShell; use `--plugin` for the pinned OpenCode plugin. New skills/plugin files are written LF so Git `core.autocrlf` checkouts keep the pinned SHA-256.
+- `cortex integrate codex` emits TOML-safe escaped strings, so Windows paths with backslashes and spaces can be pasted into `%USERPROFILE%\.codex\config.toml` without breaking TOML escapes. Claude Code commands/snippets use PowerShell quoting and `New-Item` on Windows.
+- `cortex doctor` reports a Windows WebView2 note instead of Linux WebKitGTK/bwrap guidance on Windows; Windows mtime fast paths re-verify recent or same-tick edits for provenance staleness and code reindexing.
+- The optional OpenCode plugin (v0.3.1) normalizes Windows project paths (case-insensitive, slash/verbatim prefix) so project lookup succeeds regardless of drive-letter casing or separator style.
+- Extension-hub helpers (`curl`/`tar`/probe) run hidden (`CREATE_NO_WINDOW`) inside a Windows Job Object that kills the whole process tree on timeout or exit, matching Unix process-group cleanup.
+- `cargo test --locked -p cortex-core -p cortex-cli` runs on `windows-latest` in CI in addition to Linux.
+
 ## OpenCode
 
 ### One-command apply (recommended)
@@ -95,11 +107,11 @@ and copy `skills/cortex/SKILL.md` (`cortex skill show`) to `<repo>/.opencode/ski
 ### Optional hash-pinned plugin (explicit opt-in, P1-3)
 
 ```bash
-cortex integrate opencode --apply --plugin    # installs config + skill + plugin v0.3.0
+cortex integrate opencode --apply --plugin    # installs config + skill + plugin v0.3.1
 cortex integrate opencode --revoke --plugin   # removes all three
 ```
 
-The plugin is written to `~/.config/opencode/plugins/cortex/` (`index.js` + `manifest.json`, `0600`) only after the embedded source SHA-256 matches the pinned constant. It is fail-open, local-only, read-only against the Cortex SQLite DB (`bun:sqlite`), with **no network and no shell/subprocess**. It resolves the Cortex DB with the same platform rules as `CorePaths` (`CORTEX_HOME`, then `XDG_DATA_HOME/cortex`, Windows `APPDATA\cortex`, macOS `~/Library/Application Support/cortex`, else `~/.local/share/cortex`). It maintains a keyed persistent instruction entry `cortex.state` (active decisions + latest checkpoint id, ≤100 chars/4 tokens, updated rarely, re-asserted after compaction), and appends one factual failing-check hint with the latest valid checkpoint id in `execute.after` (30s cooldown, never auto-rollback or block). Requires OpenCode 2.6.x V2 plugin API (`@opencode/plugin`); without the flag nothing changes.
+The plugin is written to `~/.config/opencode/plugins/cortex/` (`index.js` + `manifest.json`, `0600`) only after the embedded source SHA-256 matches the pinned constant. It is fail-open, local-only, read-only against the Cortex SQLite DB (`bun:sqlite`, with a `node:sqlite` fallback for Node harnesses), with **no network and no shell/subprocess**. It resolves the Cortex DB with the same platform rules as `CorePaths` (`CORTEX_HOME`, then `XDG_DATA_HOME/cortex`, Windows `APPDATA\cortex`, macOS `~/Library/Application Support/cortex`, else `~/.local/share/cortex`), and on Windows matches project roots case-insensitively with slash/verbatim-prefix normalization. It maintains a keyed persistent instruction entry `cortex.state` (active decisions + latest checkpoint id, ≤100 chars/4 tokens, updated rarely, re-asserted after compaction), and appends one factual failing-check hint with the latest valid checkpoint id in `execute.after` (30s cooldown, never auto-rollback or block). Requires OpenCode 2.6.x V2 plugin API (`@opencode/plugin`); without the flag nothing changes.
 
 ### Troubleshooting OpenCode
 | Symptom | Likely cause / fix |

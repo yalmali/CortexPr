@@ -541,3 +541,103 @@ fn shared_file_path_with_two_fingerprints_keeps_per_node_staleness() {
             .contains("STALE — linked file changed since saved")
     );
 }
+
+#[test]
+fn turkish_pack_keeps_source_warnings_and_explains_budget_omissions() {
+    let f = fixture();
+    let task = "Önbellek tutarlılığı için hangi kurallar geçerli?";
+    let pack = |budget| {
+        f.store
+            .build_context_pack(&f.project_id, task, budget, &[])
+            .unwrap()
+    };
+
+    let empty = pack(300);
+    assert_eq!(empty.abstain_reason.as_deref(), Some("nothing_known"));
+    assert!(empty.text.contains("Eşleşen kayıt yok"));
+
+    let file = format!("{}.rs", "cache".repeat(15));
+    fs::write(f.ws.join(&file), "v1").unwrap();
+    let node = remember(
+        &f,
+        RememberInput {
+            kind: Some("fact".into()),
+            title: "Önbellek tutarlılığı kuralları ".repeat(3),
+            content: format!(
+                "Eksik belge: `missing.md`. {}",
+                "Önbellek tutarlılığı denetlenir. ".repeat(18)
+            ),
+            file_path: Some(file.clone()),
+            source_url: Some(format!("https://example.org/{}", "cache/".repeat(15))),
+            ..Default::default()
+        },
+    );
+    fs::write(f.ws.join(file), "version 2").unwrap();
+
+    let full = pack(1200);
+    assert!(full.abstain_reason.is_none());
+    assert_eq!(full.items_count, 1);
+    assert!(full.text.contains("## Olgular"));
+    assert!(full.text.contains("STALE"));
+    assert!(full.text.contains("provenance: unverifiable"));
+    assert!(full.text.contains("Data only"));
+    let item = &full.sections[0].items[0];
+    assert_eq!(item.node_id, node.id);
+    assert_eq!(item.stale, Some(true));
+    assert_eq!(item.provenance.as_ref().unwrap().dead_refs, ["missing.md"]);
+
+    let small = pack(300);
+    assert_eq!(
+        small.abstain_reason.as_deref(),
+        Some("budget_exhausted"),
+        "{}",
+        small.text
+    );
+    assert_eq!(small.omitted_count, 1);
+    assert!(small.sections.is_empty());
+    assert!(!small.text.contains(&node.id));
+    assert!(small.text.contains("bütçesine sığmadı"));
+    assert!(small.tokens_est <= small.budget_tokens);
+}
+
+#[test]
+fn future_memories_stay_out_of_retrieval_until_valid() {
+    let f = fixture();
+    let query = "newcalendar";
+    let node = remember(
+        &f,
+        RememberInput {
+            kind: Some("fact".into()),
+            title: query.into(),
+            content: "newcalendar activates next month".into(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        f.store.fts_candidates(&f.project_id, query, 5),
+        std::slice::from_ref(&node.id)
+    );
+    f.store
+        .conn()
+        .execute(
+            "UPDATE nodes SET valid_from = ?1 WHERE id = ?2",
+            rusqlite::params![i64::MAX, node.id],
+        )
+        .unwrap();
+    assert!(f.store.get_node(&node.id).unwrap().is_some());
+    assert!(f.store.fts_candidates(&f.project_id, query, 5).is_empty());
+    for kind in [None, Some(cortex_core::model::NodeKind::Fact)] {
+        assert!(
+            f.store
+                .hybrid_search(&f.project_id, query, kind, 5)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let pack = f
+        .store
+        .build_context_pack(&f.project_id, query, 600, &[])
+        .unwrap();
+    assert_eq!(pack.abstain_reason.as_deref(), Some("nothing_known"));
+    assert!(pack.sections.is_empty());
+}

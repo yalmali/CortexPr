@@ -317,3 +317,160 @@ fn deleting_node_removes_its_pack_items() {
     );
     assert!(count_for(&keep) >= 1, "unrelated pack item must stay");
 }
+
+#[test]
+fn removing_the_last_receipt_downgrades_pack_and_mcp_search() {
+    let f = fixture();
+    let source = remember(
+        &f,
+        RememberInput {
+            kind: Some("source".into()),
+            title: "Receipt".into(),
+            content: "Local evidence".into(),
+            source_url: Some("https://example.invalid/receipt".into()),
+            ..Default::default()
+        },
+    );
+    let id = remember(
+        &f,
+        RememberInput {
+            kind: Some("claim".into()),
+            title: "OrphanCheck".into(),
+            content: "OrphanCheck value".into(),
+            status: Some("verified".into()),
+            evidence_ids: vec![source.clone()],
+            ..Default::default()
+        },
+    );
+    f.store.delete_node(&f.pid, &source).unwrap();
+    let pack = f
+        .store
+        .build_context_pack(&f.pid, "OrphanCheck", 600, &[])
+        .unwrap();
+    let item = pack
+        .sections
+        .iter()
+        .flat_map(|s| &s.items)
+        .find(|i| i.node_id == id)
+        .unwrap();
+    assert_eq!(item.status, "unverified");
+    let response = cortex_core::mcp::call_tool(
+        &f.store,
+        &f.pid,
+        "search",
+        Some(serde_json::json!({"query":"OrphanCheck"})),
+    );
+    assert!(
+        response["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("claim/unverified")
+    );
+}
+
+#[test]
+fn compact_packs_and_search_keep_citations_without_repeating_the_title() {
+    for (task, content, heading) in [
+        (
+            "Where are profile settings stored?",
+            "Profile settings are saved locally in SQLite.",
+            "Ideas, Tasks & Notes",
+        ),
+        (
+            "Welche Profile sind verfügbar?",
+            "Profile können lokal gespeichert werden.",
+            "Ideas, Tasks & Notes",
+        ),
+        (
+            "Profile ayarları nerede?",
+            "Profile ayarları yerel olarak kaydedilir.",
+            "Fikirler, görevler ve notlar",
+        ),
+        (
+            "Profile の設定を確認",
+            "Profile の設定はローカルに保存されます。",
+            "Ideas, Tasks & Notes",
+        ),
+    ] {
+        let f = fixture();
+        let id = remember(
+            &f,
+            RememberInput {
+                kind: Some("note".into()),
+                content: content.into(),
+                file_path: Some("config/profile.toml".into()),
+                ..Default::default()
+            },
+        );
+        let pack = f.store.build_context_pack(&f.pid, task, 300, &[]).unwrap();
+        assert_eq!(pack.task, task);
+        assert_eq!(pack.items_count, 1, "{}", pack.text);
+        assert_eq!(pack.sections[0].title, heading);
+        assert_eq!(pack.sections[0].items[0].title, content);
+        assert!(!pack.text.contains(task));
+        assert!(!pack.text.contains("# budget"));
+        assert_eq!(pack.text.matches("UNVERIFIED").count(), 1);
+        assert!(pack.text.contains("conf="));
+        assert_eq!(
+            pack.tokens_est,
+            cortex_core::util::estimate_tokens(&pack.text)
+        );
+        assert!(pack.tokens_est <= 300);
+
+        let response = cortex_core::mcp::call_tool(
+            &f.store,
+            &f.pid,
+            "search",
+            Some(serde_json::json!({"query": "Profile"})),
+        );
+        let hit = response["content"][0]["text"].as_str().unwrap();
+        assert!(hit.contains("note/unverified"));
+        for text in [&pack.text[..], hit] {
+            assert_eq!(text.matches(content).count(), 1, "{text}");
+            assert!(text.contains(&id));
+            assert!(text.contains("config/profile.toml"));
+            assert!(text.contains("provenance: unverifiable"));
+        }
+    }
+}
+
+#[test]
+fn auto_title_prefix_is_not_echoed_but_distinct_titles_survive() {
+    let f = fixture();
+    let lead = "Queuealpha dispatches only after durable acknowledgement";
+    let body = format!("{lead} and reuses the same receipt when a worker restarts.");
+    let id = remember(
+        &f,
+        RememberInput {
+            kind: Some("note".into()),
+            content: body.clone(),
+            ..Default::default()
+        },
+    );
+    let node = f.store.get_node(&id).unwrap().unwrap();
+    assert!(node.title.ends_with('…'));
+    let pack = f
+        .store
+        .build_context_pack(&f.pid, "Queuealpha", 400, &[])
+        .unwrap();
+    assert_eq!(pack.text.matches(lead).count(), 1);
+    assert!(pack.text.contains(&body));
+    let search = cortex_core::mcp::call_tool(
+        &f.store,
+        &f.pid,
+        "search",
+        Some(serde_json::json!({"query":"Queuealpha"})),
+    );
+    let text = search["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text.matches(lead).count(), 1);
+    assert!(text.contains(&body));
+
+    f.store
+        .update_node(&f.pid, &id, Some("Queue"), None, None, None, None)
+        .unwrap();
+    let pack = f
+        .store
+        .build_context_pack(&f.pid, "Queuealpha", 400, &[])
+        .unwrap();
+    assert!(pack.text.contains("Queue — Queuealpha"), "{}", pack.text);
+}

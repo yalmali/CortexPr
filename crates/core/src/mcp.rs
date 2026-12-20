@@ -1,6 +1,6 @@
 //! Minimal, dependency-free MCP stdio server (JSON-RPC 2.0, newline-delimited).
 //!
-//! Exposes seven compact tools plus the Cortex protocol as an MCP resource.
+//! Exposes up to twelve tools plus the Cortex protocol as an MCP resource.
 //! Tool descriptions are deliberately terse because every tool schema is paid
 //! for in the host's context when it is not using Code Mode.
 
@@ -357,6 +357,10 @@ struct RollArgs {
 /// Every tool the server can expose. `tool_definitions_for` filters this by
 /// feature flags; descriptions and schemas stay terse because every byte is
 /// paid for in the host's context when Code Mode is not used.
+///
+/// `destructiveHint` stays explicit on every tool and `readOnlyHint: true` on
+/// read-only tools; `readOnlyHint: false` is the MCP default for mutating tools
+/// and is omitted.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -377,7 +381,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "remember",
-            "description": "Save durable knowledge (single or items[]). verified/derived needs evidence.",
+            "description": "Save memory/items[] (same fields; kind+content required). verified/derived needs evidence.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -393,15 +397,15 @@ pub fn tool_definitions() -> Vec<Value> {
                     "evidence_ids": { "type": "array", "items": { "type": "string" } },
                     "contradicts_ids": { "type": "array", "items": { "type": "string" } },
                     "meta": { "type": "object" },
-                    "items": { "type": "array", "maxItems": 50, "description": "Batch of top-level-shaped objects (kind+content required).", "items": { "type": "object", "additionalProperties": true } }
+                    "items": { "type": "array", "maxItems": 50, "items": { "type": "object" } }
                 },
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+            "annotations": { "destructiveHint": false }
         }),
         json!({
             "name": "search",
-            "description": "Hybrid memory search; compact hits with ids.",
+            "description": "Hybrid memory search with IDs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -416,7 +420,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "link",
-            "description": "Create an explicit edge between two nodes.",
+            "description": "Link memory nodes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -428,11 +432,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["from_id", "to_id", "relation"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+            "annotations": { "destructiveHint": false }
         }),
         json!({
             "name": "checkpoint",
-            "description": "Checkpoints: create/list/rollback (restores files).",
+            "description": "Checkpoint create/list/rollback; restores files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -445,11 +449,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+            "annotations": { "destructiveHint": true }
         }),
         json!({
             "name": "verify",
-            "description": "Record a check; fail/error with checkpoint_id auto-rolls back.",
+            "description": "Record check; fail/error+checkpoint_id auto-rolls back.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -463,11 +467,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["name", "result"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+            "annotations": { "destructiveHint": true }
         }),
         json!({
             "name": "hygiene",
-            "description": "Read-only workspace junk/secret scan. Cleanup is a CLI/GUI user action.",
+            "description": "Scan junk/secrets. Cleanup CLI/GUI only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -480,7 +484,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "code",
-            "description": "Code brain: index|stats|search|read|outline|refs|edit (edits sha-guarded).",
+            "description": "Indexed code; SHA-guarded edits[] (id or file+range+sha + new_text).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -496,18 +500,18 @@ pub fn tool_definitions() -> Vec<Value> {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 30, "default": 8 },
                     "max_chars": { "type": "integer", "minimum": 200, "maximum": 20000, "default": 6000 },
                     "new_text": { "type": "string" },
-                    "edits": { "type": "array", "maxItems": 12, "description": "Batch edits (id or file+range+sha, plus new_text).",
+                    "edits": { "type": "array", "maxItems": 12,
                         "items": { "type": "object", "properties": { "id": { "type": "string" }, "file": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" }, "sha": { "type": "string" }, "new_text": { "type": "string" } }, "required": ["new_text"], "additionalProperties": false }
                     }
                 },
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+            "annotations": { "destructiveHint": true }
         }),
         json!({
             "name": "skill",
-            "description": "Skill router: search|tree|list|load|stats|sync. Cards are compact; load bodies on demand.",
+            "description": "Skill cards; load bodies on demand.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -521,11 +525,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+            "annotations": { "destructiveHint": false }
         }),
         json!({
             "name": "settings",
-            "description": "Read settings (read-only).",
+            "description": "Read settings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -540,7 +544,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "ext",
-            "description": "List extensions (read-only).",
+            "description": "List extensions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -554,7 +558,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "roll",
-            "description": "Rolling context: append|compact|render|status|rebase|list|expand|decide. Immutable blocks; decisions supersede by key/ids.",
+            "description": "Immutable rolling context; decisions supersede key/ids. compact summary=ONLY raw tail (omit=extractive, keep_recent_tokens=budget); expected_active=CAS (active id/none, mismatch=conflict); decisions[] atomic in compact.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -563,18 +567,18 @@ pub fn tool_definitions() -> Vec<Value> {
                     "chunks": { "type": "array", "maxItems": 100, "items": { "type": "object", "properties": { "kind": { "type": "string" }, "text": { "type": "string" } }, "required": ["text"], "additionalProperties": false } },
                     "text": { "type": "string" },
                     "kind": { "type": "string" },
-                    "summary": { "type": "string", "description": "Compact summary of ONLY the uncompacted tail; omit for extractive compaction." },
-                    "keep_recent_tokens": { "type": "integer", "minimum": 0, "maximum": 32000, "description": "Extractive compact: keep newest raw tail chunks within this token budget." },
+                    "summary": { "type": "string" },
+                    "keep_recent_tokens": { "type": "integer", "minimum": 0, "maximum": 32000 },
                     "block_seq": { "type": "integer", "minimum": 1 },
                     "key": { "type": "string" },
                     "supersedes": { "type": "array", "items": { "type": "string" } },
-                    "expected_active": { "type": "string", "description": "CAS guard: expected active decision id or \'none\'; mismatch returns a conflict." },
-                    "decisions": { "type": "array", "maxItems": 20, "description": "Decisions recorded atomically with compact (max 20).", "items": { "type": "object", "properties": { "key": { "type": "string" }, "text": { "type": "string" }, "supersedes": { "type": "array", "items": { "type": "string" } }, "expected_active": { "type": "string" } }, "required": ["text"], "additionalProperties": false } }
+                    "expected_active": { "type": "string" },
+                    "decisions": { "type": "array", "maxItems": 20, "items": { "type": "object", "properties": { "key": { "type": "string" }, "text": { "type": "string" }, "supersedes": { "type": "array", "items": { "type": "string" } }, "expected_active": { "type": "string" } }, "required": ["text"], "additionalProperties": false } }
                 },
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+            "annotations": { "destructiveHint": false }
         }),
     ]
 }
@@ -796,7 +800,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     // the actual bytes this compact batch reply cost.
                     let baseline = saved * 120;
                     let used = estimate_tokens(&reply);
-                    store.record_savings_ex(
+                    if let Err(error) = store.record_savings_ex(
                         Some(project_id),
                         "remember_batch",
                         baseline,
@@ -806,7 +810,9 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         &format!(
                             "{saved} item(s) saved in 1 call (potential: per-call framing estimate)"
                         ),
-                    )?;
+                    ) {
+                        tracing::warn!(%error, "batch saved without savings event");
+                    }
                 }
                 Ok(reply)
             }),
@@ -830,21 +836,21 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     }
                     let (safe_title, title_flagged) = sanitize_untrusted(&n.title);
                     let (safe_text, content_flagged) = sanitize_untrusted(
-                        &n.summary.clone().unwrap_or_else(|| n.content.clone()),
+                        n.summary.as_deref().unwrap_or(&n.content),
                     );
                     if title_flagged || content_flagged {
                         out.push_str("⚠ ");
                     }
                     out.push_str(&format!(
-                        "{}. [{}] {}/{} {:.2}: {} — {}",
-                        idx + 1,
+                        "[{}] {}/{} {:.2}: ",
                         n.id,
                         n.kind.as_str(),
-                        n.status,
+                        crate::context::display_status_for_node(store, project_id, n),
                         hit.score,
-                        truncate_words(&safe_title, 90),
-                        truncate_words(&safe_text, 160)
                     ));
+                    let excerpt = truncate_words(&safe_text, 160);
+                    crate::util::append_distinct_title(&mut out, &truncate_words(&safe_title, 90), &excerpt);
+                    out.push_str(&excerpt);
                     if let Some(fp) = &n.file_path {
                         out.push_str(&format!(" (file: {})", truncate_chars(fp, 60)));
                     }
@@ -1066,7 +1072,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                                 .map(|h| h.file_tokens.max(0) as usize)
                                 .sum()
                         };
-                        let out = hits.iter().map(crate::code_index::format_code_hit_line).collect::<Vec<_>>().join("\n");
+                        let out = crate::code_index::format_code_hits(&hits);
                         let used = estimate_tokens(&out);
                         store.record_savings(
                             Some(project_id),
@@ -1661,8 +1667,8 @@ fn server_instructions_for(store: &Store, project_id: &str) -> String {
         && let Some(root) = project.root_path.as_deref()
         && let Ok(cwd) = std::env::current_dir()
         && let (Ok(cwd_c), Ok(root_c)) = (
-            cwd.canonicalize(),
-            std::path::Path::new(root).canonicalize(),
+            crate::config::canonicalize_path(&cwd),
+            crate::config::canonicalize_path(std::path::Path::new(root)),
         )
         && cwd_c != root_c
     {
@@ -1935,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_list_is_compact_seven_tools() {
+    fn tool_list_is_compact_twelve_tools() {
         let tools = tool_definitions();
         assert_eq!(tools.len(), 12);
         assert_eq!(all_tool_count(), 12);
@@ -1946,12 +1952,12 @@ mod tests {
         let payload = json!({ "tools": tool_definitions() }).to_string();
         eprintln!("FLOW-5 tools/list payload: {} bytes", payload.len());
         assert!(
-            payload.len() <= 7_500,
+            payload.len() <= 6_800,
             "tools/list payload too heavy: {} bytes",
             payload.len()
         );
         let tokens = tool_list_tokens();
-        assert!(tokens <= 1_875, "tools/list is too heavy: {tokens} tokens");
+        assert!(tokens <= 1_700, "tools/list is too heavy: {tokens} tokens");
     }
 
     #[test]

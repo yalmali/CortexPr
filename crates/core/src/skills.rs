@@ -16,7 +16,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::config::{home_dir, user_config_root};
+use crate::config::{canonicalize_path, home_dir, user_config_root};
 use crate::embed::{
     EMBEDDING_DIM, EMBEDDING_MODEL, QUANT_VERSION, cosine, cosine_query_blob, embed_text,
     encode_vec_quantized,
@@ -852,7 +852,21 @@ fn file_stat(meta: &fs::Metadata) -> FileStat {
             size,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Raw Windows FILETIME ticks (100 ns since 1601): last-write tracks
+        // content edits and creation time changes when a file is replaced.
+        let mtime_ns = meta.last_write_time().min(i64::MAX as u64) as i64;
+        let ctime_ns = meta.creation_time().min(i64::MAX as u64) as i64;
+        FileStat {
+            mtime_ns,
+            ctime_ns,
+            ino: 0,
+            size,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         use std::time::UNIX_EPOCH;
         let mtime_ns = meta
@@ -1046,7 +1060,13 @@ impl Store {
             })?;
             for r in rows {
                 let e = r?;
-                existing.insert(e.record.source_path.clone(), e);
+                // Normalize legacy Windows verbatim-prefixed paths so existing
+                // rows still match the canonical (prefix-free) scan path.
+                let key =
+                    crate::config::strip_verbatim_prefix(PathBuf::from(&e.record.source_path))
+                        .to_string_lossy()
+                        .to_string();
+                existing.insert(key, e);
             }
         }
         let mut seen_paths: HashSet<String> = HashSet::new();
@@ -1099,7 +1119,7 @@ impl Store {
                     report.skipped += 1;
                     continue;
                 }
-                let canonical = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+                let canonical = canonicalize_path(source).unwrap_or_else(|_| source.to_path_buf());
                 let source_str = canonical.to_string_lossy().to_string();
                 if !seen_paths.insert(source_str.clone()) {
                     report.skipped += 1;
@@ -1117,7 +1137,10 @@ impl Store {
                 // Incremental fingerprint: mtime + ctime + inode + size.
                 // ctime changes even when an attacker/tool restores mtime with
                 // utime, so same-size/mtime swaps are re-read on Unix.
+                // Creation time is not change time on Windows. Verify the
+                // content hash before reusing cached metadata on non-Unix.
                 if !verify
+                    && cfg!(unix)
                     && let Some(prev) = existing.get(&source_str)
                     && prev.mtime == stat.mtime_ns
                     && prev.size == stat.size
@@ -1156,6 +1179,20 @@ impl Store {
                         continue;
                     }
                 };
+                let content_hash = full_hash(content.as_bytes());
+                if !verify
+                    && let Some(prev) = existing.get(&source_str)
+                    && prev.record.content_hash == content_hash
+                    && prev.record.scope == root.scope
+                    && prev.mtime == stat.mtime_ns
+                    && prev.size == stat.size
+                    && prev.ctime == stat.ctime_ns
+                    && prev.ino == stat.ino
+                    && skill_embedding_ok(&prev.embedding, &prev.model)
+                {
+                    report.unchanged += 1;
+                    continue;
+                }
                 let parsed = parse_frontmatter(&content);
                 let name = if parsed.name.trim().is_empty() {
                     dir_name.clone()
@@ -1166,7 +1203,6 @@ impl Store {
                     report.skipped += 1;
                     continue;
                 }
-                let content_hash = full_hash(content.as_bytes());
                 let now = now_ms();
                 if let Some(prev) = existing.get(&source_str) {
                     let category = if prev.record.category_manual {
@@ -1296,7 +1332,7 @@ impl Store {
         let active_roots: Vec<PathBuf> = roots
             .iter()
             .filter(|r| r.path.is_dir())
-            .map(|r| fs::canonicalize(&r.path).unwrap_or_else(|_| r.path.clone()))
+            .map(|r| canonicalize_path(&r.path).unwrap_or_else(|_| r.path.clone()))
             .collect();
         for (source, prev) in &existing {
             let src = Path::new(source);
@@ -1764,9 +1800,6 @@ impl Store {
                 continue;
             }
             if let Err(e) = move_dir_safe(source_dir, &dest_dir) {
-                // A cross-device copy may have left a partial destination;
-                // the source is intact, so remove only the partial copy.
-                let _ = fs::remove_dir_all(&dest_dir);
                 report.skipped += 1;
                 report.errors.push(format!("{}: {e}", skill.name));
                 continue;
@@ -1871,8 +1904,6 @@ impl Store {
                 continue;
             }
             if let Err(e) = move_dir_safe(&vault_dir, &origin_dir) {
-                // origin_dir did not exist before this call; clean partial copy.
-                let _ = fs::remove_dir_all(&origin_dir);
                 report.skipped += 1;
                 report.errors.push(format!("{}: {e}", skill.name));
                 continue;
@@ -2116,70 +2147,82 @@ where
         .sum()
 }
 
-fn tree_stats(src: &Path) -> Result<(usize, usize)> {
-    let mut files = 0usize;
-    let mut bytes = 0usize;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_symlink() {
+// For cross-volume moves, compare file names and content instead of
+// relying on matching totals. Relative directory entries preserve empty dirs.
+fn tree_manifest(src: &Path) -> Result<std::collections::BTreeMap<PathBuf, Option<String>>> {
+    let mut tree = std::collections::BTreeMap::new();
+    let mut total = 0u64;
+    for entry in WalkDir::new(src)
+        .follow_links(false)
+        .follow_root_links(false)
+    {
+        let entry = entry.map_err(std::io::Error::other)?;
+        let kind = entry.file_type();
+        if !kind.is_dir() && !kind.is_file() {
             return Err(CortexError::validation(
-                "skill directory contains a symlink; refusing an unsafe cross-device copy",
+                "skill tree contains a link or special file",
             ));
         }
-        if kind.is_dir() {
-            let (f, b) = tree_stats(&entry.path())?;
-            files += f;
-            bytes += b;
-        } else if kind.is_file() {
-            files += 1;
-            bytes += entry.metadata()?.len() as usize;
-            if files > 500 || bytes > 32 * 1024 * 1024 {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(src)
+            .map_err(|_| CortexError::validation("invalid skill path"))?;
+        if tree.len() >= 500 {
+            return Err(CortexError::validation(
+                "skill directory has too many entries",
+            ));
+        }
+        let digest = if kind.is_file() {
+            let size = entry.metadata().map_err(std::io::Error::other)?.len();
+            total = total.saturating_add(size);
+            if total > 32 * 1024 * 1024 {
                 return Err(CortexError::validation(
                     "skill directory is too large to adopt",
                 ));
             }
-        }
+            Some(full_hash(&fs::read(entry.path())?))
+        } else {
+            None
+        };
+        tree.insert(rel.to_path_buf(), digest);
     }
-    Ok((files, bytes))
+    Ok(tree)
 }
 
-fn copy_tree_preserving(src: &Path, dst: &Path) -> Result<(usize, usize)> {
-    let mut files = 0usize;
-    let mut bytes = 0usize;
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let name = entry.file_name();
-        let target = dst.join(&name);
-        if kind.is_symlink() {
+fn copy_skill_tree(src: &Path, dst: &Path) -> Result<()> {
+    let expected = tree_manifest(src)?;
+    if !matches!(expected.get(Path::new("SKILL.md")), Some(Some(_))) {
+        return Err(CortexError::validation("missing SKILL.md"));
+    }
+    fs::create_dir(dst)?;
+    let result = (|| -> Result<()> {
+        for (rel, digest) in &expected {
+            let target = dst.join(rel);
+            if digest.is_some() {
+                fs::copy(src.join(rel), target)?;
+            } else {
+                fs::create_dir(target)?;
+            }
+        }
+        if tree_manifest(dst)? != expected || tree_manifest(src)? != expected {
             return Err(CortexError::validation(
-                "skill directory contains a symlink; refusing an unsafe cross-device copy",
+                "skill copy verification failed or source changed",
             ));
         }
-        if kind.is_dir() {
-            let (f, b) = copy_tree_preserving(&entry.path(), &target)?;
-            files += f;
-            bytes += b;
-        } else if kind.is_file() {
-            bytes += entry.metadata()?.len() as usize;
-            if files > 500 || bytes > 32 * 1024 * 1024 {
-                return Err(CortexError::validation(
-                    "skill directory is too large to adopt",
-                ));
-            }
-            // fs::copy preserves the source permission bits on Unix (including
-            // executable scripts in references/scripts); do not strip them.
-            fs::copy(entry.path(), &target)?;
-            files += 1;
-        }
+        Ok(())
+    })();
+    if result.is_err() {
+        // The copy belongs to us and source removal has not started.
+        let _ = fs::remove_dir_all(dst);
     }
-    Ok((files, bytes))
+    result
 }
 
 fn move_dir_safe(src: &Path, dst: &Path) -> Result<()> {
-    if dst.exists() {
+    if dst.try_exists()? {
         return Err(CortexError::validation(format!(
             "destination already exists: {}",
             dst.display()
@@ -2188,37 +2231,19 @@ fn move_dir_safe(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
+    match fs::rename(src, dst) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() != std::io::ErrorKind::CrossesDevices => return Err(e.into()),
+        Err(_) => {}
     }
-    // Cross-device fallback: verify the tree first (symlinks/size caps), copy
-    // regular files with permissions, verify counts+bytes, then remove source.
-    // `dst` did not exist at entry, so any failure cleans the partial copy.
-    let expected = match tree_stats(src) {
-        Ok(stats) => stats,
-        Err(e) => {
-            let _ = fs::remove_dir_all(dst);
-            return Err(e);
-        }
-    };
-    let copied = match copy_tree_preserving(src, dst) {
-        Ok(stats) => stats,
-        Err(e) => {
-            let _ = fs::remove_dir_all(dst);
-            return Err(e);
-        }
-    };
-    if copied != expected || !dst.join("SKILL.md").is_file() {
-        let _ = fs::remove_dir_all(dst);
-        return Err(CortexError::validation(
-            "skill directory copy verification failed (count/size/SKILL.md mismatch)",
-        ));
-    }
-    if let Err(e) = fs::remove_dir_all(src) {
-        let _ = fs::remove_dir_all(dst);
-        return Err(e.into());
-    }
-    Ok(())
+    copy_skill_tree(src, dst)?;
+    // If removal is partial, never discard the only verified full copy.
+    fs::remove_dir_all(src).map_err(|e| {
+        CortexError::validation(format!(
+            "source cleanup failed ({e}), verified copy retained at {}",
+            dst.display()
+        ))
+    })
 }
 
 /// Format search hits for MCP. Compact one-line cards, never full bodies.
@@ -2370,6 +2395,22 @@ mod tests {
             classify_skill("x", "y", "", Some("custom/foo")),
             "custom/foo"
         );
+    }
+
+    #[test]
+    fn cross_volume_copy_checks_nested_content_and_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source");
+        let dst = tmp.path().join("dest");
+        fs::create_dir_all(src.join("a/b")).unwrap();
+        fs::write(src.join("SKILL.md"), "skill").unwrap();
+        fs::write(src.join("a/b/script"), "abc").unwrap();
+        copy_skill_tree(&src, &dst).unwrap();
+        assert_eq!(tree_manifest(&src).unwrap(), tree_manifest(&dst).unwrap());
+        fs::write(dst.join("a/b/script"), "def").unwrap();
+        assert_ne!(tree_manifest(&src).unwrap(), tree_manifest(&dst).unwrap());
+        assert!(copy_skill_tree(&src, &dst).is_err());
+        assert_eq!(fs::read_to_string(dst.join("a/b/script")).unwrap(), "def");
     }
 
     #[test]
