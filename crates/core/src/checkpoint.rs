@@ -125,6 +125,122 @@ pub fn ensure_not_data_root(root: &Path, data_root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuse workspace roots that are far too broad to snapshot or roll back:
+/// the filesystem/drive root, the user's home folder, or any folder that
+/// contains the home folder. An MCP host launched from the wrong directory
+/// (often `~` or `/`) would otherwise let a failed `verify` delete unrelated
+/// personal files created after the checkpoint.
+pub fn ensure_safe_workspace_root(root: &Path) -> Result<()> {
+    let r = canonicalize_path(root).unwrap_or_else(|_| root.to_path_buf());
+    if r.parent().is_none() {
+        return Err(CortexError::security(
+            "the workspace root is the filesystem root; open a project folder instead (checkpoints and rollback are disabled here)",
+        ));
+    }
+    let home = crate::config::home_dir();
+    if home.as_os_str() != "."
+        && let Ok(h) = canonicalize_path(&home)
+    {
+        if r == h {
+            return Err(CortexError::security(
+                "the workspace root is your home folder; open a project folder instead (checkpoints and rollback are disabled here)",
+            ));
+        }
+        if h.starts_with(&r) {
+            return Err(CortexError::security(
+                "the workspace root contains your home folder; open a project folder instead (checkpoints and rollback are disabled here)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Latest time (ms since epoch) at which this file's content or identity
+/// changed. On Unix this includes ctime, which cannot be set back by tools
+/// that preserve mtime (cp -p, tar, unzip), so a file whose change time is
+/// older than a checkpoint provably existed when the checkpoint was taken.
+fn last_change_ms(meta: &fs::Metadata) -> Option<i64> {
+    fn ms(t: std::io::Result<std::time::SystemTime>) -> Option<i64> {
+        let d = t.ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        i64::try_from(d.as_millis()).ok()
+    }
+    let mut latest = ms(meta.modified());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ctime = meta.ctime().saturating_mul(1000) + meta.ctime_nsec() / 1_000_000;
+        latest = Some(latest.map_or(ctime, |m| m.max(ctime)));
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(created) = ms(meta.created()) {
+            latest = Some(latest.map_or(created, |m| m.max(created)));
+        }
+    }
+    latest
+}
+
+/// Clock tolerance when deciding whether a file appeared after a checkpoint
+/// (coarse filesystem timestamps, e.g. FAT's 2 s resolution).
+const NEW_FILE_TIME_TOLERANCE_MS: i64 = 2_000;
+
+/// What a rollback would do, computed without touching the workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackPreview {
+    pub checkpoint_id: String,
+    pub would_restore: Vec<String>,
+    pub would_remove: Vec<String>,
+    pub retained: Vec<String>,
+}
+
+enum NewFileVerdict {
+    Remove,
+    Retain(String),
+    Ignore,
+}
+
+/// Decide whether a file found in the workspace but absent from the
+/// checkpoint manifest really was created after the checkpoint and may be
+/// deleted. Everything uncertain is retained.
+fn classify_new_file(
+    root: &Path,
+    path: &Path,
+    rel_slash: &str,
+    protected: &HashSet<String>,
+    checkpoint_created_at: i64,
+) -> NewFileVerdict {
+    if protected.contains(rel_slash) {
+        return NewFileVerdict::Ignore;
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return NewFileVerdict::Ignore,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return NewFileVerdict::Ignore;
+    }
+    // Never delete files larger than the snapshot limit: they may have
+    // existed before the snapshot and were skipped due to size.
+    if meta.len() > MAX_SNAPSHOT_FILE_BYTES {
+        return NewFileVerdict::Ignore;
+    }
+    if validate_rel_path(rel_slash).is_err() || path_has_symlink(root, path) {
+        return NewFileVerdict::Ignore;
+    }
+    // A file whose last change predates the checkpoint existed already; it
+    // was only missing from the manifest (e.g. git-ignored at the time).
+    match last_change_ms(&meta) {
+        Some(t) if t + NEW_FILE_TIME_TOLERANCE_MS >= checkpoint_created_at => {
+            NewFileVerdict::Remove
+        }
+        Some(_) => NewFileVerdict::Retain(format!(
+            "{rel_slash}: existed before the checkpoint but was not captured (e.g. previously git-ignored), retained"
+        )),
+        None => NewFileVerdict::Retain(format!("{rel_slash}: creation time unknown, retained")),
+    }
+}
+
 impl Store {
     // ---------------------------------------------------------------------
     // Snapshots / checkpoints
@@ -139,6 +255,7 @@ impl Store {
         let project = self.require_project(project_id)?;
         let root = project_root(&project)?;
         ensure_not_data_root(&root, &self.paths.root)?;
+        ensure_safe_workspace_root(&root)?;
         let label = label
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -249,6 +366,54 @@ impl Store {
         Ok(out)
     }
 
+    /// Dry run of [`Store::rollback_checkpoint`]: which files would be
+    /// restored and which newly created files would be removed. Nothing in the
+    /// workspace or the database is changed.
+    pub fn preview_rollback(
+        &self,
+        project_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<RollbackPreview> {
+        let project = self.require_project(project_id)?;
+        let root = project_root(&project)?;
+        ensure_not_data_root(&root, &self.paths.root)?;
+        ensure_safe_workspace_root(&root)?;
+        let target = self.get_checkpoint(project_id, checkpoint_id)?;
+        let target_files = self.checkpoint_entries(checkpoint_id)?;
+        let mut protected: HashSet<String> =
+            target_files.iter().map(|f| f.rel_path.clone()).collect();
+        protected.extend(self.checkpoint_skipped_paths(checkpoint_id)?);
+        let mut would_restore = Vec::new();
+        for entry in &target_files {
+            let Ok(rel) = validate_rel_path(&entry.rel_path) else {
+                continue;
+            };
+            let current = fs::read(root.join(rel)).ok().map(|b| full_hash(&b));
+            if current.as_deref() != Some(entry.blob_hash.as_str()) {
+                would_restore.push(entry.rel_path.clone());
+            }
+        }
+        let mut would_remove = Vec::new();
+        let mut retained = Vec::new();
+        for path in list_workspace_files_excluding(&root, std::slice::from_ref(&self.paths.root)) {
+            let Ok(rel) = path.strip_prefix(&root) else {
+                continue;
+            };
+            let rel_slash = path_to_slash(rel);
+            match classify_new_file(&root, &path, &rel_slash, &protected, target.created_at) {
+                NewFileVerdict::Remove => would_remove.push(rel_slash),
+                NewFileVerdict::Retain(reason) => retained.push(reason),
+                NewFileVerdict::Ignore => {}
+            }
+        }
+        Ok(RollbackPreview {
+            checkpoint_id: checkpoint_id.to_string(),
+            would_restore,
+            would_remove,
+            retained,
+        })
+    }
+
     /// Restore the workspace to a checkpoint. Before touching anything, a
     /// recovery snapshot of the current state is created so rollback itself is
     /// reversible. Files created after the checkpoint are removed when
@@ -262,6 +427,7 @@ impl Store {
         let project = self.require_project(project_id)?;
         let root = project_root(&project)?;
         ensure_not_data_root(&root, &self.paths.root)?;
+        ensure_safe_workspace_root(&root)?;
         let target = self.get_checkpoint(project_id, checkpoint_id)?;
         let target_files = self.checkpoint_entries(checkpoint_id)?;
         let target_manifest: HashSet<String> =
@@ -400,27 +566,21 @@ impl Store {
                         continue;
                     };
                     let rel_slash = path_to_slash(rel);
-                    if protected_paths.contains(&rel_slash) {
-                        continue;
-                    }
-                    // Never delete files larger than the snapshot limit: they may have
-                    // existed before the snapshot and were skipped due to size.
-                    let meta = match fs::symlink_metadata(&path) {
-                        Ok(m) => m,
-                        Err(_) => continue,
-                    };
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        continue;
-                    }
-                    if meta.len() > MAX_SNAPSHOT_FILE_BYTES {
-                        continue;
-                    }
-                    // Re-validate chain right before deletion.
-                    if validate_rel_path(&rel_slash).is_err() {
-                        continue;
-                    }
-                    if path_has_symlink(&root, &path) {
-                        continue;
+                    match classify_new_file(
+                        &root,
+                        &path,
+                        &rel_slash,
+                        &protected_paths,
+                        target.created_at,
+                    ) {
+                        NewFileVerdict::Remove => {}
+                        NewFileVerdict::Ignore => continue,
+                        NewFileVerdict::Retain(reason) => {
+                            if warnings.len() < 10 {
+                                warnings.push(reason);
+                            }
+                            continue;
+                        }
                     }
                     // Never delete a file created or modified after the recovery snapshot.
                     let saved = recovery_files.get(&rel_slash);
