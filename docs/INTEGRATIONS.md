@@ -20,9 +20,11 @@ Host model follows the lazily-loaded `cortex` skill protocol
 
 - `cortex integrate opencode --apply` writes a project-scoped config and passes `--project-dir <canonical repo root>`, so the active project stays bound to the repo even if the host starts in another cwd; the MCP `initialize` instructions carry a warning when host cwd differs from that bound root. Without `--project-dir`, the active project is the host's working directory (or `CORTEX_PROJECT_DIR`).
 - If you use a non-default data directory (`CORTEX_HOME`), set it in the host MCP entry's `environment` so the child process opens the same database. `cortex integrate opencode --apply` does this automatically when `CORTEX_HOME` is set at apply time.
-- The integration records the absolute path of the running `cortex` binary (falling back to `cortex` only when no binary can be resolved); override with `CORTEX_BIN=/absolute/path/to/cortex` or edit the `command` array. `CORTEX_MCP_ARGS` is no longer read.
+- The integration records the absolute path of the running `cortex` binary (falling back to `cortex` only when no binary can be resolved); override with `CORTEX_BIN=/absolute/path/to/cortex` (validated: must be an existing, regular, non-symlink executable file; apply refuses an invalid value and preview shows the override) or edit the `command` array. `CORTEX_MCP_ARGS` is no longer read.
 
 ## Token footprint in the host
+
+_Historical v0.1 footprint (see the version note above). Current 12-tool figures are in README and gated by `docs_truth`._
 
 | Item | Size | When paid |
 |---|---|---|
@@ -93,16 +95,16 @@ and copy `skills/cortex/SKILL.md` (`cortex skill show`) to `<repo>/.opencode/ski
 ### Optional hash-pinned plugin (explicit opt-in, P1-3)
 
 ```bash
-cortex integrate opencode --apply --plugin    # installs config + skill + plugin v0.2.0
+cortex integrate opencode --apply --plugin    # installs config + skill + plugin v0.3.0
 cortex integrate opencode --revoke --plugin   # removes all three
 ```
 
-The plugin is written to `~/.config/opencode/plugins/cortex/` (`index.js` + `manifest.json`, `0600`) only after the embedded source SHA-256 matches the pinned constant. It is fail-open, local-only, read-only against the Cortex SQLite DB (`bun:sqlite`), with **no network and no shell/subprocess**. It maintains a keyed persistent instruction entry `cortex.state` (active decisions + latest checkpoint id, ≤100 chars/4 tokens, updated rarely, re-asserted after compaction), tracks a per-session checkpoint cooldown in `execute.before`, and appends one factual failing-check hint with the latest valid checkpoint id in `execute.after` (30s cooldown, never auto-rollback or block). Requires OpenCode 2.6.x V2 plugin API (`@opencode/plugin`); without the flag nothing changes.
+The plugin is written to `~/.config/opencode/plugins/cortex/` (`index.js` + `manifest.json`, `0600`) only after the embedded source SHA-256 matches the pinned constant. It is fail-open, local-only, read-only against the Cortex SQLite DB (`bun:sqlite`), with **no network and no shell/subprocess**. It resolves the Cortex DB with the same platform rules as `CorePaths` (`CORTEX_HOME`, then `XDG_DATA_HOME/cortex`, Windows `APPDATA\cortex`, macOS `~/Library/Application Support/cortex`, else `~/.local/share/cortex`). It maintains a keyed persistent instruction entry `cortex.state` (active decisions + latest checkpoint id, ≤100 chars/4 tokens, updated rarely, re-asserted after compaction), and appends one factual failing-check hint with the latest valid checkpoint id in `execute.after` (30s cooldown, never auto-rollback or block). Requires OpenCode 2.6.x V2 plugin API (`@opencode/plugin`); without the flag nothing changes.
 
 ### Troubleshooting OpenCode
 | Symptom | Likely cause / fix |
 |---|---|
-| Tools not shown in new session | The entry should contain an absolute `command[0]`; set `CORTEX_BIN` then re-apply, or edit the `command` array. Check `cortex integrate opencode` shows "configured" and its self-test reports tools. |
+| Tools not shown in new session | The entry should contain an absolute `command[0]`; set a validated `CORTEX_BIN` then re-apply, or edit the `command` array. Check `cortex integrate opencode` shows "configured" and its self-test reports tools. |
 | Skill missing | Agent permission allowlist hides skills; add `{ "action": "skill", "resource": "cortex", "effect": "allow" }`. Check `<repo>/.opencode/skills/cortex/SKILL.md` (project-scoped applies) exists. |
 | Tools are missing after adding a project config | A project-level `cortex` MCP entry replaces the global entry entirely and must repeat all required fields (`type`, `command`). |
 | Database not shared with GUI | Both must use the same `CORTEX_HOME` (or default data dir). Because `cortex integrate` leaves an existing `cortex` entry untouched, run `cortex integrate opencode --revoke` then `cortex integrate opencode --apply` with `CORTEX_HOME` exported, or edit the entry's `environment` manually. |

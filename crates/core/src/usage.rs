@@ -864,6 +864,7 @@ pub fn read_opencode_usage(
     let mut skips = UsageSkips::default();
     let mut records: Vec<UsageRecord> = Vec::new();
     let mut seen: HashMap<String, Option<UsageRecord>> = HashMap::new();
+    let mut invalid_ids: BTreeSet<String> = BTreeSet::new();
 
     if has_v2 {
         let mut stmt = conn.prepare(
@@ -922,10 +923,14 @@ pub fn read_opencode_usage(
                     records.push(record);
                 }
                 Err("missing_tokens") => {
-                    skips.missing_tokens += 1;
+                    if invalid_ids.insert(id.clone()) {
+                        skips.missing_tokens += 1;
+                    }
                 }
                 Err("invalid_tokens") => {
-                    skips.invalid_tokens += 1;
+                    if invalid_ids.insert(id.clone()) {
+                        skips.invalid_tokens += 1;
+                    }
                 }
                 Err(_) => {
                     skips.malformed_rows += 1;
@@ -999,12 +1004,16 @@ pub fn read_opencode_usage(
                     records.push(record);
                 }
                 Err("missing_tokens") => {
-                    seen.insert(id, None);
-                    skips.missing_tokens += 1;
+                    seen.insert(id.clone(), None);
+                    if invalid_ids.insert(id) {
+                        skips.missing_tokens += 1;
+                    }
                 }
                 Err("invalid_tokens") => {
-                    seen.insert(id, None);
-                    skips.invalid_tokens += 1;
+                    seen.insert(id.clone(), None);
+                    if invalid_ids.insert(id) {
+                        skips.invalid_tokens += 1;
+                    }
                 }
                 Err(_) => {
                     skips.malformed_rows += 1;

@@ -284,3 +284,19 @@ Measured by `crates/core/tests/heldout_eval.rs` (run: `cargo test -p cortex-core
 - **Regression guards in test (CORE-1 must not lower them):** Recall@5 ≥ **0.80** = measured baseline 0.824 − 0.024. The registered tolerance is −0.02 (floor 0.804); the guard is therefore 0.004 looser than the registered tolerance and is recorded as such. MRR ≥ **0.96** = 0.970 − 0.01 (registered tolerance, exact). Off-topic ≤ 1.0 slot/query (upper bound only).
 - **Coverage gaps vs the registration (not yet covered by this corpus):** no TR/EN cross-lingual queries or pairs, and no negative queries (empty-result check) in `heldout-v1`. Negatives are covered today only by P0-8 tests and frozen `q14_negative`.
 - **Status:** `heldout-v1` is an unreviewed, provisional corpus (rules v1 were chosen after one discarded v0 run that scored 1.0 everywhere). It is **not** a canonical `eval-heldout-v1` fixture until QA research records the amendment. No ranking change may cite these numbers as a pass.
+
+## PERF-1 — reproducible perf harness baseline (`scripts/perf.sh`, 8d84edb, `[M]`)
+
+Reproduce: `bash scripts/perf.sh --sizes 1000,5000,25000 --runs 9 --code-files 200` (stdlib + `sqlite3` CLI; temp `CORTEX_HOME`; no live DB). Corpus: seed `20261220`, quantised 384-dim embeddings, schema v8, contentless `node_fts`. Benchmark query is a common-term worst case; **match ratio is part of every row** (a latency without its match ratio is not comparable).
+
+| corpus (nodes) | seed | FTS match ratio | DB bytes | `search` median / p95 | `pack` median / p95 |
+|---:|---|---:|---:|---:|---:|
+| 1 000 | 20261220 | 0.568 (568 rows) | 1 900 544 | 5.32 / 6.21 ms | 12.11 / 13.04 ms |
+| 5 000 | 20261220 | 0.559 (2 797 rows) | 8 232 960 | 15.77 / 16.36 ms | 28.30 / 62.27 ms¹ |
+| 25 000 | 20261220 | 0.561 (14 033 rows) | 41 766 912 | 60.29 / 64.59 ms | 83.16 / 85.01 ms |
+
+¹ one scheduling outlier; medians stable across two full runs (pack n=5000: 24.20 / 28.30 ms).
+
+- `code index`: 30.1 ms first pass (200 files), 3.1 ms unchanged. Usage importer on a read-only copy of the 339 MB OpenCode DB: 185 ms wall, 34.7 MB peak RSS.
+- **Not comparable** to the older "search p95 14.9 ms @ 10k" line above, which used a different fixture without a published match ratio.
+- These are harness baselines for PERF-2/PERF-3 decisions; no product change is based on them in R5.
