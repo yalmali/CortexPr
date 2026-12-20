@@ -134,3 +134,12 @@ fn non_opencode_sqlite_is_rejected() {
     let err = read_opencode_usage(&path, None, &PriceTable::builtin().unwrap());
     assert!(err.is_err());
 }
+
+#[test]
+fn logical_id_invalid_on_both_surfaces_is_counted_once() {
+    let invalid = r#"{"role":"assistant","tokens":{"input":"oops"}}"#;
+    let (_d, path) = db_with(&[("m6", invalid)], &[("m6", invalid)]);
+    let report = read(&path, None);
+    assert_eq!(report.skips.invalid_tokens, 1);
+    assert_eq!(report.totals.messages, 0);
+}
