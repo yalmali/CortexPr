@@ -4,6 +4,7 @@
 //! Tool descriptions are deliberately terse because every tool schema is paid
 //! for in the host's context when it is not using Code Mode.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
 use serde::Deserialize;
@@ -74,14 +75,38 @@ fn effective_skill_list_limit(requested: Option<u32>) -> usize {
     requested.unwrap_or(8).clamp(1, 100) as usize
 }
 
+/// Common status a fresh agent learns from `initialize` ("verified needs
+/// evidence") is not accepted for a few kinds. Map only those kinds at the
+/// MCP boundary and say so in the reply — never on fact/claim/note, where
+/// `verified` must still carry evidence.
+fn alias_status(kind: &str, status: Option<String>) -> (Option<String>, Option<String>) {
+    let Some(raw) = status else {
+        return (None, None);
+    };
+    if raw.trim() != "verified" {
+        return (Some(raw), None);
+    }
+    let mapped = match kind {
+        "decision" => "accepted",
+        "idea" => "validated",
+        "dead_end" => "confirmed",
+        _ => return (Some(raw), None),
+    };
+    (
+        Some(mapped.to_string()),
+        Some(format!("status 'verified' mapped to '{mapped}' for {kind}")),
+    )
+}
+
 impl RememberItem {
     fn into_input(self) -> RememberInput {
+        let (status, _) = alias_status(&self.kind, self.status);
         RememberInput {
             kind: Some(self.kind),
             title: self.title,
             content: self.content,
             summary: self.summary,
-            status: self.status,
+            status,
             confidence: self.confidence,
             source_url: self.source_url,
             file_path: self.file_path,
@@ -665,19 +690,37 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
             .map_err(CortexError::invalid)
             .and_then(|a| {
                 let items = a.into_items().map_err(CortexError::invalid)?;
+                let mut alias_notes: Vec<String> = items
+                    .iter()
+                    .filter_map(|i| alias_status(&i.kind, i.status.clone()).1)
+                    .collect();
+                alias_notes.sort();
+                alias_notes.dedup();
                 if items.len() == 1 {
                     let outcome = store.remember(project_id, items.into_iter().next().unwrap().into_input())?;
-                    return Ok(format_remember_outcome(&outcome));
+                    let mut text = format_remember_outcome(&outcome);
+                    for note in alias_notes {
+                        text.push_str(&format!("\nnote: {note}"));
+                    }
+                    return Ok(text);
                 }
                 let batch_len = items.len();
                 let mut out = String::new();
                 let mut saved = 0usize;
                 let mut failed = 0usize;
+                let mut edges = 0usize;
+                let mut similar = 0usize;
+                let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+                let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
                 for item in items {
                     match store.remember(project_id, item.into_input()) {
                         Ok(o) => {
                             saved += 1;
-                            out.push_str(&format_remember_outcome(&o));
+                            edges += o.edges_added;
+                            similar += o.similar.len();
+                            *kinds.entry(o.node.kind.as_str().to_string()).or_default() += 1;
+                            *statuses.entry(o.node.status.clone()).or_default() += 1;
+                            out.push_str(&format_remember_batch_line(&o));
                             out.push('\n');
                         }
                         Err(e) => {
@@ -692,15 +735,32 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         truncate_chars(&out, 300)
                     )));
                 }
-                let mut header = format!("batch: saved {saved}/{batch_len} item(s) in one call");
+                let mut reply = format!("batch: saved {saved}/{batch_len} item(s) in one call");
                 if failed > 0 {
-                    header.push_str(&format!(", {failed} failed"));
+                    reply.push_str(&format!(", {failed} failed"));
                 }
-                header.push('\n');
+                reply.push('\n');
+                reply.push_str(&out);
+                let tally = |m: &BTreeMap<String, usize>| {
+                    m.iter()
+                        .map(|(k, v)| format!("{k}:{v}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                reply.push_str(&format!(
+                    "totals: kinds({}) statuses({}) edges+{edges} similar{similar}\n",
+                    tally(&kinds),
+                    tally(&statuses)
+                ));
+                for note in alias_notes {
+                    reply.push_str(&format!("note: {note}\n"));
+                }
+                let reply = reply.trim_end().to_string();
                 if saved >= 2 {
-                    // Estimated: `saved` avoided calls x 120 tok overhead vs one batch call.
+                    // Potential bucket only: avoided per-call framing estimate vs
+                    // the actual bytes this compact batch reply cost.
                     let baseline = saved * 120;
-                    let used = 120;
+                    let used = estimate_tokens(&reply);
                     store.record_savings_ex(
                         Some(project_id),
                         "remember_batch",
@@ -713,8 +773,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         ),
                     )?;
                 }
-                out.insert_str(0, &header);
-                Ok(out.trim_end().to_string())
+                Ok(reply)
             }),
         "search" => parse_args::<SearchArgs>(args)
             .map_err(CortexError::invalid)
@@ -1450,6 +1509,13 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
         ),
         Err(e) => tool_error(e.to_string()),
     }
+}
+
+/// One compact line per batch item: citation id + short title. Kind/status
+/// totals are reported once in the trailing aggregate, not per item.
+fn format_remember_batch_line(outcome: &crate::model::RememberOutcome) -> String {
+    let (safe_title, _) = sanitize_untrusted(&outcome.node.title);
+    format!("{} {}", outcome.node.id, truncate_chars(&safe_title, 14))
 }
 
 fn format_remember_outcome(outcome: &crate::model::RememberOutcome) -> String {
