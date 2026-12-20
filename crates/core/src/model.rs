@@ -134,8 +134,17 @@ pub fn validate_status(kind: NodeKind, status: &str) -> Result<()> {
     if kind.allowed_statuses().contains(&status) {
         Ok(())
     } else {
+        let hint = match (kind, status) {
+            (NodeKind::Fact, "hypothesis") => {
+                " (an unproven fact is 'unverified'; use kind 'claim' for a 'hypothesis')"
+            }
+            (NodeKind::Claim, "unverified") => {
+                " (an unproven claim is a 'hypothesis'; use kind 'fact' for 'unverified')"
+            }
+            _ => "",
+        };
         Err(CortexError::validation(format!(
-            "invalid status '{status}' for kind '{}'; allowed: {}",
+            "invalid status '{status}' for kind '{}'; allowed: {}{hint}",
             kind.as_str(),
             kind.allowed_statuses().join(", ")
         )))
