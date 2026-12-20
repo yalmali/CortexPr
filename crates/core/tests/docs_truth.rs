@@ -160,3 +160,125 @@ fn documented_skill_size_matches_bundled_skill() {
         "ARCHITECTURE description tokens stale"
     );
 }
+
+fn claim_docs() -> Vec<(String, String)> {
+    let mut out = vec![
+        ("README.md".to_string(), read_doc("README.md")),
+        ("CHANGELOG.md".to_string(), read_doc("CHANGELOG.md")),
+        ("STATUS.md".to_string(), read_doc("STATUS.md")),
+    ];
+    let dir = repo_root().join("docs");
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".md"))
+        .collect();
+    names.sort();
+    for n in names {
+        out.push((format!("docs/{n}"), read_doc(&format!("docs/{n}"))));
+    }
+    out
+}
+
+#[test]
+fn readme_byte_figures_for_tool_payload_are_derived_from_code() {
+    let all = tool_definitions();
+    let no_roll: Vec<_> = all
+        .iter()
+        .filter(|t| t.get("name").and_then(|n| n.as_str()) != Some("roll"))
+        .cloned()
+        .collect();
+    let core_names = [
+        "context_pack",
+        "remember",
+        "search",
+        "link",
+        "checkpoint",
+        "verify",
+        "hygiene",
+        "settings",
+    ];
+    let core: Vec<_> = all
+        .iter()
+        .filter(|t| {
+            t.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| core_names.contains(&n))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    let allowed = [
+        payload_bytes(&all),
+        payload_bytes(&no_roll),
+        payload_bytes(&core),
+    ];
+    let re = Regex::new(r"([\d,]{4,}) bytes").unwrap();
+    let readme = read_doc("README.md");
+    for segment in readme.split(['|', ';']) {
+        if !segment.contains("tool") || segment.contains("v0.1") {
+            continue;
+        }
+        for cap in re.captures_iter(segment) {
+            let n = parse_num(&cap[1]);
+            assert!(
+                allowed.contains(&n),
+                "README tool payload figure {n} is not derived from code: {segment}"
+            );
+        }
+    }
+}
+
+#[test]
+fn readme_states_no_fixed_test_count_outside_phase_history() {
+    let re = Regex::new(r"\b\d{2,3} tests\b").unwrap();
+    for (name, text) in claim_docs() {
+        if name != "README.md" {
+            continue;
+        }
+        for line in text.lines() {
+            if re.is_match(line) && !line.contains("Phase") {
+                panic!("{name}: undated fixed test count (use cargo test --workspace): {line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn frozen_eval_hash_is_labelled_blake3_not_sha256() {
+    let hash = cortex_core::eval::fixture_hash();
+    assert!(hash.starts_with("434282fd"), "frozen hash changed: {hash}");
+    for (name, text) in claim_docs() {
+        for line in text.lines() {
+            if line.contains("434282fd") {
+                assert!(
+                    line.contains("BLAKE3"),
+                    "{name}: frozen hash not labelled BLAKE3: {line}"
+                );
+                assert!(
+                    !line.contains("SHA-256"),
+                    "{name}: frozen hash labelled SHA-256: {line}"
+                );
+            }
+            let lower = line.to_lowercase();
+            if (lower.contains("eval") || lower.contains("fixture")) && line.contains("SHA-256") {
+                panic!("{name}: eval fixture hash labelled SHA-256: {line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn changelog_has_phase6_entry() {
+    assert!(read_doc("CHANGELOG.md").contains("Phase 6"));
+}
+
+#[test]
+fn no_stale_context_protocol_uri_in_docs() {
+    for (name, text) in claim_docs() {
+        assert!(
+            !text.contains("context://protocol"),
+            "{name}: stale URI context://protocol"
+        );
+    }
+}

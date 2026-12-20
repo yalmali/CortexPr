@@ -2,6 +2,15 @@
 
 All notable changes to Cortex (working title) are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows SemVer once v1.0 is reached.
 
+## [Unreleased] — Phase 6: P0/P1/P2 hardening (2026-12-20)
+
+- **Safety/truth (P0):** repo git-hook suppression, fail-closed `hygiene clean`, scan-only MCP hygiene, installer env hardening, docs-truth gate.
+- **Retrieval (P1):** schema v7 roll attribution + `expected_active` CAS; semantic noise floor (cosine ≥0.25) and relative BM25 floor fix the frozen-eval gap (14/14, `retrieval_precision.rs`).
+- **Usage (P2, trigger-gated):** read-only `usage.v2` OpenCode importer. An invalid v2 row no longer shadows a valid legacy row; DB-derived labels have control characters stripped.
+- **Savings honesty:** context-pack measured bucket is labelled truncation-only (withheld candidates are not counted).
+- **Measurement:** seeded held-out retrieval corpus (`tests/heldout_eval.rs`) added as a read-only baseline; ranking unchanged.
+- **Search:** handler `limit` clamp equals the advertised MCP bound (`MAX_SEARCH_LIMIT` = 25).
+
 ## [Unreleased] — Phase 5: Active Decision Register & Multi-Project Graph Tabs (2026-12-19 working tree)
 
 ### Added

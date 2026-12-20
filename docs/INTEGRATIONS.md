@@ -30,7 +30,7 @@ Host model follows the lazily-loaded `cortex` skill protocol
 | `initialize.instructions` | 170 chars (~45 tokens) | Once per MCP session if the host includes it in the system prompt. |
 | Skill entry in system prefix | `description` ~56 chars/4 tokens (~35–50 in older provider tokenizers) | Always (per installed skill; only when `cortex` skill is allowed/visible). |
 | Skill body `SKILL.md` | 7,844 bytes (~1,951 chars/4 tokens; re-measure provider tokens after the Phase 6 edits) | Only when the agent loads the skill (progressive disclosure). |
-| `context://protocol` resource | same as skill body | Only if a client reads the resource explicitly. |
+| `cortex://protocol` resource | same as skill body | Only if a client reads the resource explicitly. |
 | `context_pack` call | 300–8000 tokens, default 1200; typical focused pack 300–800 | Per task start. Replaces broad exploration reads and repeated memory questions. |
 
 Design choices behind the low footprint: 7 tools instead of dozens; terse descriptions and schemas; no per-request rule injection; `status` allowed values documented via actionable validation errors rather than a long schema description; one skill with references only if needed.

@@ -417,3 +417,35 @@ fn legacy_ledger_is_recomputed_honestly_and_pack_rows_aligned() {
         pack_ev.net_saved_tokens + code_ev.net_saved_tokens
     );
 }
+
+#[test]
+fn measured_pack_detail_states_truncation_only_baseline() {
+    let f = fixture();
+    f.store
+        .remember(
+            &f.pid,
+            RememberInput {
+                kind: Some("fact".into()),
+                title: "WAL concurrency note".into(),
+                content: "SQLite WAL readers and busy_timeout for concurrency. ".repeat(20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    f.store
+        .build_context_pack(&f.pid, "WAL concurrency busy_timeout", 300, &[])
+        .unwrap();
+    let summary = f.store.savings_summary(&f.pid, 10).unwrap();
+    let detail = summary
+        .recent
+        .iter()
+        .find(|e| e.category == "context_pack")
+        .map(|e| e.detail.clone())
+        .expect("context_pack savings event");
+    assert!(detail.contains("truncation only"), "{detail}");
+    assert!(
+        detail.contains("withheld candidates not counted"),
+        "{detail}"
+    );
+    assert!(!detail.contains("selected-items baseline"), "{detail}");
+}

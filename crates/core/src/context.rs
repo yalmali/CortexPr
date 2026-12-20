@@ -839,7 +839,7 @@ impl Store {
     ) -> Result<()> {
         if baseline > 0 && pack_tokens > 0 {
             let mut detail = format!(
-                "pack ~{} tok vs selected-items baseline ~{} tok (content ~{} tok, overhead ~{} tok)",
+                "pack ~{} tok vs full content of selected items ~{} tok (truncation only; withheld candidates not counted; content ~{} tok, overhead ~{} tok)",
                 pack_tokens, baseline, used_tokens, overhead_tokens
             );
             if code_snippets > 0 {

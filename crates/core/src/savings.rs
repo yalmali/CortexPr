@@ -1,8 +1,9 @@
 //! Token savings ledger.
 //!
 //! Three buckets are kept strictly separate and never summed:
-//! - `measured-in-process`: tokens Cortex itself returned vs the bounded
-//!   selected/withheld items (same `chars/4@v1` estimator on both sides);
+//! - `measured-in-process`: tokens Cortex returned vs the full content of the
+//!   selected items (same `chars/4@v1` estimator on both sides). For context
+//!   packs this is truncation only: withheld candidates are not counted;
 //! - `potential`: host-dependent avoided loads (rolling context, hidden tools,
 //!   unused skill cards) — not realised savings until the host proves it;
 //! - `observed-billed`: only from a host hook or a user-supplied export;
