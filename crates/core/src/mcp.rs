@@ -361,14 +361,14 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "context_pack",
-            "description": "Budgeted context pack for a task: memories, dead ends, files, relevant code snippets and suggested skills. Start here.",
+            "description": "Budgeted context pack. Start here.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "task": { "type": "string", "description": "One-line goal + relevant file paths." },
+                    "task": { "type": "string" },
                     "budget_tokens": { "type": "integer", "minimum": 300, "maximum": 8000, "default": 1200 },
-                    "focus_files": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative paths to prioritise." },
-                    "preview": { "type": "boolean", "default": false, "description": "Do not record analytics or savings." }
+                    "focus_files": { "type": "array", "items": { "type": "string" } },
+                    "preview": { "type": "boolean", "default": false }
                 },
                 "required": ["task"],
                 "additionalProperties": false
@@ -377,23 +377,23 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "remember",
-            "description": "Save durable project knowledge (single or items[]). verified/derived needs source_url or evidence_ids.",
+            "description": "Save durable knowledge (single or items[]). verified/derived needs evidence.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "kind": { "type": "string", "enum": ["fact","decision","dead_end","file","symbol","source","claim","idea","task","note"] },
-                    "title": { "type": "string", "description": "Short title, <=300 chars." },
-                    "content": { "type": "string", "description": "Focused content, usually <=150 words." },
+                    "title": { "type": "string" },
+                    "content": { "type": "string" },
                     "summary": { "type": "string" },
-                    "status": { "type": "string", "description": "Kind-specific; invalid values return the allowed list." },
+                    "status": { "type": "string" },
                     "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
-                    "source_url": { "type": "string", "description": "Primary http/https source URL." },
+                    "source_url": { "type": "string" },
                     "file_path": { "type": "string" },
                     "tags": { "type": "array", "items": { "type": "string" } },
-                    "evidence_ids": { "type": "array", "items": { "type": "string" }, "description": "Supporting node ids." },
-                    "contradicts_ids": { "type": "array", "items": { "type": "string" }, "description": "Contradicted node ids." },
-                    "meta": { "type": "object", "description": "Structured extras, e.g. idea scores." },
-                    "items": { "type": "array", "maxItems": 50, "description": "Batch: objects using the same field names as top-level (kind+content required, e.g. {\"kind\":\"fact\",\"title\":\"...\",\"content\":\"...\"}).", "items": { "type": "object", "additionalProperties": true } }
+                    "evidence_ids": { "type": "array", "items": { "type": "string" } },
+                    "contradicts_ids": { "type": "array", "items": { "type": "string" } },
+                    "meta": { "type": "object" },
+                    "items": { "type": "array", "maxItems": 50, "description": "Batch of top-level-shaped objects (kind+content required).", "items": { "type": "object", "additionalProperties": true } }
                 },
                 "additionalProperties": false
             },
@@ -401,7 +401,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search",
-            "description": "Hybrid keyword+vector search over project memory; compact hits with ids.",
+            "description": "Hybrid memory search; compact hits with ids.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -432,7 +432,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "checkpoint",
-            "description": "Workspace checkpoints: create a snapshot before risky edits, list, rollback (restores files, removes new files; reversible).",
+            "description": "Checkpoints: create/list/rollback (restores files).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -449,7 +449,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "verify",
-            "description": "Record a check after edits; fail/error with checkpoint_id auto-rolls back that checkpoint.",
+            "description": "Record a check; fail/error with checkpoint_id auto-rolls back.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -467,7 +467,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hygiene",
-            "description": "Scan workspace for junk/secrets/untracked files (read-only). Cleaning junk is an explicit user action in the CLI (`cortex hygiene clean --yes`) or GUI confirmation.",
+            "description": "Read-only workspace junk/secret scan. Cleanup is a CLI/GUI user action.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -480,23 +480,23 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "code",
-            "description": "Unified code brain: index|stats|search|read|outline|refs|edit. Search returns symbol ids, ranges and file sha. read/search/outline/refs/stats are read-only; edit is sha-guarded and creates a recovery checkpoint.",
+            "description": "Code brain: index|stats|search|read|outline|refs|edit (edits sha-guarded).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["index","stats","search","read","outline","refs","edit"] },
                     "query": { "type": "string" },
-                    "id": { "type": "string", "description": "Symbol id from search/outline (a unique symbol name also resolves; ambiguous names error)." },
-                    "file": { "type": "string", "description": "Workspace-relative path." },
+                    "id": { "type": "string" },
+                    "file": { "type": "string" },
                     "start_line": { "type": "integer", "minimum": 1 },
                     "end_line": { "type": "integer", "minimum": 1 },
-                    "sha": { "type": "string", "description": "8+ hex file sha prefix from search/outline." },
-                    "kind": { "type": "string", "description": "Symbol kind filter (function, method, struct, class...)." },
-                    "path": { "type": "string", "description": "File or directory prefix." },
+                    "sha": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "path": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 30, "default": 8 },
                     "max_chars": { "type": "integer", "minimum": 200, "maximum": 20000, "default": 6000 },
-                    "new_text": { "type": "string", "description": "Single edit replacement text." },
-                    "edits": { "type": "array", "maxItems": 12, "description": "Batch edits (each: id or file+start_line+end_line+sha, plus new_text).",
+                    "new_text": { "type": "string" },
+                    "edits": { "type": "array", "maxItems": 12, "description": "Batch edits (id or file+range+sha, plus new_text).",
                         "items": { "type": "object", "properties": { "id": { "type": "string" }, "file": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" }, "sha": { "type": "string" }, "new_text": { "type": "string" } }, "required": ["new_text"], "additionalProperties": false }
                     }
                 },
@@ -507,16 +507,16 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "skill",
-            "description": "Skill router: search|tree|list|load|stats|sync. Only compact cards are listed; load a body only when useful (provenance marks project/custom skills untrusted).",
+            "description": "Skill router: search|tree|list|load|stats|sync. Cards are compact; load bodies on demand.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["search","tree","list","load","stats","sync"] },
                     "query": { "type": "string" },
-                    "category": { "type": "string", "description": "Category path prefix, e.g. coding/backend." },
-                    "id": { "type": "string", "description": "Skill id or name for load." },
+                    "category": { "type": "string" },
+                    "id": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 },
-                    "verify": { "type": "boolean", "description": "For sync: re-read/hash every skill file even when stat data is unchanged." }
+                    "verify": { "type": "boolean" }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -525,7 +525,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "settings",
-            "description": "Read Cortex feature flags and settings (read-only; changes happen in the GUI/CLI).",
+            "description": "Read settings (read-only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -540,7 +540,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "ext",
-            "description": "List registered tool extensions and integrations (read-only; install/enable happens in the GUI/CLI).",
+            "description": "List extensions (read-only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -554,22 +554,22 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "roll",
-            "description": "Rolling context: append|compact|render|status|rebase|list|expand|decide. Compact tail into immutable blocks (raw archived). Decisions supersede by key/ids; render adds Active Decisions register. Rebase resets prefix.",
+            "description": "Rolling context: append|compact|render|status|rebase|list|expand|decide. Immutable blocks; decisions supersede by key/ids.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["append","compact","render","status","rebase","list","expand","decide"] },
-                    "stream": { "type": "string", "description": "Stream slug (default: default)." },
+                    "stream": { "type": "string" },
                     "chunks": { "type": "array", "maxItems": 100, "items": { "type": "object", "properties": { "kind": { "type": "string" }, "text": { "type": "string" } }, "required": ["text"], "additionalProperties": false } },
-                    "text": { "type": "string", "description": "Single chunk text for append, or decision text for decide." },
-                    "kind": { "type": "string", "description": "Chunk kind for single append (text, tool, code, note...)." },
-                    "summary": { "type": "string", "description": "For compact/rebase: your compact summary of ONLY the uncompacted tail (or of all blocks for rebase). Raw chunks are archived, not lost. Omit for deterministic extractive compaction (default compacts the whole tail when it fits the keep budget)." },
-                    "keep_recent_tokens": { "type": "integer", "minimum": 0, "maximum": 32000, "description": "Extractive compact only: keep newest raw tail chunks up to this token budget. Explicit values >= tail tokens fail; omitted compacts all when small." },
-                    "block_seq": { "type": "integer", "minimum": 1, "description": "For expand: block sequence number (default: latest block)." },
-                    "key": { "type": "string", "description": "For decide: topic key; reusing an active key supersedes that decision." },
-                    "supersedes": { "type": "array", "items": { "type": "string" }, "description": "For decide: decision ids (d1, d2...) to supersede." },
-                    "expected_active": { "type": "string", "description": "For decide: CAS guard — expected active decision id (e.g. d3) or 'none' when no active decision exists; mismatch returns a structured conflict. Omit for legacy last-writer-wins." },
-                    "decisions": { "type": "array", "maxItems": 20, "description": "For compact: structured decisions recorded atomically with the new block. Same key or supersedes ids mark older decisions superseded; render shows only active ones.", "items": { "type": "object", "properties": { "key": { "type": "string" }, "text": { "type": "string" }, "supersedes": { "type": "array", "items": { "type": "string" } }, "expected_active": { "type": "string" } }, "required": ["text"], "additionalProperties": false } }
+                    "text": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "summary": { "type": "string", "description": "Compact summary of ONLY the uncompacted tail; omit for extractive compaction." },
+                    "keep_recent_tokens": { "type": "integer", "minimum": 0, "maximum": 32000, "description": "Extractive compact: keep newest raw tail chunks within this token budget." },
+                    "block_seq": { "type": "integer", "minimum": 1 },
+                    "key": { "type": "string" },
+                    "supersedes": { "type": "array", "items": { "type": "string" } },
+                    "expected_active": { "type": "string", "description": "CAS guard: expected active decision id or \'none\'; mismatch returns a conflict." },
+                    "decisions": { "type": "array", "maxItems": 20, "description": "Decisions recorded atomically with compact (max 20).", "items": { "type": "object", "properties": { "key": { "type": "string" }, "text": { "type": "string" }, "supersedes": { "type": "array", "items": { "type": "string" } }, "expected_active": { "type": "string" } }, "required": ["text"], "additionalProperties": false } }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -1893,6 +1893,7 @@ mod tests {
             assert!(desc.len() < 220, "tool description too long: {desc}");
         }
         let payload = json!({ "tools": tool_definitions() }).to_string();
+        eprintln!("FLOW-5 tools/list payload: {} bytes", payload.len());
         assert!(
             payload.len() <= 7_500,
             "tools/list payload too heavy: {} bytes",
@@ -2069,6 +2070,11 @@ mod tests {
         .unwrap();
         assert_eq!(resp["result"]["isError"], false, "{resp}");
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        eprintln!(
+            "FLOW-1 batch reply: {} bytes, {} tokens",
+            text.len(),
+            estimate_tokens(text)
+        );
         assert!(text.len() <= 2_000, "batch reply too big: {} bytes", text.len());
         assert!(estimate_tokens(text) <= 500, "batch reply too many tokens");
         assert!(!text.contains("similar:"), "no per-item similar lines: {text}");
