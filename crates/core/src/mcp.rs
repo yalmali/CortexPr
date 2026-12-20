@@ -70,9 +70,9 @@ struct RememberItem {
     meta: Option<Value>,
 }
 
-/// `skill list` follows the schema's documented `limit` default (8).
+/// `skill list` follows the schema's documented `limit` default (8) and max (50).
 fn effective_skill_list_limit(requested: Option<u32>) -> usize {
-    requested.unwrap_or(8).clamp(1, 100) as usize
+    requested.unwrap_or(8).clamp(1, 50) as usize
 }
 
 /// Common status a fresh agent learns from `initialize` ("verified needs
@@ -2024,7 +2024,8 @@ mod tests {
     fn flow3_skill_list_limit_defaults_to_eight() {
         assert_eq!(effective_skill_list_limit(None), 8);
         assert_eq!(effective_skill_list_limit(Some(3)), 3);
-        assert_eq!(effective_skill_list_limit(Some(1000)), 100);
+        assert_eq!(effective_skill_list_limit(Some(50)), 50);
+        assert_eq!(effective_skill_list_limit(Some(1000)), 50);
     }
 
     #[test]
