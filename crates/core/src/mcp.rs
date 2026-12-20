@@ -515,7 +515,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["search","tree","list","load","stats","sync"] },
+                    "action": { "type": "string", "enum": ["route","search","tree","list","load","stats","sync"] },
                     "query": { "type": "string" },
                     "category": { "type": "string" },
                     "id": { "type": "string" },
@@ -1183,6 +1183,15 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     ));
                 }
                 match a.action.trim().to_ascii_lowercase().as_str() {
+                    "route" => {
+                        let q = a.query.as_deref().unwrap_or("");
+                        let out = store.route_skills(q, 2)?;
+                        if out.hits.is_empty() {
+                            Ok("no confident skill match (use action=search to browse)".into())
+                        } else {
+                            Ok(crate::hooks::format_skill_cards(&out.hits))
+                        }
+                    }
                     "search" => {
                         let limit = a.limit.unwrap_or(8).clamp(1, 50) as usize;
                         let hits = store.search_skills(
@@ -1234,7 +1243,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         ))
                     }
                     other => Err(CortexError::invalid(format!(
-                        "unknown skill action '{}'; use search, tree, list, load, stats or sync",
+                        "unknown skill action '{}'; use route, search, tree, list, load, stats or sync",
                         safe_echo(other, 60)
                     ))),
                 }

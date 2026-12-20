@@ -1,0 +1,56 @@
+{"prompt":"Write a failing test first, then implement the parser change","expect":["test-driven-development","tdd-guide"]}
+{"prompt":"önce başarısız bir test yaz sonra özelliği ekle","expect":["test-driven-development","tdd-guide"]}
+{"prompt":"The login test fails only sometimes in CI, figure out why","expect":["systematic-debugging","fix","debugging-strategies","parallel-debugging"]}
+{"prompt":"bu hata neden oluyor bulamadım, kök nedenini bul","expect":["systematic-debugging","debugging-strategies","red-green-proof","parallel-debugging"]}
+{"prompt":"Fix the formulas in the quarterly budget spreadsheet budget.xlsx","expect":["xlsx"]}
+{"prompt":"excel tablosundaki formülleri düzelt","expect":["xlsx"]}
+{"prompt":"Make a 10 slide pitch deck as a PowerPoint file","expect":["pptx","board-deck-builder"]}
+{"prompt":"yatırımcı sunumu için powerpoint hazırla","expect":["pptx","board-deck-builder"]}
+{"prompt":"Merge these three PDFs and extract the tables","expect":["pdf"]}
+{"prompt":"pdf dosyasındaki tabloları çıkar","expect":["pdf"]}
+{"prompt":"Turn this report into a Word document with tracked changes","expect":["docx"]}
+{"prompt":"Review my pull request before I merge it","expect":["requesting-code-review","code-reviewer","pr-review-expert","code-review-excellence"]}
+{"prompt":"kodumu gözden geçir, PR'ı merge etmeden önce incele","expect":["requesting-code-review","code-reviewer","pr-review-expert","code-review-excellence"]}
+{"prompt":"Build an MCP server that wraps our REST API","expect":["mcp-builder","mcp-server-builder"]}
+{"prompt":"bizim API için bir MCP sunucusu yaz","expect":["mcp-builder","mcp-server-builder"]}
+{"prompt":"Create a new agent skill for our deploy process","expect":["skill-creator","write-a-skill","writing-skills"]}
+{"prompt":"yeni bir skill oluştur","expect":["skill-creator","write-a-skill","writing-skills"]}
+{"prompt":"Set up a GitHub Actions workflow that runs tests on every push","expect":["github-actions-templates","ci-cd-pipeline-builder"]}
+{"prompt":"her push'ta testleri çalıştıran github actions iş akışı kur","expect":["github-actions-templates","ci-cd-pipeline-builder"]}
+{"prompt":"Write a Dockerfile and docker compose for the backend","expect":["docker-development","senior-devops"]}
+{"prompt":"Design the Postgres schema for orders and invoices","expect":["postgresql-table-design","database-schema-designer","database-designer"]}
+{"prompt":"veritabanı şemasını tasarla, sipariş ve fatura tabloları","expect":["postgresql-table-design","database-schema-designer","database-designer"]}
+{"prompt":"This SQL query is slow, optimize it","expect":["sql-optimization-patterns","sql-database-assistant"]}
+{"prompt":"yavaş çalışan SQL sorgusunu hızlandır","expect":["sql-optimization-patterns","sql-database-assistant"]}
+{"prompt":"Integrate Stripe subscriptions and webhooks","expect":["stripe-integration","stripe-integration-expert","billing-automation"]}
+{"prompt":"Write a Helm chart for this service","expect":["helm-chart-builder","helm-chart-scaffolding"]}
+{"prompt":"Create Kubernetes deployment manifests","expect":["k8s-manifest-generator"]}
+{"prompt":"Write Terraform modules for our AWS VPC","expect":["terraform-patterns","terraform-module-library","aws-solution-architect"]}
+{"prompt":"Audit the site for accessibility and WCAG contrast problems","expect":["a11y-audit","wcag-audit-patterns","accessibility-compliance"]}
+{"prompt":"sitenin erişilebilirlik denetimini yap","expect":["a11y-audit","wcag-audit-patterns","accessibility-compliance"]}
+{"prompt":"Improve the SEO of our landing page","expect":["seo-audit","programmatic-seo","page-cro","site-architecture"]}
+{"prompt":"Plot this dataframe with seaborn","expect":["seaborn","matplotlib","scientific-visualization"]}
+{"prompt":"Train a scikit-learn classifier on this CSV","expect":["scikit-learn"]}
+{"prompt":"Fine-tune a model with LoRA on a small GPU","expect":["lora-qlora-recipes","finetuning-method-selection"]}
+{"prompt":"Build a RAG pipeline with a vector database","expect":["rag-implementation","rag-architect","hybrid-search-implementation"]}
+{"prompt":"Write the post-mortem for yesterday's outage","expect":["postmortem-writing","post-mortem","postmortem","incident-response"]}
+{"prompt":"dünkü kesinti için olay sonrası rapor yaz","expect":["postmortem-writing","post-mortem","postmortem","incident-response"]}
+{"prompt":"Brainstorm the design before we start coding this feature","expect":["brainstorming"]}
+{"prompt":"Write an implementation plan for the migration","expect":["writing-plans","migration-architect"]}
+{"prompt":"Use git worktrees to work on two branches in parallel","expect":["using-git-worktrees","git-worktree-manager"]}
+{"prompt":"Make sure everything actually works before saying it's done","expect":["verification-before-completion"]}
+{"prompt":"Add type hints and fix mypy errors in the Python package","expect":["python-type-safety"]}
+{"prompt":"Write async Rust code with tokio","expect":["rust-async-patterns"]}
+{"prompt":"Write end to end tests with Playwright for the checkout","expect":["e2e-testing-patterns","webapp-testing","pw"]}
+{"prompt":"Threat model the auth service with STRIDE","expect":["stride-analysis-patterns","attack-tree-construction","threat-mitigation-mapping"]}
+{"prompt":"Store API keys safely instead of committing them","expect":["secrets-management","env-secrets-manager","secrets-vault-manager"]}
+{"prompt":"Design a REST API for the mobile app","expect":["api-design-principles","api-design-reviewer"]}
+{"prompt":"Create a Grafana dashboard for latency","expect":["grafana-dashboards"]}
+{"prompt":"Write a cold email sequence for B2B leads","expect":["cold-email","email-sequence"]}
+{"prompt":"Draft an internal announcement for the team","expect":["internal-comms","team-communications"]}
+{"prompt":"rename the variable foo to bar in main.rs","expect":[]}
+{"prompt":"merhaba nasılsın","expect":[]}
+{"prompt":"what time is it","expect":[]}
+{"prompt":"bu fonksiyona bir parametre ekle","expect":[]}
+{"prompt":"thanks, looks good","expect":[]}
+{"prompt":"git status çalıştır","expect":[]}

@@ -47,6 +47,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Host hooks: run one (reads the host's JSON on stdin) or install/remove them
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
     /// Connect OpenCode (auto) or print setup for Claude Code, Cursor, Codex
     Integrate {
         /// opencode | claude-code | cursor | codex | list
@@ -348,6 +353,29 @@ enum SettingsAction {
 }
 
 #[derive(Subcommand, Debug)]
+enum HookAction {
+    /// Claude Code UserPromptSubmit: name at most two matching skills (silent when unsure)
+    UserPromptSubmit,
+    /// Claude Code SessionStart: short project brief (git + Cortex decisions/dead ends/tasks)
+    SessionStart,
+    /// Add Cortex hooks to Claude Code settings (preview unless --yes; keeps other hooks)
+    Install {
+        /// user (~/.claude/settings.json) or project (.claude/settings.local.json)
+        #[arg(long, default_value = "user")]
+        scope: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove Cortex hooks from Claude Code settings (preview unless --yes)
+    Uninstall {
+        #[arg(long, default_value = "user")]
+        scope: String,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum SkillsAction {
     /// Scan host skill folders (OpenCode, Claude Code, Agent Skills) into the registry
     Scan {
@@ -385,6 +413,26 @@ enum SkillsAction {
         category: Option<String>,
         #[arg(long, default_value_t = 8)]
         limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pick at most two skills for a prompt (precision-gated; silent when unsure)
+    Route {
+        prompt: String,
+        #[arg(long, default_value_t = 2)]
+        max: usize,
+        /// Also print the best candidates that did not pass the gate
+        #[arg(long)]
+        explain: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Score the router on a JSONL file of {"prompt", "expect": [skill names]}
+    RouteEval {
+        file: std::path::PathBuf,
+        /// Print every miss and false fire
+        #[arg(long)]
+        verbose: bool,
         #[arg(long)]
         json: bool,
     },
@@ -761,7 +809,119 @@ fn project_paths(project: &Project) -> IntegrationPaths {
     paths
 }
 
+/// Hooks must never block or slow the host: any failure prints nothing.
+fn run_hook_event(data_dir: Option<PathBuf>, event: &str) {
+    use std::io::Read;
+    let mut input = String::new();
+    let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
+    let value: serde_json::Value = serde_json::from_str(&input).unwrap_or(serde_json::Value::Null);
+    let Ok(store) = open_store(data_dir) else {
+        return;
+    };
+    match cortex_core::hooks::run_claude_hook(&store, event, &value) {
+        Ok(Some(out)) => println!("{out}"),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("cortex hook {event}: {e}"),
+    }
+}
+
+fn claude_settings_path(scope: &str, project_dir: Option<PathBuf>) -> AnyResult<PathBuf> {
+    match scope {
+        "user" => Ok(cortex_core::config::home_dir()
+            .join(".claude")
+            .join("settings.json")),
+        "project" => {
+            let dir = match project_dir {
+                Some(d) => d,
+                None => std::env::current_dir()?,
+            };
+            Ok(dir.join(".claude").join("settings.local.json"))
+        }
+        other => bail!("unknown scope '{other}' (use user or project)"),
+    }
+}
+
+fn hook_command_prefix() -> String {
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "cortex".into());
+    if exe.contains(' ') {
+        format!("\"{exe}\"")
+    } else {
+        exe
+    }
+}
+
+fn run_hook_admin(action: HookAction, project_dir: Option<PathBuf>) -> AnyResult<()> {
+    let (scope, yes, install) = match action {
+        HookAction::Install { scope, yes } => (scope, yes, true),
+        HookAction::Uninstall { scope, yes } => (scope, yes, false),
+        _ => unreachable!(),
+    };
+    let path = claude_settings_path(&scope, project_dir)?;
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let (next, changed) = if install {
+        cortex_core::hooks::merge_claude_hooks(&existing, &hook_command_prefix())?
+    } else {
+        cortex_core::hooks::remove_claude_hooks(&existing)?
+    };
+    println!("Claude Code settings: {}", path.display());
+    if !changed {
+        println!("nothing to change");
+        return Ok(());
+    }
+    println!(
+        "{}",
+        cortex_core::integrations::make_diff_preview(&existing, &next, 60)
+    );
+    if !yes {
+        println!("dry run: re-run with --yes to write (a backup of the current file is kept)");
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if !existing.is_empty() {
+        let bak = path.with_extension(format!("json.bak-cortex-{}", cortex_core::util::now_ms()));
+        std::fs::copy(&path, &bak)?;
+        println!("backup: {}", bak.display());
+    }
+    let tmp = path.with_extension("json.cortex-tmp");
+    std::fs::write(&tmp, &next)?;
+    std::fs::rename(&tmp, &path)?;
+    println!(
+        "{}",
+        if install {
+            "hooks installed"
+        } else {
+            "hooks removed"
+        }
+    );
+    Ok(())
+}
+
 fn run(cli: Cli) -> AnyResult<()> {
+    if let Command::Hook { action } = &cli.command {
+        match action {
+            HookAction::UserPromptSubmit => {
+                run_hook_event(cli.data_dir.clone(), "user-prompt-submit");
+                return Ok(());
+            }
+            HookAction::SessionStart => {
+                run_hook_event(cli.data_dir.clone(), "session-start");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    if let Command::Hook { action } = cli.command {
+        return run_hook_admin(action, cli.project_dir.clone());
+    }
     let store = open_store(cli.data_dir.clone())?;
     match cli.command {
         Command::Init { json } => {
@@ -897,6 +1057,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 }
             }
         }
+        Command::Hook { .. } => unreachable!("handled before the store opens"),
         Command::Mcp => {
             let project = resolve_project(&store, cli.project_dir.clone())?;
             let stdin = std::io::stdin();
@@ -1467,6 +1628,92 @@ fn run(cli: Cli) -> AnyResult<()> {
                     print!("{}", cortex_core::skills::format_skill_hits(&hits));
                     if !hits.is_empty() {
                         println!();
+                    }
+                }
+            }
+            SkillsAction::Route {
+                prompt,
+                max,
+                explain,
+                json,
+            } => {
+                let out = store.route_skills(&prompt, max)?;
+                if json {
+                    print_json(&serde_json::to_value(&out)?)?;
+                } else {
+                    if out.hits.is_empty() {
+                        println!("no confident skill match");
+                    }
+                    for h in &out.hits {
+                        println!(
+                            "[{}] {} ({:.2}) — {}",
+                            h.skill.id,
+                            h.skill.name,
+                            h.score,
+                            cortex_core::util::truncate_words(&h.skill.description, 120)
+                        );
+                    }
+                    if explain {
+                        println!("terms: {}", out.terms.join(" "));
+                        for c in &out.candidates {
+                            println!(
+                                "  cand {} {:.2} [{}]",
+                                c.skill.name,
+                                c.score,
+                                c.matched.join(",")
+                            );
+                        }
+                    }
+                }
+            }
+            SkillsAction::RouteEval {
+                file,
+                verbose,
+                json,
+            } => {
+                let text = std::fs::read_to_string(&file)?;
+                let mut cases = Vec::new();
+                for (i, line) in text.lines().enumerate() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let case: cortex_core::skill_route::RouteCase = serde_json::from_str(line)
+                        .with_context(|| format!("{}:{}", file.display(), i + 1))?;
+                    cases.push(case);
+                }
+                let rep = store.route_eval(&cases)?;
+                if json {
+                    print_json(&serde_json::to_value(&rep)?)?;
+                } else {
+                    let side = |name: &str, s: &cortex_core::skill_route::RouteEvalSide| {
+                        println!(
+                            "{name:<7} top1 {}/{}  any {}/{}  silent {}  wrong {}  false-fire {}/{}  cards {}",
+                            s.top1_correct,
+                            rep.positives,
+                            s.any_correct,
+                            rep.positives,
+                            s.silent,
+                            s.wrong,
+                            s.false_fires,
+                            rep.negatives,
+                            s.cards_shown
+                        );
+                    };
+                    println!("{} skills, {} cases", rep.skills, cases.len());
+                    side("router", &rep.router);
+                    side("pack", &rep.context_pack);
+                    println!(
+                        "candidate recall@3 {}/{}  avg route {} µs",
+                        rep.candidate_recall_at3, rep.positives, rep.avg_route_micros
+                    );
+                    if verbose {
+                        for (t, s) in &rep.sweep {
+                            side(&format!("min{t}"), s);
+                        }
+                        for f in &rep.failures {
+                            println!("  miss: {f}");
+                        }
                     }
                 }
             }

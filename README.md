@@ -58,7 +58,7 @@ AI coding agents forget what they learned yesterday, re-read the same files, con
 | Hallucinations presented as facts | Truth by construction: `verified` / `derived` nodes require a `source_url` or `evidence_ids`; the write is rejected otherwise. Claims default to `hypothesis`; unverified items are labelled in packs; contradictions are explicit edges. |
 | Failed attempts compound | `checkpoint` snapshots the workspace into zstd-compressed, content-addressed blobs under the app data dir (nothing is written into your repo). `verify` records checks and, on `fail`/`error` with a `checkpoint_id`, **auto-restores** the checkpoint and removes files created after it. Rollback itself creates a recovery snapshot first, so it is reversible. |
 | Junk files & leaked secrets | `hygiene` scans for swap/temp/OS-metadata files, suspected secrets (dedicated entropy/context reporter grouped per file, test/fixture allowlist + `cortex:allow` inline suppression counted in `suppressedCount`, compact output capped), sensitive files that are not git-ignored and untracked files. MCP hygiene is scan-only; CLI `clean --yes` / GUI confirm deletes only high-confidence junk files and fails closed if `.git` is untrusted or git fails. Secrets are redacted before anything is stored. |
-| Token-heavy skills and tool catalogs | Up to 12 compact MCP tools: 7 core + optional `code`, `skill`, `ext`, `roll` + always-available read-only `settings`; disabled modules are hidden from `tools/list` (default 12-tool payload = 6,749 bytes JSON ≈1,688 chars/4 tokens; `roll` off = 11 tools / 5,465 bytes; disabling code/skills/extensions/rolling gives 8 tools = 3,695 bytes ≈924 tokens). In OpenCode Code Mode the marginal per-request cost is a tiny namespace row (~2–9 tokens for the 7-tool v0.1 catalog per independent R17). |
+| Token-heavy skills and tool catalogs | Up to 12 compact MCP tools: 7 core + optional `code`, `skill`, `ext`, `roll` + always-available read-only `settings`; disabled modules are hidden from `tools/list` (default 12-tool payload = 6,757 bytes JSON ≈1,690 chars/4 tokens; `roll` off = 11 tools / 5,473 bytes; disabling code/skills/extensions/rolling gives 8 tools = 3,695 bytes ≈924 tokens). In OpenCode Code Mode the marginal per-request cost is a tiny namespace row (~2–9 tokens for the 7-tool v0.1 catalog per independent R17). |
 | Hundreds of skills crowding the host prefix | **Skill router & vault:** scans OpenCode / Claude Code / Agent Skills folders read-only, classifies skills into nested categories (`coding/backend`, `coding/security`, `research/web`, …), suggests compact cards inside `context_pack` only when opted in (`skills.suggest=false` by default; max 2 cards with an absolute + top1−top2 margin gate), and loads bodies only when useful via the `skill` tool. Optional **Adopt to vault** moves skills out of the host prefix into `CORTEX_HOME/skills/` with reversible restore. |
 | Agents reading whole files | **Code brain:** tree-sitter index for Rust, TypeScript/TSX, JavaScript and Python; `code search` returns symbol cards `[id] file:range (sha …)`, `code read` loads one block, `code edit` is hash-guarded with an automatic checkpoint. `context_pack` includes budgeted code snippets for focus files/task terms. On this repo: 61 files → 1,000 symbols / 6,712 edges in 242 ms. |
 | Unclear token savings | **Savings ledger (P0-4):** three buckets never summed — `measured-in-process` (pack/code search/read: selected-items baseline, returned content + scaffolding overhead, same `chars/4-tr-script@v3` estimator both sides (chars/4 English/ASCII, chars/3 detected Turkish, script-aware weights for CJK/Indic/Arabic/Cyrillic)), `potential` (roll, skill cards, hidden tools), `observed-billed` (only from host hooks/exports; absent = unknown). Signed net keeps negatives visible; pack row `naive_tokens_est` equals ledger baseline; no-op = 0; `cortex savings` and GUI Overview show buckets/labels + disclaimer. `context_pack(preview=true)` never logs. |
@@ -160,6 +160,23 @@ with `preview=true` in a fresh session.
 
 **Other hosts:** run `cortex integrate list` for copy-ready commands/snippets for Claude Code, Cursor and Codex CLI. `cortex integrate opencode --revoke` removes the entry and skill safely.
 
+### 3b. Harness helper for Claude Code: skill routing hooks
+
+Hosts list every installed skill's description in the system prompt, and with hundreds of skills the model still forgets to load them. Cortex can name the right skill per prompt instead:
+
+```bash
+cortex skills scan                        # index ~/.claude/skills, ~/.agents/skills, OpenCode skills
+cortex skills route "excel tablosundaki formülleri düzelt" --explain   # try the router
+cortex hook install                       # preview the ~/.claude/settings.json change
+cortex hook install --yes                 # write it (backup first; other hooks kept)
+cortex hook install --scope project --yes # or only this repo (.claude/settings.local.json)
+cortex hook uninstall --yes               # remove only the Cortex hooks
+```
+- **UserPromptSubmit** (`cortex hook user-prompt-submit`): names at most two installed skills with real evidence (BM25 over name, tags, description and body headings/"use when" lines, light stemming, a Turkish→English glossary and format aliases such as excel→xlsx). Silent when unsure, on slash commands and on chit-chat; a skill already named in the session is not repeated. Measured on 834 public skills and `evals/skill_routing.jsonl`: an expected skill among the cards for 44/50 prompts (the old `context_pack` gate: 19/50), 1 of 6 chit-chat prompts fired, ~40 ms per hook run.
+- **SessionStart** (`cortex hook session-start`, on startup/resume/clear/compact): a ≤1.8 KB brief with git branch, changes and last commits plus recent Cortex decisions, dead ends and open tasks, so the first turns are not spent rediscovering the repo.
+- Hooks fail open (any error prints nothing) and never register a project. `cortex skills adopt --yes` can then hide the skills from the host's own listing (saving their catalog tokens every session) while the router still names them with a Cortex `skill` load hint.
+- `cortex skills route-eval <file.jsonl> --verbose` scores the router on your own labelled prompts. MCP hosts without hooks can call `skill` with `action=route`.
+
 ### 4. Optional: desktop GUI
 ```bash
 # from the repo root
@@ -208,6 +225,8 @@ The full agent protocol ships as a lazily-loaded skill (`skills/cortex/SKILL.md`
 cortex init                              # init DB + register current dir as project
 cortex integrate opencode [--apply]      # preview / apply OpenCode MCP + skill
 cortex integrate list                    # status + snippets for Claude Code, Cursor, Codex
+cortex hook install [--scope project] [--yes]  # Claude Code skill-routing + session-brief hooks
+cortex skills route "prompt" [--explain] # which skill would the hook name?
 cortex status                            # project, graph, truth, context savings, safety, DB size
 cortex remember --kind fact --title "..." --content "..." --status verified --source-url https://...
 cortex update n_... --content "updated text" --status verified   # explicit re-verify required for verified edits

@@ -1,0 +1,427 @@
+//! Host hooks: Cortex as a harness helper.
+//!
+//! Claude Code runs `cortex hook user-prompt-submit` on every prompt and
+//! `cortex hook session-start` when a session starts, resumes, clears or
+//! compacts. Both read the host's JSON event on stdin and print a JSON answer
+//! whose `additionalContext` is added to the model's context.
+//!
+//! - Every prompt: the skill router picks at most two installed skills with
+//!   real evidence and names them, with a one-line description. Nothing is
+//!   printed when unsure, and a skill already suggested in the same session is
+//!   not repeated.
+//! - Session start: a short project brief (git branch and changes, recent
+//!   decisions, dead ends and open tasks from the Cortex memory) so the agent
+//!   does not spend its first turns rediscovering the repo.
+//!
+//! Hooks fail open: any error yields an empty answer, never a blocked prompt.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+use crate::error::{CortexError, Result};
+use crate::model::NodeKind;
+use crate::skill_route::RouteHit;
+use crate::store::Store;
+use crate::util::{now_ms, truncate_words};
+
+/// Hard cap on what a hook adds to the context (Claude Code caps at 10k chars).
+pub const HOOK_MAX_CHARS: usize = 1_800;
+/// Marker used to find (and remove) the hooks Cortex installed.
+pub const HOOK_MARKER: &str = "cortex hook ";
+
+/// One-line version of a long skill description: the first sentence, or the
+/// first ~140 characters on a word boundary.
+pub fn compact_description(desc: &str) -> String {
+    let d = crate::util::collapse_ws(desc.trim());
+    let first = match d.find(". ") {
+        Some(i) if i >= 30 => &d[..i + 1],
+        _ => d.as_str(),
+    };
+    truncate_words(first, 140)
+}
+
+/// Text block naming the routed skills. Host-visible skills are loaded with
+/// the host's own Skill tool; vault (hidden) skills through Cortex.
+pub fn format_skill_cards(hits: &[RouteHit]) -> String {
+    let mut out = String::from(
+        "Cortex skill router: these installed skills match this request. Before other work, load the one that applies (skip if none does):\n",
+    );
+    for h in hits {
+        let s = &h.skill;
+        let (name, _) = crate::redact::sanitize_untrusted(&s.name);
+        let (desc, _) = crate::redact::sanitize_untrusted(&compact_description(&s.description));
+        let how = if s.managed {
+            format!("Cortex MCP `skill` action=load id={}", s.id)
+        } else {
+            format!("Skill tool `{name}`")
+        };
+        out.push_str(&format!("- {name}: {desc} [{how}]\n"));
+    }
+    out
+}
+
+fn session_state_path(store: &Store, session_id: &str) -> Option<PathBuf> {
+    let clean: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(80)
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    Some(
+        store
+            .paths()
+            .root
+            .join("hooks")
+            .join(format!("{clean}.seen")),
+    )
+}
+
+/// Delete per-session state older than two days (best effort).
+fn prune_session_state(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff =
+        std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(2 * 24 * 3600));
+    for e in entries.flatten() {
+        if let (Some(cutoff), Ok(meta)) = (cutoff, e.metadata())
+            && meta.is_file()
+            && meta.modified().is_ok_and(|m| m < cutoff)
+        {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Context for a prompt: routed skill cards, minus skills already suggested
+/// in this session. `None` means print nothing.
+pub fn user_prompt_context(
+    store: &Store,
+    prompt: &str,
+    session_id: Option<&str>,
+) -> Result<Option<String>> {
+    if prompt.trim().is_empty() || prompt.trim_start().starts_with('/') {
+        // Slash commands already name what they run.
+        return Ok(None);
+    }
+    if !store.setting_bool("skills.enabled") {
+        return Ok(None);
+    }
+    let routed = store.route_skills(prompt, 2)?;
+    if routed.hits.is_empty() {
+        return Ok(None);
+    }
+    let state = session_id.and_then(|s| session_state_path(store, s));
+    let mut seen: HashSet<String> = state
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|t| t.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    let fresh: Vec<RouteHit> = routed
+        .hits
+        .into_iter()
+        .filter(|h| !seen.contains(&h.skill.name))
+        .collect();
+    if fresh.is_empty() {
+        return Ok(None);
+    }
+    if let Some(path) = &state {
+        for h in &fresh {
+            seen.insert(h.skill.name.clone());
+        }
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+            if fastrand_prune() {
+                prune_session_state(dir);
+            }
+        }
+        let mut lines: Vec<&String> = seen.iter().collect();
+        lines.sort();
+        let body: String = lines.iter().map(|s| format!("{s}\n")).collect();
+        let _ = fs::write(path, body);
+    }
+    let text = format_skill_cards(&fresh);
+    Ok(Some(truncate_words(&text, HOOK_MAX_CHARS)))
+}
+
+/// Prune roughly once every 32 calls without a RNG dependency.
+fn fastrand_prune() -> bool {
+    now_ms() % 32 == 0
+}
+
+fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Find the registered Cortex project that contains `cwd` (deepest root wins).
+/// Never registers a new project.
+pub fn project_for_dir(store: &Store, cwd: &Path) -> Result<Option<crate::model::Project>> {
+    let cwd = crate::config::canonicalize_path(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut best: Option<(usize, crate::model::Project)> = None;
+    for p in store.list_projects()? {
+        let Some(root) = p.root_path.as_deref() else {
+            continue;
+        };
+        let root = PathBuf::from(root);
+        if cwd.starts_with(&root) {
+            let depth = root.components().count();
+            if best.as_ref().is_none_or(|(d, _)| depth > *d) {
+                best = Some((depth, p));
+            }
+        }
+    }
+    Ok(best.map(|(_, p)| p))
+}
+
+/// Short project brief for session start. `None` when there is nothing useful.
+pub fn session_start_context(store: &Store, cwd: &Path) -> Result<Option<String>> {
+    let mut out =
+        String::from("Cortex project brief (from local memory; verify before relying on it):\n");
+    let mut useful = false;
+    if let Some(branch) = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+        let dirty = git(cwd, &["status", "--porcelain"])
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
+        let log = git(cwd, &["log", "-3", "--format=%h %s"]).unwrap_or_default();
+        out.push_str(&format!(
+            "- git: branch {branch}, {dirty} changed file(s)\n"
+        ));
+        for l in log.lines() {
+            out.push_str(&format!("  - {}\n", truncate_words(l, 100)));
+        }
+        useful = true;
+    }
+    if let Some(project) = project_for_dir(store, cwd)? {
+        let nodes = store.recent_nodes(&project.id, 60)?;
+        let section = |kind: NodeKind, label: &str, max: usize, out: &mut String| {
+            let picked: Vec<_> = nodes
+                .iter()
+                .filter(|n| {
+                    n.kind == kind
+                        && n.valid_to.is_none()
+                        && !crate::model::status_is_invalid(&n.status)
+                        && !crate::model::tags_mark_secret(&n.tags)
+                        && !matches!(n.status.as_str(), "done" | "closed" | "completed")
+                })
+                .take(max)
+                .collect();
+            if picked.is_empty() {
+                return false;
+            }
+            out.push_str(&format!("- {label}:\n"));
+            for n in picked {
+                let (t, _) = crate::redact::sanitize_untrusted(&n.title);
+                out.push_str(&format!("  - {}\n", truncate_words(&t, 110)));
+            }
+            true
+        };
+        useful |= section(NodeKind::Decision, "decisions", 5, &mut out);
+        useful |= section(NodeKind::DeadEnd, "dead ends (do not retry)", 3, &mut out);
+        useful |= section(NodeKind::Task, "open tasks", 3, &mut out);
+        out.push_str("- Search more with Cortex MCP `search` / `context_pack` instead of re-reading files.\n");
+    }
+    let skills = store.list_skills(true).map(|s| s.len()).unwrap_or(0);
+    if skills > 0 {
+        out.push_str(&format!(
+            "- {skills} skills indexed; Cortex names the relevant ones per prompt, so there is no need to browse the skill list.\n"
+        ));
+    }
+    if !useful {
+        return Ok(None);
+    }
+    Ok(Some(truncate_words(&out, HOOK_MAX_CHARS)))
+}
+
+/// Claude Code hook answer carrying `additionalContext`.
+pub fn claude_hook_output(event: &str, context: &str) -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": event,
+            "additionalContext": context,
+        }
+    })
+}
+
+/// Dispatch one hook event from its stdin JSON. Returns the JSON to print, or
+/// `None` to print nothing.
+pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Option<Value>> {
+    let session = input.get("session_id").and_then(Value::as_str);
+    match event {
+        "user-prompt-submit" | "UserPromptSubmit" => {
+            let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("");
+            Ok(user_prompt_context(store, prompt, session)?
+                .map(|c| claude_hook_output("UserPromptSubmit", &c)))
+        }
+        "session-start" | "SessionStart" => {
+            // A new or cleared session may re-suggest skills.
+            if let Some(path) = session.and_then(|s| session_state_path(store, s)) {
+                let _ = fs::remove_file(path);
+            }
+            let cwd = input
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_dir().ok());
+            let Some(cwd) = cwd else {
+                return Ok(None);
+            };
+            Ok(session_start_context(store, &cwd)?.map(|c| claude_hook_output("SessionStart", &c)))
+        }
+        other => Err(CortexError::InvalidInput(format!(
+            "unknown hook event '{other}' (use user-prompt-submit or session-start)"
+        ))),
+    }
+}
+
+/// The hook entries Cortex adds to a Claude Code settings file.
+fn cortex_hook_entries(cortex_cmd: &str) -> [(&'static str, Value); 2] {
+    [
+        (
+            "UserPromptSubmit",
+            json!({"hooks": [{"type": "command", "command": format!("{cortex_cmd} hook user-prompt-submit"), "timeout": 5}]}),
+        ),
+        (
+            "SessionStart",
+            json!({"matcher": "startup|resume|clear|compact", "hooks": [{"type": "command", "command": format!("{cortex_cmd} hook session-start"), "timeout": 5}]}),
+        ),
+    ]
+}
+
+fn is_cortex_group(group: &Value) -> bool {
+    group
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hs| {
+            hs.iter().any(|h| {
+                h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains(HOOK_MARKER))
+            })
+        })
+}
+
+fn parse_settings(existing: &str) -> Result<Value> {
+    if existing.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let v: Value = serde_json::from_str(existing)
+        .map_err(|e| CortexError::InvalidInput(format!("settings file is not valid JSON: {e}")))?;
+    if !v.is_object() {
+        return Err(CortexError::InvalidInput(
+            "settings file is not a JSON object".into(),
+        ));
+    }
+    Ok(v)
+}
+
+/// Add (or refresh) Cortex hooks in a Claude Code settings JSON, keeping every
+/// other key and hook. Returns the new text and whether it changed.
+pub fn merge_claude_hooks(existing: &str, cortex_cmd: &str) -> Result<(String, bool)> {
+    let mut root = parse_settings(existing)?;
+    let before = root.clone();
+    let hooks = root
+        .as_object_mut()
+        .expect("object")
+        .entry("hooks")
+        .or_insert_with(|| json!({}));
+    if !hooks.is_object() {
+        return Err(CortexError::InvalidInput(
+            "`hooks` in settings is not an object".into(),
+        ));
+    }
+    for (event, entry) in cortex_hook_entries(cortex_cmd) {
+        let list = hooks
+            .as_object_mut()
+            .expect("object")
+            .entry(event)
+            .or_insert_with(|| json!([]));
+        let Some(arr) = list.as_array_mut() else {
+            return Err(CortexError::InvalidInput(format!(
+                "`hooks.{event}` is not an array"
+            )));
+        };
+        arr.retain(|g| !is_cortex_group(g));
+        arr.push(entry);
+    }
+    let changed = root != before;
+    Ok((serde_json::to_string_pretty(&root)? + "\n", changed))
+}
+
+/// Remove Cortex hooks (and event lists left empty) from a settings JSON.
+pub fn remove_claude_hooks(existing: &str) -> Result<(String, bool)> {
+    let mut root = parse_settings(existing)?;
+    let before = root.clone();
+    if let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) {
+        let events: Vec<String> = hooks.keys().cloned().collect();
+        for event in events {
+            if let Some(arr) = hooks.get_mut(&event).and_then(Value::as_array_mut) {
+                arr.retain(|g| !is_cortex_group(g));
+                if arr.is_empty() {
+                    hooks.remove(&event);
+                }
+            }
+        }
+        if hooks.is_empty() {
+            root.as_object_mut().expect("object").remove("hooks");
+        }
+    }
+    let changed = root != before;
+    Ok((serde_json::to_string_pretty(&root)? + "\n", changed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_description_keeps_first_sentence() {
+        let d = "Comprehensive spreadsheet creation, editing, and analysis with formulas. When Claude needs to work with spreadsheets (.xlsx) for any of the following...";
+        assert_eq!(
+            compact_description(d),
+            "Comprehensive spreadsheet creation, editing, and analysis with formulas."
+        );
+    }
+
+    #[test]
+    fn merge_and_remove_hooks_preserve_user_settings() {
+        let existing = r#"{"model":"opus","hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"my-own-hook"}]}]}}"#;
+        let (merged, changed) = merge_claude_hooks(existing, "cortex").unwrap();
+        assert!(changed);
+        let v: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(v["model"], "opus");
+        assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 2);
+        assert_eq!(v["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
+        // Idempotent.
+        let (again, changed2) = merge_claude_hooks(&merged, "cortex").unwrap();
+        assert!(!changed2);
+        assert_eq!(again, merged);
+        let (removed, changed3) = remove_claude_hooks(&merged).unwrap();
+        assert!(changed3);
+        let v: Value = serde_json::from_str(&removed).unwrap();
+        assert_eq!(v["model"], "opus");
+        assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
+        assert!(v["hooks"].get("SessionStart").is_none());
+    }
+
+    #[test]
+    fn invalid_settings_are_refused() {
+        assert!(merge_claude_hooks("[1,2]", "cortex").is_err());
+        assert!(merge_claude_hooks("{not json", "cortex").is_err());
+        assert!(merge_claude_hooks(r#"{"hooks":[]}"#, "cortex").is_err());
+    }
+}

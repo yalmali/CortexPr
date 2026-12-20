@@ -236,6 +236,11 @@ CREATE TABLE IF NOT EXISTS skills (
     source_ino INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_skills_category ON skills(category_path);
+CREATE TABLE IF NOT EXISTS skill_route_terms (
+    skill_id TEXT PRIMARY KEY REFERENCES skills(id) ON DELETE CASCADE,
+    content_hash TEXT NOT NULL,
+    terms TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS roll_streams (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     stream TEXT NOT NULL,
@@ -474,7 +479,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 9;
+        const SCHEMA_VERSION: i64 = 10;
         let initial = self.read_user_version()?;
         if initial > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -537,7 +542,7 @@ impl Store {
 
     /// Runs inside an open IMMEDIATE transaction; returns the pre-migration version.
     fn migrate_locked(&self) -> Result<i64> {
-        const SCHEMA_VERSION: i64 = 9;
+        const SCHEMA_VERSION: i64 = 10;
         let version = self.read_user_version()?;
         if version > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
