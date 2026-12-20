@@ -443,6 +443,9 @@ fn measured_pack_detail_states_truncation_only_baseline() {
         .map(|e| e.detail.clone())
         .expect("context_pack savings event");
     assert!(detail.contains("truncation only"), "{detail}");
-    assert!(detail.contains("withheld candidates not counted"), "{detail}");
+    assert!(
+        detail.contains("withheld candidates not counted"),
+        "{detail}"
+    );
     assert!(!detail.contains("selected-items baseline"), "{detail}");
 }

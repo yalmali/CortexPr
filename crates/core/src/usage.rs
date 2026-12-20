@@ -563,7 +563,9 @@ fn parse_model(data: &Value) -> (String, String, Option<String>) {
     (
         clean_label(provider, "unknown"),
         clean_label(model, "unknown"),
-        variant.map(|v| clean_label(&v, "")).filter(|v| !v.is_empty()),
+        variant
+            .map(|v| clean_label(&v, ""))
+            .filter(|v| !v.is_empty()),
     )
 }
 

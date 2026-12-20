@@ -2,21 +2,22 @@
 //!
 //! Read-only measurement. Does not touch the frozen `eval-v1` fixture and does
 //! not change ranking. Generation rules are fixed here so that a later ranking
-//! change (CORE-1) is judged on these numbers, not on the 14-query fixture:
-//! - 30 topics x 10 nodes = 300 memories; each topic owns 6 unique synthetic words.
-//! - each node: 6 own-topic words + 2 words from the neighbour topic (t+1, decoy
-//!   overlap) + 2 words from a shared 6-word generic pool (the lexical-OR leak
-//!   surface, on purpose).
-//! - 50 queries, one per topic (q mod 30): 2 own-topic words; on odd queries
-//!   one generic word is added.
-//! Rules v1: v0 (8 own + 2 generic, no decoys) scored 1.0/1.0/0.0 on every
-//! metric and was discarded as non-informative before any ranking work; v1 is
-//! the first recorded baseline and needs QA review.
-//! - relevant = the 10 nodes of the query's topic.
+//! change (CORE-1) is judged on these numbers, not on the 14-query fixture.
+//!
+//! Rules (v1), pre-registration pending QA review:
+//! 30 topics x 10 nodes = 300 memories. Each topic owns 6 unique synthetic words.
+//! Each node has 6 own-topic words, 2 words from the neighbour topic (decoy
+//! overlap), and 2 words from a shared 6-word generic pool (the lexical-OR leak
+//! surface, on purpose). 50 queries, one per topic (q mod 30): 2 own-topic
+//! words, plus one generic word on odd queries. Relevant = the 10 nodes of the
+//! query's topic.
+//!
+//! v0 (8 own + 2 generic, no decoys) scored 1.0 / 1.0 / 0.0 on every metric and
+//! was discarded as non-informative before any ranking work; v1 is the first
+//! recorded baseline.
 //!
 //! Metrics: Recall@5 = |relevant ∩ top5| / min(|relevant|, 5); MRR over the
 //! first relevant hit; off-topic = non-relevant hits in top 5.
-//! QA review of these rules happens before the first baseline is recorded.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -29,7 +30,9 @@ const SEED: u64 = 20_261_220;
 const TOPICS: usize = 30;
 const NODES_PER_TOPIC: usize = 10;
 const QUERIES: usize = 50;
-const SYL: [&str; 10] = ["ka", "mo", "ri", "ta", "ven", "lu", "sen", "bi", "dor", "fi"];
+const SYL: [&str; 10] = [
+    "ka", "mo", "ri", "ta", "ven", "lu", "sen", "bi", "dor", "fi",
+];
 const GENERIC: [&str; 6] = ["system", "project", "value", "update", "model", "check"];
 
 struct Lcg(u64);

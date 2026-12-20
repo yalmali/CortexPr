@@ -877,7 +877,7 @@ impl Store {
                         params![baseline, packs[pi].id],
                     )?;
                     detail = format!(
-                        "recomputed: pack ~{used} tok vs selected-items baseline ~{baseline} tok"
+                        "recomputed: pack ~{used} tok vs full content of selected items ~{baseline} tok (truncation only)"
                     );
                     label = LABEL_MEASURED;
                 } else {

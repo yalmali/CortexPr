@@ -208,7 +208,11 @@ fn readme_byte_figures_for_tool_payload_are_derived_from_code() {
         })
         .cloned()
         .collect();
-    let allowed = [payload_bytes(&all), payload_bytes(&no_roll), payload_bytes(&core)];
+    let allowed = [
+        payload_bytes(&all),
+        payload_bytes(&no_roll),
+        payload_bytes(&core),
+    ];
     let re = Regex::new(r"([\d,]{4,}) bytes").unwrap();
     let readme = read_doc("README.md");
     for segment in readme.split(['|', ';']) {
@@ -247,8 +251,14 @@ fn frozen_eval_hash_is_labelled_blake3_not_sha256() {
     for (name, text) in claim_docs() {
         for line in text.lines() {
             if line.contains("434282fd") {
-                assert!(line.contains("BLAKE3"), "{name}: frozen hash not labelled BLAKE3: {line}");
-                assert!(!line.contains("SHA-256"), "{name}: frozen hash labelled SHA-256: {line}");
+                assert!(
+                    line.contains("BLAKE3"),
+                    "{name}: frozen hash not labelled BLAKE3: {line}"
+                );
+                assert!(
+                    !line.contains("SHA-256"),
+                    "{name}: frozen hash labelled SHA-256: {line}"
+                );
             }
             let lower = line.to_lowercase();
             if (lower.contains("eval") || lower.contains("fixture")) && line.contains("SHA-256") {
@@ -266,6 +276,9 @@ fn changelog_has_phase6_entry() {
 #[test]
 fn no_stale_context_protocol_uri_in_docs() {
     for (name, text) in claim_docs() {
-        assert!(!text.contains("context://protocol"), "{name}: stale URI context://protocol");
+        assert!(
+            !text.contains("context://protocol"),
+            "{name}: stale URI context://protocol"
+        );
     }
 }

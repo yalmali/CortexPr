@@ -87,8 +87,16 @@ fn control_characters_are_stripped_from_db_labels() {
     let (_d, path) = db_with(&[("m4", data)], &[]);
     let report = read(&path, None);
     let model = &report.models[0];
-    assert!(!model.provider.chars().any(char::is_control), "{:?}", model.provider);
-    assert!(!model.model.chars().any(char::is_control), "{:?}", model.model);
+    assert!(
+        !model.provider.chars().any(char::is_control),
+        "{:?}",
+        model.provider
+    );
+    assert!(
+        !model.model.chars().any(char::is_control),
+        "{:?}",
+        model.model
+    );
     assert_eq!(model.model, "gpt5");
 }
 
@@ -97,7 +105,10 @@ fn project_filter_matches_trailing_slash_variant() {
     let (_d, path) = db_with(&[("m5", ASSISTANT_V2)], &[]);
     let with_slash = PathBuf::from("/work/proj/");
     let report = read(&path, Some(&with_slash));
-    assert_eq!(report.totals.messages, 1, "trailing slash must not change the match");
+    assert_eq!(
+        report.totals.messages, 1,
+        "trailing slash must not change the match"
+    );
     let other = PathBuf::from("/work/other");
     assert_eq!(read(&path, Some(&other)).totals.messages, 0);
 }
