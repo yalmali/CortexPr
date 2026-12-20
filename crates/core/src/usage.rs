@@ -560,7 +560,23 @@ fn parse_model(data: &Value) -> (String, String, Option<String>) {
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string());
-    (provider.to_string(), model.to_string(), variant)
+    (
+        clean_label(provider, "unknown"),
+        clean_label(model, "unknown"),
+        variant.map(|v| clean_label(&v, "")).filter(|v| !v.is_empty()),
+    )
+}
+
+/// DB-derived labels are shown in reports: drop control characters (ANSI/escape
+/// and newline injection) and fall back when nothing printable remains.
+fn clean_label(raw: &str, fallback: &str) -> String {
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn parse_fields(
@@ -904,11 +920,9 @@ pub fn read_opencode_usage(
                     records.push(record);
                 }
                 Err("missing_tokens") => {
-                    seen.entry(id).or_insert(None);
                     skips.missing_tokens += 1;
                 }
                 Err("invalid_tokens") => {
-                    seen.entry(id).or_insert(None);
                     skips.invalid_tokens += 1;
                 }
                 Err(_) => {
