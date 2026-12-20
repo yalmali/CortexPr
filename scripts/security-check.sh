@@ -2,7 +2,7 @@
 # Cortex local security gate. Runs dependency audits, format/lint, adversarial
 # security tests, frontend dangerous-sink scan, Tauri CSP/capability checks and
 # a tracked-file secret scan. Read-only: uses no real user config or DB.
-# Usage: security-check.sh [quick]   "quick" runs the fast repo checks (5-7)
+# Usage: security-check.sh [quick]   "quick" runs the fast repo checks (5-8)
 # only — no network, no cargo — and is wired into CI as the fast gate job.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,21 +13,21 @@ QUICK="${1:-}"
 section() { printf '\n== %s ==\n' "$1"; }
 
 if [ "$QUICK" != "quick" ]; then
-section "1/7 fmt + clippy"
+section "1/8 fmt + clippy"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-section "2/7 cargo audit"
+section "2/8 cargo audit"
 cargo audit
 
-section "3/7 npm audit (production deps)"
+section "3/8 npm audit (production deps)"
 npm --prefix apps/desktop audit --omit=dev
 
-section "4/7 adversarial security test suite"
+section "4/8 adversarial security test suite"
 cargo test -p cortex-core --test security
 fi
 
-section "5/7 frontend dangerous-sink scan"
+section "5/8 frontend dangerous-sink scan"
 if rg -n "dangerouslySetInnerHTML|innerHTML\s*=|eval\(|new Function\(|document\.write\(|window\.open\(" apps/desktop/src --glob '!mock.ts'; then
   echo "ERROR: dangerous frontend sink found" >&2
   exit 1
@@ -38,7 +38,7 @@ if rg -n "javascript:" apps/desktop/src --glob '!mock.ts'; then
 fi
 echo "no dangerous frontend sinks"
 
-section "6/7 Tauri CSP + capability allowlist"
+section "6/8 Tauri CSP + capability allowlist"
 python3 - <<'PY'
 import json, pathlib, sys
 conf = json.loads(pathlib.Path("crates/gui/tauri.conf.json").read_text())
@@ -87,13 +87,24 @@ if rg -n "tauri-plugin-(shell|fs|http|process)|@tauri-apps/plugin-(shell|fs|http
   exit 1
 fi
 
-section "7/7 tracked-file secret scan (excludes intentional redaction/test fixtures)"
+section "7/8 tracked-file secret scan (excludes intentional redaction/test fixtures)"
 if rg -nI "(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|-----BEGIN [A-Z ]*PRIVATE KEY-----)" . \
   -g '!crates/core/src/redact.rs' -g '!**/tests/**' -g '!apps/desktop/src/mock.ts' -g '!docs/**' -g '!*.md' -g '!target/**' -g '!**/node_modules/**' -g '!**/dist/**'; then
   echo "ERROR: secret-like token found in source" >&2
   exit 1
 fi
 echo "no secret-like tokens outside intentional fixtures"
+
+section "8/8 zizmor workflow audit (optional, never a false pass)"
+ZIZMOR="$(command -v zizmor || true)"
+if [ -z "$ZIZMOR" ] && [ -x "$HOME/.local/bin/zizmor" ]; then ZIZMOR="$HOME/.local/bin/zizmor"; fi
+if [ -z "$ZIZMOR" ] && [ -x "$HOME/.venvs/zizmor/bin/zizmor" ]; then ZIZMOR="$HOME/.venvs/zizmor/bin/zizmor"; fi
+if [ -n "$ZIZMOR" ]; then
+  "$ZIZMOR" --format plain .github/workflows
+  echo "zizmor audit ran: $ZIZMOR"
+else
+  echo "skipped (zizmor not installed — CI 'workflows' job remains the authority; install with: python3 -m venv ~/.venvs/zizmor && ~/.venvs/zizmor/bin/pip install zizmor==1.33.1)"
+fi
 
 echo
 echo "security gate: PASS"
