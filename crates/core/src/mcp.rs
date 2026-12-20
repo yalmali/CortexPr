@@ -2037,9 +2037,15 @@ mod tests {
             "0.1.0",
         )
         .unwrap();
-        assert_eq!(resp["result"]["isError"], false, "alias must avoid a retry: {resp}");
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "alias must avoid a retry: {resp}"
+        );
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("status 'verified' mapped to 'accepted'"), "{text}");
+        assert!(
+            text.contains("status 'verified' mapped to 'accepted'"),
+            "{text}"
+        );
         assert!(text.contains("accepted"), "{text}");
 
         // Facts still require evidence for verified (truth rules unchanged).
@@ -2075,10 +2081,20 @@ mod tests {
             text.len(),
             estimate_tokens(text)
         );
-        assert!(text.len() <= 2_000, "batch reply too big: {} bytes", text.len());
+        assert!(
+            text.len() <= 2_000,
+            "batch reply too big: {} bytes",
+            text.len()
+        );
         assert!(estimate_tokens(text) <= 500, "batch reply too many tokens");
-        assert!(!text.contains("similar:"), "no per-item similar lines: {text}");
-        assert!(text.lines().count() <= 52, "one line per item + header + aggregate");
+        assert!(
+            !text.contains("similar:"),
+            "no per-item similar lines: {text}"
+        );
+        assert!(
+            text.lines().count() <= 52,
+            "one line per item + header + aggregate"
+        );
         let summary = store.savings_summary(&pid, 10).unwrap();
         let cat = summary
             .by_category
