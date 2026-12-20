@@ -1,7 +1,9 @@
-# Cortex OpenCode plugin v0.2.0
+# Cortex OpenCode plugin v0.3.0
 
 Explicit opt-in, fail-open, local-only V2 plugin for OpenCode (verified against the
-official `docs/build/plugins/server` V2 API and installed OpenCode 2.6.x).
+official `docs/build/plugins/server` V2 API and installed OpenCode 2.6.x; the
+published `@opencode/plugin@2.6.6` package was imported in the R5 spike to confirm
+`Plugin.define` and hook registration).
 
 Install only with the explicit flag:
 
@@ -16,7 +18,11 @@ Removing it: `cortex integrate opencode --revoke --plugin` (also removes config/
 ## Behaviour
 
 - Reads Cortex's local SQLite database **read-only** (`bun:sqlite`) for the project
-  matched by `ctx.location.directory` / `ctx.location.project.canonical`.
+  matched by `ctx.location.directory` / `ctx.location.project.canonical`. The DB
+  location mirrors Cortex's own resolution order: `CORTEX_HOME` →
+  `XDG_DATA_HOME/cortex` → (Windows) `APPDATA/cortex` → (macOS)
+  `~/Library/Application Support/cortex` → `~/.local/share/cortex`; with no home
+  directory the plugin fails open.
 - On `session.hook("context")` puts a keyed persistent instruction entry
   `cortex.state` only when it changed: active rolling decisions + latest checkpoint
   id, ≤380 chars (≤100 chars/4 tokens).
@@ -24,13 +30,16 @@ Removing it: `cortex integrate opencode --revoke --plugin` (also removes config/
   and never overrides `event.result` or the summary.
 - On `tool.hook("execute.after")` appends one factual hint with the latest valid
   checkpoint id after a failing check, at most once per 30s per session.
-- `tool.hook("execute.before")` tracks a per-session mutation/checkpoint cooldown
-  without touching tool input.
+- There is **no** `execute.before` hook: v0.3.0 removed the dead per-session
+  mutation/checkpoint tracking (the map was written but never read); the card
+  already carries the latest checkpoint id.
 
 ## Privileges / security
 
 - **No network**, **no shell/subprocess**, **no auto-rollback**, **no writes** to the
   Cortex database.
 - Plugin absence is safe: host behaviour is unchanged; every hook fails open.
+- `cortex doctor` reports the installed plugin state
+  (`absent`/`ok`/`tampered`/`partial`) against the pinned hash.
 - The plugin source hash is pinned in Cortex (`OPENCODE_PLUGIN_SHA256`) and checked
   before install; `manifest.json` records the same hash.
