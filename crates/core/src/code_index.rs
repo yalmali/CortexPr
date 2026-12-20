@@ -616,6 +616,9 @@ fn extract_imports(lang: &str, text: &str) -> Vec<String> {
     out
 }
 
+/// Files modified this recently are re-hashed even when size and mtime match.
+const RECENT_MTIME_MS: i64 = 3_000;
+
 fn file_mtime_ms(meta: &fs::Metadata) -> i64 {
     meta.modified()
         .ok()
@@ -717,11 +720,13 @@ impl Store {
                 && prev.size == size as i64
                 && prev.mtime == mtime
             {
-                if !cfg!(windows) {
+                // Timestamp ticks can coalesce rapid same-size writes (ms
+                // resolution here, coarser on Windows/FAT); for recently
+                // modified files verify the content hash before skipping.
+                let recent = crate::util::now_ms().saturating_sub(mtime) < RECENT_MTIME_MS;
+                if !cfg!(windows) && !recent {
                     skip_unchanged = true;
                 } else {
-                    // Windows timestamp ticks can coalesce rapid same-size writes;
-                    // verify the content hash before treating the file as unchanged.
                     skip_unchanged = fs::read(&full_path).is_ok_and(|bytes| {
                         bytes.len() as u64 == size && full_hash(&bytes) == prev.sha
                     });
