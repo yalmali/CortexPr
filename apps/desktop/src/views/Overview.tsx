@@ -384,11 +384,21 @@ export function OverviewView({
                     })}
                 </div>
               )}
-              {savings.potential.events > 0 && (
+              {/* UX-1: all three buckets always shown, never summed; absent observed-billed = unknown, not 0 */}
+              <div className="p3-savings-buckets">
+                <p className="p3-note">
+                  {t('p3.savings.measuredBucket')}: ~{formatCompact(savings.measured.netSavedTokens, lang)} ({formatNumber(savings.measured.events, lang)})
+                </p>
                 <p className="p3-note">
                   {t('p3.savings.potentialBucket')}: ~{formatCompact(savings.potential.netSavedTokens, lang)} ({formatNumber(savings.potential.events, lang)})
                 </p>
-              )}
+                <p className="p3-note">
+                  {t('p3.savings.observedBucket')}:{' '}
+                  {savings.observedBilled.events > 0
+                    ? `~${formatCompact(savings.observedBilled.netSavedTokens, lang)} (${formatNumber(savings.observedBilled.events, lang)})`
+                    : t('p3.savings.observedUnknown')}
+                </p>
+              </div>
               {savings.computed.length > 0 && (
                 <ul className="p3-savings-computed">
                   {savings.computed.map((c) => (

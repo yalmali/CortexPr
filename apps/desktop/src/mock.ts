@@ -1106,6 +1106,35 @@ function mockSearch(projectId: string, query: string, kind?: string | null, limi
     .map((r) => ({ node: nodeLite(r.n), score: r.score, lexical: r.lexical, semantic: r.semantic }));
 }
 
+function mockSearchHits(projectId: string, query: string, limit?: number | null) {
+  const state = getDb();
+  return mockSearch(projectId, query, undefined, limit).flatMap((h) => {
+    const node = state.nodes.find((n) => n.projectId === projectId && n.id === h.node.id);
+    return node ? [{ node, score: h.score, lexical: h.lexical, semantic: h.semantic }] : [];
+  });
+}
+
+function mockUpdateNode(projectId: string, id: string, patch: Record<string, unknown>): Node {
+  const state = getDb();
+  const node = state.nodes.find((n) => n.projectId === projectId && n.id === id);
+  if (!node) throw new Error(`node '${id}' not found`);
+  if (typeof patch.title === 'string' && patch.title.trim()) node.title = patch.title.trim();
+  if (typeof patch.content === 'string' && patch.content.trim()) node.content = patch.content.trim();
+  if (typeof patch.status === 'string' && patch.status.trim()) node.status = patch.status.trim();
+  if (typeof patch.confidence === 'number') node.confidence = patch.confidence;
+  if (Array.isArray(patch.tags)) node.tags = patch.tags.filter((x): x is string => typeof x === 'string');
+  node.updatedAt = now();
+  return node;
+}
+
+function mockDeleteNode(projectId: string, id: string): boolean {
+  const state = getDb();
+  const idx = state.nodes.findIndex((n) => n.projectId === projectId && n.id === id);
+  if (idx < 0) throw new Error(`node '${id}' not found`);
+  state.nodes.splice(idx, 1);
+  return true;
+}
+
 function mockRemember(projectId: string, input: RememberInput): RememberOutcome {
   const state = getDb();
   const project = requireProject(state, projectId);
@@ -2692,6 +2721,15 @@ export async function mockInvoke<T>(cmd: string, args?: Args): Promise<T> {
       break;
     case 'search':
       result = mockSearch(str(args, 'project'), str(args, 'query'), optStr(args, 'kind'), optNum(args, 'limit'));
+      break;
+    case 'search_hits':
+      result = mockSearchHits(str(args, 'project'), str(args, 'query'), optNum(args, 'limit'));
+      break;
+    case 'update_node':
+      result = mockUpdateNode(str(args, 'project'), str(args, 'id'), args ?? {});
+      break;
+    case 'delete_node':
+      result = mockDeleteNode(str(args, 'project'), str(args, 'id'));
       break;
     case 'remember':
       result = mockRemember(str(args, 'project'), args?.input as RememberInput);

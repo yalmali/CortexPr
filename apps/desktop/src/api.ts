@@ -16,6 +16,7 @@ import type {
   RememberInput,
   RememberOutcome,
   RollbackOutcome,
+  SearchHit,
   SearchLite,
   Verification,
   CodeBlock,
@@ -81,6 +82,14 @@ export const api = {
   // `search` uses rename_all = "snake_case" on the Rust side.
   search: (project: string, query: string, kind?: string, limit?: number) =>
     call<SearchLite[]>('search', { project, query, kind, limit }),
+  searchHits: (project: string, query: string, limit?: number) =>
+    call<SearchHit[]>('search_hits', { project, query, limit }),
+  updateNode: (
+    project: string,
+    id: string,
+    patch: { title?: string; content?: string; status?: string; confidence?: number; tags?: string[] },
+  ) => call<import('./types').Node>('update_node', { project, id, ...patch }),
+  deleteNode: (project: string, id: string) => call<boolean>('delete_node', { project, id }),
 
   remember: (project: string, input: RememberInput) =>
     call<RememberOutcome>('remember', { project, input }),
