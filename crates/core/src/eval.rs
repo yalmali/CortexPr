@@ -337,14 +337,15 @@ mod tests {
         assert_eq!(report.fixture_hash, fixture_hash());
         assert_eq!(report.queries, 14);
         assert_eq!(report.positives, 13);
-        // Frozen baseline: retrieval ranks the expected node #1 for every
-        // positive query (Recall@5/MRR/pack_recall = 1.0), while 9 fixtures
-        // fail the strict precision/absence assertions because hash-embedding
-        // semantic noise leaks unrelated nodes into results/packs. A ranking
-        // change without a fixture change alters this exact baseline.
+        // Frozen fixtures must all pass with the semantic noise-floor gate:
+        // the expected node ranks #1 for every positive query
+        // (Recall@5/MRR/pack_recall = 1.0) and no unrelated semantic tail
+        // leaks into results/packs; the negative query yields an empty pack.
+        // The fixture hash above stays unchanged — ranking changed, fixtures
+        // did not.
         assert_eq!(
             report.passed,
-            5,
+            14,
             "baseline changed; inspect failed fixtures: {:#?}",
             report
                 .results
@@ -352,8 +353,8 @@ mod tests {
                 .filter(|r| !r.passed)
                 .collect::<Vec<_>>()
         );
-        assert_eq!(report.failed, 9);
-        assert!(!report.all_passed);
+        assert_eq!(report.failed, 0);
+        assert!(report.all_passed);
         assert_eq!(report.recall_at_5, 1.0);
         assert_eq!(report.mrr, 1.0);
         assert_eq!(report.pack_recall, 1.0);
@@ -362,12 +363,6 @@ mod tests {
             .iter()
             .find(|r| r.id == "q14_negative")
             .unwrap();
-        assert!(
-            negative
-                .reasons
-                .iter()
-                .any(|r| r.contains("expected empty pack")),
-            "{negative:#?}"
-        );
+        assert!(negative.passed && negative.rank.is_none());
     }
 }

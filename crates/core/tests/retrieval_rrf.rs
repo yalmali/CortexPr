@@ -91,16 +91,17 @@ fn frozen_eval_ab_reports_rrf_decision_honestly() {
     let ab = run_builtin_retrieval_ab().unwrap();
     assert_eq!(ab.baseline.queries, 14);
     assert_eq!(ab.rrf.queries, 14);
-    assert_eq!(ab.baseline.passed, 5);
+    assert_eq!(ab.baseline.passed, 14);
     assert_eq!(ab.baseline.recall_at_5, 1.0);
     assert_eq!(ab.baseline.mrr, 1.0);
     assert_eq!(ab.rrf.recall_at_5, 1.0);
     assert_eq!(ab.rrf.mrr, 1.0);
     assert!(ab.recall_non_regression);
     assert!(ab.mrr_non_regression);
-    // Current frozen-fixture result: RRF leaks many more nodes into packs
-    // (0/14 strict fixtures), so it is NOT promoted and stays opt-in.
-    assert_eq!(ab.rrf.passed, 0);
+    // With the semantic noise floor + relative BM25 floor both variants pass
+    // all 14 strict fixtures; RRF shows no strict improvement over baseline,
+    // so it is NOT promoted and stays opt-in.
+    assert_eq!(ab.rrf.passed, 14);
     assert!(!ab.fixture_improvement);
     assert!(!ab.kept);
     assert!(ab.note.contains("kept=false"), "{}", ab.note);

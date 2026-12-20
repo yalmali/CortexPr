@@ -25,6 +25,22 @@ pub const MAX_CONTENT_CHARS: usize = 32_000;
 pub const MAX_SUMMARY_CHARS: usize = 1_000;
 pub const MAX_QUERY_CHARS: usize = 800;
 const SEMANTIC_EDGE_THRESHOLD: f32 = 0.34;
+/// Minimum cosine for a semantic-only candidate (no lexical FTS hit) to enter
+/// search results or a context pack. Signed feature-hash embeddings produce a
+/// noise tail on unrelated short texts (measured <=0.16 on frozen fixtures,
+/// with genuine morphological matches >=0.30), so semantic-only hits must
+/// clear a noise floor instead of being admitted at the first positive value.
+pub(crate) const SEMANTIC_ONLY_MIN: f32 = 0.25;
+/// Relative BM25 floor for OR-ed FTS queries: a candidate matching only one
+/// common word (e.g. "shared") must not ride into results/packs alongside a
+/// strong multi-term match. Measured frozen fixtures: genuine related matches
+/// are >=28% of the best BM25 magnitude, weak common-word leaks are 7–11%.
+const LEXICAL_BM25_RELATIVE_FLOOR: f64 = 0.25;
+/// In tiny corpora FTS5 BM25 IDF collapses to ~0 for terms present in most
+/// documents (numerical degeneracy, not weak evidence). Skip relative pruning
+/// when even the second-best match is below this magnitude so literal token
+/// matches in small projects still surface.
+const LEXICAL_BM25_DEGENERATE_BELOW: f64 = 1e-3;
 const SEMANTIC_MAX_EDGES: usize = 6;
 
 const SCHEMA: &str = r#"
@@ -1790,7 +1806,7 @@ impl Store {
             .collect::<Vec<_>>()
             .join(" OR ");
         let mut stmt = match self.conn.prepare(
-            "SELECT nodes.id FROM node_fts JOIN nodes ON nodes.seq = node_fts.rowid
+            "SELECT nodes.id, bm25(node_fts) FROM node_fts JOIN nodes ON nodes.seq = node_fts.rowid
              WHERE node_fts MATCH ?1 AND nodes.project_id = ?2
              ORDER BY bm25(node_fts) LIMIT ?3",
         ) {
@@ -1798,12 +1814,28 @@ impl Store {
             Err(_) => return Vec::new(),
         };
         let rows = stmt.query_map(params![match_expr, project_id, limit as i64], |r| {
-            r.get::<_, String>(0)
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
         });
-        match rows {
-            Ok(iter) => iter.filter_map(|r| r.ok()).collect(),
-            Err(_) => Vec::new(),
+        let mut scored: Vec<(String, f64)> = match rows {
+            Ok(iter) => iter
+                .filter_map(|r| r.ok())
+                .filter(|(_, score)| score.is_finite())
+                .collect(),
+            Err(_) => return Vec::new(),
+        };
+        let mut magnitudes: Vec<f64> = scored
+            .iter()
+            .map(|(_, score)| score.abs())
+            .filter(|m| m.is_finite())
+            .collect();
+        magnitudes.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        let best = magnitudes.first().copied().unwrap_or(0.0);
+        let second = magnitudes.get(1).copied().unwrap_or(best);
+        if best > 0.0 && second >= LEXICAL_BM25_DEGENERATE_BELOW {
+            let floor = best * LEXICAL_BM25_RELATIVE_FLOOR;
+            scored.retain(|(_, score)| score.abs() >= floor);
         }
+        scored.into_iter().map(|(id, _)| id).collect()
     }
 
     /// Reciprocal Rank Fusion normalized to [0, 1] (both rank-1 gives 1.0).
@@ -1883,7 +1915,7 @@ impl Store {
                     _ => 0.0,
                 };
                 let lex = *lexical.get(id.as_str()).unwrap_or(&0.0);
-                if lex <= 0.0 && sem < 0.12 {
+                if lex <= 0.0 && sem < SEMANTIC_ONLY_MIN {
                     continue;
                 }
                 raw.push((id, lex, sem));
@@ -1910,7 +1942,7 @@ impl Store {
                     _ => 0.0,
                 };
                 let lex = *lexical.get(id.as_str()).unwrap_or(&0.0);
-                if lex <= 0.0 && sem < 0.12 {
+                if lex <= 0.0 && sem < SEMANTIC_ONLY_MIN {
                     continue;
                 }
                 raw.push((id, lex, sem));

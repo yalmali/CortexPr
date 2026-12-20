@@ -501,20 +501,22 @@ impl Store {
             score += (node.importance.clamp(0.0, 1.0) as f32) * 0.025;
             score = score.clamp(0.0, 1.5);
 
-            let relevant = score >= 0.075
-                || (node.kind == NodeKind::DeadEnd && sem >= 0.10)
-                || (matches!(node.kind, NodeKind::File | NodeKind::Symbol)
-                    && node
-                        .file_path
-                        .as_deref()
-                        .map(|fp| {
-                            let fp_l = fp.to_lowercase();
-                            let base = fp_l.rsplit('/').next().unwrap_or("").to_string();
-                            focus_lower.iter().any(|f| f == &fp_l || f == &base)
-                                || task_lower.contains(&fp_l)
-                                || (base.chars().count() >= 4 && task_lower.contains(&base))
-                        })
-                        .unwrap_or(false));
+            // Never admit a candidate from kind/status priors alone: it needs
+            // a lexical hit, a semantic score above the hash-embedding noise
+            // floor, or an explicit file-focus match.
+            let focus_match = matches!(node.kind, NodeKind::File | NodeKind::Symbol)
+                && node
+                    .file_path
+                    .as_deref()
+                    .map(|fp| {
+                        let fp_l = fp.to_lowercase();
+                        let base = fp_l.rsplit('/').next().unwrap_or("").to_string();
+                        focus_lower.iter().any(|f| f == &fp_l || f == &base)
+                            || task_lower.contains(&fp_l)
+                            || (base.chars().count() >= 4 && task_lower.contains(&base))
+                    })
+                    .unwrap_or(false);
+            let relevant = focus_match || lex > 0.0 || sem >= crate::store::SEMANTIC_ONLY_MIN;
             if relevant {
                 scored.push((i, score));
             }
