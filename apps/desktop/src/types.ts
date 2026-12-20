@@ -157,6 +157,13 @@ export interface SearchLite {
   semantic: number;
 }
 
+export interface SearchHit {
+  node: Node;
+  score: number;
+  lexical: number;
+  semantic: number;
+}
+
 export interface ProjectStats {
   projectId: string;
   totalNodes: number;
