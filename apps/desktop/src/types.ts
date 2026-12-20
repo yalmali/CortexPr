@@ -122,6 +122,9 @@ export interface GraphEdge {
 export interface GraphData {
   nodes: GraphNode[];
   edges: GraphEdge[];
+  // PERF-3 (perf, pending merge): cap accounting when present.
+  shown?: number;
+  total?: number;
 }
 
 export interface NodeLite {

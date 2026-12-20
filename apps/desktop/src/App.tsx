@@ -347,6 +347,7 @@ export default function App() {
         className={cx('nav-item', active && 'is-active', extraClass)}
         onClick={() => handleNavigate(item.view)}
         aria-current={active ? 'page' : undefined}
+        aria-label={t(item.labelKey)}
       >
         <Icon size={17} aria-hidden="true" />
         <span>{t(item.labelKey)}</span>

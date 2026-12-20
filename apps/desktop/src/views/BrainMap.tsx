@@ -3,6 +3,7 @@ import {
   Crosshair,
   Eraser,
   Focus,
+  List,
   Orbit,
   Plus,
   RotateCcw,
@@ -93,6 +94,7 @@ export function BrainMapView({
   const [autoRotate, setAutoRotate] = useState(!reducedMotion);
   const [highlightIds, setHighlightIds] = useState<Set<string> | null>(null);
   const [demoBusy, setDemoBusy] = useState(false);
+  const [listOpen, setListOpen] = useState(false);
   const [openIds, setOpenIds] = useState<string[]>(() => readOpenGraphIds());
   const [addOpen, setAddOpen] = useState(false);
   const tabsRef = useRef<HTMLDivElement | null>(null);
@@ -246,6 +248,23 @@ export function BrainMapView({
     };
   }, [t]);
 
+  // Roving tabindex for project graph tabs (pattern from Settings tabs).
+  const onTabKeyDown = (e: React.KeyboardEvent) => {
+    const tabs = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const idx = tabs.indexOf(document.activeElement as HTMLButtonElement);
+    if (idx < 0) return;
+    let next: number | null = null;
+    if (e.key === 'ArrowRight') next = (idx + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = tabs.length - 1;
+    if (next !== null) {
+      e.preventDefault();
+      tabs[next]?.focus();
+      tabs[next]?.click();
+    }
+  };
+
   const handleSceneSelect = useCallback((id: string | null) => {
     setSelectedId(id);
   }, []);
@@ -293,6 +312,15 @@ export function BrainMapView({
     return counts;
   }, [nodes]);
 
+  const listNodes = useMemo(
+    () =>
+      [...nodes].sort(
+        (a, b) =>
+          REGIONS.indexOf(a.region) - REGIONS.indexOf(b.region) || a.title.localeCompare(b.title),
+      ),
+    [nodes],
+  );
+
   const selectedNode = selectedId ? nodes.find((n) => n.id === selectedId) ?? null : null;
   const hasInspector = Boolean(selectedId);
 
@@ -323,7 +351,7 @@ export function BrainMapView({
       {/* ------------------------------------------------------------ top bar */}
       <div className="brain-top">
         <div className="brain-top-left">
-          <div className="brain-tabs" role="tablist" aria-label={t('brain.tabsLabel')}>
+          <div className="brain-tabs" role="tablist" aria-label={t('brain.tabsLabel')} onKeyDown={onTabKeyDown}>
             <div className="brain-tabs-list">
               {openProjects.map((p) => {
                 const active = p.id === project.id;
@@ -520,7 +548,53 @@ export function BrainMapView({
           disabled={!selectedNode}
           onClick={() => setFocusNonce((n) => n + 1)}
         />
+        <DockButton
+          icon={<List size={16} aria-hidden="true" />}
+          label={listOpen ? t('brain.listHide') : t('brain.listView')}
+          active={listOpen}
+          pressed={listOpen}
+          onClick={() => setListOpen((v) => !v)}
+        />
       </div>
+
+      {/* UX-A11Y-LIST: accessible list fallback (keyboard-first, no 2D canvas) */}
+      {listOpen && (
+        <div className="brain-node-list glass" role="listbox" aria-label={t('brain.nodesLabel')}
+          onKeyDown={(e) => {
+            const opts = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+            const idx = opts.indexOf(document.activeElement as HTMLButtonElement);
+            if (idx < 0) return;
+            if (e.key === 'ArrowDown' && opts[idx + 1]) { e.preventDefault(); opts[idx + 1].focus(); }
+            else if (e.key === 'ArrowUp' && opts[idx - 1]) { e.preventDefault(); opts[idx - 1].focus(); }
+            else if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              const id = opts[idx].dataset.nodeId;
+              if (id) handleSelectAndFocus(id);
+            }
+          }}
+        >
+          {graph && typeof graph.total === 'number' && (
+            <p className="brain-node-list-count">
+              {t('brain.shownOf', { shown: formatNumber(graph.shown ?? nodes.length, lang), total: formatNumber(graph.total, lang) })}
+            </p>
+          )}
+          {listNodes.map((n) => (
+            <button
+              key={n.id}
+              type="button"
+              role="option"
+              aria-selected={n.id === selectedId}
+              data-node-id={n.id}
+              className={cx('brain-node-option', n.id === selectedId && 'is-selected')}
+              onClick={() => handleSelectAndFocus(n.id)}
+            >
+              <span>{t(regionNameKey(n.region))}</span>
+              <span className="brain-node-option-title">{n.title}</span>
+              <span>{t(kindNameKey(n.kind))} · {t(statusNameKey(n.status))}</span>
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* ------------------------------------------------------------ inspector */}
       {selectedId && (
