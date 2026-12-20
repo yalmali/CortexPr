@@ -2118,4 +2118,39 @@ mod tests {
         assert_eq!(cat.label, crate::savings::LABEL_POTENTIAL);
         assert_eq!(cat.used_tokens, estimate_tokens(text) as i64);
     }
+
+    #[test]
+    fn flow4_skill_router_is_compact_and_protocol_resource_matches() {
+        eprintln!("FLOW-4 SKILL.md: {} chars", SKILL_MD.len());
+        assert!(SKILL_MD.len() <= 2_000, "SKILL.md too big: {}", SKILL_MD.len());
+        assert!(
+            estimate_tokens(SKILL_MD) <= 500,
+            "SKILL.md too many tokens: {}",
+            estimate_tokens(SKILL_MD)
+        );
+        for marker in [
+            "context_pack",
+            "remember",
+            "search",
+            "link",
+            "checkpoint",
+            "verify",
+            "hygiene",
+            "measured-in-process",
+            "potential",
+            "observed-billed",
+            "cortex://protocol",
+        ] {
+            assert!(SKILL_MD.contains(marker), "router lost marker: {marker}");
+        }
+        let (_dir, store, pid) = test_store();
+        let resp = handle_rpc(
+            &store,
+            &pid,
+            &json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"cortex://protocol"}}),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["contents"][0]["text"].as_str().unwrap(), SKILL_MD);
+    }
 }
