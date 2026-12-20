@@ -71,17 +71,10 @@ fn patterns() -> &'static Patterns {
 
 fn is_placeholder(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
+    // Structural marker prefixes are safe to treat as placeholder starts.
     [
         "your_",
         "your-",
-        "example",
-        "placeholder",
-        "redacted",
-        "changeme",
-        "replace",
-        "dummy",
-        "sample",
-        "xxxx",
         "<",
         "${",
         "process.env",
@@ -91,9 +84,37 @@ fn is_placeholder(value: &str) -> bool {
     ]
     .iter()
     .any(|p| lower.starts_with(p))
+        || is_word_placeholder(value, &lower)
         || value
             .chars()
             .all(|c| c == '*' || c == '.' || c == 'x' || c == 'X')
+}
+
+/// Placeholder WORDS (example/dummy/…) only count when the value is the word
+/// itself, the word followed by a delimiter, or a tiny all-lowercase tail.
+/// SEC-R4-4: previously any value merely *starting* with "example" was kept
+/// verbatim, laundering real secrets like `ExampleProdToken9234567`.
+fn is_word_placeholder(value: &str, lower: &str) -> bool {
+    [
+        "example",
+        "placeholder",
+        "redacted",
+        "changeme",
+        "replace",
+        "dummy",
+        "sample",
+    ]
+    .iter()
+    .any(|w| match lower.strip_prefix(w) {
+        None => false,
+        Some(rest) => {
+            rest.is_empty()
+                || rest.starts_with(|c: char| !c.is_ascii_alphanumeric())
+                || (value == lower
+                    && rest.chars().all(|c| c.is_ascii_alphabetic())
+                    && rest.len() <= 3)
+        }
+    })
 }
 
 fn is_code_like(value: &str) -> bool {
@@ -372,6 +393,30 @@ mod tests {
         let text = r#"api_key = "your_api_key_here_12345""#; // cortex:allow: redaction test fixture
         let (clean, changed) = redact_secrets(text);
         assert!(!changed, "placeholder should not be redacted: {clean}");
+        let (clean, changed) = redact_secrets("api_key=example");
+        assert!(!changed, "bare placeholder word should be kept: {clean}");
+        let (clean, changed) = redact_secrets("api_key=example.com/path");
+        assert!(
+            !changed,
+            "delimiter-followed placeholder word should be kept: {clean}"
+        );
+    }
+
+    #[test]
+    fn redacts_real_values_that_merely_start_with_placeholder_words() {
+        // SEC-R4-4: `Example…`/`sample…` prefixes must not launder live secrets.
+        let (clean, changed) = redact_secrets("api_key=ExampleProdToken9234567"); // cortex:allow: redaction test fixture
+        assert!(
+            changed,
+            "camelCase value starting with 'example' is not a placeholder"
+        );
+        assert!(!clean.contains("ExampleProdToken9234567")); // cortex:allow: redaction test fixture
+        let (clean, changed) = redact_secrets("DB_PASSWORD=exampleActualSecret99"); // cortex:allow: redaction test fixture
+        assert!(changed, "lowercase run-on value must not be skipped");
+        assert!(!clean.contains("exampleActualSecret99")); // cortex:allow: redaction test fixture
+        let (clean, changed) = redact_secrets("client_secret=dummyProdKey0123456"); // cortex:allow: redaction test fixture
+        assert!(changed, "'dummy' glued to more chars is not a placeholder");
+        assert!(!clean.contains("dummyProdKey0123456")); // cortex:allow: redaction test fixture
     }
 
     #[test]
