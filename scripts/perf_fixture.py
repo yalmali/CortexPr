@@ -103,7 +103,14 @@ def topic_vector(topic: int, rng: random.Random):
 
 
 def build(args) -> int:
-    binary = args.binary or os.environ.get("CORTEX_BIN") or "target/release/cortex"
+    if args.binary:
+        binary = args.binary
+    elif os.environ.get("CORTEX_BIN"):
+        binary = os.environ["CORTEX_BIN"]
+    elif os.name == "nt":
+        binary = "target/release/cortex.exe"
+    else:
+        binary = "target/release/cortex"
     if not os.path.isfile(binary):
         print("perf: cortex binary not found: %s" % binary, file=sys.stderr)
         return 2
@@ -128,7 +135,7 @@ def build(args) -> int:
         nodes.append((nid, i + 1, pid, "note", title, content, "active", 0.5,
                       "src/file%d.rs" % i, "h%07d" % i, 1700000000000 + i))
         fts.append((i + 1, title, content, content))
-        emb.append((nid, "cortex-hash-v1", EMBED_DIM, quantize(topic_vector(topic, rng)),
+        emb.append((nid, "cortex-hash-v2", EMBED_DIM, quantize(topic_vector(topic, rng)),
                     1700000000000))
     conn.executemany(
         "INSERT INTO nodes (id,seq,project_id,kind,title,content,summary,status,"
@@ -241,7 +248,7 @@ def gen_code(args) -> int:
         "}}\n"
     )
     for i in range(args.files):
-        with open(os.path.join(args.dir, "f%05d.rs" % i), "w") as fh:
+        with open(os.path.join(args.dir, "f%05d.rs" % i), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(template.format(i=i))
     return 0
 

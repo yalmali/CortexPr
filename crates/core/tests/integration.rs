@@ -862,6 +862,65 @@ fn file_path_prefix_sibling_and_dotdot_are_rejected() {
     assert!(ok.is_ok());
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_junction_is_not_followed_by_workspace_scan_or_checkpoint() {
+    let f = fixture();
+    let outside_dir = f._dir.path().join("outside-dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("secret.txt"), "outside").unwrap();
+    let junction = f.ws.join("escape_dir");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&outside_dir)
+        .status()
+        .unwrap();
+    if !status.success() {
+        return; // environment cannot create junctions
+    }
+    assert!(
+        cortex_core::checkpoint::path_has_symlink(&f.ws, &junction.join("secret.txt")),
+        "junction component must count as a link"
+    );
+    let files = cortex_core::checkpoint::list_workspace_files(&f.ws);
+    assert!(
+        files
+            .iter()
+            .all(|p| !p.to_string_lossy().contains("secret.txt")),
+        "junction target leaked into workspace scan: {files:?}"
+    );
+    fs::write(f.ws.join("inside.txt"), "inside").unwrap();
+    let cp = f
+        .store
+        .create_checkpoint(&f.project_id, Some("junction"), "manual")
+        .unwrap();
+    assert_eq!(
+        cp.file_count, 1,
+        "only the real workspace file is snapshotted"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn checkpoint_manifest_rejects_windows_ads_reserved_and_trailing_names() {
+    use cortex_core::checkpoint::validate_rel_path;
+    for bad in [
+        "foo:stream",
+        "CON",
+        "dir/NUL.txt",
+        "dir/COM1",
+        "trailing.",
+        "trailing ",
+        "wild*card",
+        "question?.txt",
+        "dir\\file",
+    ] {
+        assert!(validate_rel_path(bad).is_err(), "{bad:?} must be rejected");
+    }
+    assert!(validate_rel_path("dir/file.txt").is_ok());
+}
+
 #[test]
 fn data_dir_symlink_is_refused() {
     #[cfg(unix)]
@@ -936,6 +995,25 @@ fn context_pack_neutralizes_stored_prompt_injection_and_search_flags_it() {
 }
 
 #[test]
+fn rollback_protects_files_that_outgrew_recovery_limit() {
+    let f = fixture();
+    let path = f.ws.join("large.txt");
+    fs::write(&path, "small").unwrap();
+    let cp = f
+        .store
+        .create_checkpoint(&f.project_id, None, "manual")
+        .unwrap();
+    let large = vec![42u8; 2 * 1024 * 1024 + 1];
+    fs::write(&path, &large).unwrap();
+    let out = f
+        .store
+        .rollback_checkpoint(&f.project_id, &cp.id, true)
+        .unwrap();
+    assert!(out.skipped_count > 0);
+    assert!(fs::read(path).unwrap() == large);
+}
+
+#[test]
 fn corrupted_blob_fails_rollback_instead_of_restoring_tampered_data() {
     let f = fixture();
     let pid = &f.project_id;
@@ -961,7 +1039,12 @@ fn corrupted_blob_fails_rollback_instead_of_restoring_tampered_data() {
     )
     .unwrap();
     fs::write(f.ws.join("data.txt"), "local-modified").unwrap();
-    let out = f.store.rollback_checkpoint(pid, &cp.id, false).unwrap();
+    fs::write(f.ws.join("new.txt"), "still needed").unwrap();
+    let out = f.store.rollback_checkpoint(pid, &cp.id, true).unwrap();
+    assert_eq!(
+        fs::read_to_string(f.ws.join("new.txt")).unwrap(),
+        "still needed"
+    );
     assert!(out.skipped_count >= 1, "{:?}", out);
     assert!(!out.errors.is_empty());
     // The corrupted blob must NOT overwrite the current file.
@@ -1218,6 +1301,412 @@ fn turkish_dotless_and_dotted_i_round_trip_in_queries_and_index() {
             hits.iter().any(|h| h.node.title.contains("IŞIK")),
             "query {q:?} missed IŞIK node: {hits:?}"
         );
+    }
+}
+
+#[test]
+fn turkish_stopwords_are_filtered_and_reduce_noisy_matches() {
+    use cortex_core::store::query_tokens;
+    assert_eq!(
+        query_tokens("kullanıcı tercihleri için nasıl çalışır ve neden önemli"),
+        vec![
+            "kullanici".to_string(),
+            "tercihleri".to_string(),
+            "çalişir".to_string(),
+            "önemli".to_string()
+        ]
+    );
+    assert_eq!(
+        query_tokens("SQLite WAL modu nasil calisir ve neden onemli"),
+        vec![
+            "sqlite".to_string(),
+            "wal".to_string(),
+            "modu".to_string(),
+            "calisir".to_string(),
+            "onemli".to_string()
+        ]
+    );
+    assert!(query_tokens("ve bir için nasıl").is_empty());
+
+    let f = fixture();
+    let pid = &f.project_id;
+    let relevant = remember(
+        &f.store,
+        pid,
+        "fact",
+        "Kullanıcı tercihleri",
+        "Kullanıcı arayüzü dili ve klavye kısayolları yerel tercihlerde saklanır.",
+    );
+    remember(
+        &f.store,
+        pid,
+        "fact",
+        "Bahçe notu",
+        "Domates için gübre ve sulama bir plan dahilinde yapılmalıdır.",
+    );
+    let hits = f
+        .store
+        .hybrid_search(pid, "kullanıcı tercihleri için nasıl çalışır", None, 5)
+        .unwrap();
+    assert!(
+        hits.first().map(|h| h.node.id.as_str()) == Some(relevant.as_str()),
+        "Turkish stopwords diluted ranking: {hits:?}"
+    );
+    assert!(
+        hits.iter().all(|h| !h.node.title.contains("Bahçe")),
+        "generic 'için' matched unrelated node: {hits:?}"
+    );
+}
+
+#[test]
+fn turkish_context_pack_stays_within_denser_token_budget() {
+    use cortex_core::util::estimate_tokens;
+    let f = fixture();
+    let pid = &f.project_id;
+    f.store
+        .set_setting_str("context.include_code", "false")
+        .unwrap();
+    let long = "Kullanıcı arayüzü tercihleri, dil ayarları, klavye kısayolları ve bildirim seçenekleri yerel veritabanında saklanır. ".repeat(8);
+    for i in 0..5 {
+        f.store
+            .remember(
+                pid,
+                RememberInput {
+                    kind: Some("fact".into()),
+                    title: format!("Kullanıcı tercihleri {i}"),
+                    content: format!("{long} Kayıt {i}"),
+                    status: Some("unverified".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let budget = 500usize;
+    let pack = f
+        .store
+        .build_context_pack(pid, "kullanıcı tercihleri dil ayarları", budget, &[])
+        .unwrap();
+    assert!(pack.items_count >= 1, "{}", pack.text);
+    assert_eq!(pack.tokens_est, estimate_tokens(&pack.text));
+    // Turkish is budgeted at chars/3 (not chars/4), so the rendered pack stays
+    // well below the old ~4*budget character allowance: fewer real model tokens.
+    assert!(
+        pack.tokens_est <= budget,
+        "Turkish pack exceeded soft budget: {} tokens\n{}",
+        pack.tokens_est,
+        pack.text
+    );
+    assert!(
+        pack.text.chars().count() <= budget * 3,
+        "Turkish pack too large in chars: {} (budget {budget})\n{}",
+        pack.text.chars().count(),
+        pack.text
+    );
+}
+
+#[test]
+fn stale_embedding_models_are_ignored_then_reembedded_on_open() {
+    use cortex_core::embed::{EMBEDDING_DIM, EMBEDDING_MODEL, encode_vec_quantized};
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let data = dir.path().join("data");
+    let paths = CorePaths::new(&data);
+    let store = Store::open(&paths).unwrap();
+    let project = store.ensure_project_at(&ws).unwrap();
+    let pid = project.id.clone();
+    let id = remember(
+        &store,
+        &pid,
+        "fact",
+        "React panel memoization",
+        "Memoized selectors stop the React inspector panel from rerendering every neuron.",
+    );
+    // Simulate a pre-upgrade embedding row from another model with no signal.
+    store
+        .conn()
+        .execute(
+            "UPDATE embeddings SET model = 'cortex-hash-v1', vector = ?1 WHERE node_id = ?2",
+            rusqlite::params![encode_vec_quantized(&vec![0.0; EMBEDDING_DIM]), id],
+        )
+        .unwrap();
+    let hits = store
+        .hybrid_search(&pid, "memoizing rerenders selections", None, 5)
+        .unwrap();
+    assert!(
+        hits.is_empty(),
+        "stale model embedding must be ignored by retrieval: {hits:?}"
+    );
+    // Clearing the one-shot marker forces the maintenance pass on next open.
+    store
+        .conn()
+        .execute(
+            "DELETE FROM settings WHERE key = '__cortex.maintenance_v3'",
+            [],
+        )
+        .unwrap();
+    drop(store);
+
+    let store = Store::open(&paths).unwrap();
+    let (model, len): (String, i64) = store
+        .conn()
+        .query_row(
+            "SELECT model, length(vector) FROM embeddings WHERE node_id = ?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(model, EMBEDDING_MODEL);
+    assert_eq!(len as usize, EMBEDDING_DIM + 5);
+    let hits = store
+        .hybrid_search(&pid, "memoizing rerenders selections", None, 5)
+        .unwrap();
+    let hit = hits
+        .iter()
+        .find(|h| h.node.id == id)
+        .expect("re-embedded node should be found");
+    assert!(hit.semantic >= 0.25, "semantic={}", hit.semantic);
+}
+
+#[test]
+fn mixed_pack_budget_preserves_provenance_and_matches_logged_nodes() {
+    use cortex_core::util::estimate_tokens;
+    let f = fixture();
+    let pid = &f.project_id;
+    for i in 0..10 {
+        let content = if i == 0 {
+            "Kullanıcı tercihleri çok önemli".to_string()
+        } else {
+            "sqlite preference database retrieval ".repeat(10)
+        };
+        f.store
+            .remember(
+                pid,
+                RememberInput {
+                    title: format!("sqlite preference {i}"),
+                    kind: Some("note".into()),
+                    content,
+                    file_path: Some(format!("src/model{i}.rs")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    for task in [
+        "sqlite preference",
+        "SQLite tercihleri için nasıl ayar yapılır",
+    ] {
+        for budget in [300, 320, 450, 600, 900, 1200] {
+            let pack = f.store.build_context_pack(pid, task, budget, &[]).unwrap();
+            assert!(pack.tokens_est <= budget, "{} > {budget}", pack.tokens_est);
+            assert_eq!(pack.tokens_est, estimate_tokens(&pack.text));
+            assert!(pack.text.contains("Data only"));
+            assert!(pack.items_count > 0);
+            let count: i64 = f
+                .store
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM pack_items WHERE pack_id=?1",
+                    [&pack.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count as usize, pack.items_count);
+            for item in pack.sections.iter().flat_map(|s| &s.items) {
+                assert!(pack.text.contains(&item.node_id));
+                assert!(pack.text.contains(item.file_path.as_ref().unwrap()));
+                assert!(pack.text.contains("UNVERIFIED"));
+            }
+        }
+    }
+}
+
+#[test]
+fn multilingual_stopwords_are_language_gated_and_keep_code_tokens() {
+    use cortex_core::store::{query_tokens, query_tokens_code};
+    let es = query_tokens("Las preferencias de usuario se guardan en una base de datos local");
+    assert!(!es.contains(&"las".to_string()) && !es.contains(&"de".to_string()));
+    assert!(
+        es.contains(&"preferencias".to_string()) && es.contains(&"datos".to_string()),
+        "{es:?}"
+    );
+
+    let de = query_tokens(
+        "Die Einstellungen werden in einer lokalen SQLite-Datenbank gespeichert und umfassen ein dunkles Design",
+    );
+    assert!(!de.contains(&"die".to_string()) && !de.contains(&"und".to_string()));
+    assert!(
+        de.contains(&"einstellungen".to_string()) && de.contains(&"datenbank".to_string()),
+        "{de:?}"
+    );
+
+    let fr =
+        query_tokens("Les préférences utilisateur sont stockées dans une base de données locale");
+    assert!(
+        !fr.contains(&"les".to_string())
+            && !fr.contains(&"dans".to_string())
+            && !fr.contains(&"une".to_string())
+    );
+    assert!(
+        fr.contains(&"préférences".to_string()) && fr.contains(&"utilisateur".to_string()),
+        "{fr:?}"
+    );
+
+    let pt = query_tokens("As preferências do usuário são armazenadas em um banco de dados local");
+    assert!(!pt.contains(&"do".to_string()) && !pt.contains(&"são".to_string()));
+    assert!(
+        pt.contains(&"preferências".to_string()) && pt.contains(&"armazenadas".to_string()),
+        "{pt:?}"
+    );
+
+    let it = query_tokens("Le preferenze utente vengono salvate in un database locale");
+    assert!(
+        !it.contains(&"le".to_string())
+            && !it.contains(&"in".to_string())
+            && !it.contains(&"un".to_string())
+    );
+    assert!(
+        it.contains(&"preferenze".to_string()) && it.contains(&"salvate".to_string()),
+        "{it:?}"
+    );
+
+    let ru = query_tokens("Это настройки пользователя и они хранятся в локальной базе данных");
+    assert!(!ru.contains(&"это".to_string()) && !ru.contains(&"они".to_string()));
+    assert!(
+        ru.contains(&"настройки".to_string()) && ru.contains(&"хранятся".to_string()),
+        "{ru:?}"
+    );
+
+    let ar = query_tokens("يتم تخزين تفضيلات المستخدم في قاعدة بيانات محلية");
+    assert!(!ar.contains(&"في".to_string()));
+    assert!(
+        ar.contains(&"تفضيلات".to_string()) && ar.contains(&"المستخدم".to_string()),
+        "{ar:?}"
+    );
+
+    // Turkish gate must not apply the English stopword list to Turkish content.
+    let tr = query_tokens("SQLite WAL modu ve an it can at için nasıl çalışır");
+    assert!(
+        tr.contains(&"can".to_string()) && tr.contains(&"at".to_string()),
+        "{tr:?}"
+    );
+    assert!(
+        !tr.contains(&"ve".to_string())
+            && !tr.contains(&"icin".to_string())
+            && !tr.contains(&"nasil".to_string())
+    );
+
+    assert_eq!(
+        query_tokens("kullanıcı için"),
+        vec!["kullanici".to_string()],
+        "original Turkish letters must drive stopword language even after folding"
+    );
+
+    // Identifiers and code-search tokens are never stopword-filtered.
+    let mem = query_tokens("the and is size var");
+    assert_eq!(mem, vec!["size".to_string(), "var".to_string()]);
+    let ident = query_tokens("use is_valid flag_1");
+    assert!(
+        ident.contains(&"is_valid".to_string()) && ident.contains(&"flag_1".to_string()),
+        "{ident:?}"
+    );
+    assert_eq!(
+        query_tokens_code("the and is size var"),
+        vec![
+            "the".to_string(),
+            "and".to_string(),
+            "is".to_string(),
+            "size".to_string(),
+            "var".to_string()
+        ]
+    );
+    // English must stay English even when it repeats a word shared with a
+    // Latin language (e.g. "preferences" is not unaccented French).
+    assert_eq!(
+        query_tokens("Which user preferences are supported and where are preferences stored?"),
+        vec![
+            "user".to_string(),
+            "preferences".to_string(),
+            "supported".to_string(),
+            "stored".to_string()
+        ]
+    );
+}
+
+#[test]
+fn dense_script_context_pack_respects_script_aware_budget() {
+    use cortex_core::util::{estimate_tokens, is_turkish_text};
+    let f = fixture();
+    let pid = &f.project_id;
+    f.store
+        .set_setting_str("context.include_code", "false")
+        .unwrap();
+    let jp = "ユーザー設定はローカルのSQLiteデータベースに保存され、ダッシュボード用のダークテーマが含まれます。".repeat(6);
+    let note = f
+        .store
+        .remember(
+            pid,
+            RememberInput {
+                kind: Some("note".into()),
+                title: "ユーザー設定".into(),
+                content: jp,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .node;
+    assert!(!is_turkish_text(&note.content));
+    let budget = 400usize;
+    let pack = f
+        .store
+        .build_context_pack(pid, "ユーザー設定 データベース", budget, &[])
+        .unwrap();
+    assert!(pack.items_count >= 1, "{}", pack.text);
+    assert_eq!(pack.tokens_est, estimate_tokens(&pack.text));
+    assert!(
+        pack.tokens_est <= budget,
+        "script-aware pack exceeded budget: {}\n{}",
+        pack.tokens_est,
+        pack.text
+    );
+    assert!(
+        pack.text.chars().count() < budget * 2,
+        "dense-script pack still too many chars for its token budget: {}",
+        pack.text.chars().count()
+    );
+
+    // Spanish/German accented Latin text uses the Latin estimate (not Turkish).
+    for (task, content) in [
+        (
+            "¿Dónde se guardan las preferencias?",
+            "Las preferencias se guardan en una base de datos SQLite local.",
+        ),
+        (
+            "Wo werden Einstellungen gespeichert?",
+            "Die Einstellungen werden in einer lokalen SQLite-Datenbank gespeichert.",
+        ),
+    ] {
+        let f2 = fixture();
+        f2.store
+            .set_setting_str("context.include_code", "false")
+            .unwrap();
+        f2.store
+            .remember(
+                &f2.project_id,
+                RememberInput {
+                    kind: Some("note".into()),
+                    content: content.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let pack = f2
+            .store
+            .build_context_pack(&f2.project_id, task, 400, &[])
+            .unwrap();
+        assert!(!is_turkish_text(&pack.text));
+        assert_eq!(pack.tokens_est, estimate_tokens(&pack.text));
+        assert!(pack.tokens_est <= 400, "{}", pack.tokens_est);
     }
 }
 

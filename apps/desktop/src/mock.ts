@@ -895,7 +895,7 @@ function mockBootstrap() {
     version: '0.1.0',
     dataDir: `${MOCK_HOME}/.local/share/cortex`,
     dbBytes: 286720 + state.nodes.length * 4096 + state.packs.length * 2048,
-    embeddingModel: 'cortex-hash-v1',
+    embeddingModel: 'cortex-hash-v2',
     embeddingDim: 384,
     projects: [...state.projects].sort((a, b) => b.updatedAt - a.updatedAt),
     mcpToolCount: mockVisibleToolCount(),
@@ -2083,7 +2083,7 @@ function mockSavingsSummary(projectId: string): SavingsSummary {
   if (hidden > 0) {
     computed.push({
       item: 'tools_hidden_by_settings', label: 'potential', baselineTokens: hidden * 240, activeTokens: 0, savedTokens: hidden * 240,
-      detail: `${12 - hidden}/12 tools advertised (chars/4 estimate)`,
+      detail: `${12 - hidden}/12 tools advertised (chars/4-tr estimate)`,
     });
   }
   const emptyBucket = (label: string) => ({ label, events: 0, baselineTokens: 0, usedTokens: 0, overheadTokens: 0, savedTokens: 0, netSavedTokens: 0 });
@@ -2091,8 +2091,8 @@ function mockSavingsSummary(projectId: string): SavingsSummary {
     return {
       projectId, enabled, events: 0, baselineTokens: 0, usedTokens: 0, overheadTokens: 0, savedTokens: 0, netSavedTokens: 0,
       measured: emptyBucket('measured-in-process'), potential: emptyBucket('potential'), observedBilled: emptyBucket('observed-billed'),
-      byCategory: [], recent: [], computed, estimatorId: 'chars/4@v1',
-      tokenEstimator: 'chars/4@v1 (estimate; not a model tokenizer)',
+      byCategory: [], recent: [], computed, estimatorId: 'chars/4-tr-script@v3',
+      tokenEstimator: 'chars/4-tr-script@v3 (estimate; not a model tokenizer)',
       disclaimer: 'Three separate buckets, never summed: measured-in-process, potential, observed-billed. Signed estimates; provider billing not included.',
     };
   }
@@ -2122,13 +2122,13 @@ function mockSavingsSummary(projectId: string): SavingsSummary {
     measured, potential: sumBucket('potential'), observedBilled: emptyBucket('observed-billed'),
     byCategory,
     recent: [
-      { id: 24, projectId, category: 'context_pack', label: 'measured-in-process', counterfactual: 'selected_items_full_content', baselineTokens: 2400, usedTokens: 612, savedTokens: 1788, overheadTokens: 40, netSavedTokens: 1748, valueDelivered: true, detail: '[est:chars/4@v1] pack vs selected-items baseline; 2 code snippet(s)', createdAt: BASE_TIME - 2 * 60_000 },
-      { id: 23, projectId, category: 'skill_route', label: 'potential', counterfactual: 'full_skill_bodies', baselineTokens: 1900, usedTokens: 86, savedTokens: 1814, overheadTokens: 0, netSavedTokens: 1814, valueDelivered: false, detail: '[est:chars/4@v1] 3 skill card(s) vs full bodies (potential)', createdAt: BASE_TIME - 2 * 60_000 },
-      { id: 22, projectId, category: 'code_search', label: 'measured-in-process', counterfactual: 'full_matched_files', baselineTokens: 1800, usedTokens: 164, savedTokens: 1636, overheadTokens: 0, netSavedTokens: 1636, valueDelivered: true, detail: '[est:chars/4@v1] 3 symbol hit(s) vs full matched files', createdAt: BASE_TIME - 9 * 60_000 },
+      { id: 24, projectId, category: 'context_pack', label: 'measured-in-process', counterfactual: 'selected_items_full_content', baselineTokens: 2400, usedTokens: 612, savedTokens: 1788, overheadTokens: 40, netSavedTokens: 1748, valueDelivered: true, detail: '[est:chars/4-tr-script@v3] pack vs selected-items baseline; 2 code snippet(s)', createdAt: BASE_TIME - 2 * 60_000 },
+      { id: 23, projectId, category: 'skill_route', label: 'potential', counterfactual: 'full_skill_bodies', baselineTokens: 1900, usedTokens: 86, savedTokens: 1814, overheadTokens: 0, netSavedTokens: 1814, valueDelivered: false, detail: '[est:chars/4-tr-script@v3] 3 skill card(s) vs full bodies (potential)', createdAt: BASE_TIME - 2 * 60_000 },
+      { id: 22, projectId, category: 'code_search', label: 'measured-in-process', counterfactual: 'full_matched_files', baselineTokens: 1800, usedTokens: 164, savedTokens: 1636, overheadTokens: 0, netSavedTokens: 1636, valueDelivered: true, detail: '[est:chars/4-tr-script@v3] 3 symbol hit(s) vs full matched files', createdAt: BASE_TIME - 9 * 60_000 },
     ],
     computed,
-    estimatorId: 'chars/4@v1',
-    tokenEstimator: 'chars/4@v1 (estimate; not a model tokenizer)',
+    estimatorId: 'chars/4-tr-script@v3',
+    tokenEstimator: 'chars/4-tr-script@v3 (estimate; not a model tokenizer)',
     disclaimer: 'Three separate buckets, never summed: measured-in-process (same estimator both sides), potential (host-dependent), observed-billed (absent = unknown). Signed estimates; provider billing not included.',
   };
 }

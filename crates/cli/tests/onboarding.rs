@@ -29,9 +29,7 @@ fn isolated() -> Isolated {
     for p in [&home, &repo_a, &repo_b, &other] {
         fs::create_dir_all(p).unwrap();
     }
-    let cli = PathBuf::from(env!("CARGO_BIN_EXE_cortex"))
-        .canonicalize()
-        .unwrap();
+    let cli = canonical_clean(Path::new(env!("CARGO_BIN_EXE_cortex")));
     Isolated {
         _dir: dir,
         home,
@@ -71,6 +69,30 @@ fn run_cli(iso: &Isolated, cwd: &Path, args: &[&str]) -> Output {
         .env("CORTEX_MCP_ARGS", "--evil-cli-arg")
         .output()
         .expect("run cortex cli")
+}
+
+/// Canonical path without the Windows verbatim prefix (`\\?\`), matching the
+/// plain form written into host config files.
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest.to_string());
+        }
+    }
+    p
+}
+
+fn canonical_clean(path: &Path) -> PathBuf {
+    strip_verbatim(path.canonicalize().unwrap())
+}
+
+fn canonical_display(path: &Path) -> String {
+    canonical_clean(path).display().to_string()
 }
 
 fn parse_json(out: &Output) -> Value {
@@ -149,7 +171,7 @@ fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
         "{applied}"
     );
     let config_path = applied["configPath"].as_str().unwrap();
-    let repo_a_canon = iso.repo_a.canonicalize().unwrap();
+    let repo_a_canon = canonical_clean(&iso.repo_a);
     assert!(
         Path::new(config_path).starts_with(&repo_a_canon),
         "config must be project-scoped: {config_path}"
@@ -159,7 +181,7 @@ fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
     let command = entry["command"].as_array().unwrap();
     let cmd0 = command[0].as_str().unwrap();
     assert_eq!(
-        Path::new(cmd0).canonicalize().unwrap(),
+        canonical_clean(Path::new(cmd0)),
         iso.cli,
         "command[0] must be the absolute cortex binary: {:?}",
         command
@@ -170,14 +192,14 @@ fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
         .iter()
         .position(|a| *a == "--project-dir")
         .expect("--project-dir");
-    assert_eq!(Path::new(args[i + 1]).canonicalize().unwrap(), repo_a_canon);
+    assert_eq!(canonical_clean(Path::new(args[i + 1])), repo_a_canon);
     assert!(
         !args.contains(&"--evil-cli-arg"),
         "CORTEX_MCP_ARGS must not be honoured: {args:?}"
     );
     assert_eq!(
         entry["environment"]["CORTEX_HOME"],
-        iso.data.canonicalize().unwrap().display().to_string()
+        canonical_display(&iso.data)
     );
     assert!(
         iso.repo_a
@@ -205,8 +227,8 @@ fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
     let args_b: Vec<&str> = cmd_b.iter().map(|v| v.as_str().unwrap()).collect();
     let j = args_b.iter().position(|a| *a == "--project-dir").unwrap();
     assert_eq!(
-        Path::new(args_b[j + 1]).canonicalize().unwrap(),
-        iso.repo_b.canonicalize().unwrap()
+        canonical_clean(Path::new(args_b[j + 1])),
+        canonical_clean(&iso.repo_b)
     );
     // Repo A entry is unchanged.
     assert_eq!(entry, entry_from_config(&iso.repo_a));
@@ -256,7 +278,10 @@ fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
         .find(|p| {
             p.root_path
                 .as_deref()
-                .map(|r| Path::new(r).canonicalize().ok() == Some(repo_a_canon.clone()))
+                .map(|r| {
+                    Path::new(r).canonicalize().ok().map(strip_verbatim)
+                        == Some(repo_a_canon.clone())
+                })
                 .unwrap_or(false)
         })
         .expect("repo-a project registered");
@@ -281,13 +306,13 @@ fn doctor_reports_desktop_webkit_and_bwrap_sandbox_state() {
     let doc = parse_json(&out);
     assert!(doc["desktop"].is_object(), "{doc}");
     let normal_bwrap = doc["desktop"]["bwrapAvailable"].as_bool().unwrap_or(false);
-    assert!(
-        doc["desktop"]["sandboxNote"]
-            .as_str()
-            .unwrap_or("")
-            .contains("WebKitGTK"),
-        "{doc}"
-    );
+    let note = doc["desktop"]["sandboxNote"].as_str().unwrap_or("");
+    if cfg!(windows) {
+        assert!(note.contains("WebView2"), "{doc}");
+        assert_eq!(doc["desktop"]["bwrapAvailable"], false, "{doc}");
+    } else {
+        assert!(note.contains("WebKitGTK"), "{doc}");
+    }
     if let Some(ver) = doc["desktop"]["webkitGtkVersion"].as_str() {
         assert!(!ver.trim().is_empty());
     }
@@ -312,12 +337,12 @@ fn doctor_reports_desktop_webkit_and_bwrap_sandbox_state() {
     );
     let doc_no = parse_json(&out_no);
     assert_eq!(doc_no["desktop"]["bwrapAvailable"], false, "{doc_no}");
-    assert!(
-        doc_no["desktop"]["sandboxNote"]
-            .as_str()
-            .unwrap_or("")
-            .contains("not found")
-    );
+    let note_no = doc_no["desktop"]["sandboxNote"].as_str().unwrap_or("");
+    if cfg!(windows) {
+        assert!(note_no.contains("WebView2"), "{doc_no}");
+    } else {
+        assert!(note_no.contains("not found"), "{doc_no}");
+    }
     assert!(normal_bwrap || !normal_bwrap, "sanity");
 }
 
@@ -405,4 +430,44 @@ fn integrate_warns_when_project_binds_home() {
         summary.to_lowercase().contains("home") || summary.contains("$HOME"),
         "binding $HOME must warn: {summary}"
     );
+}
+
+#[test]
+fn project_status_and_doctor_match_the_applied_config() {
+    let iso = isolated();
+    let out = run_cli(
+        &iso,
+        &iso.repo_a,
+        &["integrate", "opencode", "--apply", "--json"],
+    );
+    assert!(out.status.success());
+    let sentinel = iso.data.join(".write-test");
+    fs::write(&sentinel, "keep").unwrap();
+    for (repo, expected) in [(&iso.repo_a, true), (&iso.repo_b, false)] {
+        for args in [
+            &["status", "--json"][..],
+            &["init", "--json"],
+            &["integrate", "status", "--json"],
+            &["integrate", "list", "--json"],
+        ] {
+            let out = run_cli(&iso, repo, args);
+            let json = parse_json(&out);
+            let list = if json.is_array() {
+                &json
+            } else {
+                &json["integrations"]
+            };
+            let entry = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["target"] == "opencode")
+                .unwrap();
+            assert_eq!(entry["configured"], expected, "{args:?}");
+            assert_eq!(entry["skillInstalled"], expected, "{args:?}");
+        }
+        let out = run_cli(&iso, repo, &["doctor", "--json"]);
+        assert_eq!(parse_json(&out)["opencodeConnected"], expected);
+    }
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep");
 }

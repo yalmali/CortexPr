@@ -141,7 +141,7 @@ fn context_pack_ledger_matches_pack_row_and_uses_selected_baseline() {
         expected_baseline as i64 - pack.tokens_est as i64
     );
     assert!(
-        event.detail.contains("chars/4@v1"),
+        event.detail.contains("chars/4-tr-script@v3"),
         "estimator id must be stored: {}",
         event.detail
     );
@@ -394,7 +394,11 @@ fn legacy_ledger_is_recomputed_honestly_and_pack_rows_aligned() {
         pack_ev.net_saved_tokens
     );
     assert!(!pack_ev.value_delivered);
-    assert!(pack_ev.detail.contains("chars/4@v1"), "{}", pack_ev.detail);
+    assert!(
+        pack_ev.detail.contains("chars/4-tr-script@v3"),
+        "{}",
+        pack_ev.detail
+    );
     let skill_ev = s
         .recent
         .iter()

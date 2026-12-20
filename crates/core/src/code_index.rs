@@ -149,6 +149,7 @@ struct ExtractedSymbol {
 struct IndexedFileStat {
     size: i64,
     mtime: i64,
+    sha: String,
 }
 
 fn ext_lang(path: &Path) -> Option<&'static str> {
@@ -676,13 +677,14 @@ impl Store {
         let existing: HashMap<String, IndexedFileStat> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT path, size, mtime FROM code_files WHERE project_id = ?1")?;
+                .prepare("SELECT path, size, mtime, sha FROM code_files WHERE project_id = ?1")?;
             let rows = stmt.query_map(params![project_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     IndexedFileStat {
                         size: r.get(1)?,
                         mtime: r.get(2)?,
+                        sha: r.get(3)?,
                     },
                 ))
             })?;
@@ -710,10 +712,22 @@ impl Store {
         let mut unchanged_files = 0usize;
         let mut total_symbols = 0usize;
         for (rel, lang, full_path, size, mtime, _) in current {
+            let mut skip_unchanged = false;
             if let Some(prev) = existing.get(&rel)
                 && prev.size == size as i64
                 && prev.mtime == mtime
             {
+                if !cfg!(windows) {
+                    skip_unchanged = true;
+                } else {
+                    // Windows timestamp ticks can coalesce rapid same-size writes;
+                    // verify the content hash before treating the file as unchanged.
+                    skip_unchanged = fs::read(&full_path).is_ok_and(|bytes| {
+                        bytes.len() as u64 == size && full_hash(&bytes) == prev.sha
+                    });
+                }
+            }
+            if skip_unchanged {
                 unchanged_files += 1;
                 continue;
             }
@@ -1011,7 +1025,7 @@ impl Store {
             return Err(CortexError::invalid("query too long (max 400 chars)"));
         }
         let limit = limit.clamp(1, 30);
-        let tokens = crate::store::query_tokens(q);
+        let tokens = crate::store::query_tokens_code(q);
         let mut raw_hits: Vec<(CodeSymbol, f32, String, i64)> = Vec::new();
         let kind_filter = kind.map(str::trim).filter(|s| !s.is_empty());
         let path_norm =
@@ -1635,7 +1649,7 @@ impl Store {
         }
 
         // Group by file and apply bottom-up to avoid line shifts.
-        let mut new_texts: HashMap<String, String> = HashMap::new();
+        let mut new_texts = std::collections::BTreeMap::new();
         for (file, orig) in &original_texts {
             let mut edits_for_file: Vec<&ResolvedEdit> =
                 resolved.iter().filter(|e| &e.file == file).collect();
@@ -1653,7 +1667,15 @@ impl Store {
                     last_start = e.start;
                 }
             }
+            let mut insertion_lines: Vec<u32> = Vec::new();
             for ins in edits_for_file.iter().filter(|e| e.end == 0) {
+                if insertion_lines.contains(&ins.start) {
+                    return Err(CortexError::validation(format!(
+                        "multiple insertions at line {} in {file} are ambiguous; combine them into one edit",
+                        ins.start
+                    )));
+                }
+                insertion_lines.push(ins.start);
                 for rep in edits_for_file.iter().filter(|e| e.end != 0) {
                     if ins.start >= rep.start && ins.start <= rep.end.saturating_add(1) {
                         return Err(CortexError::validation(format!(
@@ -1693,29 +1715,32 @@ impl Store {
             None
         };
 
-        // Write each file atomically, preserving original permissions.
-        let mut written: Vec<String> = Vec::new();
+        // Validate again after the snapshot. Do not undo concurrent edits
+        // when a later file in this batch fails.
+        let mut written = Vec::<String>::new();
         for (file, text) in &new_texts {
-            let full = root.join(file);
-            if let Some(parent) = full.parent()
-                && let Err(e) = fs::create_dir_all(parent)
+            if let Err(e) =
+                replace_if_current(&root, &self.paths.root, file, &original_texts[file], text)
             {
-                restore_written(&root, &written, &original_texts);
-                return Err(e.into());
-            }
-            // Re-check after directory creation: refuse if the path or an
-            // ancestor was swapped to a symlink or resolves into the data root.
-            let safe = crate::checkpoint::validate_rel_path(file).is_ok()
-                && !path_has_symlink(&root, &full)
-                && refuse_data_root(&root, file, &self.paths.root).is_ok();
-            if !safe {
-                restore_written(&root, &written, &original_texts);
-                return Err(CortexError::security(format!(
-                    "refusing to write {file}: path became unsafe or points into the data directory"
-                )));
-            }
-            if let Err(e) = write_atomic_preserve(&full, text.as_bytes()) {
-                restore_written(&root, &written, &original_texts);
+                let mut failures = Vec::new();
+                for previous in written.iter().rev() {
+                    if let Err(err) = replace_if_current(
+                        &root,
+                        &self.paths.root,
+                        previous,
+                        &new_texts[previous],
+                        &original_texts[previous],
+                    ) {
+                        failures.push(format!("{previous}: {err}"));
+                    }
+                }
+                if !failures.is_empty() {
+                    return Err(CortexError::validation(format!(
+                        "edit failed for {file}: {e}. Recovery incomplete (checkpoint {}): {}",
+                        checkpoint_id.as_deref().unwrap_or("disabled"),
+                        failures.join(", ")
+                    )));
+                }
                 return Err(e);
             }
             written.push(file.clone());
@@ -1793,7 +1818,7 @@ fn resolve_with_missing(path: &Path) -> PathBuf {
         }
         existing = parent.to_path_buf();
     }
-    let mut resolved = fs::canonicalize(&existing).unwrap_or(existing);
+    let mut resolved = crate::config::canonicalize_path(&existing).unwrap_or(existing);
     for part in suffix.into_iter().rev() {
         resolved.push(part);
     }
@@ -1912,66 +1937,76 @@ fn replace_lines(text: &str, start: u32, end: u32, new_text: &str) -> Result<Str
     Ok(out)
 }
 
-fn write_atomic_preserve(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| CortexError::validation("invalid file path"))?;
-    let tmp = parent.join(format!(
-        ".cortex-edit-{}",
-        short_hash(&[path.to_string_lossy().as_bytes(), &now_ms().to_le_bytes()])
-    ));
-    {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        use std::io::Write;
-        f.write_all(bytes)?;
-        f.sync_all().ok();
+fn replace_if_current(
+    root: &Path,
+    data: &Path,
+    file: &str,
+    expected: &str,
+    next: &str,
+) -> Result<()> {
+    if read_workspace_text(root, file, data)? != expected {
+        return Err(CortexError::validation(format!(
+            "file changed during edit: {file}"
+        )));
     }
+    let path = root.join(file);
     #[cfg(unix)]
-    {
-        if let Ok(meta) = fs::metadata(path) {
-            let _ = fs::set_permissions(&tmp, meta.permissions());
-        }
-    }
-    if cfg!(windows) && path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
-}
-
-fn restore_written(root: &Path, written: &[String], originals: &HashMap<String, String>) {
-    for file in written.iter().rev() {
-        if let Some(orig) = originals.get(file) {
-            let _ = write_atomic_preserve(&root.join(file), orig.as_bytes());
-        }
-    }
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(fs::metadata(&path)?.permissions().mode() as i64)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    crate::config::atomic_replace(&path, next.as_bytes(), mode)
 }
 
 /// Compact one-line rendering of a code symbol hit, including the 8-char file
 /// sha prefix needed by `code action=edit`.
 pub fn format_code_hit_line(hit: &CodeHit) -> String {
+    let mut line = String::new();
+    append_code_hit(&mut line, hit, false);
+    line
+}
+
+fn append_code_hit(out: &mut String, hit: &CodeHit, continuation: bool) {
+    use std::fmt::Write;
     let s = &hit.symbol;
-    format!(
-        "[{}] {}:{}-{} (sha {}) {} {} — {}",
-        s.id,
-        s.file_path,
-        s.start_line,
-        s.end_line,
-        &hit.file_sha[..8.min(hit.file_sha.len())],
+    if continuation {
+        write!(out, "  [{}] :{}-{}", s.id, s.start_line, s.end_line).unwrap();
+    } else {
+        let sha = &hit.file_sha[..8.min(hit.file_sha.len())];
+        write!(
+            out,
+            "[{}] {}:{}-{} (sha {sha})",
+            s.id, s.file_path, s.start_line, s.end_line
+        )
+        .unwrap();
+    }
+    write!(
+        out,
+        " {} {} — {}",
         s.kind,
         qualified(s.parent.as_deref(), &s.name),
         truncate_chars(&s.signature, 90)
     )
+    .unwrap();
+}
+
+/// Preserve the full first hit (including its clickable location) and rank
+/// order. Only adjacent hits from the identical file revision inherit it.
+pub(crate) fn format_code_hits(hits: &[CodeHit]) -> String {
+    let mut out = String::new();
+    for group in
+        hits.chunk_by(|a, b| a.symbol.file_path == b.symbol.file_path && a.file_sha == b.file_sha)
+    {
+        for (index, hit) in group.iter().enumerate() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            append_code_hit(&mut out, hit, index > 0);
+        }
+    }
+    out
 }
 
 /// Render a block for an AI tool result (compact code fence).
@@ -2003,6 +2038,50 @@ mod tests {
     use super::*;
     use crate::config::CorePaths;
 
+    #[test]
+    fn compact_hits_share_only_adjacent_identical_file_revisions() {
+        let hit = |name: &str, file: &str, sha: &str, line: u32| CodeHit {
+            symbol: CodeSymbol {
+                id: format!("s_{name}"),
+                file_path: file.into(),
+                name: name.into(),
+                kind: "function".into(),
+                parent: None,
+                start_line: line,
+                end_line: line + 1,
+                signature: format!("fn {name}()"),
+                tokens: 4,
+                snippet_hash: String::new(),
+            },
+            file_sha: sha.into(),
+            score: 1.0,
+            file_tokens: 50,
+        };
+        let hits = [
+            hit("read", "src/cache.rs", "deadbeef01", 1),
+            hit("save", "src/cache.rs", "deadbeef01", 4),
+            hit("drop", "src/cache.rs", "deadbeef02", 7),
+            hit("sort", "src/queue.rs", "deadbeef02", 10),
+            hit("scan", "src/cache.rs", "deadbeef01", 13),
+        ];
+        let text = format_code_hits(&hits);
+        let old = hits
+            .iter()
+            .map(format_code_hit_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.len() < old.len());
+        assert_eq!(text.matches("(sha deadbeef)").count(), 4);
+        assert_eq!(text.matches("src/cache.rs").count(), 3);
+        assert!(text.starts_with(&format_code_hit_line(&hits[0])));
+        assert!(text.contains("[s_save] :4-5 function save — fn save()"));
+        assert!(text.ends_with(&format_code_hit_line(&hits[4])));
+        let mut remaining = text.as_str();
+        for hit in &hits {
+            remaining = remaining.split_once(&hit.symbol.id).unwrap().1;
+        }
+    }
+
     fn setup() -> (tempfile::TempDir, Store, String, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
@@ -2010,6 +2089,79 @@ mod tests {
         let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
         let project = store.ensure_project_at(&ws).unwrap();
         (dir, store, project.id, ws)
+    }
+
+    #[test]
+    fn rapid_same_size_edit_is_reindexed() {
+        let (_dir, store, pid, ws) = setup();
+        fs::write(ws.join("src/lib.rs"), "fn alpha() {}\n").unwrap();
+        store.index_code(&pid).unwrap();
+        fs::write(ws.join("src/lib.rs"), "fn bravo() {}\n").unwrap();
+        store.index_code(&pid).unwrap();
+        let hits = store.search_code(&pid, "bravo", None, None, 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.symbol.name == "bravo"),
+            "same-size rapid rewrite was skipped as unchanged: {hits:?}"
+        );
+        assert!(hits.iter().all(|h| h.symbol.name != "alpha"));
+    }
+
+    #[test]
+    fn stale_edit_and_undo_keep_concurrent_work() {
+        let (_dir, store, _pid, ws) = setup();
+        let file = "src/lib.rs";
+        fs::write(ws.join(file), "concurrent").unwrap();
+        for (prev, next) in [("before", "after"), ("after", "before")] {
+            assert!(replace_if_current(&ws, &store.paths.root, file, prev, next).is_err());
+            assert_eq!(fs::read_to_string(ws.join(file)).unwrap(), "concurrent");
+        }
+    }
+
+    #[test]
+    fn line_replacement_preserves_newlines_and_validates_ranges() {
+        assert_eq!(replace_lines("a\nb\nc\n", 2, 2, "B").unwrap(), "a\nB\nc\n");
+        assert_eq!(replace_lines("a\nb\nc\n", 2, 2, "").unwrap(), "a\nc\n");
+        assert_eq!(
+            replace_lines("a\nb\nc\n", 4, 0, "d").unwrap(),
+            "a\nb\nc\nd\n"
+        );
+        assert_eq!(
+            replace_lines("a\r\nb\r\n", 1, 1, "A").unwrap(),
+            "A\r\nb\r\n"
+        );
+        assert_eq!(replace_lines("a\nb", 1, 2, "").unwrap(), "");
+        assert!(replace_lines("a\nb", 3, 2, "x").is_err());
+        assert!(replace_lines("a\nb", 1, 3, "x").is_err());
+        assert_eq!(slice_lines("a\nb\nc", 1, 2).unwrap(), "a\nb");
+        assert!(slice_lines("a\nb\nc", 0, 1).is_err());
+        assert!(slice_lines("a\nb\nc", 2, 1).is_err());
+        assert!(slice_lines("a\nb\nc", 1, 4).is_err());
+    }
+
+    #[test]
+    fn batch_edit_rejects_ambiguous_duplicate_insertions() {
+        let (_dir, store, pid, ws) = setup();
+        fs::write(ws.join("src/lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        store.index_code(&pid).unwrap();
+        let sha = full_hash(&fs::read(ws.join("src/lib.rs")).unwrap());
+        let edit = |text: &str| CodeEditInput {
+            id: None,
+            file: Some("src/lib.rs".into()),
+            start_line: Some(1),
+            end_line: Some(0),
+            sha: Some(sha[..8].to_string()),
+            new_text: text.into(),
+        };
+        let err = store
+            .edit_code(&pid, &[edit("// one\n"), edit("// two\n")])
+            .unwrap_err();
+        assert!(err.to_string().contains("multiple insertions"), "{err}");
+        // A single insertion still works and keeps the file byte-exact elsewhere.
+        store.edit_code(&pid, &[edit("// one\n")]).unwrap();
+        assert_eq!(
+            fs::read_to_string(ws.join("src/lib.rs")).unwrap(),
+            "// one\nfn a() {}\nfn b() {}\n"
+        );
     }
 
     #[test]

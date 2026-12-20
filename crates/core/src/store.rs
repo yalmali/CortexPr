@@ -6,7 +6,9 @@ use serde_json::Value;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::config::{CorePaths, resolve_workspace, restrict_file};
+#[cfg(unix)]
+use crate::config::restrict_file;
+use crate::config::{CorePaths, canonicalize_path, resolve_workspace};
 use crate::embed::{
     EMBEDDING_DIM, EMBEDDING_MODEL, cosine, cosine_query_blob, decode_vec, embed_text,
     encode_vec_quantized,
@@ -705,19 +707,44 @@ impl Store {
     }
 
     /// One-time, marker-guarded maintenance that needs no schema change:
-    /// rebuild `node_fts` with Turkish i-folding (and, from P0-4, normalize the
-    /// legacy savings ledger). Runs inside the same BEGIN IMMEDIATE retry
-    /// discipline as migrations so concurrent first-opens converge.
+    /// rebuild `node_fts` with Turkish i-folding, normalize the legacy savings
+    /// ledger, and refresh embeddings after a model upgrade. Runs inside the
+    /// same BEGIN IMMEDIATE retry discipline as migrations so concurrent
+    /// first-opens converge.
     fn run_internal_maintenance(&self) -> Result<()> {
         // v2: re-run once after the P1 upgrade so legacy rows written by
         // older running processes after the P0 maintenance pass are also
         // normalized/rebuilt.
-        const MARKER: &str = "__cortex.maintenance_v2";
+        self.run_marker_maintenance("__cortex.maintenance_v2", |store| {
+            let node_count: i64 = store
+                .conn
+                .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
+            if node_count > 0 {
+                store.rebuild_node_fts_folded()?;
+            }
+            store.normalize_savings_ledger_v2()?;
+            Ok(())
+        })?;
+        // v3: embeddings are now cortex-hash-v2 (Turkish diacritic folding and
+        // scale-invariant cosine). Refresh stale node rows and skill caches
+        // once so existing databases keep full semantic recall.
+        self.run_marker_maintenance("__cortex.maintenance_v3", |store| {
+            store.reembed_stale_node_embeddings()?;
+            store.backfill_skill_embeddings()?;
+            Ok(())
+        })
+    }
+
+    fn run_marker_maintenance(
+        &self,
+        marker: &str,
+        run: impl FnOnce(&Store) -> Result<()>,
+    ) -> Result<()> {
         let done: Option<String> = self
             .conn
             .query_row(
                 "SELECT value FROM settings WHERE key = ?1",
-                params![MARKER],
+                params![marker],
                 |r| r.get(0),
             )
             .optional()?;
@@ -745,24 +772,18 @@ impl Store {
                 .conn
                 .query_row(
                     "SELECT value FROM settings WHERE key = ?1",
-                    params![MARKER],
+                    params![marker],
                     |r| r.get(0),
                 )
                 .optional()?;
             if done.is_some() {
                 return Ok(());
             }
-            let node_count: i64 = self
-                .conn
-                .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
-            if node_count > 0 {
-                self.rebuild_node_fts_folded()?;
-            }
-            self.normalize_savings_ledger_v2()?;
+            run(self)?;
             self.conn.execute(
                 "INSERT INTO settings(key, value, updated_at) VALUES (?1, '1', ?2)
                  ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
-                params![MARKER, now_ms()],
+                params![marker, now_ms()],
             )?;
             Ok(())
         })();
@@ -779,6 +800,55 @@ impl Store {
                 Err(e)
             }
         }
+    }
+
+    /// Recompute embeddings for nodes with missing or stale model rows. Old
+    /// vectors stay readable (legacy decode), but mixing embedding spaces
+    /// would silently degrade ranking, so model/dim mismatch invalidates them.
+    fn reembed_stale_node_embeddings(&self) -> Result<usize> {
+        let rows: Vec<(String, String, String, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT n.id, n.title, COALESCE(n.summary, ''), COALESCE(n.content, ''),
+                        COALESCE(n.tags, '[]')
+                 FROM nodes n LEFT JOIN embeddings e ON e.node_id = n.id
+                 WHERE e.node_id IS NULL
+                    OR e.model IS NULL OR e.model != ?1
+                    OR e.dim IS NULL OR e.dim != ?2",
+            )?;
+            let iter = stmt.query_map(params![EMBEDDING_MODEL, EMBEDDING_DIM as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in iter {
+                out.push(r?);
+            }
+            out
+        };
+        let now = now_ms();
+        for (id, title, summary, content, tags_json) in &rows {
+            let tags: Vec<String> = serde_json::from_str(tags_json).unwrap_or_default();
+            let embed_input = format!("{title}\n{summary}\n{content}\n{}", tags.join(" "));
+            let embed_input: String = embed_input.chars().take(12_000).collect();
+            let vector = embed_text(&embed_input);
+            self.conn.execute(
+                "INSERT INTO embeddings(node_id, model, dim, vector, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(node_id) DO UPDATE SET model = excluded.model, dim = excluded.dim, vector = excluded.vector, created_at = excluded.created_at",
+                params![
+                    id,
+                    EMBEDDING_MODEL,
+                    EMBEDDING_DIM as i64,
+                    encode_vec_quantized(&vector),
+                    now
+                ],
+            )?;
+        }
+        Ok(rows.len())
     }
 
     fn rebuild_node_fts_folded(&self) -> Result<()> {
@@ -982,6 +1052,25 @@ impl Store {
         let root = resolve_workspace(path)?;
         let root_str = root.to_string_lossy().to_string();
         let id = format!("p_{}", short_hash(&[root_str.as_bytes()]));
+        // Earlier Windows builds used the verbatim canonical path in the ID.
+        // Retain that ID and every foreign key across repeated opens.
+        #[cfg(windows)]
+        let id = {
+            let verbatim = std::fs::canonicalize(&root)?.to_string_lossy().into_owned();
+            let legacy = format!("p_{}", short_hash(&[verbatim.as_bytes()]));
+            if legacy != id
+                && self.project_by_id(&id)?.is_none()
+                && self.project_by_id(&legacy)?.is_some_and(|p| {
+                    p.root_path
+                        .as_deref()
+                        .is_some_and(|s| s == verbatim || s == root_str)
+                })
+            {
+                legacy
+            } else {
+                id
+            }
+        };
         let name = root
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -1619,6 +1708,11 @@ impl Store {
         note: Option<&str>,
     ) -> Result<bool> {
         validate_relation(relation)?;
+        if !weight.is_finite() {
+            return Err(CortexError::validation(
+                "edge weight must be a finite number between 0 and 1",
+            ));
+        }
         let relation = relation.trim().to_ascii_lowercase();
         if from_id == to_id {
             return Err(CortexError::invalid("cannot link a node to itself"));
@@ -1885,17 +1979,24 @@ impl Store {
     pub fn load_embeddings(&self, project_id: &str) -> Result<HashMap<String, Vec<f32>>> {
         let mut stmt = self.conn.prepare(
             "SELECT e.node_id, e.dim, e.vector FROM embeddings e
-             JOIN nodes n ON n.id = e.node_id WHERE n.project_id = ?1",
+             JOIN nodes n ON n.id = e.node_id
+             WHERE n.project_id = ?1 AND e.model = ?2 AND e.dim = ?3",
         )?;
-        let rows = stmt.query_map(params![project_id], |row| {
-            let id: String = row.get(0)?;
-            let dim: i64 = row.get(1)?;
-            let bytes: Vec<u8> = row.get(2)?;
-            Ok((id, dim as usize, bytes))
-        })?;
+        let rows = stmt.query_map(
+            params![project_id, EMBEDDING_MODEL, EMBEDDING_DIM as i64],
+            |row| {
+                let id: String = row.get(0)?;
+                let dim: i64 = row.get(1)?;
+                let bytes: Vec<u8> = row.get(2)?;
+                Ok((id, dim, bytes))
+            },
+        )?;
         let mut out = HashMap::new();
         for r in rows {
             let (id, dim, bytes) = r?;
+            let Ok(dim) = usize::try_from(dim) else {
+                continue;
+            };
             if let Ok(v) = decode_vec(&bytes, dim) {
                 out.insert(id, v);
             }
@@ -1918,7 +2019,7 @@ impl Store {
         let mut stmt = match self.conn.prepare(
             "SELECT nodes.id, bm25(node_fts) FROM node_fts JOIN nodes ON nodes.seq = node_fts.rowid
              WHERE node_fts MATCH ?1 AND nodes.project_id = ?2
-               AND (nodes.valid_to IS NULL OR nodes.valid_to > ?4)
+               AND nodes.valid_from <= ?4 AND (nodes.valid_to IS NULL OR nodes.valid_to > ?4)
              ORDER BY bm25(node_fts) LIMIT ?3",
         ) {
             Ok(s) => s,
@@ -1952,7 +2053,7 @@ impl Store {
 
     /// Reciprocal Rank Fusion normalized to [0, 1] (both rank-1 gives 1.0).
     pub fn rrf_normalized(k: f32, lex_rank: Option<usize>, sem_rank: Option<usize>) -> f32 {
-        let k = k.max(1.0);
+        let k = if k.is_finite() { k.max(1.0) } else { 1.0 };
         let mut total = 0.0f32;
         if let Some(r) = lex_rank {
             total += 1.0 / (k + r as f32);
@@ -2006,17 +2107,21 @@ impl Store {
         if let Some(want_kind) = kind {
             let mut stmt = self.conn.prepare(
                 "SELECT n.id, n.kind, e.dim, e.vector FROM nodes n
-                 LEFT JOIN embeddings e ON e.node_id = n.id
-                 WHERE n.project_id = ?1 AND (n.valid_to IS NULL OR n.valid_to > ?2)",
+                 LEFT JOIN embeddings e ON e.node_id = n.id AND e.model = ?3 AND e.dim = ?4
+                 WHERE n.project_id = ?1 AND n.valid_from <= ?2
+                   AND (n.valid_to IS NULL OR n.valid_to > ?2)",
             )?;
-            let rows = stmt.query_map(params![project_id, now], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, Option<Vec<u8>>>(3)?,
-                ))
-            })?;
+            let rows = stmt.query_map(
+                params![project_id, now, EMBEDDING_MODEL, EMBEDDING_DIM as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<Vec<u8>>>(3)?,
+                    ))
+                },
+            )?;
             for row in rows {
                 let (id, kind_str, dim, blob) = row?;
                 if NodeKind::parse(&kind_str).ok() != Some(want_kind) {
@@ -2037,16 +2142,20 @@ impl Store {
         } else {
             let mut stmt = self.conn.prepare(
                 "SELECT n.id, e.dim, e.vector FROM nodes n
-                 LEFT JOIN embeddings e ON e.node_id = n.id
-                 WHERE n.project_id = ?1 AND (n.valid_to IS NULL OR n.valid_to > ?2)",
+                 LEFT JOIN embeddings e ON e.node_id = n.id AND e.model = ?3 AND e.dim = ?4
+                 WHERE n.project_id = ?1 AND n.valid_from <= ?2
+                   AND (n.valid_to IS NULL OR n.valid_to > ?2)",
             )?;
-            let rows = stmt.query_map(params![project_id, now], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<i64>>(1)?,
-                    r.get::<_, Option<Vec<u8>>>(2)?,
-                ))
-            })?;
+            let rows = stmt.query_map(
+                params![project_id, now, EMBEDDING_MODEL, EMBEDDING_DIM as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                },
+            )?;
             for row in rows {
                 let (id, dim, blob) = row?;
                 let sem = match (dim, blob.as_deref()) {
@@ -2149,9 +2258,10 @@ impl Store {
             ],
         )?;
         for (node_id, section, tokens, score) in items {
+            let score = if score.is_finite() { *score } else { 0.0 };
             tx.execute(
                 "INSERT INTO pack_items(pack_id, node_id, section, tokens_est, score) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, node_id, section, *tokens as i64, *score],
+                params![id, node_id, section, *tokens as i64, score],
             )?;
         }
         tx.commit()?;
@@ -2327,6 +2437,18 @@ pub fn validate_source_url(raw: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
+/// Normalize slashes and drop a Windows verbatim prefix (`\\?\` / `//?/`).
+fn normalize_slashes(raw: &str) -> String {
+    let s = raw.trim().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        s
+    }
+}
+
 pub fn normalize_file_path(raw: &str, project_root: Option<&str>) -> Result<String> {
     if raw.contains('\0') {
         return Err(CortexError::invalid("file_path contains NUL byte"));
@@ -2334,13 +2456,13 @@ pub fn normalize_file_path(raw: &str, project_root: Option<&str>) -> Result<Stri
     if raw.chars().count() > 1024 {
         return Err(CortexError::invalid("file_path too long (max 1024 chars)"));
     }
-    let path = raw.trim().replace('\\', "/");
+    let path = normalize_slashes(raw);
     let is_abs = path.starts_with('/')
         || (path.len() >= 2
             && path.as_bytes()[0].is_ascii_alphabetic()
             && path.as_bytes()[1] == b':');
     let rel: String = if let Some(root) = project_root {
-        let root_norm = root.replace('\\', "/");
+        let root_norm = normalize_slashes(root);
         let root_trim = root_norm.trim_end_matches('/');
         // Case-insensitive comparison with identical byte length on Windows; exact elsewhere.
         let path_cmp = if cfg!(windows) {
@@ -2406,22 +2528,12 @@ pub fn normalize_file_path(raw: &str, project_root: Option<&str>) -> Result<Stri
         if comp.contains('\0') {
             return Err(CortexError::invalid("file_path contains NUL byte"));
         }
-        if cfg!(windows) {
-            if comp.contains(':') {
-                return Err(CortexError::security(
-                    "file_path contains ':' which is not allowed on Windows",
-                ));
-            }
-            let stem = comp.split('.').next().unwrap_or("").to_ascii_uppercase();
-            let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-                || (stem.len() == 4
-                    && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                    && stem.as_bytes()[3].is_ascii_digit());
-            if reserved {
-                return Err(CortexError::security(
-                    "file_path contains a reserved Windows device name",
-                ));
-            }
+        if cfg!(windows)
+            && let Some(reason) = crate::util::windows_component_invalid(comp)
+        {
+            return Err(CortexError::security(format!(
+                "file_path contains a Windows-invalid component ({reason}): {comp}"
+            )));
         }
         parts.push(comp);
     }
@@ -2494,29 +2606,1525 @@ pub fn fold_turkish(text: &str) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueryLang {
+    English,
+    Turkish,
+    Spanish,
+    German,
+    French,
+    Portuguese,
+    Italian,
+    Russian,
+    Arabic,
+    Other,
+}
+
+/// Query tokens for memory/skill retrieval: lowercased/folded, deduplicated,
+/// language-gated stopword filtering (English defaults; Turkish/Spanish/German/
+/// French/Portuguese/Italian/Russian/Arabic function words only when detected).
 pub fn query_tokens(query: &str) -> Vec<String> {
+    let folded = fold_turkish(query);
+    let lang = detect_query_language(query);
+    tokenize_query(&folded, Some(lang))
+}
+
+/// Code identifiers such as `it`, `is`, `in`, `or`, `at` are real symbol names:
+/// keep stopwords and `_`/digit tokens for `code search`.
+pub fn query_tokens_code(query: &str) -> Vec<String> {
+    tokenize_query(&fold_turkish(query), None)
+}
+
+fn tokenize_query(folded: &str, lang: Option<QueryLang>) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
-    for ch in fold_turkish(query).chars() {
+    for ch in folded.chars() {
         if ch.is_alphanumeric() || ch == '_' {
             current.push(ch);
         } else if !current.is_empty() {
-            push_token(&mut current, &mut tokens);
+            push_token(&mut current, &mut tokens, lang);
         }
     }
-    push_token(&mut current, &mut tokens);
+    push_token(&mut current, &mut tokens, lang);
     tokens.truncate(24);
     tokens
 }
 
-fn push_token(current: &mut String, tokens: &mut Vec<String>) {
+fn push_token(current: &mut String, tokens: &mut Vec<String>, lang: Option<QueryLang>) {
     let tok = std::mem::take(current);
-    if tok.chars().count() >= 2 && !is_stopword(&tok) && !tokens.contains(&tok) {
-        tokens.push(tok);
+    if tok.chars().count() < 2 || tokens.contains(&tok) {
+        return;
+    }
+    let codeish = tok.contains('_') || tok.chars().any(|c| c.is_ascii_digit());
+    if !codeish
+        && let Some(lang) = lang
+        && is_stopword_for(lang, &tok)
+    {
+        return;
+    }
+    tokens.push(tok);
+}
+
+fn is_stopword_for(lang: QueryLang, token: &str) -> bool {
+    match lang {
+        QueryLang::English => is_english_stopword(token),
+        QueryLang::Turkish => is_turkish_stopword(token),
+        QueryLang::Spanish => is_spanish_stopword(token),
+        QueryLang::German => is_german_stopword(token),
+        QueryLang::French => is_french_stopword(token),
+        QueryLang::Portuguese => is_portuguese_stopword(token),
+        QueryLang::Italian => is_italian_stopword(token),
+        QueryLang::Russian => is_russian_stopword(token),
+        QueryLang::Arabic => is_arabic_stopword(token),
+        QueryLang::Other => false,
     }
 }
 
-fn is_stopword(token: &str) -> bool {
+fn is_cyrillic(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F
+    )
+}
+
+fn is_arabic_script(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0600..=0x06FF
+            | 0x0750..=0x077F
+            | 0x08A0..=0x08FF
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF
+    )
+}
+
+fn is_latin_char(c: char) -> bool {
+    c.is_ascii()
+        || matches!(
+            c as u32,
+            0x00C0..=0x024F
+                | 0x1E00..=0x1EFF
+                | 0x2C60..=0x2C7F
+                | 0xA720..=0xA7FF
+                | 0xAB30..=0xAB6F
+                | 0x0300..=0x036F
+        )
+}
+
+/// Deterministic, cheap query-language detector. Scripts are checked first so
+/// ASCII English/code can never trigger a Latin-list rule; Latin languages need
+/// at least two exclusive marker hits and a clear argmax, otherwise English is
+/// the safe fallback. Unknown scripts (Japanese/Chinese/Korean/Hindi/etc.) get
+/// `Other`, which skips the English stopword list instead of corrupting them.
+fn detect_query_language(text: &str) -> QueryLang {
+    if text.chars().any(is_cyrillic) {
+        return QueryLang::Russian;
+    }
+    if text.chars().any(is_arabic_script) {
+        return QueryLang::Arabic;
+    }
+    if text.chars().any(|c| c.is_alphabetic() && !is_latin_char(c)) {
+        return QueryLang::Other;
+    }
+    if crate::util::is_turkish_text(text) {
+        return QueryLang::Turkish;
+    }
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| w.chars().count() >= 2)
+        .collect();
+    let score =
+        |markers: &[&str]| -> usize { words.iter().filter(|w| markers.contains(w)).count() };
+    let candidates = [
+        (QueryLang::Spanish, score(ES_MARKERS)),
+        (QueryLang::German, score(DE_MARKERS)),
+        (QueryLang::French, score(FR_MARKERS)),
+        (QueryLang::Portuguese, score(PT_MARKERS)),
+        (QueryLang::Italian, score(IT_MARKERS)),
+    ];
+    let mut best = 0usize;
+    let mut second = 0usize;
+    let mut best_lang = QueryLang::English;
+    for (lang, hits) in candidates {
+        if hits > best {
+            second = best;
+            best = hits;
+            best_lang = lang;
+        } else if hits > second {
+            second = hits;
+        }
+    }
+    if best >= 2 && best > second {
+        best_lang
+    } else {
+        QueryLang::English
+    }
+}
+
+const ES_MARKERS: &[&str] = &[
+    "el",
+    "los",
+    "las",
+    "del",
+    "al",
+    "pero",
+    "porque",
+    "cuando",
+    "donde",
+    "desde",
+    "hasta",
+    "muy",
+    "también",
+    "tambien",
+    "puede",
+    "pueden",
+    "está",
+    "están",
+    "estan",
+    "fue",
+    "hola",
+    "gracias",
+    "cómo",
+    "cuál",
+    "cual",
+    "esos",
+    "esas",
+    "nuestro",
+    "nuestra",
+    "quiero",
+    "necesito",
+    "tengo",
+    "tienen",
+    "hacer",
+    "preferencias",
+    "guardan",
+    "datos",
+    "locales",
+    "oscuro",
+    "dónde",
+    "cuáles",
+    "mañana",
+    "buenos",
+    "buenas",
+    "días",
+    "ayuda",
+    "archivo",
+    "configuración",
+    "configuracion",
+    "aplicación",
+    "aplicacion",
+    "página",
+    "pagina",
+    "guardar",
+    "eliminar",
+    "buscar",
+    "crear",
+    "incluyen",
+];
+const DE_MARKERS: &[&str] = &[
+    "ein",
+    "eine",
+    "einen",
+    "einem",
+    "einer",
+    "und",
+    "oder",
+    "aber",
+    "nicht",
+    "mit",
+    "für",
+    "von",
+    "zu",
+    "zum",
+    "zur",
+    "im",
+    "ist",
+    "sind",
+    "werden",
+    "wird",
+    "kann",
+    "können",
+    "konnen",
+    "müssen",
+    "mussen",
+    "auf",
+    "aus",
+    "bei",
+    "nach",
+    "über",
+    "unter",
+    "vor",
+    "durch",
+    "gegen",
+    "ohne",
+    "als",
+    "auch",
+    "noch",
+    "nur",
+    "sehr",
+    "wie",
+    "wer",
+    "wo",
+    "wann",
+    "warum",
+    "welche",
+    "welcher",
+    "welches",
+    "mein",
+    "meine",
+    "dein",
+    "deine",
+    "bitte",
+    "danke",
+    "einstellungen",
+    "benutzer",
+    "gespeichert",
+    "lokalen",
+    "lokale",
+    "dunkles",
+    "umfassen",
+    "diese",
+    "dieser",
+    "dieses",
+    "diesen",
+    "diesem",
+    "jede",
+    "jeder",
+    "jedes",
+    "kannst",
+    "möchte",
+    "mochte",
+    "soll",
+    "sollen",
+    "muss",
+    "darf",
+    "dürfen",
+    "durfen",
+    "haben",
+    "habe",
+    "hast",
+    "gibt",
+    "geben",
+    "gemacht",
+    "verwendet",
+    "verwenden",
+    "ich",
+    "du",
+    "wir",
+    "ihr",
+];
+const FR_MARKERS: &[&str] = &[
+    "les",
+    "des",
+    "du",
+    "une",
+    "et",
+    "ou",
+    "mais",
+    "ne",
+    "pas",
+    "avec",
+    "pour",
+    "dans",
+    "sur",
+    "sous",
+    "entre",
+    "vers",
+    "chez",
+    "sans",
+    "par",
+    "au",
+    "aux",
+    "ce",
+    "cet",
+    "cette",
+    "ces",
+    "qui",
+    "quoi",
+    "dont",
+    "où",
+    "quand",
+    "pourquoi",
+    "je",
+    "tu",
+    "il",
+    "elle",
+    "nous",
+    "vous",
+    "ils",
+    "elles",
+    "mon",
+    "ma",
+    "mes",
+    "ton",
+    "ta",
+    "tes",
+    "notre",
+    "votre",
+    "leur",
+    "leurs",
+    "est",
+    "sont",
+    "était",
+    "etait",
+    "être",
+    "etre",
+    "avoir",
+    "fait",
+    "font",
+    "peut",
+    "peuvent",
+    "doit",
+    "doivent",
+    "très",
+    "tres",
+    "moins",
+    "merci",
+    "bonjour",
+    "préférences",
+    "utilisateur",
+    "stockées",
+    "stockees",
+    "locales",
+    "thème",
+    "theme",
+    "sombre",
+    "tableau",
+    "bord",
+    "incluent",
+    "fichier",
+    "fichiers",
+    "enregistrer",
+    "rechercher",
+    "créer",
+    "creer",
+    "supprimer",
+    "configurer",
+    "paramètres",
+    "parametres",
+    "utilisateurs",
+    "données",
+    "donnees",
+];
+const PT_MARKERS: &[&str] = &[
+    "do",
+    "da",
+    "dos",
+    "das",
+    "em",
+    "um",
+    "uma",
+    "uns",
+    "umas",
+    "não",
+    "nao",
+    "são",
+    "sao",
+    "está",
+    "estão",
+    "estao",
+    "também",
+    "tambem",
+    "muito",
+    "muita",
+    "muitos",
+    "muitas",
+    "mais",
+    "menos",
+    "onde",
+    "quando",
+    "porque",
+    "mas",
+    "ou",
+    "com",
+    "sem",
+    "sobre",
+    "entre",
+    "até",
+    "depois",
+    "antes",
+    "agora",
+    "aqui",
+    "ali",
+    "obrigado",
+    "obrigada",
+    "olá",
+    "ola",
+    "preferências",
+    "usuário",
+    "armazenadas",
+    "configurações",
+    "configuracoes",
+    "dados",
+    "escuro",
+    "painel",
+    "banco",
+    "locais",
+    "incluem",
+    "podem",
+    "pode",
+    "deve",
+    "devem",
+    "ser",
+    "ter",
+    "tem",
+    "têm",
+    "temos",
+    "sou",
+    "somos",
+    "estou",
+    "estamos",
+    "arquivo",
+    "arquivos",
+    "salvar",
+    "buscar",
+    "criar",
+    "remover",
+    "configurar",
+    "usuários",
+    "usuarios",
+    "página",
+    "pagina",
+];
+const IT_MARKERS: &[&str] = &[
+    "il",
+    "lo",
+    "gli",
+    "le",
+    "un",
+    "uno",
+    "una",
+    "di",
+    "del",
+    "dello",
+    "della",
+    "dei",
+    "degli",
+    "delle",
+    "al",
+    "allo",
+    "alla",
+    "ai",
+    "agli",
+    "alle",
+    "dal",
+    "dallo",
+    "dalla",
+    "dai",
+    "dagli",
+    "dalle",
+    "nel",
+    "nello",
+    "nella",
+    "nei",
+    "negli",
+    "nelle",
+    "sul",
+    "sullo",
+    "sulla",
+    "sui",
+    "sugli",
+    "sulle",
+    "con",
+    "col",
+    "coi",
+    "per",
+    "tra",
+    "fra",
+    "ma",
+    "però",
+    "pero",
+    "oppure",
+    "che",
+    "chi",
+    "quale",
+    "quali",
+    "quando",
+    "dove",
+    "perché",
+    "perche",
+    "non",
+    "più",
+    "piu",
+    "molto",
+    "molta",
+    "molti",
+    "molte",
+    "anche",
+    "ancora",
+    "solo",
+    "sono",
+    "siamo",
+    "siete",
+    "essere",
+    "avere",
+    "hanno",
+    "abbiamo",
+    "avete",
+    "può",
+    "puo",
+    "possono",
+    "deve",
+    "devono",
+    "grazie",
+    "ciao",
+    "buongiorno",
+    "preferenze",
+    "utente",
+    "utenti",
+    "salvate",
+    "salvato",
+    "locali",
+    "tema",
+    "scuro",
+    "pannello",
+    "vengono",
+    "includono",
+    "salvare",
+    "cercare",
+    "creare",
+    "rimuovere",
+    "configurare",
+    "impostazioni",
+    "pagina",
+];
+
+/// Turkish function words are filtered from query tokens (after fold_turkish,
+/// with diacritics folded for matching) so Turkish prompts do not match almost
+/// every stored node via common words like "ve", "bir", "için", "nasıl".
+/// Content words and Turkish suffixes stay intact.
+fn is_turkish_stopword(token: &str) -> bool {
+    let folded: String = token
+        .chars()
+        .map(|c| match c {
+            'ç' => 'c',
+            'ğ' => 'g',
+            'ı' => 'i',
+            'ö' => 'o',
+            'ş' => 's',
+            'ü' => 'u',
+            other => other,
+        })
+        .collect();
+    matches!(
+        folded.as_str(),
+        "acaba"
+            | "ama"
+            | "ancak"
+            | "artik"
+            | "asla"
+            | "az"
+            | "bana"
+            | "bazi"
+            | "bazen"
+            | "belki"
+            | "ben"
+            | "benden"
+            | "beni"
+            | "benim"
+            | "bile"
+            | "bir"
+            | "biraz"
+            | "bircok"
+            | "biri"
+            | "birkac"
+            | "biz"
+            | "bize"
+            | "bizi"
+            | "bizim"
+            | "bu"
+            | "buna"
+            | "bunda"
+            | "bundan"
+            | "bunlar"
+            | "bunlari"
+            | "bunlarin"
+            | "bunun"
+            | "burada"
+            | "cok"
+            | "cunku"
+            | "da"
+            | "daha"
+            | "de"
+            | "defa"
+            | "degil"
+            | "diger"
+            | "diye"
+            | "en"
+            | "gibi"
+            | "hem"
+            | "hep"
+            | "hepsi"
+            | "her"
+            | "hersey"
+            | "hic"
+            | "hicbir"
+            | "icin"
+            | "ile"
+            | "ise"
+            | "kadar"
+            | "karsi"
+            | "kendi"
+            | "ki"
+            | "kim"
+            | "mi"
+            | "midir"
+            | "misin"
+            | "misiniz"
+            | "miyim"
+            | "miyiz"
+            | "mu"
+            | "mudur"
+            | "nasil"
+            | "ne"
+            | "neden"
+            | "nedenle"
+            | "nerde"
+            | "nerede"
+            | "nereye"
+            | "nicin"
+            | "niye"
+            | "o"
+            | "olan"
+            | "olarak"
+            | "oldu"
+            | "oldugu"
+            | "olmak"
+            | "olsa"
+            | "olup"
+            | "onlar"
+            | "onu"
+            | "onun"
+            | "orada"
+            | "oyle"
+            | "sadece"
+            | "sanki"
+            | "sen"
+            | "senden"
+            | "seni"
+            | "senin"
+            | "siz"
+            | "size"
+            | "sizi"
+            | "sizin"
+            | "sonra"
+            | "once"
+            | "su"
+            | "suna"
+            | "sunu"
+            | "sunun"
+            | "simdi"
+            | "tum"
+            | "uzere"
+            | "var"
+            | "ve"
+            | "veya"
+            | "ya"
+            | "yani"
+            | "yine"
+            | "yok"
+            | "zaten"
+    )
+}
+
+fn is_spanish_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "el" | "la"
+            | "los"
+            | "las"
+            | "un"
+            | "una"
+            | "unos"
+            | "unas"
+            | "de"
+            | "del"
+            | "al"
+            | "a"
+            | "en"
+            | "por"
+            | "para"
+            | "con"
+            | "sin"
+            | "sobre"
+            | "entre"
+            | "hasta"
+            | "desde"
+            | "que"
+            | "quien"
+            | "quienes"
+            | "cual"
+            | "cuales"
+            | "como"
+            | "cuando"
+            | "donde"
+            | "porque"
+            | "pero"
+            | "mas"
+            | "más"
+            | "muy"
+            | "se"
+            | "su"
+            | "sus"
+            | "le"
+            | "les"
+            | "lo"
+            | "mi"
+            | "mis"
+            | "tu"
+            | "tus"
+            | "este"
+            | "esta"
+            | "estos"
+            | "estas"
+            | "ese"
+            | "esa"
+            | "esos"
+            | "esas"
+            | "es"
+            | "son"
+            | "era"
+            | "eran"
+            | "fue"
+            | "fueron"
+            | "ser"
+            | "estar"
+            | "está"
+            | "estan"
+            | "están"
+            | "ha"
+            | "han"
+            | "haber"
+            | "hay"
+            | "tiene"
+            | "tienen"
+            | "puede"
+            | "pueden"
+            | "debe"
+            | "deben"
+            | "hacer"
+            | "hola"
+            | "gracias"
+            | "si"
+            | "sí"
+            | "no"
+            | "ya"
+            | "tambien"
+            | "también"
+            | "solo"
+            | "sólo"
+            | "hacia"
+            | "tras"
+            | "mediante"
+            | "según"
+            | "segun"
+            | "durante"
+            | "siempre"
+            | "nunca"
+            | "tampoco"
+            | "ademas"
+            | "además"
+            | "entonces"
+            | "luego"
+            | "asi"
+            | "así"
+            | "aqui"
+            | "aquí"
+            | "alli"
+            | "allí"
+            | "ahora"
+            | "hoy"
+            | "mañana"
+            | "ayer"
+    )
+}
+
+fn is_german_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "der"
+            | "die"
+            | "das"
+            | "den"
+            | "dem"
+            | "des"
+            | "ein"
+            | "eine"
+            | "einen"
+            | "einem"
+            | "einer"
+            | "und"
+            | "oder"
+            | "aber"
+            | "nicht"
+            | "mit"
+            | "für"
+            | "fur"
+            | "von"
+            | "zu"
+            | "zum"
+            | "zur"
+            | "im"
+            | "am"
+            | "in"
+            | "an"
+            | "auf"
+            | "aus"
+            | "bei"
+            | "nach"
+            | "über"
+            | "uber"
+            | "unter"
+            | "vor"
+            | "durch"
+            | "gegen"
+            | "ohne"
+            | "als"
+            | "auch"
+            | "noch"
+            | "nur"
+            | "sehr"
+            | "wie"
+            | "wer"
+            | "wo"
+            | "wann"
+            | "warum"
+            | "welche"
+            | "welcher"
+            | "welches"
+            | "mein"
+            | "meine"
+            | "dein"
+            | "deine"
+            | "bitte"
+            | "danke"
+            | "ich"
+            | "du"
+            | "er"
+            | "sie"
+            | "es"
+            | "wir"
+            | "ihr"
+            | "sind"
+            | "ist"
+            | "war"
+            | "waren"
+            | "werden"
+            | "wird"
+            | "wurde"
+            | "kann"
+            | "können"
+            | "konnen"
+            | "müssen"
+            | "mussen"
+            | "muss"
+            | "soll"
+            | "sollen"
+            | "darf"
+            | "dürfen"
+            | "durfen"
+            | "haben"
+            | "hat"
+            | "habe"
+            | "hast"
+            | "gibt"
+            | "geben"
+            | "diese"
+            | "dieser"
+            | "dieses"
+            | "diesen"
+            | "diesem"
+            | "jede"
+            | "jeder"
+            | "jedes"
+            | "kannst"
+            | "möchte"
+            | "mochte"
+            | "gemacht"
+            | "verwendet"
+            | "verwenden"
+    )
+}
+
+fn is_french_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "le" | "la"
+            | "les"
+            | "un"
+            | "une"
+            | "des"
+            | "du"
+            | "de"
+            | "et"
+            | "ou"
+            | "mais"
+            | "ne"
+            | "pas"
+            | "avec"
+            | "pour"
+            | "dans"
+            | "sur"
+            | "sous"
+            | "entre"
+            | "vers"
+            | "chez"
+            | "sans"
+            | "par"
+            | "au"
+            | "aux"
+            | "ce"
+            | "cet"
+            | "cette"
+            | "ces"
+            | "qui"
+            | "que"
+            | "quoi"
+            | "dont"
+            | "où"
+            | "quand"
+            | "comment"
+            | "pourquoi"
+            | "je"
+            | "tu"
+            | "il"
+            | "elle"
+            | "on"
+            | "nous"
+            | "vous"
+            | "ils"
+            | "elles"
+            | "mon"
+            | "ma"
+            | "mes"
+            | "ton"
+            | "ta"
+            | "tes"
+            | "son"
+            | "sa"
+            | "ses"
+            | "notre"
+            | "votre"
+            | "leur"
+            | "leurs"
+            | "est"
+            | "sont"
+            | "était"
+            | "etait"
+            | "être"
+            | "etre"
+            | "avoir"
+            | "fait"
+            | "font"
+            | "peut"
+            | "peuvent"
+            | "doit"
+            | "doivent"
+            | "très"
+            | "tres"
+            | "moins"
+            | "merci"
+            | "bonjour"
+            | "en"
+            | "y"
+            | "à"
+            | "a"
+    )
+}
+
+fn is_portuguese_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "o" | "a"
+            | "os"
+            | "as"
+            | "um"
+            | "uma"
+            | "uns"
+            | "umas"
+            | "de"
+            | "do"
+            | "da"
+            | "dos"
+            | "das"
+            | "em"
+            | "no"
+            | "na"
+            | "nos"
+            | "nas"
+            | "por"
+            | "pelo"
+            | "pela"
+            | "pelos"
+            | "pelas"
+            | "para"
+            | "com"
+            | "sem"
+            | "sobre"
+            | "entre"
+            | "até"
+            | "ate"
+            | "que"
+            | "quem"
+            | "qual"
+            | "quais"
+            | "quando"
+            | "onde"
+            | "como"
+            | "porque"
+            | "mas"
+            | "ou"
+            | "e"
+            | "é"
+            | "não"
+            | "nao"
+            | "são"
+            | "sao"
+            | "está"
+            | "estão"
+            | "estao"
+            | "ser"
+            | "ter"
+            | "tem"
+            | "têm"
+            | "temos"
+            | "pode"
+            | "podem"
+            | "deve"
+            | "devem"
+            | "muito"
+            | "muita"
+            | "muitos"
+            | "muitas"
+            | "mais"
+            | "menos"
+            | "também"
+            | "tambem"
+            | "já"
+            | "ja"
+            | "ainda"
+            | "só"
+            | "so"
+            | "aqui"
+            | "ali"
+            | "obrigado"
+            | "obrigada"
+            | "olá"
+            | "ola"
+            | "se"
+            | "me"
+            | "te"
+            | "lhe"
+            | "lhes"
+            | "meu"
+            | "minha"
+            | "meus"
+            | "minhas"
+            | "seu"
+            | "sua"
+            | "seus"
+            | "suas"
+            | "este"
+            | "esta"
+            | "estes"
+            | "estas"
+            | "esse"
+            | "essa"
+            | "esses"
+            | "essas"
+            | "isso"
+            | "isto"
+            | "aquilo"
+    )
+}
+
+fn is_italian_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "il" | "lo"
+            | "la"
+            | "i"
+            | "gli"
+            | "le"
+            | "un"
+            | "uno"
+            | "una"
+            | "di"
+            | "del"
+            | "dello"
+            | "della"
+            | "dei"
+            | "degli"
+            | "delle"
+            | "a"
+            | "al"
+            | "allo"
+            | "alla"
+            | "ai"
+            | "agli"
+            | "alle"
+            | "da"
+            | "dal"
+            | "dallo"
+            | "dalla"
+            | "dai"
+            | "dagli"
+            | "dalle"
+            | "in"
+            | "nel"
+            | "nello"
+            | "nella"
+            | "nei"
+            | "negli"
+            | "nelle"
+            | "con"
+            | "col"
+            | "coi"
+            | "su"
+            | "sul"
+            | "sullo"
+            | "sulla"
+            | "sui"
+            | "sugli"
+            | "sulle"
+            | "per"
+            | "tra"
+            | "fra"
+            | "e"
+            | "ed"
+            | "o"
+            | "oppure"
+            | "ma"
+            | "però"
+            | "pero"
+            | "che"
+            | "chi"
+            | "cui"
+            | "quale"
+            | "quali"
+            | "quando"
+            | "dove"
+            | "come"
+            | "perché"
+            | "perche"
+            | "non"
+            | "più"
+            | "piu"
+            | "molto"
+            | "molta"
+            | "molti"
+            | "molte"
+            | "anche"
+            | "ancora"
+            | "solo"
+            | "qui"
+            | "qua"
+            | "sono"
+            | "è"
+            | "sei"
+            | "siamo"
+            | "siete"
+            | "essere"
+            | "avere"
+            | "ha"
+            | "hanno"
+            | "ho"
+            | "hai"
+            | "abbiamo"
+            | "avete"
+            | "può"
+            | "puo"
+            | "possono"
+            | "deve"
+            | "devono"
+            | "grazie"
+            | "ciao"
+            | "buongiorno"
+            | "mi"
+            | "ti"
+            | "ci"
+            | "vi"
+            | "si"
+            | "mio"
+            | "mia"
+            | "miei"
+            | "mie"
+            | "tuo"
+            | "tua"
+            | "tuoi"
+            | "tue"
+            | "suo"
+            | "sua"
+            | "suoi"
+            | "sue"
+            | "questo"
+            | "questa"
+            | "questi"
+            | "queste"
+            | "quello"
+            | "quella"
+            | "quelli"
+            | "quelle"
+    )
+}
+
+fn is_russian_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "и" | "в"
+            | "во"
+            | "не"
+            | "что"
+            | "он"
+            | "на"
+            | "я"
+            | "с"
+            | "со"
+            | "как"
+            | "а"
+            | "то"
+            | "все"
+            | "она"
+            | "так"
+            | "его"
+            | "но"
+            | "да"
+            | "ты"
+            | "к"
+            | "у"
+            | "же"
+            | "вы"
+            | "за"
+            | "бы"
+            | "по"
+            | "только"
+            | "ее"
+            | "мне"
+            | "было"
+            | "вот"
+            | "от"
+            | "меня"
+            | "еще"
+            | "нет"
+            | "о"
+            | "из"
+            | "ему"
+            | "теперь"
+            | "когда"
+            | "даже"
+            | "ну"
+            | "вдруг"
+            | "ли"
+            | "если"
+            | "уже"
+            | "или"
+            | "ни"
+            | "быть"
+            | "был"
+            | "него"
+            | "до"
+            | "вас"
+            | "нибудь"
+            | "опять"
+            | "уж"
+            | "вам"
+            | "ведь"
+            | "там"
+            | "потом"
+            | "себя"
+            | "ничего"
+            | "ей"
+            | "может"
+            | "они"
+            | "тут"
+            | "где"
+            | "есть"
+            | "надо"
+            | "ней"
+            | "для"
+            | "мы"
+            | "тебя"
+            | "их"
+            | "чем"
+            | "была"
+            | "сам"
+            | "чтоб"
+            | "без"
+            | "будто"
+            | "чего"
+            | "раз"
+            | "тоже"
+            | "себе"
+            | "под"
+            | "будет"
+            | "ж"
+            | "тогда"
+            | "кто"
+            | "этот"
+            | "того"
+            | "потому"
+            | "этого"
+            | "какой"
+            | "совсем"
+            | "ним"
+            | "здесь"
+            | "будешь"
+            | "это"
+            | "эта"
+            | "эти"
+            | "который"
+            | "которая"
+            | "которое"
+            | "которые"
+            | "чтобы"
+            | "также"
+            | "при"
+            | "про"
+            | "над"
+            | "после"
+            | "перед"
+            | "через"
+            | "между"
+            | "около"
+            | "вокруг"
+            | "возле"
+            | "ради"
+            | "именно"
+            | "просто"
+            | "туда"
+            | "сюда"
+            | "отсюда"
+            | "оттуда"
+            | "зачем"
+            | "почему"
+            | "отчего"
+            | "какая"
+            | "какое"
+            | "какие"
+            | "какого"
+            | "какую"
+            | "каких"
+            | "кем"
+            | "ком"
+            | "чему"
+            | "чём"
+            | "кого"
+            | "кому"
+            | "чей"
+            | "чья"
+            | "чьё"
+            | "чьи"
+            | "сколько"
+            | "столько"
+            | "насколько"
+            | "поскольку"
+            | "такой"
+            | "такая"
+            | "такое"
+            | "такие"
+            | "столь"
+            | "настолько"
+            | "свой"
+            | "своя"
+            | "свое"
+            | "свои"
+            | "своего"
+            | "своей"
+            | "своих"
+    )
+}
+
+fn is_arabic_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "في" | "من"
+            | "على"
+            | "إلى"
+            | "الى"
+            | "عن"
+            | "مع"
+            | "هذا"
+            | "هذه"
+            | "ذلك"
+            | "تلك"
+            | "التي"
+            | "الذي"
+            | "الذين"
+            | "هو"
+            | "هي"
+            | "هم"
+            | "هن"
+            | "أنا"
+            | "انا"
+            | "نحن"
+            | "أنت"
+            | "انت"
+            | "أنتم"
+            | "انتم"
+            | "كان"
+            | "كانت"
+            | "يكون"
+            | "تكون"
+            | "ليس"
+            | "ليست"
+            | "لا"
+            | "ما"
+            | "لم"
+            | "لن"
+            | "إن"
+            | "ان"
+            | "أن"
+            | "ألا"
+            | "الا"
+            | "لكن"
+            | "أو"
+            | "او"
+            | "و"
+            | "ثم"
+            | "حتى"
+            | "اذا"
+            | "إذا"
+            | "كل"
+            | "بعض"
+            | "غير"
+            | "بين"
+            | "بعد"
+            | "قبل"
+            | "عند"
+            | "لدى"
+            | "حول"
+            | "خلال"
+            | "ضد"
+            | "نحو"
+            | "منذ"
+            | "فوق"
+            | "تحت"
+            | "أمام"
+            | "امام"
+            | "خلف"
+            | "حيث"
+            | "بينما"
+            | "كما"
+            | "كذلك"
+            | "أيضا"
+            | "ايضا"
+            | "فقط"
+            | "جدا"
+            | "نعم"
+            | "ربما"
+            | "قد"
+            | "لقد"
+            | "سوف"
+            | "ال"
+            | "وال"
+            | "بال"
+            | "لل"
+            | "كال"
+    )
+}
+
+fn is_english_stopword(token: &str) -> bool {
     matches!(
         token,
         "the"
@@ -2727,9 +4335,9 @@ impl Store {
         }
         let check_parent = dest.parent().unwrap_or_else(|| Path::new("."));
         if let (Ok(dest_dir), Ok(db_path), Ok(live_dir)) = (
-            std::fs::canonicalize(check_parent),
-            std::fs::canonicalize(&self.paths.db_path),
-            std::fs::canonicalize(
+            canonicalize_path(check_parent),
+            canonicalize_path(&self.paths.db_path),
+            canonicalize_path(
                 self.paths
                     .db_path
                     .parent()
@@ -2809,7 +4417,7 @@ impl Store {
         let total = rows.len();
         let mut requantized = 0usize;
         for (node_id, dim, blob) in rows {
-            if dim == 0 || blob.len() != dim * 4 {
+            if dim == 0 || dim.checked_mul(4) != Some(blob.len()) {
                 continue;
             }
             let Ok(vec) = decode_vec(&blob, dim) else {
@@ -2857,5 +4465,80 @@ impl Store {
             vacuumed,
             wal_truncated,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn legacy_windows_project_keeps_its_memory_across_reopens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        std::fs::create_dir(&ws).unwrap();
+        let raw = ws.canonicalize().unwrap().display().to_string();
+        let id = format!("p_{}", short_hash(&[raw.as_bytes()]));
+        let paths = CorePaths::new(tmp.path().join("data"));
+        let store = Store::open(&paths).unwrap();
+        store.conn.execute("INSERT INTO projects(id,name,root_path,created_at,updated_at) VALUES (?1,'repo',?2,0,0)", params![id,raw]).unwrap();
+        store
+            .remember(
+                &id,
+                crate::model::RememberInput {
+                    title: "previous session".into(),
+                    content: "kept".into(),
+                    kind: Some("note".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        drop(store);
+        for _ in 0..2 {
+            let store = Store::open(&paths).unwrap();
+            assert_eq!(store.ensure_project_at(&ws).unwrap().id, id);
+            assert_eq!(store.all_nodes(&id).unwrap().len(), 1);
+            assert_eq!(store.list_projects().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn rank_fusion_stays_finite_and_bounded() {
+        for k in [0., 1., 60., f32::MAX, f32::NAN, f32::INFINITY] {
+            assert_eq!(Store::rrf_normalized(k, Some(1), Some(1)), 1.);
+            assert_eq!(Store::rrf_normalized(k, None, None), 0.);
+            assert!((0.0..=1.0).contains(&Store::rrf_normalized(k, Some(usize::MAX), None)));
+        }
+    }
+
+    #[test]
+    fn short_technical_terms_survive_english_queries() {
+        assert_eq!(query_tokens("size var"), vec!["size", "var"]);
+        assert_eq!(query_tokens("size"), vec!["size"]);
+        assert!(query_tokens("bu ve bir için nasıl").is_empty());
+    }
+
+    #[test]
+    fn file_path_normalization_handles_verbatim_prefixes_and_traversal() {
+        assert_eq!(
+            normalize_file_path(r"\\?\C:\repo\src\main.rs", Some(r"\\?\C:\repo")).unwrap(),
+            "src/main.rs"
+        );
+        assert_eq!(
+            normalize_file_path(r"C:\repo\src\main.rs", Some(r"C:\repo")).unwrap(),
+            "src/main.rs"
+        );
+        assert_eq!(
+            normalize_file_path("./src//lib.rs", Some(r"C:\repo")).unwrap(),
+            "src/lib.rs"
+        );
+        assert!(normalize_file_path("../etc/passwd", Some(r"C:\repo")).is_err());
+        assert!(normalize_file_path(r"D:\other\file.rs", Some(r"C:\repo")).is_err());
+        assert!(normalize_file_path(r"C:\repo", Some(r"C:\repo")).is_err());
+        assert_eq!(
+            normalize_file_path(r"\\?\C:\repo\src\a.rs", Some(r"C:\repo")).unwrap(),
+            "src/a.rs"
+        );
     }
 }

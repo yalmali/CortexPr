@@ -117,6 +117,7 @@ fn tauri_security_config_versions_icons_and_updater_gate() {
         "crates/gui/icons/128x128.png",
         "crates/gui/icons/128x128@2x.png",
         "crates/gui/icons/icon.png",
+        "crates/gui/icons/icon.ico",
     ] {
         let meta = fs::metadata(repo_root().join(icon)).unwrap_or_else(|e| panic!("{icon}: {e}"));
         assert!(meta.len() > 100, "{icon} is empty");

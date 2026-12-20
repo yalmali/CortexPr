@@ -464,12 +464,23 @@ fn load_sessions(
 
 fn normalize_path_for_compare(raw: &str) -> String {
     let p = Path::new(raw);
-    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canon
-        .to_string_lossy()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_string()
+    let canon = crate::config::canonicalize_path(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut s = canon.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    let out = s.trim_end_matches('/').to_string();
+    if cfg!(windows) {
+        out.to_lowercase()
+    } else {
+        out
+    }
+}
+
+fn delta_i64(a: u64, b: u64) -> i64 {
+    (a as i128 - b as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 struct Filter {
@@ -665,7 +676,7 @@ fn build_report(
         let s = by_session
             .entry(record.session_id.clone())
             .or_insert_with(|| (0, TokenCounts::default(), 0.0));
-        s.0 += 1;
+        s.0 = s.0.saturating_add(1);
         s.1.add_assign(&record.tokens);
         s.2 += record.reported_cost_usd.unwrap_or(0.0);
     }
@@ -732,12 +743,12 @@ fn build_report(
         };
         reconciliation.compared_sessions += 1;
         let delta = UsageDelta {
-            input_tokens: tokens.input as i64 - agg.tokens.input as i64,
-            output_tokens: tokens.output as i64 - agg.tokens.output as i64,
-            reasoning_tokens: tokens.reasoning as i64 - agg.tokens.reasoning as i64,
-            cache_read_tokens: tokens.cache_read as i64 - agg.tokens.cache_read as i64,
-            cache_write_tokens: tokens.cache_write as i64 - agg.tokens.cache_write as i64,
-            total_tokens: tokens.total() as i64 - agg.tokens.total() as i64,
+            input_tokens: delta_i64(tokens.input, agg.tokens.input),
+            output_tokens: delta_i64(tokens.output, agg.tokens.output),
+            reasoning_tokens: delta_i64(tokens.reasoning, agg.tokens.reasoning),
+            cache_read_tokens: delta_i64(tokens.cache_read, agg.tokens.cache_read),
+            cache_write_tokens: delta_i64(tokens.cache_write, agg.tokens.cache_write),
+            total_tokens: delta_i64(tokens.total(), agg.tokens.total()),
             cost_usd: *reported_cost - agg.cost,
         };
         reconciliation.delta.add_assign(&delta);
@@ -1040,10 +1051,17 @@ pub fn default_opencode_db_path() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let base = if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        PathBuf::from(xdg)
-    } else {
-        PathBuf::from(std::env::var_os("HOME")?).join(".local/share")
+    let non_empty = |key: &str| {
+        std::env::var_os(key)
+            .filter(|v| !v.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from)
     };
-    Some(base.join("opencode/opencode.db"))
+    let base = if let Some(xdg) = non_empty("XDG_DATA_HOME") {
+        xdg
+    } else {
+        // Mirror home_dir(): HOME first, then USERPROFILE on Windows.
+        let home = non_empty("HOME").or_else(|| non_empty("USERPROFILE"))?;
+        home.join(".local").join("share")
+    };
+    Some(base.join("opencode").join("opencode.db"))
 }

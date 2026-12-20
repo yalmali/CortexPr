@@ -1383,6 +1383,20 @@ fn hygiene_scan_never_executes_repo_defined_git_filters() {
 
 /// SEC-2 (TOCTOU): scan-path reads must refuse to follow symlinks even when
 /// the file looked regular during enumeration (swap race).
+#[test]
+fn hygiene_read_if_regular_reads_regular_files_crossplatform() {
+    use cortex_core::hygiene::read_if_regular;
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.txt");
+    fs::write(&real, b"hello").unwrap();
+    assert_eq!(read_if_regular(&real).as_deref(), Some(&b"hello"[..]));
+    assert_eq!(
+        read_if_regular(dir.path()),
+        None,
+        "directories must not be read"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn hygiene_read_if_regular_refuses_symlinks_and_nonregular() {

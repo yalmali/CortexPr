@@ -1,6 +1,7 @@
-// Cortex OpenCode plugin v0.3.0 — fail-open, local, read-only, no network or shell.
+// Cortex OpenCode plugin v0.3.1 — fail-open, local, read-only, no network or shell.
 //
-// - Reads Cortex's local SQLite DB read-only via bun:sqlite (OpenCode's runtime).
+// - Reads Cortex's local SQLite DB read-only via bun:sqlite (node:sqlite fallback
+//   for tests / Node-run harnesses).
 // - Publishes a compact (<100 token) persistent session instruction card with
 //   active rolling decisions + latest checkpoint id (survives compaction).
 // - Appends a factual failing-check hint carrying the latest checkpoint id at
@@ -15,10 +16,27 @@ let Database = null;
 try {
   ({ Database } = await import("bun:sqlite"));
 } catch {
-  // Non-Bun runtime or missing builtin: load as a fail-open no-op plugin.
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    Database = class NodeSqliteDatabase {
+      constructor(filename, options = {}) {
+        this.db = new DatabaseSync(filename, {
+          readOnly: Boolean(options.readonly ?? options.readOnly ?? false),
+        });
+      }
+      query(sql) {
+        return this.db.prepare(sql);
+      }
+      close() {
+        this.db.close();
+      }
+    };
+  } catch {
+    // Non-Bun/Node runtime or missing SQLite builtin: load as a fail-open no-op plugin.
+  }
 }
 
-export const PLUGIN_VERSION = "0.3.0";
+export const PLUGIN_VERSION = "0.3.1";
 export const MAX_CARD_CHARS = 380; // ≤100 chars/4 tokens with margin
 export const FAILURE_HINT_COOLDOWN_MS = 30_000;
 
@@ -56,6 +74,34 @@ function canonicalDir(dir) {
   }
 }
 
+/// Normalize a project path for SQLite lookup. Windows paths are compared
+/// case-insensitively with '/' separators and without the `\\?\` / `\\?\UNC\`
+/// verbatim prefix, so OpenCode's canonical path matches Cortex's stored
+/// project root regardless of drive-letter case or slash style.
+export function normalizeProjectPath(projectDir, platform = process.platform) {
+  let value = String(projectDir ?? "").trim();
+  if (!value) return "";
+  try {
+    value = fs.realpathSync(value);
+  } catch {}
+  if (platform === "win32") {
+    let s = value.replace(/\\/g, "/");
+    if (/^\/\/\?\/UNC\//i.test(s)) {
+      s = `//${s.slice(8)}`;
+    } else if (s.startsWith("//?/")) {
+      s = s.slice(4);
+    }
+    const prefix = s.startsWith("//") ? "//" : s.startsWith("/") ? "/" : "";
+    const rest = s
+      .slice(prefix.length)
+      .replace(/\/+/g, "/")
+      .replace(/\/+$/, "");
+    return `${prefix}${rest}`.toLowerCase();
+  }
+  if (value.length > 1) value = value.replace(/\/+$/, "");
+  return value;
+}
+
 function cleanText(value, maxChars) {
   const flat = String(value ?? "")
     .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
@@ -68,13 +114,17 @@ function cleanText(value, maxChars) {
 export function readCortexState(projectDir, dbPath = cortexDbPath()) {
   if (!Database || !dbPath || !projectDir) return null;
   if (!fs.existsSync(dbPath)) return null;
-  const root = canonicalDir(projectDir);
+  const target = normalizeProjectPath(projectDir);
+  if (!target) return null;
   let db;
   try {
     db = new Database(dbPath, { readonly: true });
-    const project = db
-      .query("SELECT id FROM projects WHERE root_path = ?1 OR root_path = ?2 LIMIT 1")
-      .get(root, projectDir);
+    const projects = db
+      .query(
+        "SELECT id, root_path FROM projects WHERE root_path IS NOT NULL ORDER BY updated_at DESC LIMIT 64",
+      )
+      .all();
+    const project = projects.find((p) => normalizeProjectPath(p.root_path) === target);
     if (!project) return null;
     const decisions = db
       .query(

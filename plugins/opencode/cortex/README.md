@@ -1,4 +1,4 @@
-# Cortex OpenCode plugin v0.3.0
+# Cortex OpenCode plugin v0.3.1
 
 Explicit opt-in, fail-open, local-only V2 plugin for OpenCode (verified against the
 official `docs/build/plugins/server` V2 API and installed OpenCode 2.6.x; the
@@ -17,10 +17,13 @@ Removing it: `cortex integrate opencode --revoke --plugin` (also removes config/
 
 ## Behaviour
 
-- Reads Cortex's local SQLite database **read-only** (`bun:sqlite`) for the project
-  matched by `ctx.location.directory` / `ctx.location.project.canonical`. The DB
-  location mirrors Cortex's own resolution order: `CORTEX_HOME` →
-  `XDG_DATA_HOME/cortex` → (Windows) `APPDATA/cortex` → (macOS)
+- Reads Cortex's local SQLite database **read-only** (`bun:sqlite`, with a
+  `node:sqlite` fallback for tests/Node harnesses) for the project matched by
+  `ctx.location.directory` / `ctx.location.project.canonical`. On Windows project
+  paths are matched case-insensitively and slash-normalized with `\\?\` /
+  `\\?\UNC\` prefixes stripped, so OpenCode and Cortex agree regardless of drive
+  casing or separator style. The DB location mirrors Cortex's own resolution order:
+  `CORTEX_HOME` → `XDG_DATA_HOME/cortex` → (Windows) `APPDATA/cortex` → (macOS)
   `~/Library/Application Support/cortex` → `~/.local/share/cortex`; with no home
   directory the plugin fails open.
 - On `session.hook("context")` puts a keyed persistent instruction entry

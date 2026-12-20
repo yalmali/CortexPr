@@ -696,6 +696,7 @@ fn open_store(data_dir: Option<PathBuf>) -> AnyResult<Store> {
         .with_context(|| format!("cannot open Cortex data at {}", paths.root.display()))
 }
 
+#[cfg(not(windows))]
 fn command_first_line(program: &str, args: &[&str]) -> Option<String> {
     let output = std::process::Command::new(program)
         .args(args)
@@ -712,21 +713,33 @@ fn command_first_line(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn desktop_doctor() -> Value {
-    let webkit_version = command_first_line("pkg-config", &["--modversion", "webkit2gtk-4.1"])
-        .or_else(|| command_first_line("pkg-config", &["--modversion", "webkit2gtk-4.0"]));
-    let bwrap_version = command_first_line("bwrap", &["--version"]);
-    let bwrap_available = bwrap_version.is_some();
-    let sandbox_note = if bwrap_available {
-        "bwrap available: WebKitGTK can sandbox WebKitWebProcess when the distro build enables it; wry does not force the sandbox"
-    } else {
-        "bwrap not found: WebKitGTK sandbox may be unavailable on this system; check your distro's WebKitGTK build"
-    };
-    json!({
-        "webkitGtkVersion": webkit_version,
-        "bwrapAvailable": bwrap_available,
-        "bwrapVersion": bwrap_version,
-        "sandboxNote": sandbox_note,
-    })
+    #[cfg(windows)]
+    {
+        json!({
+            "webkitGtkVersion": Value::Null,
+            "bwrapAvailable": false,
+            "bwrapVersion": Value::Null,
+            "sandboxNote": "Windows uses WebView2; WebKitGTK/pkg-config and bwrap checks are not applicable on Windows (no probe needed)",
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let webkit_version = command_first_line("pkg-config", &["--modversion", "webkit2gtk-4.1"])
+            .or_else(|| command_first_line("pkg-config", &["--modversion", "webkit2gtk-4.0"]));
+        let bwrap_version = command_first_line("bwrap", &["--version"]);
+        let bwrap_available = bwrap_version.is_some();
+        let sandbox_note = if bwrap_available {
+            "bwrap available: WebKitGTK can sandbox WebKitWebProcess when the distro build enables it; wry does not force the sandbox"
+        } else {
+            "bwrap not found: WebKitGTK sandbox may be unavailable on this system; check your distro's WebKitGTK build"
+        };
+        json!({
+            "webkitGtkVersion": webkit_version,
+            "bwrapAvailable": bwrap_available,
+            "bwrapVersion": bwrap_version,
+            "sandboxNote": sandbox_note,
+        })
+    }
 }
 
 fn resolve_project(store: &Store, project_dir: Option<PathBuf>) -> AnyResult<Project> {
@@ -739,13 +752,19 @@ fn resolve_project(store: &Store, project_dir: Option<PathBuf>) -> AnyResult<Pro
         .with_context(|| format!("cannot register project at {}", dir.display()))
 }
 
+fn project_paths(project: &Project) -> IntegrationPaths {
+    let mut paths = IntegrationPaths::from_env();
+    paths.project_root = project.root_path.as_deref().map(PathBuf::from);
+    paths
+}
+
 fn run(cli: Cli) -> AnyResult<()> {
     let store = open_store(cli.data_dir.clone())?;
     match cli.command {
         Command::Init { json } => {
             let project = resolve_project(&store, cli.project_dir.clone())?;
             let stats = store.stats(&project.id)?;
-            let ipaths = IntegrationPaths::from_env();
+            let ipaths = project_paths(&project);
             let integrations = integration_infos(&ipaths);
             if json {
                 print_json(&json!({
@@ -785,15 +804,8 @@ fn run(cli: Cli) -> AnyResult<()> {
             plugin,
             json,
         } => {
-            let mut ipaths = IntegrationPaths::from_env();
-            if target != "list" && target != "status" {
-                // Bind project-scoped OpenCode config + --project-dir to the
-                // resolved canonical project root.
-                let project = resolve_project(&store, cli.project_dir.clone())?;
-                if let Some(root) = project.root_path.as_deref() {
-                    ipaths = ipaths.with_project_root(PathBuf::from(root));
-                }
-            }
+            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let ipaths = project_paths(&project);
             if target == "list" || target == "status" {
                 let infos = integration_infos(&ipaths);
                 if json {
@@ -897,7 +909,7 @@ fn run(cli: Cli) -> AnyResult<()> {
         Command::Status { json } => {
             let project = resolve_project(&store, cli.project_dir.clone())?;
             let stats = store.stats(&project.id)?;
-            let ipaths = IntegrationPaths::from_env();
+            let ipaths = project_paths(&project);
             let integrations = integration_infos(&ipaths);
             if json {
                 print_json(&json!({
@@ -2172,19 +2184,23 @@ fn run(cli: Cli) -> AnyResult<()> {
                 .conn()
                 .query_row("PRAGMA quick_check", [], |r| r.get(0))
                 .unwrap_or_else(|e| format!("error: {e}"));
+            // Probe only a file that this invocation created.
+            let probe = store.paths().root.join(cortex_core::ids::new_id("probe")?);
             let data_writable = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(store.paths().root.join(".write-test"))
-                .and_then(|mut f| f.write_all(b""))
-                .is_ok();
-            let _ = std::fs::remove_file(store.paths().root.join(".write-test"));
+                .create_new(true)
+                .write(true)
+                .open(&probe)
+                .is_ok_and(|mut f| {
+                    let ok = f.write_all(b"ok").and_then(|_| f.sync_all()).is_ok();
+                    drop(f);
+                    std::fs::remove_file(&probe).is_ok() && ok
+                });
             let root_ok = project
                 .root_path
                 .as_deref()
                 .map(|p| std::path::Path::new(p).is_dir())
                 .unwrap_or(false);
-            let ipaths = IntegrationPaths::from_env();
+            let ipaths = project_paths(&project);
             let infos = integration_infos(&ipaths);
             let open_ok = infos
                 .iter()
@@ -2231,17 +2247,24 @@ fn run(cli: Cli) -> AnyResult<()> {
                         "not yet (cortex integrate opencode --apply)"
                     }
                 );
-                println!(
-                    "  WebKitGTK        : {}",
-                    desktop["webkitGtkVersion"]
-                        .as_str()
-                        .unwrap_or("not detected")
-                );
-                println!(
-                    "  bwrap sandbox    : {} ({})",
-                    desktop["bwrapAvailable"],
-                    desktop["sandboxNote"].as_str().unwrap_or("")
-                );
+                if cfg!(windows) {
+                    println!(
+                        "  desktop          : {}",
+                        desktop["sandboxNote"].as_str().unwrap_or("")
+                    );
+                } else {
+                    println!(
+                        "  WebKitGTK        : {}",
+                        desktop["webkitGtkVersion"]
+                            .as_str()
+                            .unwrap_or("not detected")
+                    );
+                    println!(
+                        "  bwrap sandbox    : {} ({})",
+                        desktop["bwrapAvailable"],
+                        desktop["sandboxNote"].as_str().unwrap_or("")
+                    );
+                }
                 println!(
                     "  plugin           : {} — {} (dir {})",
                     plugin_status.state, plugin_status.detail, plugin_status.plugin_dir

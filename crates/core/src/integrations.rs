@@ -12,7 +12,7 @@ use jsonc_parser::cst::{CstInputValue, CstRootNode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::config::{home_dir, restrict_file, user_config_root};
+use crate::config::{canonicalize_path, home_dir, user_config_root};
 use crate::error::{CortexError, Result};
 use crate::util::{now_iso, truncate_chars};
 
@@ -89,7 +89,7 @@ pub fn resolve_cortex_bin_override(
         Ok(_) => return invalid("not a regular file (symlink, directory or special file)"),
         Err(e) => return invalid(&format!("cannot stat: {e}")),
     }
-    let Ok(canonical) = path.canonicalize() else {
+    let Ok(canonical) = canonicalize_path(path) else {
         return invalid("cannot canonicalize");
     };
     let shown = canonical.display().to_string();
@@ -106,7 +106,7 @@ pub fn resolve_cortex_bin_override(
 /// not be on the host's PATH. GUI binaries look for a sibling `cortex`.
 fn resolve_cli_command() -> String {
     if let Ok(exe) = std::env::current_exe() {
-        let canonical = exe.canonicalize().unwrap_or(exe);
+        let canonical = canonicalize_path(&exe).unwrap_or(exe);
         let stem = canonical.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         if stem.eq_ignore_ascii_case("cortex") {
             return canonical.to_string_lossy().to_string();
@@ -168,7 +168,7 @@ impl IntegrationPaths {
     pub fn mcp_command_vector(&self) -> Vec<String> {
         let mut cmd = vec![self.command.clone(), "mcp".to_string()];
         if let Some(root) = &self.project_root {
-            let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+            let canonical = canonicalize_path(root).unwrap_or_else(|_| root.clone());
             cmd.push("--project-dir".to_string());
             cmd.push(canonical.to_string_lossy().to_string());
         }
@@ -334,7 +334,7 @@ pub fn mcp_entry_value_for_project(
 ) -> serde_json::Value {
     let mut command_vec = vec![json!(command), json!("mcp")];
     if let Some(root) = project_root {
-        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let canonical = canonicalize_path(root).unwrap_or_else(|_| root.to_path_buf());
         command_vec.push(json!("--project-dir"));
         command_vec.push(json!(canonical.to_string_lossy().to_string()));
     }
@@ -667,6 +667,17 @@ fn shell_join(args: &[String]) -> String {
         .join(" ")
 }
 
+/// TOML basic-string literal safe for Windows paths (backslashes, quotes).
+fn toml_basic_string(value: &str) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+/// PowerShell single-quoted literal (literal backslashes, doubled quotes).
+fn powershell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
 fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
     let command = paths.command.as_str();
     let command_vector = paths.mcp_command_vector();
@@ -713,19 +724,50 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
     let cursor_snippet = claude_snippet.clone();
     let codex_args = args_rest
         .iter()
-        .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+        .map(|a| toml_basic_string(a))
         .collect::<Vec<_>>()
         .join(", ");
-    let codex_snippet =
-        format!("[mcp_servers.cortex]\ncommand = \"{command}\"\nargs = [{codex_args}]\n");
-    let claude_cmd = format!("{env_prefix}claude mcp add --scope user cortex -- {cli_invocation}");
-    let claude_skill_cmd = format!(
-        "mkdir -p {} && cortex skill export --target claude-code",
-        claude_skill
+    let codex_snippet = format!(
+        "[mcp_servers.cortex]\ncommand = {}\nargs = [{codex_args}]\n",
+        toml_basic_string(command)
+    );
+    let (claude_cmd, claude_skill_cmd) = if cfg!(windows) {
+        let env_prefix = paths
+            .cortex_home_env
+            .as_deref()
+            .map(|h| format!("$env:CORTEX_HOME = {}; ", powershell_quote(h)))
+            .unwrap_or_default();
+        let invocation = command_vector
+            .iter()
+            .skip(1)
+            .map(|a| powershell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cmd = format!(
+            "{env_prefix}claude mcp add --scope user cortex -- {} {invocation}",
+            powershell_quote(command)
+        );
+        let dir = claude_skill
             .parent()
             .map(|p| p.display().to_string())
-            .unwrap_or_default()
-    );
+            .unwrap_or_default();
+        let skill_cmd = format!(
+            "New-Item -ItemType Directory -Force -Path {} | Out-Null; cortex skill export --target claude-code",
+            powershell_quote(&dir)
+        );
+        (cmd, skill_cmd)
+    } else {
+        let claude_cmd =
+            format!("{env_prefix}claude mcp add --scope user cortex -- {cli_invocation}");
+        let claude_skill_cmd = format!(
+            "mkdir -p {} && cortex skill export --target claude-code",
+            claude_skill
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        );
+        (claude_cmd, claude_skill_cmd)
+    };
 
     vec![
         IntegrationInfo {
@@ -962,38 +1004,11 @@ pub(crate) fn refuse_symlink_target(path: &Path, action: &str) -> Result<()> {
 /// Write a file atomically with 0600 permissions on Unix (from the first byte,
 /// so there is no world-readable window on the temp file).
 pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    use std::io::Write;
     let parent = path
         .parent()
         .ok_or_else(|| CortexError::Config("invalid target path".into()))?;
     fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(".cortex-tmp-{}", crate::ids::new_id("w")?));
-    {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut f = options.open(&tmp)?;
-        let _ = restrict_file(&tmp);
-        f.write_all(contents)?;
-        f.sync_all().ok();
-    }
-    if cfg!(windows) && path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    match fs::rename(&tmp, path) {
-        Ok(()) => {
-            let _ = restrict_file(path);
-            Ok(())
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e.into())
-        }
-    }
+    crate::config::atomic_replace(path, contents, Some(0o600))
 }
 
 pub(crate) fn unique_backup_path(config_path: &Path) -> PathBuf {
@@ -1030,8 +1045,8 @@ fn integration_warnings(paths: &IntegrationPaths) -> Vec<String> {
     let Some(root) = &paths.project_root else {
         return out;
     };
-    let root_c = root.canonicalize().unwrap_or_else(|_| root.clone());
-    if let Ok(home) = paths.home.canonicalize()
+    let root_c = canonicalize_path(root).unwrap_or_else(|_| root.clone());
+    if let Ok(home) = canonicalize_path(&paths.home)
         && home == root_c
     {
         out.push(
@@ -1040,7 +1055,7 @@ fn integration_warnings(paths: &IntegrationPaths) -> Vec<String> {
         );
     }
     if let Ok(cwd) = std::env::current_dir() {
-        let cwd_c = cwd.canonicalize().unwrap_or(cwd);
+        let cwd_c = canonicalize_path(&cwd).unwrap_or(cwd);
         if cwd_c != root_c {
             out.push(format!(
                 "warning: host cwd ({}) differs from bound project root ({}); --project-dir binds this repo and the MCP server warns on a mismatched cwd",
@@ -1062,6 +1077,7 @@ pub fn run_mcp_self_test(paths: &IntegrationPaths) -> SelfTestReport {
 
     let vector = paths.mcp_command_vector();
     let mut cmd = Command::new(&vector[0]);
+    crate::config::hide_console_window(&mut cmd);
     cmd.args(&vector[1..]);
     if let Some(home) = &paths.cortex_home_env {
         cmd.env("CORTEX_HOME", home);
@@ -1514,6 +1530,69 @@ mod tests {
             (cmd.as_str(), note.as_deref(), err.as_deref()),
             ("cortex", None, None)
         );
+    }
+
+    #[test]
+    fn codex_snippet_escapes_windows_paths_as_valid_toml_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths =
+            IntegrationPaths::custom(dir.path().join("config"), dir.path().join("home"));
+        paths.command = r"C:\Program Files\Cortex\cortex.exe".to_string();
+        let root = r#"C:\Users\İlke\proje "quoted""#;
+        paths.project_root = Some(PathBuf::from(root));
+        let infos = integration_infos(&paths);
+        let codex = infos.iter().find(|i| i.target == "codex").unwrap();
+        assert!(
+            codex
+                .snippet
+                .contains(r#"command = "C:\\Program Files\\Cortex\\cortex.exe""#),
+            "{}",
+            codex.snippet
+        );
+        let expected_root = serde_json::to_string(root).unwrap();
+        assert!(
+            codex
+                .snippet
+                .contains(&format!("\"--project-dir\", {expected_root}")),
+            "{}",
+            codex.snippet
+        );
+        assert!(
+            !codex.snippet.contains(r#""C:\Program Files"#),
+            "unescaped backslash path leaked into TOML: {}",
+            codex.snippet
+        );
+    }
+
+    #[test]
+    fn claude_snippet_uses_powershell_syntax_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths =
+            IntegrationPaths::custom(dir.path().join("config"), dir.path().join("home"));
+        paths.command = r"C:\Program Files\Cortex\cortex.exe".to_string();
+        paths.cortex_home_env = Some(r"C:\Users\İlke\AppData\Roaming\cortex".to_string());
+        paths.project_root = Some(PathBuf::from(r"C:\Users\İlke\My Repo"));
+        let infos = integration_infos(&paths);
+        let claude = infos.iter().find(|i| i.target == "claude-code").unwrap();
+        if cfg!(windows) {
+            assert!(
+                claude.snippet.starts_with(
+                    "$env:CORTEX_HOME = 'C:\\Users\\İlke\\AppData\\Roaming\\cortex'; claude mcp add"
+                ),
+                "{}",
+                claude.snippet
+            );
+            assert!(
+                claude
+                    .snippet
+                    .contains("'C:\\Program Files\\Cortex\\cortex.exe'")
+            );
+            assert!(claude.instructions.contains("New-Item"));
+            assert!(!claude.instructions.contains("mkdir -p"));
+        } else {
+            assert!(claude.snippet.contains("CORTEX_HOME="));
+            assert!(claude.instructions.contains("mkdir -p"));
+        }
     }
 
     #[cfg(unix)]

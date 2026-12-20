@@ -545,30 +545,67 @@ fn extractive_summary(items: &[(String, &str, i64)], target_tokens: usize) -> Op
     if source <= 1 {
         return None;
     }
-    // Guarantee the stub is smaller than its source: cap total chars at
-    // (source_tokens - 1) * 4 so ceil(chars/4) < source_tokens even for tiny tails.
-    let max_chars = ((source - 1) as usize).saturating_mul(4).max(8);
-    let desired_chars = target_tokens.saturating_mul(4).max(32).min(max_chars);
+    let limit = target_tokens.min((source - 1) as usize);
+    if limit == 0 {
+        return None;
+    }
+    let dense = items.iter().any(|(label, text, _)| {
+        crate::util::is_turkish_text(label) || crate::util::is_turkish_text(text)
+    });
     let prefixes: Vec<String> = items
         .iter()
         .map(|(label, _, _)| format!("- {}: ", truncate_chars(label, 24)))
         .collect();
-    let prefix_chars: usize =
-        prefixes.iter().map(|p| p.chars().count()).sum::<usize>() + items.len().saturating_sub(1);
-    let available = desired_chars.saturating_sub(prefix_chars);
-    let per_item = (available / items.len()).clamp(1, 480);
-    let mut lines = Vec::with_capacity(items.len());
-    for ((_, text, _), prefix) in items.iter().zip(prefixes.iter()) {
-        let flat = collapse_ws(text);
-        let snippet = truncate_chars(&flat, per_item);
-        lines.push(format!("{prefix}{snippet}"));
+    let build = |subset: &[(String, &str, i64)], labels: &[String], per_item: usize| -> String {
+        let mut lines = Vec::with_capacity(subset.len());
+        for ((_, text, _), prefix) in subset.iter().zip(labels.iter()) {
+            let flat = collapse_ws(text);
+            let snippet = truncate_chars(&flat, per_item);
+            if prefix.is_empty() {
+                lines.push(snippet);
+            } else {
+                lines.push(format!("{prefix}{snippet}"));
+            }
+        }
+        escape_roll_structure(&lines.join("\n"))
+    };
+    let try_variant = |subset: &[(String, &str, i64)],
+                       labels: &[String],
+                       separator_chars: usize|
+     -> Option<String> {
+        let desired_chars = limit.saturating_mul(if dense { 3 } else { 4 });
+        let prefix_chars: usize =
+            labels.iter().map(|p| p.chars().count()).sum::<usize>() + separator_chars;
+        let available = desired_chars.saturating_sub(prefix_chars);
+        let mut per_item = (available / subset.len()).clamp(1, 480);
+        loop {
+            let out = build(subset, labels, per_item);
+            let est = estimate_tokens(&out);
+            if est <= limit {
+                return Some(out);
+            }
+            if per_item <= 1 {
+                return None;
+            }
+            // Shrink proportionally; dense scripts and ellipses can cost more
+            // than the initial chars estimate. Never exceed the requested limit.
+            let scaled = (per_item * limit / est.max(1)).max(1);
+            per_item = scaled.min(per_item - 1);
+        }
+    };
+    if let Some(out) = try_variant(items, &prefixes, items.len().saturating_sub(1)) {
+        return Some(out);
     }
-    let out = escape_roll_structure(&lines.join("\n"));
-    if estimate_tokens(&out) as i64 >= source {
-        None
-    } else {
-        Some(out)
+    // Tiny tails can be smaller than their fixed labels alone. Retry without
+    // labels and, if necessary, with fewer items so deterministic compaction
+    // still returns a strictly smaller summary instead of failing.
+    for keep in (1..=items.len()).rev() {
+        let labels = vec![String::new(); keep];
+        if let Some(out) = try_variant(&items[..keep], &labels, keep.saturating_sub(1)) {
+            return Some(out);
+        }
     }
+    None
 }
 
 fn roll_tx(conn: &rusqlite::Connection) -> Result<rusqlite::Transaction<'_>> {
@@ -1285,7 +1322,7 @@ impl Store {
         let detail = format!(
             "stream={stream} block={block_seq} chunks={chunks_compacted} mode={mode} raw_tail={total_tail_tokens}tok"
         );
-        self.record_savings_ex(
+        if let Err(error) = self.record_savings_ex(
             Some(project_id),
             "context_roll",
             source_tokens.max(0) as usize,
@@ -1293,7 +1330,9 @@ impl Store {
             0,
             crate::savings::LABEL_POTENTIAL,
             &detail,
-        )?;
+        ) {
+            tracing::warn!(%error, "roll committed without savings event");
+        }
         let blocks_after = block_count as usize + 1;
         let threshold = self.setting_int("rolling.rebase_after_blocks").clamp(2, 32) as usize;
         Ok(RollCompactReport {
@@ -2114,6 +2153,16 @@ mod tests {
                 .iter()
                 .any(|c| c.category == "context_roll" && c.events == 2)
         );
+    }
+
+    #[test]
+    fn turkish_extractive_compaction_respects_the_requested_target() {
+        let text = "İşlem başarıyla tamamlandı. ".repeat(60);
+        let items = [("not".into(), text.as_str(), estimate_tokens(&text) as i64)];
+        let summary = extractive_summary(&items, 33).unwrap();
+        assert!(estimate_tokens(&summary) <= 33);
+        assert!(summary.contains("İşlem"));
+        assert!(extractive_summary(&items, 0).is_none());
     }
 
     #[test]

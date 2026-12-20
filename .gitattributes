@@ -1,4 +1,6 @@
-* text=auto
-plugins/opencode/cortex/index.js text eol=lf
-plugins/opencode/cortex/manifest.json text eol=lf
-*.rs text eol=lf
+# Keep text files LF on every platform: the pinned OpenCode plugin SHA-256,
+# the frozen eval fixture hash and the skill size gate hash/measure the exact
+# bytes embedded at build time (Windows CRLF would change them).
+* text=auto eol=lf
+*.png binary
+*.ico binary

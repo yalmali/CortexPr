@@ -611,6 +611,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
  "tree-sitter",
  "tree-sitter-javascript",
  "tree-sitter-python",
@@ -618,6 +619,8 @@ dependencies = [
  "tree-sitter-typescript",
  "url",
  "walkdir",
+ "winapi-util",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

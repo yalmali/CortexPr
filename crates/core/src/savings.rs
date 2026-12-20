@@ -2,8 +2,10 @@
 //!
 //! Three buckets are kept strictly separate and never summed:
 //! - `measured-in-process`: tokens Cortex returned vs the full content of the
-//!   selected items (same `chars/4@v1` estimator on both sides). For context
-//!   packs this is truncation only: withheld candidates are not counted;
+//!   selected items (same `chars/4-tr-script@v3` estimator on both sides:
+//!   chars/4 English/ASCII, chars/3 detected Turkish, script-aware weights for
+//!   CJK/Indic/Arabic/Cyrillic). For context packs this is truncation only:
+//!   withheld candidates are not counted;
 //! - `potential`: host-dependent avoided loads (rolling context, hidden tools,
 //!   unused skill cards) — not realised savings until the host proves it;
 //! - `observed-billed`: only from a host hook or a user-supplied export;
@@ -21,7 +23,7 @@ use crate::error::Result;
 use crate::store::Store;
 use crate::util::{estimate_tokens, now_ms, truncate_chars};
 
-pub const ESTIMATOR_ID: &str = "chars/4@v1";
+pub const ESTIMATOR_ID: &str = "chars/4-tr-script@v3";
 pub const LABEL_MEASURED: &str = "measured-in-process";
 pub const LABEL_POTENTIAL: &str = "potential";
 pub const LABEL_OBSERVED: &str = "observed-billed";
@@ -136,8 +138,8 @@ fn counterfactual_for(category: &str) -> &'static str {
 }
 
 impl Store {
-    /// Record a savings event if `savings.enabled` is on. Ledger failures must
-    /// never break the caller's work.
+    /// Record an enabled event. Surface invalid counts and failed inserts so
+    /// the caller can decide whether this is a best-effort operation.
     pub fn record_savings(
         &self,
         project_id: Option<&str>,
@@ -177,14 +179,18 @@ impl Store {
             return Ok(());
         }
         let label = normalize_savings_label(label);
-        let baseline = baseline_tokens as i64;
-        let used = used_tokens as i64;
-        let overhead = overhead_tokens as i64;
-        // Signed accounting so baseline - used == saved and saved - overhead == net;
-        // negative-value events stay visible instead of being clamped to zero.
-        let gross = baseline - used;
-        let saved = gross;
-        let net = gross - overhead;
+        let count = |n| {
+            i64::try_from(n).map_err(|_| {
+                crate::error::CortexError::validation("token count exceeds storage range")
+            })
+        };
+        let baseline = count(baseline_tokens)?;
+        let used = count(used_tokens)?;
+        let overhead = count(overhead_tokens)?;
+        let saved = baseline - used;
+        let net = saved.checked_sub(overhead).ok_or_else(|| {
+            crate::error::CortexError::validation("net savings exceed storage range")
+        })?;
         // Potential events have no host evidence yet: never mark as delivered.
         let delivered = if label != LABEL_POTENTIAL && net > 0 {
             1
@@ -193,7 +199,7 @@ impl Store {
         };
         let (clean_detail, _) = crate::redact::redact_secrets(detail);
         let detail = truncate_chars(&format!("[est:{ESTIMATOR_ID}] {clean_detail}"), 240);
-        let _ = self.conn.execute(
+        self.conn.execute(
             "INSERT INTO savings_events(project_id, category, label, counterfactual, baseline_tokens, used_tokens, saved_tokens, overhead_tokens, net_saved_tokens, value_delivered, detail, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
@@ -210,7 +216,7 @@ impl Store {
                 detail,
                 now_ms()
             ],
-        );
+        )?;
         Ok(())
     }
 
@@ -379,7 +385,7 @@ impl Store {
             computed,
             estimator_id: ESTIMATOR_ID.into(),
             token_estimator: format!("{ESTIMATOR_ID} (estimate; not a model tokenizer)"),
-            disclaimer: "Three separate buckets, never summed: measured-in-process (Cortex returned vs withheld items, same chars/4@v1 estimator), potential (rolling context, hidden tools/skills — host-dependent), observed-billed (only from a host hook or user-supplied export; absent = unknown, never 0). Signed: saved = baseline - used; net = saved - overhead; negative net stays visible. Cache effects and provider billing are not included.".into(),
+            disclaimer: "Three separate buckets, never summed: measured-in-process (Cortex returned vs withheld items, same chars/4-tr-script@v3 estimator: chars/4 English/ASCII, chars/3 detected Turkish, script-aware weights for dense scripts), potential (rolling context, hidden tools/skills - host-dependent), observed-billed (only from a host hook or user-supplied export; absent = unknown, never 0). Signed: saved = baseline - used; net = saved - overhead; negative net stays visible. Cache effects and provider billing are not included.".into(),
         })
     }
 
@@ -398,6 +404,28 @@ impl Store {
 mod tests {
     use super::*;
     use crate::config::CorePaths;
+
+    #[test]
+    fn invalid_savings_return_errors_instead_of_silent_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+        store.conn.execute_batch("CREATE TRIGGER reject_savings BEFORE INSERT ON savings_events BEGIN SELECT RAISE(FAIL, 'test failure'); END;").unwrap();
+        assert!(
+            store
+                .record_savings(None, "code_read", 12, 8, "failed")
+                .is_err()
+        );
+        store
+            .conn
+            .execute_batch("DROP TRIGGER reject_savings;")
+            .unwrap();
+        #[cfg(target_pointer_width = "64")]
+        assert!(
+            store
+                .record_savings(None, "code_read", usize::MAX, 0, "overflow")
+                .is_err()
+        );
+    }
 
     #[test]
     fn records_and_summarises_savings() {

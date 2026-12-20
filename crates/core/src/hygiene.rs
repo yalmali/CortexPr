@@ -26,10 +26,20 @@ pub fn read_if_regular(path: &Path) -> Option<Vec<u8>> {
             return None;
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        // `fs::symlink_metadata` has no stable path-based inode in std; compare
+        // the opened handle's file identity with a fresh open of the same path.
         let post = fs::symlink_metadata(path).ok()?;
         if post.file_type().is_symlink() || !post.is_file() {
+            return None;
+        }
+        let opened_info = winapi_util::file::information(&file).ok()?;
+        let post_file = fs::File::open(path).ok()?;
+        let post_info = winapi_util::file::information(&post_file).ok()?;
+        if opened_info.file_index() != post_info.file_index()
+            || opened_info.volume_serial_number() != post_info.volume_serial_number()
+        {
             return None;
         }
     }
@@ -455,6 +465,7 @@ fn git_dir_state(root: &Path) -> GitDirState {
 
 fn git_command(root: &Path, hooks_path: &Path) -> Command {
     let mut cmd = Command::new("git");
+    crate::config::hide_console_window(&mut cmd);
     cmd.current_dir(root);
     cmd.arg("--no-optional-locks");
     cmd.args([

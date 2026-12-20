@@ -15,9 +15,9 @@ use crate::integrations::{
     IntegrationPaths, acquire_lock, refuse_symlink_target, write_private_atomic,
 };
 
-pub const OPENCODE_PLUGIN_VERSION: &str = "0.3.0";
+pub const OPENCODE_PLUGIN_VERSION: &str = "0.3.1";
 pub const OPENCODE_PLUGIN_SHA256: &str =
-    "6fb8a1896947554832f59294e3cea5ebf9a3dbe719aa6a370b153d2dd919bdf0";
+    "bf86f761a3e279137442da3bec55885f66d7b94a5d768ab10e8099c857cce964";
 pub const OPENCODE_PLUGIN_SOURCE: &str = include_str!("../../../plugins/opencode/cortex/index.js");
 pub const OPENCODE_PLUGIN_MANIFEST: &str =
     include_str!("../../../plugins/opencode/cortex/manifest.json");
@@ -108,6 +108,28 @@ pub struct PluginInstallStatus {
     pub detail: String,
 }
 
+// Reject shared file identities even if their current bytes match the pin.
+fn single_link(path: &std::path::Path, meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        fs::File::open(path)
+            .and_then(|f| winapi_util::file::information(&f))
+            .is_ok_and(|info| info.number_of_links() == 1)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        meta.nlink() == 1
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (path, meta);
+        true
+    }
+}
+
 pub fn installed_plugin_status(paths: &IntegrationPaths) -> PluginInstallStatus {
     let dir = opencode_plugin_dir(paths);
     let entry = dir.join("index.js");
@@ -126,6 +148,13 @@ pub fn installed_plugin_status(paths: &IntegrationPaths) -> PluginInstallStatus 
     {
         status.state = "tampered".into();
         status.detail = format!("plugin path is not a real directory: {}", dir.display());
+        return status;
+    }
+    if let Ok(m) = fs::symlink_metadata(&manifest)
+        && (!m.is_file() || !single_link(&manifest, &m) || m.len() > 65536)
+    {
+        status.state = "tampered".into();
+        status.detail = "unsafe plugin manifest".into();
         return status;
     }
     let manifest_text = fs::read_to_string(&manifest).ok();
@@ -148,9 +177,9 @@ pub fn installed_plugin_status(paths: &IntegrationPaths) -> PluginInstallStatus 
             return status;
         }
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if !meta.is_file() || !single_link(&entry, &meta) || meta.len() > 1024 * 1024 {
         status.state = "tampered".into();
-        status.detail = "plugin entry is not a regular file".into();
+        status.detail = "plugin entry is shared, oversized or not a regular file".into();
         return status;
     }
     let found = match fs::read(&entry) {
@@ -166,7 +195,9 @@ pub fn installed_plugin_status(paths: &IntegrationPaths) -> PluginInstallStatus 
         .as_ref()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
         .map(|v| {
-            v.get("sha256").and_then(|x| x.as_str()) == Some(OPENCODE_PLUGIN_SHA256)
+            v.get("id").and_then(|x| x.as_str()) == Some("cortex")
+                && v.get("entry").and_then(|x| x.as_str()) == Some("index.js")
+                && v.get("sha256").and_then(|x| x.as_str()) == Some(OPENCODE_PLUGIN_SHA256)
                 && v.get("version").and_then(|x| x.as_str()) == Some(OPENCODE_PLUGIN_VERSION)
         })
         .unwrap_or(false);

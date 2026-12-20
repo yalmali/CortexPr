@@ -20,7 +20,7 @@ fn repo_plugin_path() -> PathBuf {
 #[test]
 fn embedded_plugin_is_hash_pinned_and_installs_privately() {
     verify_embedded_plugin().unwrap();
-    assert_eq!(OPENCODE_PLUGIN_VERSION, "0.3.0");
+    assert_eq!(OPENCODE_PLUGIN_VERSION, "0.3.1");
     assert_eq!(
         sha256_hex(OPENCODE_PLUGIN_SOURCE.as_bytes()),
         OPENCODE_PLUGIN_SHA256
@@ -84,25 +84,43 @@ fn embedded_plugin_is_hash_pinned_and_installs_privately() {
     assert!(!manifest.exists());
 }
 
-fn bun_binary() -> Option<PathBuf> {
-    [
+fn plugin_runtime() -> Option<PathBuf> {
+    let home = cortex_core::config::home_dir();
+    for candidate in [
         PathBuf::from("bun"),
-        PathBuf::from(std::env::var("HOME").ok()?).join(".bun/bin/bun"),
-    ]
-    .into_iter()
-    .find(|candidate| {
-        Command::new(candidate)
+        PathBuf::from("bun.exe"),
+        home.join(".bun").join("bin").join("bun"),
+        home.join(".bun").join("bin").join("bun.exe"),
+    ] {
+        if Command::new(&candidate)
             .arg("--version")
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
-    })
+        {
+            return Some(candidate);
+        }
+    }
+    // Node with node:sqlite (plugin fallback): lets Windows/CI run the same
+    // scripted harness without requiring Bun on PATH.
+    if Command::new("node")
+        .args([
+            "-e",
+            "import('node:sqlite').then(()=>process.exit(0),()=>process.exit(1))",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return Some(PathBuf::from("node"));
+    }
+    None
 }
 
 #[test]
 fn scripted_opencode_plugin_hooks_survive_compaction_hint_failure_and_fail_open() {
-    let Some(bun) = bun_binary() else {
-        eprintln!("skipping scripted plugin harness: bun not installed");
+    let Some(runtime) = plugin_runtime() else {
+        eprintln!("skipping scripted plugin harness: bun or node with node:sqlite not installed");
         return;
     };
     let harness = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -157,9 +175,10 @@ fn scripted_opencode_plugin_hooks_survive_compaction_hint_failure_and_fail_open(
     let latest_cp = store
         .create_checkpoint(&project.id, Some("latest"), "manual")
         .unwrap();
-    let plugin_path = repo_plugin_path().canonicalize().unwrap();
-    let ws_canon = ws.canonicalize().unwrap();
-    let output = Command::new(&bun)
+    let plugin_path =
+        cortex_core::config::strip_verbatim_prefix(repo_plugin_path().canonicalize().unwrap());
+    let ws_canon = cortex_core::config::strip_verbatim_prefix(ws.canonicalize().unwrap());
+    let output = Command::new(&runtime)
         .arg(&harness)
         .env("CORTEX_HOME", &data)
         .env("CORTEX_PROJECT_DIR", &ws_canon)
@@ -170,7 +189,8 @@ fn scripted_opencode_plugin_hooks_survive_compaction_hint_failure_and_fail_open(
         .expect("run bun harness");
     assert!(
         output.status.success(),
-        "bun harness failed: stdout={} stderr={}",
+        "plugin harness failed ({}): stdout={} stderr={}",
+        runtime.display(),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -219,24 +239,34 @@ fn installed_plugin_status_absent_ok_tampered_partial() {
     assert_ne!(found, OPENCODE_PLUGIN_SHA256.to_string());
     assert_eq!(found.len(), 64, "hash output must be bounded hex");
 
-    // Tampered: entry replaced by a symlink to the pinned source.
+    // Tampered: entry replaced by a symlink to the pinned source (Unix) or by
+    // a non-regular file (Windows has no portable unprivileged symlink).
     fs::remove_file(&entry).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/opencode/cortex/index.js"),
-        &entry,
-    )
-    .unwrap();
+    {
+        std::os::unix::fs::symlink(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../plugins/opencode/cortex/index.js"),
+            &entry,
+        )
+        .unwrap();
+        let s = installed_plugin_status(&paths);
+        assert_eq!(s.state, "tampered", "{s:?}");
+        fs::remove_file(&entry).unwrap();
+    }
     #[cfg(not(unix))]
-    std::fs::hard_link(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/opencode/cortex/index.js"),
-        &entry,
-    )
-    .unwrap();
-    let s = installed_plugin_status(&paths);
-    assert_eq!(s.state, "tampered", "{s:?}");
+    {
+        fs::create_dir(&entry).unwrap();
+        let s = installed_plugin_status(&paths);
+        assert_eq!(s.state, "tampered", "{s:?}");
+        fs::remove_dir(&entry).unwrap();
+    }
 
     // Partial: manifest removed while the entry is intact again.
+    let twin = dir.path().join("linked.js");
+    fs::write(&twin, OPENCODE_PLUGIN_SOURCE).unwrap();
+    fs::hard_link(&twin, &entry).unwrap();
+    assert_eq!(installed_plugin_status(&paths).state, "tampered");
     fs::remove_file(&entry).unwrap();
     install_opencode_plugin(&paths).unwrap();
     fs::remove_file(opencode_plugin_dir(&paths).join("manifest.json")).unwrap();
