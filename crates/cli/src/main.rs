@@ -15,7 +15,7 @@ use cortex_core::integrations::{
 use cortex_core::mcp::serve_stdio;
 use cortex_core::model::{NodeKind, Project, RememberInput, SearchHit};
 use cortex_core::opencode_plugin::{
-    installed_plugin_status, install_opencode_plugin, remove_opencode_plugin,
+    install_opencode_plugin, installed_plugin_status, remove_opencode_plugin,
 };
 use cortex_core::store::Store;
 use cortex_core::usage::{PriceTable, UsageReport, default_opencode_db_path, read_opencode_usage};

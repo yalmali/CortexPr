@@ -7,8 +7,8 @@ use cortex_core::integrations::IntegrationPaths;
 use cortex_core::model::RememberInput;
 use cortex_core::opencode_plugin::{
     OPENCODE_PLUGIN_SHA256, OPENCODE_PLUGIN_SOURCE, OPENCODE_PLUGIN_VERSION,
-    install_opencode_plugin, installed_plugin_status, opencode_plugin_dir,
-    remove_opencode_plugin, sha256_hex, verify_embedded_plugin,
+    install_opencode_plugin, installed_plugin_status, opencode_plugin_dir, remove_opencode_plugin,
+    sha256_hex, verify_embedded_plugin,
 };
 use cortex_core::rolling::{RollChunkInput, RollDecisionInput};
 use cortex_core::store::Store;
