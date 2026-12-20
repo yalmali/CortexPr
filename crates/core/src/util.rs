@@ -164,7 +164,11 @@ pub(crate) fn use_turkish_headings(text: &str) -> bool {
         word.clear();
     };
     for ch in text.chars() {
-        if ch.is_alphanumeric() {
+        // Apostrophes stay inside a word so English contractions such as
+        // "I've"/"we've" never expose a bounded Turkish "ve" marker.
+        if matches!(ch, '\'' | '\u{2019}') {
+            word.push('\'');
+        } else if ch.is_alphanumeric() {
             for lc in ch.to_lowercase() {
                 word.push(match lc {
                     'ç' => 'c',
@@ -360,6 +364,19 @@ pub fn path_to_slash(p: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn english_contractions_are_not_turkish() {
+        for text in [
+            "I've seen the login bug, we've fixed it.",
+            "They’ve said you've got it ",
+            "what've we decided about the auth token",
+        ] {
+            assert!(!is_turkish_text(text), "misdetected as Turkish: {text:?}");
+        }
+        assert!(is_turkish_text("login ve kayit akisi bozuk "));
+        assert!(is_turkish_text("OpenCode'un ayarı"));
+    }
 
     #[test]
     fn truncation_never_exceeds_the_character_budget() {
