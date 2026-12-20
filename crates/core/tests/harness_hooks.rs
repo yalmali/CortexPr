@@ -215,3 +215,31 @@ fn loading_a_skill_teaches_the_router_the_prompt() {
         .unwrap()
     );
 }
+
+#[test]
+fn learned_turkish_phrasing_survives_different_suffixes() {
+    let (_d, store) = setup();
+    run_claude_hook(
+        &store,
+        "user-prompt-submit",
+        &json!({"session_id": "t1", "prompt": "çeyrek bütçe tablosunu güncelle"}),
+    )
+    .unwrap();
+    run_claude_hook(
+        &store,
+        "post-tool-use",
+        &json!({"session_id": "t1", "tool_name": "Skill", "tool_input": {"skill": "xlsx"}}),
+    )
+    .unwrap();
+    // Same words, other suffixes: bütçeyi / çeyreklik / güncelleyelim.
+    let out = store
+        .route_skills("çeyreklik bütçeyi güncelleyelim", 2)
+        .unwrap();
+    let names: Vec<&str> = out
+        .hits
+        .iter()
+        .chain(out.shortlist.iter())
+        .map(|h| h.skill.name.as_str())
+        .collect();
+    assert_eq!(names.first(), Some(&"xlsx"), "{out:?}");
+}

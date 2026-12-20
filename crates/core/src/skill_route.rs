@@ -52,6 +52,13 @@ const K1: f32 = 1.2;
 const B: f32 = 0.5;
 /// Weight of a term that came from glossary expansion, not from the prompt.
 const EXPANDED_WEIGHT: f32 = 0.85;
+/// Weight of a Turkish prefix term (see `turkish_prefix`).
+const PREFIX_WEIGHT: f32 = 0.9;
+/// Turkish is agglutinative (oluştur, oluşturmak, oluşturduğum...). Instead
+/// of a morphological analyser or a model, keep the first five letters:
+/// Can et al. (JASIST 2008, the first large-scale Turkish IR study) found
+/// simple truncation as effective as a lemmatizer-based stemmer.
+const TR_PREFIX_LEN: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -369,15 +376,44 @@ pub fn query_terms(prompt: &str) -> Vec<(String, f32)> {
             map.push((term, w));
         }
     };
+    let turkish = looks_turkish(prompt);
     for tok in raw_tokens(prompt).into_iter().take(48) {
         if let Some(vals) = glossary_expand(&tok) {
             for v in vals {
                 put(stem(v), EXPANDED_WEIGHT, &mut map);
             }
         }
+        if turkish && let Some(p) = turkish_prefix(&tok) {
+            put(p, PREFIX_WEIGHT, &mut map);
+        }
         put(stem(&tok), 1.0, &mut map);
     }
     map
+}
+
+/// Turkish prompt check for prefix terms: the shared detector, or Turkish
+/// letters without German/French ones (short prompts rarely carry enough
+/// Turkish function words for the detector).
+fn looks_turkish(prompt: &str) -> bool {
+    if crate::util::is_turkish_text(prompt) {
+        return true;
+    }
+    let has_tr = prompt.chars().any(|c| "çğıöşüÇĞİÖŞÜ".contains(c));
+    let has_other = prompt.chars().any(|c| "äßéèêàâëïîôûœÄÉÈ".contains(c));
+    has_tr && !has_other
+}
+
+/// `~` + the first five letters of a longer word in a Turkish prompt. The
+/// `~` keeps these apart from English stems; they only meet learned terms,
+/// which come from the user's own earlier prompts.
+pub fn turkish_prefix(tok: &str) -> Option<String> {
+    if tok.chars().count() <= TR_PREFIX_LEN || tok.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!(
+        "~{}",
+        tok.chars().take(TR_PREFIX_LEN).collect::<String>()
+    ))
 }
 
 fn build_doc(skill: &SkillRecord, extra: Option<&SkillExtra>) -> DocTerms {
@@ -600,6 +636,25 @@ mod tests {
     }
 
     #[test]
+    fn turkish_prompts_get_prefix_terms_and_english_do_not() {
+        let tr: Vec<String> = query_terms("yeni bir skill oluşturmak istiyorum")
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(tr.contains(&"~olust".to_string()), "{tr:?}");
+        let tr2: Vec<String> = query_terms("şu skill'i oluştur")
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(tr2.contains(&"~olust".to_string()), "{tr2:?}");
+        let en: Vec<String> = query_terms("create a deployment pipeline")
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(en.iter().all(|t| !t.starts_with('~')), "{en:?}");
+    }
+
+    #[test]
     fn chit_chat_has_no_terms() {
         assert!(query_terms("merhaba nasılsın").is_empty());
         assert!(query_terms("thanks, looks good").is_empty());
@@ -805,10 +860,10 @@ impl crate::store::Store {
         }
         let new_terms: Vec<String> = query_terms(prompt)
             .into_iter()
-            .filter(|(_, w)| *w >= 1.0)
+            .filter(|(_, w)| *w >= PREFIX_WEIGHT)
             .map(|(t, _)| t)
             .filter(|t| t.chars().count() >= 3)
-            .take(16)
+            .take(24)
             .collect();
         if new_terms.is_empty() {
             return Ok(false);
