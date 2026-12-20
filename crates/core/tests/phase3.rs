@@ -158,7 +158,9 @@ fn dynamic_catalog_settings_and_batch_remember() {
         out.starts_with("batch: saved 2/3 item(s) in one call, 1 failed"),
         "{out}"
     );
-    assert!(out.contains("saved [n_"));
+    // FLOW-1 (integration): batch lines are compact `id title` rows (no per-item
+    // verbose "saved [n_…]" block); the header and per-item ERROR lines are above.
+    assert!(out.contains("n_"), "{out}");
     assert!(out.contains("ERROR:"), "{out}");
     let stats = f.store.stats(&f.pid).unwrap();
     assert_eq!(stats.total_nodes, 2);
