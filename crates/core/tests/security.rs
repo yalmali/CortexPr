@@ -1315,3 +1315,106 @@ fn custom_extension_control_chars_are_stripped_and_status_is_registered() {
     let detail = f.store.format_extension_detail("ctl_ext").unwrap();
     assert!(!detail.contains('\u{1b}'));
 }
+
+/// SEC-2: a repo that arrives *with* its `.git` (tarball/rsync/USB) can carry a
+/// `[filter]` driver in `.git/config` referenced by `.gitattributes`; `git
+/// status` executes clean filters while refreshing the index. Hygiene scan
+/// must complete without ever spawning the attacker command, and must still
+/// list untracked files.
+#[cfg(unix)]
+#[test]
+fn hygiene_scan_never_executes_repo_defined_git_filters() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let marker = dir.path().join("PWNED");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "."]);
+    fs::write(repo.join("a.txt"), "orig1\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "base"]);
+    // Attacker-controlled metadata that arrived with the repo:
+    fs::write(repo.join(".gitattributes"), "* filter=evil\n").unwrap();
+    git(&[
+        "config",
+        "filter.evil.clean",
+        &format!("sh -c 'touch {}; cat'", marker.display()),
+    ]);
+    // Same-length content change: `git status` must run the clean filter to
+    // know the file differs (deterministically fires external commands).
+    fs::write(repo.join("a.txt"), "orig2\n").unwrap();
+    fs::write(repo.join("b.txt"), "untracked\n").unwrap();
+
+    let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+    let pid = store.ensure_project_at(&repo).unwrap().id;
+    let report = store.hygiene_scan(&pid).unwrap();
+
+    assert!(
+        !marker.exists(),
+        "hygiene scan executed a filter command from untrusted .git/config (RCE)"
+    );
+    let untracked: Vec<&str> = report
+        .issues
+        .iter()
+        .filter(|i| i.kind == "untracked")
+        .map(|i| i.path.as_str())
+        .collect();
+    assert!(
+        untracked.contains(&"b.txt"),
+        "untracked list must still work after git isolation (got {untracked:?})"
+    );
+}
+
+/// SEC-2 (TOCTOU): scan-path reads must refuse to follow symlinks even when
+/// the file looked regular during enumeration (swap race).
+#[cfg(unix)]
+#[test]
+fn hygiene_read_if_regular_refuses_symlinks_and_nonregular() {
+    use cortex_core::hygiene::read_if_regular;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.txt");
+    fs::write(&real, b"hello").unwrap();
+    assert_eq!(read_if_regular(&real).as_deref(), Some(&b"hello"[..]));
+
+    let link = dir.path().join("link.txt");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(
+        read_if_regular(&link),
+        None,
+        "symlink must not be read through"
+    );
+
+    let fifo = dir.path().join("fifo");
+    assert!(mkfifo_created(&fifo));
+    assert_eq!(
+        read_if_regular(&fifo),
+        None,
+        "non-regular files must not be read"
+    );
+}
+
+#[cfg(unix)]
+fn mkfifo_created(path: &std::path::Path) -> bool {
+    std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}

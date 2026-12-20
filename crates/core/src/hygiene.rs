@@ -2,6 +2,47 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+
+/// Open-and-read a workspace file for secret scanning without ever returning
+/// content through a symlink or a non-regular file, even if the path is swapped
+/// between walk and read (TOCTOU): the path is lstat-checked first, then the
+/// identity of the opened inode is re-verified against a fresh lstat
+/// (dev+ino). Returns `None` (never an error) when the path is unsafe to read;
+/// reads are bounded so a swapped-in growing file cannot exhaust memory.
+pub fn read_if_regular(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let pre = fs::symlink_metadata(path).ok()?;
+    if pre.file_type().is_symlink() || !pre.is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let post = fs::symlink_metadata(path).ok()?;
+        if post.dev() != opened.dev() || post.ino() != opened.ino() {
+            // Path changed (e.g. swapped to a symlink) between open and stat.
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let post = fs::symlink_metadata(path).ok()?;
+        if post.file_type().is_symlink() || !post.is_file() {
+            return None;
+        }
+    }
+    if !opened.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_SECRET_SCAN_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(buf)
+}
+
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -124,18 +165,23 @@ impl Store {
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            if meta.len() > MAX_SECRET_SCAN_BYTES || is_probably_binary(path) {
+            if meta.len() > MAX_SECRET_SCAN_BYTES {
                 continue;
             }
             if secret_scanned >= MAX_SECRET_SCAN_FILES {
                 truncated = true;
                 continue;
             }
-            secret_scanned += 1;
-            let bytes = match fs::read(path) {
-                Ok(b) => b,
-                Err(_) => continue,
+            // Re-verify on read: never follow a symlink or non-regular file
+            // that appeared after the directory walk (TOCTOU).
+            let bytes = match read_if_regular(path) {
+                Some(b) => b,
+                None => continue,
             };
+            if is_probably_binary(&bytes) {
+                continue;
+            }
+            secret_scanned += 1;
             let text = String::from_utf8_lossy(&bytes);
             let mut secret_lines: Vec<usize> = Vec::new();
             let mut secret_rules: Vec<&'static str> = Vec::new();
@@ -384,14 +430,8 @@ fn is_sensitive_filename(name: &str) -> bool {
         || lower.ends_with(".pfx")
 }
 
-fn is_probably_binary(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut f) = fs::File::open(path) else {
-        return true;
-    };
-    let mut buf = [0u8; 1024];
-    let n = f.read(&mut buf).unwrap_or(0);
-    buf[..n].contains(&0)
+fn is_probably_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(1024).any(|b| *b == 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +463,14 @@ fn git_command(root: &Path, hooks_path: &Path) -> Command {
         "-c",
         "core.untrackedCache=false",
     ]);
+    // Never trust repo/global metadata that can turn read-only queries into
+    // code execution: repo `.git/config` may define `filter.*` clean/smudge
+    // drivers referenced by a checked-in `.gitattributes`.
+    let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    cmd.env("GIT_CONFIG_GLOBAL", null_cfg);
+    cmd.env("GIT_CONFIG_SYSTEM", null_cfg);
+    cmd.env("GIT_ATTR_NOSYSTEM", "1");
+    cmd.args(["-c", &format!("core.attributesFile={null_cfg}")]);
     let mut hooks = std::ffi::OsString::from("core.hooksPath=");
     hooks.push(hooks_path.as_os_str());
     cmd.arg("-c").arg(hooks);
@@ -431,7 +479,17 @@ fn git_command(root: &Path, hooks_path: &Path) -> Command {
 
 fn git_untracked(root: &Path, hooks_path: &Path) -> Vec<String> {
     let mut cmd = git_command(root, hooks_path);
-    cmd.args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
+    // `ls-files --others` lists untracked paths without refreshing the index
+    // or applying content filters. `status` can run repo-defined `filter.*`
+    // clean drivers (arbitrary commands from an untrusted .git/config), so it
+    // must not be used for this read-only enumeration.
+    cmd.args([
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "--directory",
+        "-z",
+    ]);
     let output = match cmd.output() {
         Ok(o) if o.status.success() => o,
         _ => return Vec::new(),
@@ -443,11 +501,9 @@ fn git_untracked(root: &Path, hooks_path: &Path) -> Vec<String> {
     let text = String::from_utf8_lossy(&output.stdout);
     let mut out = Vec::new();
     for entry in text.split('\0') {
-        if let Some(path) = entry.strip_prefix("?? ") {
-            let p = path.trim();
-            if !p.is_empty() && !p.contains("..") {
-                out.push(truncate_chars(p, 300));
-            }
+        let p = entry.trim();
+        if !p.is_empty() && !p.contains("..") {
+            out.push(truncate_chars(p, 300));
         }
     }
     out.sort();
