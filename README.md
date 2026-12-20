@@ -244,7 +244,7 @@ See [`docs/SECURITY.md`](docs/SECURITY.md) for the full threat model and hardeni
 
 | Metric | Result |
 |---|---|
-| MCP `tools/list` payload | Default 12 tools = 9,938 bytes JSON (~2,485 chars/4 est.); `rolling.enabled=false` 11 tools = 7,676 bytes; code/skills/extensions/rolling disabled 8 tools = 4,865 bytes (~1,216 est.). v0.1's 7 tools were 4,170 bytes (~952 o200k). |
+| MCP `tools/list` payload | Default 12-tool, `rolling.enabled=false` 11-tool and 8-tool payloads: the gated figures in the "Token-heavy skills" row above (`docs_truth.rs`). v0.1's 7 tools were 4,170 bytes (~952 o200k). |
 | Phase 2 v0.1 smoke checks | `initialize` ~3.4 ms; warm `remember` ~1 ms; `context_pack` ~1.3 ms on small DB; checkpoint create <1 ms for demo files; failed `verify` auto-rolled back and removed new files |
 | Skill scan (this machine, temp DB) | 54 `SKILL.md` files, 16 categories, ~4,366 catalog tokens, ~105,705 body tokens, 14–103 ms; 0 files modified |
 | Code index (this repo) | 61 files, 36,553 lines, ~336,350 full-file baseline tokens, 1,000 symbols, 6,712 edges, 242 ms |
@@ -252,7 +252,7 @@ See [`docs/SECURITY.md`](docs/SECURITY.md) for the full threat model and hardeni
 | Storage optimizer | int8 embedding blob 389 vs 1,536 bytes (−74.7%); test with 120 legacy embeddings reclaimed >50 KB after requantize + VACUUM |
 | Rolling context | Prefix bytes verified byte-identical across append + compact of the new increment; summary compaction 405 → 12 tok in CLI demo; rebase reports `cache_invalidated=true`; decision register auto-supersedes by key / explicit ids, old blocks stay byte-identical, bad refs roll back atomically |
 | Demo graph | 44 nodes, 66 edges across 7 brain regions, 1 checkpoint; demo seeding remains idempotent (existing demo assertions pass) |
-| Rust tests | **109 tests** (57 core unit + 27 integration + 3 API/demo + 7 Phase 3 + 15 security/fuzz) pass; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo audit`: 0 known vulnerabilities (8 transitive warnings); `npm audit --omit=dev`: 0; `scripts/security-check.sh`: PASS |
+| Rust tests | all workspace tests pass (`cargo test --locked --workspace`; counts change per round, see CHANGELOG); `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo audit`: 0 known vulnerabilities (8 transitive warnings); `npm audit --omit=dev`: 0; `scripts/security-check.sh`: PASS |
 | Desktop GUI | `npm run build` clean: initial JS **499.50 kB** (gzip 141.60 kB) + lazy BrainMap chunk 621.99 kB (gzip 154.36 kB), CSS 97.44 kB (gzip 18.34 kB); Tauri release binary **17,583,720 bytes** (CLI `cortex` 14,074,856 bytes); Playwright walkthrough of project graph tabs, Rolling decisions/supersession/error handling, 6 Settings tabs and lazy BrainMap load, 0 console errors |
 | Performance pass | 400 synthetic skills: first sync 27.7 ms (reported 22 ms), incremental sync 6.9 ms (reported 4 ms), MCP start+init 5.9 ms, skill search median 2.0 ms; repo `context_pack` 3.8 ms (auto-index overhead 0.2 ms), code search 0.5 ms; 4,000-node synthetic `search` 14.3 ms / `context_pack` 19.8 ms (still O(N) scan); rolling render 0.18 ms / compact 0.36 ms; initial JS bundle 1,103 → 499.5 kB after lazy BrainMap; decision decide 0.31 ms / render 0.24 ms |
 
