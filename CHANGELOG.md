@@ -7,6 +7,7 @@ All notable changes to Cortex (working title) are documented here. Format follow
 - **Flat retrieval, no category gate:** published skill/tool routing studies show category-first routing loses recall (the category step's errors are unrecoverable) and LLM-navigated hierarchies cost ~30 model calls per query; Cortex keeps flat skill-level scoring and uses categories only for browsing.
 - **Shortlist:** below the card gate, or next to cards when runners-up are close, the router returns up to 4 names (no descriptions) and the model picks. Eval: cards+shortlist 49/50, no wrong-only answers.
 - **Usage learning (schema v11 `skill_learned_terms`):** `cortex hook post-tool-use` records the last prompt's terms against the skill the agent loaded (Claude Code `Skill` tool or Cortex MCP `skill` load), ≤48 terms per skill, weighted above body terms. `cortex hook install` adds the PostToolUse entry.
+- **Turkish suffixes without a model:** in Turkish prompts each longer word also yields a `~` + first-five-letters term (Can et al., JASIST 2008: truncation is as effective as a lemmatizer for Turkish IR), so learned phrasing matches across suffixes (bütçe/bütçeyi, oluştur/oluşturmak). No dependency.
 - `skill`/`skills` are no longer router stopwords ("create a new skill" now finds skill-creator).
 
 ## [Unreleased] — Harness helper: skill routing hooks (20 Dec 2026)
