@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use cortex_core::checkpoint::VerifyOutcome;
 use cortex_core::code_index::{CodeEditInput, format_code_block, format_code_hit_line};
 use cortex_core::config::CorePaths;
+use cortex_core::context::ContextPackOptions;
 use cortex_core::demo::seed_demo;
 use cortex_core::hygiene::format_report_compact;
 use cortex_core::integrations::{
@@ -114,6 +115,9 @@ enum Command {
         files: Vec<String>,
         #[arg(long)]
         json: bool,
+        /// Build the pack without recording analytics or savings (MCP parity)
+        #[arg(long)]
+        preview: bool,
     },
     /// Workspace checkpoints: create, list, rollback
     Checkpoint {
@@ -196,6 +200,9 @@ enum Command {
         prices: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        /// Short summary: omit examples and the long disclaimer
+        #[arg(long)]
+        quiet: bool,
     },
     /// Extension hub (DeskDive built-in + custom MCP entries)
     Ext {
@@ -1084,9 +1091,18 @@ fn run(cli: Cli) -> AnyResult<()> {
             budget,
             files,
             json,
+            preview,
         } => {
             let project = resolve_project(&store, cli.project_dir.clone())?;
-            let pack = store.build_context_pack(&project.id, &task, budget, &files)?;
+            let pack = if preview {
+                let opts = ContextPackOptions {
+                    record: false,
+                    ..Default::default()
+                };
+                store.build_context_pack_with(&project.id, &task, budget, &files, &opts)?
+            } else {
+                store.build_context_pack(&project.id, &task, budget, &files)?
+            };
             if json {
                 print_json(&serde_json::to_value(&pack)?)?;
             } else {
@@ -1703,6 +1719,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             opencode_db,
             prices,
             json,
+            quiet,
         } => {
             let db_path = match opencode_db {
                 Some(p) => p,
@@ -1720,7 +1737,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             if json {
                 print_json(&serde_json::to_value(&report)?)?;
             } else {
-                print_usage_report(&report, &db_path);
+                print_usage_report(&report, &db_path, quiet);
             }
         }
         Command::Ext { action } => {
@@ -2358,7 +2375,27 @@ fn group_digits(n: u64) -> String {
     out
 }
 
-fn print_usage_report(report: &UsageReport, db_path: &std::path::Path) {
+fn print_usage_report(report: &UsageReport, db_path: &std::path::Path, quiet: bool) {
+    if quiet {
+        let t = &report.totals;
+        println!("Cortex usage (observed billed): {}", db_path.display());
+        println!(
+            "  tokens: total {} (input {}; output {}; cache read {})",
+            group_digits(t.total_tokens),
+            group_digits(t.input_tokens),
+            group_digits(t.output_tokens),
+            group_digits(t.cache_read_tokens)
+        );
+        println!(
+            "  cost: reported ${:.4} | list-price ${:.4}",
+            t.reported_cost_usd, t.computed_cost_usd
+        );
+        println!(
+            "  sessions: {} compared, {} matched",
+            report.reconciliation.compared_sessions, report.reconciliation.matched_sessions
+        );
+        return;
+    }
     println!(
         "Cortex usage — observed billed (read-only OpenCode SQLite: {})",
         db_path.display()

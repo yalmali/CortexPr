@@ -2162,7 +2162,11 @@ mod tests {
     #[test]
     fn flow4_skill_router_is_compact_and_protocol_resource_matches() {
         eprintln!("FLOW-4 SKILL.md: {} chars", SKILL_MD.len());
-        assert!(SKILL_MD.len() <= 2_000, "SKILL.md too big: {}", SKILL_MD.len());
+        assert!(
+            SKILL_MD.len() <= 2_000,
+            "SKILL.md too big: {}",
+            SKILL_MD.len()
+        );
         assert!(
             estimate_tokens(SKILL_MD) <= 500,
             "SKILL.md too many tokens: {}",
@@ -2191,7 +2195,10 @@ mod tests {
             "0.1.0",
         )
         .unwrap();
-        assert_eq!(resp["result"]["contents"][0]["text"].as_str().unwrap(), SKILL_MD);
+        assert_eq!(
+            resp["result"]["contents"][0]["text"].as_str().unwrap(),
+            SKILL_MD
+        );
     }
 
     #[test]
