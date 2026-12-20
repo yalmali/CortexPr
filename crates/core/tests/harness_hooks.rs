@@ -167,3 +167,51 @@ fn unknown_event_is_an_error() {
     let (_d, store) = setup();
     assert!(run_claude_hook(&store, "pre-tool-use", &json!({})).is_err());
 }
+
+#[test]
+fn loading_a_skill_teaches_the_router_the_prompt() {
+    let (_d, store) = setup();
+    let prompt = "çeyrek bütçe raporunu toparla";
+    // Nothing in the catalog talks about budgets or quarterly reports.
+    let before = store.route_skills(prompt, 2).unwrap();
+    assert!(
+        before.hits.iter().all(|h| h.skill.name != "xlsx"),
+        "{:?}",
+        before.hits
+    );
+    for session in ["a", "b"] {
+        run_claude_hook(
+            &store,
+            "user-prompt-submit",
+            &json!({"session_id": session, "prompt": prompt}),
+        )
+        .unwrap();
+        // The agent loads the xlsx skill right after that prompt.
+        run_claude_hook(
+            &store,
+            "post-tool-use",
+            &json!({"session_id": session, "tool_name": "Skill", "tool_input": {"skill": "xlsx"}}),
+        )
+        .unwrap();
+    }
+    let after = store.route_skills(prompt, 2).unwrap();
+    assert_eq!(
+        after.hits.first().map(|h| h.skill.name.as_str()),
+        Some("xlsx"),
+        "{after:?}"
+    );
+    // A tool call that is not a skill load teaches nothing.
+    run_claude_hook(
+        &store,
+        "user-prompt-submit",
+        &json!({"session_id": "c", "prompt": "helm values dosyasını düzenle"}),
+    )
+    .unwrap();
+    assert!(
+        !cortex_core::hooks::learn_from_tool_use(
+            &store,
+            &json!({"session_id": "c", "tool_name": "Bash", "tool_input": {"command": "ls"}})
+        )
+        .unwrap()
+    );
+}

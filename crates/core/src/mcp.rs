@@ -1186,11 +1186,20 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     "route" => {
                         let q = a.query.as_deref().unwrap_or("");
                         let out = store.route_skills(q, 2)?;
-                        if out.hits.is_empty() {
-                            Ok("no confident skill match (use action=search to browse)".into())
-                        } else {
-                            Ok(crate::hooks::format_skill_cards(&out.hits))
+                        let mut text = String::new();
+                        if !out.hits.is_empty() {
+                            text.push_str(&crate::hooks::format_skill_cards(&out.hits));
                         }
+                        if !out.shortlist.is_empty() {
+                            text.push_str(&crate::hooks::format_skill_shortlist(
+                                &out.shortlist,
+                                !out.hits.is_empty(),
+                            ));
+                        }
+                        if text.is_empty() {
+                            text = "no confident skill match (use action=search to browse)".into();
+                        }
+                        Ok(text)
                     }
                     "search" => {
                         let limit = a.limit.unwrap_or(8).clamp(1, 50) as usize;

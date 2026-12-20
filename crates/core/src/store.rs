@@ -241,6 +241,11 @@ CREATE TABLE IF NOT EXISTS skill_route_terms (
     content_hash TEXT NOT NULL,
     terms TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS skill_learned_terms (
+    skill_name TEXT PRIMARY KEY,
+    terms TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS roll_streams (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     stream TEXT NOT NULL,
@@ -479,7 +484,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 10;
+        const SCHEMA_VERSION: i64 = 11;
         let initial = self.read_user_version()?;
         if initial > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -542,7 +547,7 @@ impl Store {
 
     /// Runs inside an open IMMEDIATE transaction; returns the pre-migration version.
     fn migrate_locked(&self) -> Result<i64> {
-        const SCHEMA_VERSION: i64 = 10;
+        const SCHEMA_VERSION: i64 = 11;
         let version = self.read_user_version()?;
         if version > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(

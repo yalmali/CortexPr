@@ -64,6 +64,26 @@ pub fn format_skill_cards(hits: &[RouteHit]) -> String {
     out
 }
 
+/// Names-only line for the uncertain middle: the model decides.
+pub fn format_skill_shortlist(hits: &[RouteHit], after_cards: bool) -> String {
+    let names: Vec<String> = hits
+        .iter()
+        .map(|h| crate::redact::sanitize_untrusted(&h.skill.name).0)
+        .collect();
+    if after_cards {
+        format!("Also possibly relevant: {}.\n", names.join(", "))
+    } else {
+        format!(
+            "Cortex skill router: possibly relevant installed skills: {}. Load one with the Skill tool only if it clearly fits this request.\n",
+            names.join(", ")
+        )
+    }
+}
+
+fn session_prompt_path(store: &Store, session_id: &str) -> Option<PathBuf> {
+    session_state_path(store, session_id).map(|p| p.with_extension("prompt"))
+}
+
 fn session_state_path(store: &Store, session_id: &str) -> Option<PathBuf> {
     let clean: String = session_id
         .chars()
@@ -113,26 +133,40 @@ pub fn user_prompt_context(
     if !store.setting_bool("skills.enabled") {
         return Ok(None);
     }
+    let state = session_id.and_then(|s| session_state_path(store, s));
+    // Remember the prompt so a skill loaded next can learn from it.
+    if let Some(session) = session_id
+        && let Some(path) = session_prompt_path(store, session)
+    {
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = fs::write(&path, truncate_words(prompt, 2_000));
+    }
     let routed = store.route_skills(prompt, 2)?;
-    if routed.hits.is_empty() {
+    if routed.hits.is_empty() && routed.shortlist.is_empty() {
         return Ok(None);
     }
-    let state = session_id.and_then(|s| session_state_path(store, s));
     let mut seen: HashSet<String> = state
         .as_ref()
         .and_then(|p| fs::read_to_string(p).ok())
         .map(|t| t.lines().map(str::to_string).collect())
         .unwrap_or_default();
-    let fresh: Vec<RouteHit> = routed
+    let cards: Vec<RouteHit> = routed
         .hits
         .into_iter()
         .filter(|h| !seen.contains(&h.skill.name))
         .collect();
-    if fresh.is_empty() {
+    let names: Vec<RouteHit> = routed
+        .shortlist
+        .into_iter()
+        .filter(|h| !seen.contains(&h.skill.name))
+        .collect();
+    if cards.is_empty() && names.is_empty() {
         return Ok(None);
     }
     if let Some(path) = &state {
-        for h in &fresh {
+        for h in cards.iter().chain(names.iter()) {
             seen.insert(h.skill.name.clone());
         }
         if let Some(dir) = path.parent() {
@@ -146,8 +180,61 @@ pub fn user_prompt_context(
         let body: String = lines.iter().map(|s| format!("{s}\n")).collect();
         let _ = fs::write(path, body);
     }
-    let text = format_skill_cards(&fresh);
+    let mut text = String::new();
+    if !cards.is_empty() {
+        text.push_str(&format_skill_cards(&cards));
+    }
+    if !names.is_empty() {
+        text.push_str(&format_skill_shortlist(&names, !cards.is_empty()));
+    }
     Ok(Some(truncate_words(&text, HOOK_MAX_CHARS)))
+}
+
+/// Skill name loaded by a tool call: Claude Code's `Skill` tool, or the
+/// Cortex MCP `skill` tool with action=load.
+fn loaded_skill_name(store: &Store, input: &Value) -> Option<String> {
+    let tool = input.get("tool_name").and_then(Value::as_str)?;
+    let ti = input.get("tool_input")?;
+    if tool == "Skill" {
+        let raw = ["skill", "command", "name"]
+            .iter()
+            .find_map(|k| ti.get(*k).and_then(Value::as_str))?;
+        // Plugin skills come as `plugin:skill`.
+        let name = raw.trim().trim_start_matches('/');
+        let name = name.rsplit(':').next().unwrap_or(name);
+        return (!name.is_empty()).then(|| name.to_string());
+    }
+    if tool.ends_with("__skill") && ti.get("action").and_then(Value::as_str) == Some("load") {
+        let ident = ti
+            .get("id")
+            .or_else(|| ti.get("query"))
+            .and_then(Value::as_str)?;
+        let skills = store.list_skills(false).ok()?;
+        return skills
+            .iter()
+            .find(|s| s.id == ident || s.name.eq_ignore_ascii_case(ident))
+            .map(|s| s.name.clone());
+    }
+    None
+}
+
+/// PostToolUse: when a skill is loaded, learn from the prompt that led to it.
+pub fn learn_from_tool_use(store: &Store, input: &Value) -> Result<bool> {
+    let Some(session) = input.get("session_id").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    let Some(name) = loaded_skill_name(store, input) else {
+        return Ok(false);
+    };
+    let Some(path) = session_prompt_path(store, session) else {
+        return Ok(false);
+    };
+    let Ok(prompt) = fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    // One prompt teaches one load; later loads need a new prompt.
+    let _ = fs::remove_file(&path);
+    store.learn_skill_use(&name, &prompt)
 }
 
 /// Prune roughly once every 32 calls without a RNG dependency.
@@ -267,10 +354,15 @@ pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Opti
             Ok(user_prompt_context(store, prompt, session)?
                 .map(|c| claude_hook_output("UserPromptSubmit", &c)))
         }
+        "post-tool-use" | "PostToolUse" => {
+            learn_from_tool_use(store, input)?;
+            Ok(None)
+        }
         "session-start" | "SessionStart" => {
             // A new or cleared session may re-suggest skills.
             if let Some(path) = session.and_then(|s| session_state_path(store, s)) {
-                let _ = fs::remove_file(path);
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(path.with_extension("prompt"));
             }
             let cwd = input
                 .get("cwd")
@@ -283,14 +375,18 @@ pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Opti
             Ok(session_start_context(store, &cwd)?.map(|c| claude_hook_output("SessionStart", &c)))
         }
         other => Err(CortexError::InvalidInput(format!(
-            "unknown hook event '{other}' (use user-prompt-submit or session-start)"
+            "unknown hook event '{other}' (use user-prompt-submit, post-tool-use or session-start)"
         ))),
     }
 }
 
 /// The hook entries Cortex adds to a Claude Code settings file.
-fn cortex_hook_entries(cortex_cmd: &str) -> [(&'static str, Value); 2] {
+fn cortex_hook_entries(cortex_cmd: &str) -> [(&'static str, Value); 3] {
     [
+        (
+            "PostToolUse",
+            json!({"matcher": "Skill|mcp__cortex__skill", "hooks": [{"type": "command", "command": format!("{cortex_cmd} hook post-tool-use"), "timeout": 5}]}),
+        ),
         (
             "UserPromptSubmit",
             json!({"hooks": [{"type": "command", "command": format!("{cortex_cmd} hook user-prompt-submit"), "timeout": 5}]}),
