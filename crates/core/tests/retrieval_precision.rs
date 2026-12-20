@@ -63,6 +63,42 @@ fn semantic_only_morphological_match_retrieves_and_enters_pack() {
 }
 
 #[test]
+fn relative_focus_path_suffix_admits_nested_file_without_lexical_or_semantic_signal() {
+    let (_dir, store, pid) = fixture();
+    let out = store
+        .remember(
+            &pid,
+            RememberInput {
+                kind: Some("file".into()),
+                title: "Almanac".into(),
+                content: "Tomatoes compost sunlight watering schedules raised beds mulch seedlings harvest baskets seasonal pruning soil acidity beneficial insects flowering herbs orchard rows greenhouse ventilation winter cover crops.".into(),
+                file_path: Some("nested/src/rarepath.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let pack = store
+        .build_context_pack(&pid, "zzzxq plmnb vcxsd", 700, &["src/rarepath.rs".into()])
+        .unwrap();
+    assert_eq!(pack.items_count, 1, "{}", pack.text);
+    assert!(pack.text.contains(&out.node.id), "{}", pack.text);
+}
+
+#[test]
+fn fts_candidates_handles_zero_and_one_candidate_queries() {
+    let (_dir, store, pid) = fixture();
+    remember(
+        &store,
+        &pid,
+        "SQLite WAL concurrent readers",
+        "Write-ahead logging lets readers continue while a writer commits frames.",
+    );
+    assert!(store.fts_candidates(&pid, "zzzxq plmnb", 10).is_empty());
+    let one = store.fts_candidates(&pid, "sqlite wal", 10);
+    assert_eq!(one.len(), 1);
+}
+
+#[test]
 fn unrelated_query_does_not_leak_semantic_noise_into_search_or_pack() {
     let (_dir, store, pid) = fixture();
     remember(

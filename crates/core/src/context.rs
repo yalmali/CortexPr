@@ -511,7 +511,9 @@ impl Store {
                     .map(|fp| {
                         let fp_l = fp.to_lowercase();
                         let base = fp_l.rsplit('/').next().unwrap_or("").to_string();
-                        focus_lower.iter().any(|f| f == &fp_l || f == &base)
+                        focus_lower
+                            .iter()
+                            .any(|f| f == &fp_l || f == &base || fp_l.ends_with(f))
                             || task_lower.contains(&fp_l)
                             || (base.chars().count() >= 4 && task_lower.contains(&base))
                     })
