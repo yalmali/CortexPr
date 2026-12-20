@@ -851,6 +851,17 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     if let Some(url) = &n.source_url {
                         out.push_str(&format!(" (source: {})", truncate_chars(url, 80)));
                     }
+                    if hit.stale == Some(true) {
+                        out.push_str(" (STALE: linked file changed since saved)");
+                    }
+                    if let Some(prov) = &n.provenance
+                        && prov.grade == "unverifiable"
+                    {
+                        out.push_str(&format!(
+                            " (provenance: unverifiable, {} dead ref(s))",
+                            prov.dead_refs.len()
+                        ));
+                    }
                 }
                 Ok(out)
             }),

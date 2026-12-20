@@ -21,6 +21,7 @@ pub mod integrations;
 pub mod mcp;
 pub mod model;
 pub mod opencode_plugin;
+pub mod provenance;
 pub mod redact;
 pub mod rolling;
 pub mod savings;

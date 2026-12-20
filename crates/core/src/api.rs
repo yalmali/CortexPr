@@ -293,6 +293,12 @@ pub struct NodeLite {
     pub file_path: Option<String>,
     pub source_url: Option<String>,
     pub updated_at: i64,
+    /// Local reference check (resolved / unverifiable); absent when unchecked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<crate::provenance::Provenance>,
+    /// Present (`true`) only when the linked file changed since the node was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
 }
 
 impl NodeLite {
@@ -311,6 +317,8 @@ impl NodeLite {
             file_path: n.file_path.clone(),
             source_url: n.source_url.clone(),
             updated_at: n.updated_at,
+            provenance: n.provenance.clone(),
+            stale: None,
         }
     }
 }
@@ -392,11 +400,15 @@ pub fn search_lite(
     let hits: Vec<SearchHit> = store.hybrid_search(project_id, query, kind, limit)?;
     Ok(hits
         .into_iter()
-        .map(|h| SearchLite {
-            node: NodeLite::from_node(&h.node),
-            score: h.score,
-            lexical: h.lexical,
-            semantic: h.semantic,
+        .map(|h| {
+            let mut node = NodeLite::from_node(&h.node);
+            node.stale = h.stale;
+            SearchLite {
+                node,
+                score: h.score,
+                lexical: h.lexical,
+                semantic: h.semantic,
+            }
         })
         .collect())
 }

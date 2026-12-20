@@ -2,6 +2,17 @@
 
 All notable changes to Cortex (working title) are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows SemVer once v1.0 is reached.
 
+## [Unreleased] — Phase 7: ecosystem adoptions (20 Dec 2026)
+
+- **Schema v9 (migration):** `nodes.provenance`, `nodes.file_fingerprint`, `nodes.valid_from`, `nodes.valid_to`; legacy rows get `valid_from = created_at` and terminal-status rows get `valid_to = updated_at`. Pre-migration backup, `BEGIN IMMEDIATE` retry and store-too-new refusal unchanged.
+- **Provenance check (`crates/core/src/provenance.rs`):** deterministic extraction of inline-code local file references (`src/lib.rs`, `crates/...:line`) plus `file_path`; resolves against the project root at remember/update and stores `{grade, refs, deadRefs}`. `grade: "resolved"` only means the local refs exist; URLs are never fetched. Surfaced on nodes, search hits, context-pack items and MCP search output (`unverifiable, N dead ref(s)`).
+- **Freshness:** linked workspace file fingerprint `v1:<len>:<mtime_ns>:<BLAKE3>` at save time; size+mtime unchanged avoids re-reading, a metadata mismatch re-hashes and a pure touch with identical bytes stays fresh. Search hits/CLI JSON and context-pack items carry `stale: true`; pack lines say `STALE — linked file changed since saved` and MCP search appends `(STALE: linked file changed since saved)`. A previously fingerprinted file that disappears, becomes a symlink, exceeds 8 MiB or changes content is stale; files already oversize or missing at first save store no fingerprint and are not marked stale (their provenance still reports dead file refs). No git calls or watchers.
+- **Bitemporal validity:** `validFrom`/`validTo`; entering `superseded`/`refuted`/`rejected`/`missing` closes `valid_to` (re-activating clears it). Hybrid search and context packs ignore nodes outside their validity window; `get_node`/detail still return the history.
+- **Sensitivity tag:** nodes tagged `secret` (or `sensitivity:secret`, case-insensitive) are skipped as context-pack candidates; explicit `search` remains available for authorized local callers. Pack header stays data-only.
+- **Abstention:** `ContextPack.abstainReason = "nothing_known"` when no stored memory matches (`"budget_exhausted"` when relevant candidates existed but none fit the budget); omitted from JSON when matched; empty packs still stay data-only.
+- **Windows portability:** `cfg(not(unix))` skill mtime converted against `std::time::UNIX_EPOCH` (compile fix); embedded OpenCode plugin source is LF-normalised (`normalize_lf_bytes`) before hashing/writing and installed-plugin verification hashes LF-normalised source bytes, so Git `core.autocrlf` CRLF checkouts keep the pinned SHA-256; the manifest is parsed as JSON (CRLF-tolerant) rather than hashed; `.gitattributes` pins plugin JS/JSON and Rust sources to LF.
+- **Tests:** new `crates/core/tests/phase7.rs` (CRLF hash + install/doctor, provenance resolve/dead/update/dedupe, touch-vs-edit stale detection in search/pack/CLI/MCP, secret tag case/scoped exclusion, abstention, validity close/preserve/reactivate); golden-migration tests seed active+terminal legacy nodes and assert v9 backfill/retrieval; security migration assertions updated to v9. No new deps, no MCP schema bytes change, no Tauri command/CSP change.
+
 ## [Unreleased] — Phase 6 rounds R3–R5 (20 Dec 2026)
 
 Merged on `main` (`c8577d0`, QA-integrated, `--no-ff` merges):

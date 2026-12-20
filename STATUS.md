@@ -7,6 +7,18 @@ Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir �
 
 **Faz 6 planı:** `docs/PHASE6-PLAN.md` **v4** — v3'ün bağımsız karşıt denetimi (R34) ve R35 takip kontrolleri sonrası kanıta dayalı yol haritası. **P0 ve P1 tamamlandı (19–20 Ara 2026); P2'den yalnız doğrulanmış tetikleyicilerle açılan `usage.v2` ve retrieval precision düzeltmesi tamamlandı; diğer P2 kapıları kapalı.** Dayanaklar: Phase 6 ölçümleri, denetimler ve R30–R33/R34–R35 sentezleri. Yol haritası: `docs/ROADMAP.md` üstündeki “Next — Phase 6 Plan v4” bölümü.
 
+## Faz 7 — Ekosistem benimsemeleri (20 Ara 2026, şema v9)
+
+| # | Durum | Kanıt |
+|---|---|---|
+| P7-1 Windows | **Bitti** | `cfg(not(unix))` skill mtime `std::time::UNIX_EPOCH` importu; plugin hash/install/doctor CRLF→LF normalizasyonu + `.gitattributes` LF pinleri; `phase7.rs` CRLF hash + install/doctor testleri. |
+| P7-2 Provenance | **Bitti** | `crates/core/src/provenance.rs`: inline-code dosya referansları + `file_path` proje köküne göre (symlink bileşenleri reddedilir); `resolved`/`unverifiable` + `deadRefs`; remember/dedupe/update yeniler; Node/NodeLite/ContextItem/pack/MCP search çıktısında; `phase7.rs` testleri. |
+| P7-3 Freshness | **Bitti** | `v1:<len>:<mtime_ns>:<BLAKE3>` parmak izi; mtime/size hızlı yol, değişiklikte hash karşılaştırması (touch aynı içerik → taze); search/CLI/pack/MCP `STALE` işareti; git çağrısı/izleyici yok. |
+| P7-4 Bitemporal | **Bitti** | Şema v9 (`provenance`, `file_fingerprint`, `valid_from`, `valid_to`); migration backfill + golden fixture testleri (aktif/terminal legacy düğümler) v9'da; `superseded/refuted/rejected/missing` `valid_to` kapatır, aktif dönüş açar (önceki kapanış korunur); hybrid search/pack dışlar, detay korunur. |
+| P7-5 Hassasiyet + abstention | **Bitti** | `secret`/`sensitivity:secret` (büyük/küçük harf) pack'e girmez (açık arama kalır); eşleşmeyen pack `abstainReason: "nothing_known"`, bütçeye sığmayan aday varken `"budget_exhausted"`. |
+| P7-6 Tests/docs | **Bitti** | `phase7.rs` 9 test (CRLF/install, provenance, touch/stale, shared-path cache, secret, abstention, validity, dedupe); README/CHANGELOG/STATUS/ARCHITECTURE güncel; `docs_truth` 10/10; `migrations_golden` 1/1; security 18/18. |
+| P7-7 Denetim | **Bitti** | Bağımsız QA (`qa/R6-lead.md`) **PASS** (F1–F3, S1, nits kapalı); bağımsız güvenlik/optimizasyon (`qa/R6-security.md`) **PASS** (C1/C2 + F1–F3 kapalı); `cargo test --workspace` tümü yeşil, clippy `-D warnings`, fmt, `cargo deny`, `security-check.sh quick` PASS; kalan yalnız non-blocking notlar. |
+
 ## Faz 6 — P0 (19 Ara 2026, tamamlandı — yerel commit'ler `3f97d88`…`beb8319` + cleanup)
 
 | # | Durum | Kanıt |

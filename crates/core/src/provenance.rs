@@ -1,0 +1,335 @@
+//! Deterministic, local-only provenance checks for saved memories.
+//!
+//! A memory may mention local files in inline-code backticks (for example
+//! `` `src/lib.rs` `` or `` `crates/core/src/store.rs:42` ``) or carry a
+//! `file_path`. When Cortex saves or updates the node it resolves those
+//! references against the project root and stores a small provenance record:
+//!
+//! * `grade = "resolved"` — every checked local reference exists right now.
+//! * `grade = "unverifiable"` — at least one reference does not resolve;
+//!   `dead_refs` names the missing references.
+//!
+//! This is a structural check only: it never fetches URLs and it does not claim
+//! the content is true. Tiered results stay honest about that limit.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::full_hash;
+
+const MAX_REFS: usize = 32;
+const MAX_REF_CHARS: usize = 200;
+const MAX_FINGERPRINT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Stored provenance record for a node. `refs` counts checked local references;
+/// `dead_refs` is empty for `resolved` and lists missing paths otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Provenance {
+    pub grade: String,
+    pub refs: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_refs: Vec<String>,
+}
+
+/// Extract local path-like references written inside inline-code backticks.
+/// URLs, shell flags, absolute paths and ordinary identifiers are ignored.
+pub fn extract_inline_refs(text: &str) -> Vec<String> {
+    let mut refs = BTreeSet::new();
+    for (idx, part) in text.split('`').enumerate() {
+        if idx % 2 == 0 {
+            continue;
+        }
+        let token = part.trim();
+        if token.is_empty() || token.chars().count() > MAX_REF_CHARS {
+            continue;
+        }
+        if token.contains(char::is_whitespace) || token.starts_with('-') {
+            continue;
+        }
+        if token.contains("://") || token.starts_with("mailto:") {
+            continue;
+        }
+        // Accept an optional trailing `:line` or `:line-line` suffix.
+        let base = token.split(':').next().unwrap_or(token).trim();
+        if base.is_empty() || base.starts_with('/') || base.starts_with('\\') {
+            continue;
+        }
+        let has_slash = base.contains('/') || base.contains('\\');
+        let has_known_ext = Path::new(base)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "rs" | "ts"
+                        | "tsx"
+                        | "js"
+                        | "jsx"
+                        | "mjs"
+                        | "cjs"
+                        | "json"
+                        | "md"
+                        | "toml"
+                        | "yml"
+                        | "yaml"
+                        | "py"
+                        | "go"
+                        | "c"
+                        | "h"
+                        | "cc"
+                        | "cpp"
+                        | "hpp"
+                        | "sql"
+                        | "sh"
+                        | "bash"
+                        | "zsh"
+                        | "css"
+                        | "scss"
+                        | "html"
+                        | "vue"
+                        | "svelte"
+                        | "lock"
+                        | "txt"
+                        | "xml"
+                        | "ini"
+                        | "cfg"
+                        | "java"
+                        | "kt"
+                        | "swift"
+                        | "cs"
+                        | "rb"
+                        | "php"
+                )
+            })
+            .unwrap_or(false);
+        if !has_slash && !has_known_ext {
+            continue;
+        }
+        let normalized = base.replace('\\', "/");
+        let normalized = normalized.trim_start_matches("./").to_string();
+        if normalized.is_empty()
+            || normalized.split('/').any(|c| c == ".." || c.is_empty())
+            || !normalized.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        refs.insert(normalized);
+        if refs.len() >= MAX_REFS {
+            break;
+        }
+    }
+    refs.into_iter().collect()
+}
+
+/// Resolve a relative path beneath `root`, refusing absolute paths, `..` and
+/// any symlink component (directories included) so reads stay inside the
+/// workspace. Only a regular final file is accepted.
+fn confined_file(root: &str, reference: &str) -> Option<(std::path::PathBuf, fs::Metadata)> {
+    if reference.is_empty()
+        || reference.contains('\0')
+        || reference.contains(':')
+        || reference.starts_with('/')
+        || reference.starts_with('\\')
+        || reference
+            .split(['/', '\\'])
+            .any(|c| c == ".." || c.contains(':'))
+    {
+        return None;
+    }
+    let mut current = std::path::PathBuf::from(root);
+    let mut last_meta = None;
+    for component in reference
+        .split(['/', '\\'])
+        .filter(|c| !c.is_empty() && *c != ".")
+    {
+        current.push(component);
+        let meta = fs::symlink_metadata(&current).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        last_meta = Some(meta);
+    }
+    let meta = last_meta?;
+    meta.file_type().is_file().then_some((current, meta))
+}
+
+fn reference_resolves(root: &str, reference: &str) -> bool {
+    confined_file(root, reference).is_some()
+}
+
+/// Check the references found in `text` plus an optional explicit `file_path`.
+/// Returns `None` when the node mentions no checkable local reference.
+pub fn compute_provenance(
+    root_path: Option<&str>,
+    text: &str,
+    file_path: Option<&str>,
+) -> Option<Provenance> {
+    let mut refs = extract_inline_refs(text);
+    if let Some(fp) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = fp.replace('\\', "/");
+        let normalized = normalized.trim_start_matches("./").to_string();
+        let valid = !normalized.is_empty()
+            && !normalized.contains('\0')
+            && !normalized.contains(':')
+            && !normalized.starts_with('/')
+            && !normalized.split('/').any(|c| c == ".." || c.is_empty())
+            && normalized.chars().any(|c| c.is_ascii_alphabetic());
+        if valid && !refs.contains(&normalized) {
+            refs.push(normalized);
+        }
+    }
+    refs.sort();
+    refs.dedup();
+    refs.truncate(MAX_REFS);
+    if refs.is_empty() {
+        return None;
+    }
+    let mut dead_refs = Vec::new();
+    match root_path {
+        Some(root) if !root.is_empty() => {
+            for reference in &refs {
+                if !reference_resolves(root, reference) {
+                    dead_refs.push(reference.clone());
+                }
+            }
+        }
+        _ => dead_refs = refs.clone(),
+    }
+    Some(Provenance {
+        grade: if dead_refs.is_empty() {
+            "resolved".to_string()
+        } else {
+            "unverifiable".to_string()
+        },
+        refs: refs.len(),
+        dead_refs,
+    })
+}
+
+fn fingerprint_path(
+    root: Option<&str>,
+    file_path: &str,
+) -> Option<(std::path::PathBuf, fs::Metadata)> {
+    let root = root.filter(|s| !s.is_empty())?;
+    let (path, meta) = confined_file(root, file_path)?;
+    (meta.len() <= MAX_FINGERPRINT_BYTES).then_some((path, meta))
+}
+
+fn mtime_ns(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// BLAKE3 fingerprint of a regular file inside the project workspace, prefixed
+/// with its size and mtime so unchanged files can be verified from metadata
+/// alone. Returns `None` when missing, a symlink, or larger than the cap.
+pub fn file_fingerprint(root_path: Option<&str>, file_path: &str) -> Option<String> {
+    let (path, meta) = fingerprint_path(root_path, file_path)?;
+    let bytes = fs::read(&path).ok()?;
+    Some(format!(
+        "v1:{}:{}:{}",
+        meta.len(),
+        mtime_ns(&meta),
+        full_hash(&bytes)
+    ))
+}
+
+fn stored_metadata(stored: &str) -> Option<(u64, u128, &str)> {
+    let mut parts = stored.splitn(4, ':');
+    let version = parts.next()?;
+    if version != "v1" {
+        return None;
+    }
+    let len = parts.next()?.parse::<u64>().ok()?;
+    let mtime = parts.next()?.parse::<u128>().ok()?;
+    let hash = parts.next()?;
+    Some((len, mtime, hash))
+}
+
+/// True when a stored fingerprint no longer matches the file on disk (or the
+/// file can no longer be fingerprinted). Nodes without a stored fingerprint are
+/// never reported stale. Unchanged size+mtime avoids re-reading the file; when
+/// metadata differs the content hash is compared so a pure touch is not stale.
+pub fn file_changed(root_path: Option<&str>, file_path: &str, stored: &str) -> bool {
+    let Some((path, meta)) = fingerprint_path(root_path, file_path) else {
+        return true;
+    };
+    if let Some((len, mtime, stored_hash)) = stored_metadata(stored) {
+        if meta.len() == len && mtime_ns(&meta) == mtime {
+            return false;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            return true;
+        };
+        return full_hash(&bytes) != stored_hash;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_only_path_like_backtick_tokens() {
+        let text = "Check `src/lib.rs`, `crates/core/src/store.rs:42-51`, \
+                    `https://example.com/a.rs`, `--flag`, `value`, and `foo/bar`.";
+        let refs = extract_inline_refs(text);
+        assert_eq!(
+            refs,
+            vec![
+                "crates/core/src/store.rs".to_string(),
+                "foo/bar".to_string(),
+                "src/lib.rs".to_string()
+            ]
+        );
+        assert!(extract_inline_refs("`not a path` `std::fs`").is_empty());
+    }
+
+    #[test]
+    fn explicit_file_path_uses_the_same_confinement_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        fs::write(dir.path().join("ok.rs"), "pub fn ok(){}").unwrap();
+        assert!(compute_provenance(Some(&root), "", Some("../outside.rs")).is_none());
+        assert!(compute_provenance(Some(&root), "", Some("/etc/passwd")).is_none());
+        assert!(compute_provenance(Some(&root), "", Some("C:/Windows/x.rs")).is_none());
+        assert!(compute_provenance(Some(&root), "", Some("ok.rs\0")).is_none());
+        let good = compute_provenance(Some(&root), "", Some("ok.rs")).unwrap();
+        assert_eq!(good.grade, "resolved");
+    }
+
+    #[test]
+    fn resolves_existing_and_reports_dead_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn ok() {}").unwrap();
+        let ok = compute_provenance(
+            Some(&root.to_string_lossy()),
+            "Uses `src/lib.rs` and `src/lib.rs:3`.",
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.grade, "resolved");
+        assert_eq!(ok.refs, 1);
+        assert!(ok.dead_refs.is_empty());
+        let bad = compute_provenance(
+            Some(&root.to_string_lossy()),
+            "Uses `src/lib.rs` and `src/missing.rs`.",
+            None,
+        )
+        .unwrap();
+        assert_eq!(bad.grade, "unverifiable");
+        assert_eq!(bad.dead_refs, vec!["src/missing.rs".to_string()]);
+        assert!(compute_provenance(Some(&root.to_string_lossy()), "plain text", None).is_none());
+    }
+}

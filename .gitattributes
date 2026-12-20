@@ -1,0 +1,4 @@
+* text=auto
+plugins/opencode/cortex/index.js text eol=lf
+plugins/opencode/cortex/manifest.json text eol=lf
+*.rs text eol=lf

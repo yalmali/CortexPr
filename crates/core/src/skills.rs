@@ -854,6 +854,7 @@ fn file_stat(meta: &fs::Metadata) -> FileStat {
     }
     #[cfg(not(unix))]
     {
+        use std::time::UNIX_EPOCH;
         let mtime_ns = meta
             .modified()
             .ok()

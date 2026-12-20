@@ -23,7 +23,7 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
 }
 
 #[test]
-fn golden_v1_v3_v5_v6_databases_migrate_to_v7_with_backup() {
+fn golden_v1_v3_v5_v6_v7_databases_migrate_to_v9_with_backup() {
     for version in ["v1", "v3", "v5", "v6", "v7"] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -31,6 +31,15 @@ fn golden_v1_v3_v5_v6_databases_migrate_to_v7_with_backup() {
         {
             let conn = Connection::open(data.join("cortex.db")).unwrap();
             conn.execute_batch(&fixture_sql(version)).unwrap();
+            // Seed one active and one terminal-status legacy node so v9 backfill
+            // is non-vacuous on every golden fixture.
+            conn.execute_batch(
+                "INSERT INTO nodes(id, project_id, kind, title, content, status, content_hash, tags, meta, importance, access_count, created_at, updated_at)
+                 VALUES
+                   ('n_00000000000000a1', 'p_0000000000000001', 'decision', 'Active legacy node', 'active legacy content', 'accepted', 'hash-active', '[]', '{}', 0.5, 0, 1700000000000, 1700000000000),
+                   ('n_00000000000000b2', 'p_0000000000000001', 'decision', 'Terminal legacy node', 'superseded legacy content', 'superseded', 'hash-terminal', '[]', '{}', 0.5, 0, 1700000000000, 1700000005000);",
+            )
+            .unwrap();
         }
         let store = Store::open(&CorePaths::new(&data))
             .unwrap_or_else(|e| panic!("{version} golden DB migration failed: {e}"));
@@ -38,7 +47,7 @@ fn golden_v1_v3_v5_v6_databases_migrate_to_v7_with_backup() {
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_version, 8, "{version}");
+        assert_eq!(user_version, 9, "{version}");
         let integrity: String = store
             .conn()
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
@@ -66,6 +75,60 @@ fn golden_v1_v3_v5_v6_databases_migrate_to_v7_with_backup() {
         assert!(table_has_column(store.conn(), "roll_decisions", "actor"));
         assert!(table_has_column(store.conn(), "roll_decisions", "session"));
         assert!(table_has_column(store.conn(), "roll_decisions", "task"));
+        // v9 provenance/freshness and bitemporal columns exist and are backfilled.
+        for col in ["provenance", "file_fingerprint", "valid_from", "valid_to"] {
+            assert!(
+                table_has_column(store.conn(), "nodes", col),
+                "{version}: missing nodes.{col}"
+            );
+        }
+        let bad_valid_from: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE valid_from = 0 OR valid_from IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            bad_valid_from, 0,
+            "{version}: valid_from must be backfilled"
+        );
+        let active_window: (i64, Option<i64>) = store
+            .conn()
+            .query_row(
+                "SELECT valid_from, valid_to FROM nodes WHERE id = 'n_00000000000000a1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            active_window,
+            (1700000000000, None),
+            "{version}: active window"
+        );
+        let terminal_window: (i64, Option<i64>) = store
+            .conn()
+            .query_row(
+                "SELECT valid_from, valid_to FROM nodes WHERE id = 'n_00000000000000b2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            terminal_window,
+            (1700000000000, Some(1700000005000)),
+            "{version}: terminal status must close valid_to at updated_at"
+        );
+        // Retired legacy node is excluded from retrieval but still readable by id.
+        let hits = store
+            .hybrid_search("p_0000000000000001", "legacy content", None, 10)
+            .unwrap();
+        assert!(
+            hits.iter().all(|h| h.node.id != "n_00000000000000b2"),
+            "{version}: terminal node leaked into search"
+        );
+        assert!(store.get_node("n_00000000000000b2").unwrap().is_some());
         if version == "v6" {
             let (actor, session, task, text): (String, String, Option<String>, String) = store
                 .conn()

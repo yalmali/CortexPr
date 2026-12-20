@@ -189,6 +189,39 @@ pub struct Node {
     pub access_count: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Local reference check recorded at write/update time. `None` for legacy
+    /// nodes and for nodes without checkable local references.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<crate::provenance::Provenance>,
+    /// BLAKE3 fingerprint of the linked workspace file at write time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_fingerprint: Option<String>,
+    /// Bitemporal validity window: when the node became valid/known and when it
+    /// stopped being active (`None` while active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<i64>,
+}
+
+/// Statuses that retire a node from active retrieval. The row and its history
+/// stay in SQLite; only its validity window closes.
+pub fn status_is_invalid(status: &str) -> bool {
+    matches!(status, "superseded" | "refuted" | "rejected" | "missing")
+}
+
+/// Reserved sensitivity convention: nodes tagged `secret` (case-insensitive)
+/// are never auto-included in context packs; explicit search can still find
+/// them for an authorized local caller.
+pub fn tags_mark_secret(tags: &[String]) -> bool {
+    tags.iter().any(|t| {
+        let t = t.trim().to_ascii_lowercase();
+        t == "secret" || t == "sensitivity:secret"
+    })
+}
+
+pub fn node_is_secret(node: &Node) -> bool {
+    tags_mark_secret(&node.tags)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +321,9 @@ pub struct SearchHit {
     pub score: f32,
     pub lexical: f32,
     pub semantic: f32,
+    /// Present (`true`) only when the linked workspace file changed since save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

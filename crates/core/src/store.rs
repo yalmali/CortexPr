@@ -15,7 +15,7 @@ use crate::error::{CortexError, Result};
 use crate::ids::{full_hash, new_id, short_hash};
 use crate::model::{
     Edge, Node, NodeKind, Project, ProjectStats, RememberInput, RememberOutcome, SearchHit,
-    SimilarNode, default_confidence, validate_relation, validate_status,
+    SimilarNode, default_confidence, status_is_invalid, validate_relation, validate_status,
 };
 use crate::redact::redact_secrets;
 use crate::util::{collapse_ws, estimate_tokens, now_ms, short_title, truncate_chars};
@@ -70,7 +70,11 @@ CREATE TABLE IF NOT EXISTS nodes (
     importance REAL NOT NULL DEFAULT 0.5,
     access_count INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    provenance TEXT,
+    file_fingerprint TEXT,
+    valid_from INTEGER NOT NULL DEFAULT 0,
+    valid_to INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_nodes_project_kind ON nodes(project_id, kind);
 CREATE INDEX IF NOT EXISTS idx_nodes_hash ON nodes(project_id, content_hash);
@@ -468,7 +472,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 8;
+        const SCHEMA_VERSION: i64 = 9;
         let initial = self.read_user_version()?;
         if initial > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -531,7 +535,7 @@ impl Store {
 
     /// Runs inside an open IMMEDIATE transaction; returns the pre-migration version.
     fn migrate_locked(&self) -> Result<i64> {
-        const SCHEMA_VERSION: i64 = 8;
+        const SCHEMA_VERSION: i64 = 9;
         let version = self.read_user_version()?;
         if version > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -666,6 +670,34 @@ impl Store {
                  );",
             )?;
             self.rebuild_node_fts_folded()?;
+        }
+        // v9: provenance/freshness and bitemporal validity windows.
+        for (col, ddl) in [
+            (
+                "provenance",
+                "ALTER TABLE nodes ADD COLUMN provenance TEXT;",
+            ),
+            (
+                "file_fingerprint",
+                "ALTER TABLE nodes ADD COLUMN file_fingerprint TEXT;",
+            ),
+            (
+                "valid_from",
+                "ALTER TABLE nodes ADD COLUMN valid_from INTEGER NOT NULL DEFAULT 0;",
+            ),
+            ("valid_to", "ALTER TABLE nodes ADD COLUMN valid_to INTEGER;"),
+        ] {
+            if !table_has_column(&self.conn, "nodes", col)? {
+                self.conn.execute_batch(ddl)?;
+            }
+        }
+        if version < 9 {
+            self.conn.execute_batch(
+                "UPDATE nodes SET valid_from = created_at WHERE valid_from = 0;
+                 UPDATE nodes SET valid_to = updated_at
+                  WHERE valid_to IS NULL
+                    AND status IN ('superseded', 'refuted', 'rejected', 'missing');",
+            )?;
         }
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
@@ -1034,6 +1066,8 @@ impl Store {
         let kind = NodeKind::parse(&kind_str).unwrap_or(NodeKind::Note);
         let tags_json: String = row.get(11)?;
         let meta_json: String = row.get(12)?;
+        let provenance_json: Option<String> = row.get(17)?;
+        let valid_from: i64 = row.get(19)?;
         Ok(Node {
             id: row.get(0)?,
             project_id: row.get(1)?,
@@ -1052,10 +1086,16 @@ impl Store {
             access_count: row.get(14)?,
             created_at: row.get(15)?,
             updated_at: row.get(16)?,
+            provenance: provenance_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok()),
+            file_fingerprint: row.get(18)?,
+            valid_from: (valid_from > 0).then_some(valid_from),
+            valid_to: row.get(20)?,
         })
     }
 
-    const NODE_COLS: &'static str = "id, project_id, kind, title, content, summary, status, confidence, source_url, file_path, content_hash, tags, meta, importance, access_count, created_at, updated_at";
+    const NODE_COLS: &'static str = "id, project_id, kind, title, content, summary, status, confidence, source_url, file_path, content_hash, tags, meta, importance, access_count, created_at, updated_at, provenance, file_fingerprint, valid_from, valid_to";
 
     pub fn get_node(&self, id: &str) -> Result<Option<Node>> {
         self.conn
@@ -1076,6 +1116,25 @@ impl Store {
             return Err(CortexError::NotFound(format!("node {id}")));
         }
         Ok(node)
+    }
+
+    /// True when the node has a stored file fingerprint for `file_path` and the
+    /// workspace file no longer matches it (or can no longer be fingerprinted).
+    pub fn node_file_stale(&self, project_id: &str, node: &Node) -> bool {
+        let root = self
+            .require_project(project_id)
+            .ok()
+            .and_then(|p| p.root_path);
+        Self::node_file_stale_with_root(root.as_deref(), node)
+    }
+
+    pub fn node_file_stale_with_root(root: Option<&str>, node: &Node) -> bool {
+        let (Some(file_path), Some(stored)) =
+            (node.file_path.as_deref(), node.file_fingerprint.as_deref())
+        else {
+            return false;
+        };
+        crate::provenance::file_changed(root, file_path, stored)
     }
 
     pub fn all_nodes(&self, project_id: &str) -> Result<Vec<Node>> {
@@ -1361,14 +1420,38 @@ impl Store {
             new_tags.sort();
             new_tags.dedup();
             let now = now_ms();
+            let closed_valid_to =
+                status_is_invalid(&new_status).then(|| existing_node.valid_to.unwrap_or(now));
+            let file_path_effective = existing_node.file_path.clone().or(file_path.clone());
+            let provenance_json = crate::provenance::compute_provenance(
+                project.root_path.as_deref(),
+                &format!("{}\n{}", existing_node.title, existing_node.content),
+                file_path_effective.as_deref(),
+            )
+            .map(|p| serde_json::to_string(&p))
+            .transpose()?;
+            let file_fingerprint = file_path_effective
+                .as_deref()
+                .and_then(|fp| {
+                    crate::provenance::file_fingerprint(project.root_path.as_deref(), fp)
+                })
+                .or_else(|| {
+                    (existing_node.file_path == file_path_effective)
+                        .then(|| existing_node.file_fingerprint.clone())
+                        .flatten()
+                });
             self.conn.execute(
-                "UPDATE nodes SET status = ?1, confidence = ?2, source_url = ?3, tags = ?4, updated_at = ?5, access_count = access_count + 1 WHERE id = ?6",
+                "UPDATE nodes SET status = ?1, confidence = ?2, source_url = ?3, tags = ?4, updated_at = ?5, valid_to = ?6, provenance = ?7, file_fingerprint = ?8, file_path = COALESCE(file_path, ?9), access_count = access_count + 1 WHERE id = ?10",
                 params![
                     new_status,
                     new_confidence,
                     new_source,
                     serde_json::to_string(&new_tags)?,
                     now,
+                    closed_valid_to,
+                    provenance_json,
+                    file_fingerprint,
+                    file_path_effective,
                     existing_id
                 ],
             )?;
@@ -1389,6 +1472,17 @@ impl Store {
         let importance = default_importance(kind, &status);
         let tags_json = serde_json::to_string(&tags)?;
         let meta_json = serde_json::to_string(&meta)?;
+        let provenance_json = crate::provenance::compute_provenance(
+            project.root_path.as_deref(),
+            &format!("{title}\n{content}"),
+            file_path.as_deref(),
+        )
+        .map(|p| serde_json::to_string(&p))
+        .transpose()?;
+        let file_fingerprint = file_path
+            .as_deref()
+            .and_then(|fp| crate::provenance::file_fingerprint(project.root_path.as_deref(), fp));
+        let initial_valid_to = status_is_invalid(&status).then_some(now);
         let embed_input = format!(
             "{title}\n{}\n{}\n{}",
             summary.clone().unwrap_or_default(),
@@ -1421,12 +1515,13 @@ impl Store {
 
         let tx = self.conn.unchecked_transaction()?;
         let seq: i64 = tx.query_row(
-            "INSERT INTO nodes(id, seq, project_id, kind, title, content, summary, status, confidence, source_url, file_path, content_hash, tags, meta, importance, access_count, created_at, updated_at)
-             VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM nodes), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?15)
+            "INSERT INTO nodes(id, seq, project_id, kind, title, content, summary, status, confidence, source_url, file_path, content_hash, tags, meta, importance, access_count, created_at, updated_at, provenance, file_fingerprint, valid_from, valid_to)
+             VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM nodes), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?15, ?16, ?17, ?15, ?18)
              RETURNING seq",
             params![
                 id, project_id, kind.as_str(), title, content, summary, status, confidence,
-                source_url, file_path, content_hash, tags_json, meta_json, importance, now
+                source_url, file_path, content_hash, tags_json, meta_json, importance, now,
+                provenance_json, file_fingerprint, initial_valid_to
             ],
             |r| r.get(0),
         )?;
@@ -1726,6 +1821,19 @@ impl Store {
             .as_bytes(),
         );
         let now = now_ms();
+        let project = self.require_project(project_id)?;
+        let provenance_json = crate::provenance::compute_provenance(
+            project.root_path.as_deref(),
+            &format!("{title_final}\n{content_final}"),
+            node.file_path.as_deref(),
+        )
+        .map(|p| serde_json::to_string(&p))
+        .transpose()?;
+        let valid_to = if status_is_invalid(&status_final) {
+            node.valid_to.or(Some(now))
+        } else {
+            None
+        };
         let tx = self.conn.unchecked_transaction()?;
         let seq: i64 = tx.query_row(
             "SELECT seq FROM nodes WHERE id = ?1 AND project_id = ?2",
@@ -1733,11 +1841,12 @@ impl Store {
             |r| r.get(0),
         )?;
         tx.execute(
-            "UPDATE nodes SET title = ?1, content = ?2, summary = ?3, status = ?4, confidence = ?5, tags = ?6, updated_at = ?7, content_hash = ?8 WHERE id = ?9 AND project_id = ?10",
+            "UPDATE nodes SET title = ?1, content = ?2, summary = ?3, status = ?4, confidence = ?5, tags = ?6, updated_at = ?7, content_hash = ?8, provenance = ?9, valid_to = ?10 WHERE id = ?11 AND project_id = ?12",
             params![
                 title_final, content_final, summary_text, status_final,
                 confidence.unwrap_or(node.confidence.unwrap_or(0.5)),
-                serde_json::to_string(&tags_final)?, now, content_hash, node_id, project_id
+                serde_json::to_string(&tags_final)?, now, content_hash, provenance_json, valid_to,
+                node_id, project_id
             ],
         )?;
         tx.execute("DELETE FROM node_fts WHERE rowid = ?1", params![seq])?;
@@ -1809,14 +1918,16 @@ impl Store {
         let mut stmt = match self.conn.prepare(
             "SELECT nodes.id, bm25(node_fts) FROM node_fts JOIN nodes ON nodes.seq = node_fts.rowid
              WHERE node_fts MATCH ?1 AND nodes.project_id = ?2
+               AND (nodes.valid_to IS NULL OR nodes.valid_to > ?4)
              ORDER BY bm25(node_fts) LIMIT ?3",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let rows = stmt.query_map(params![match_expr, project_id, limit as i64], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-        });
+        let rows = stmt.query_map(
+            params![match_expr, project_id, limit as i64, now_ms()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+        );
         let mut scored: Vec<(String, f64)> = match rows {
             Ok(iter) => iter
                 .filter_map(|r| r.ok())
@@ -1860,7 +1971,8 @@ impl Store {
         kind: Option<NodeKind>,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        self.require_project(project_id)?;
+        let project = self.require_project(project_id)?;
+        let root_path = project.root_path;
         let query = query.trim();
         if query.is_empty() {
             return Err(CortexError::invalid("query must not be empty"));
@@ -1890,13 +2002,14 @@ impl Store {
         // Stream lightweight rows + raw (quantized) embedding blobs; score the
         // blob directly without decoding to Vec<f32> or loading full nodes.
         let mut raw: Vec<(String, f32, f32)> = Vec::new();
+        let now = now_ms();
         if let Some(want_kind) = kind {
             let mut stmt = self.conn.prepare(
                 "SELECT n.id, n.kind, e.dim, e.vector FROM nodes n
                  LEFT JOIN embeddings e ON e.node_id = n.id
-                 WHERE n.project_id = ?1",
+                 WHERE n.project_id = ?1 AND (n.valid_to IS NULL OR n.valid_to > ?2)",
             )?;
-            let rows = stmt.query_map(params![project_id], |r| {
+            let rows = stmt.query_map(params![project_id, now], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1925,9 +2038,9 @@ impl Store {
             let mut stmt = self.conn.prepare(
                 "SELECT n.id, e.dim, e.vector FROM nodes n
                  LEFT JOIN embeddings e ON e.node_id = n.id
-                 WHERE n.project_id = ?1",
+                 WHERE n.project_id = ?1 AND (n.valid_to IS NULL OR n.valid_to > ?2)",
             )?;
-            let rows = stmt.query_map(params![project_id], |r| {
+            let rows = stmt.query_map(params![project_id, now], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<i64>>(1)?,
@@ -1982,13 +2095,25 @@ impl Store {
         });
         scored.truncate(limit);
         let mut hits = Vec::with_capacity(scored.len());
+        let mut stale_cache: HashMap<(String, String), bool> = HashMap::new();
         for (id, score, lexical, semantic) in scored {
             if let Ok(node) = self.get_node_scoped(project_id, &id) {
+                let stale = match (node.file_path.as_deref(), node.file_fingerprint.as_deref()) {
+                    (Some(fp), Some(stored)) => {
+                        let key = (fp.to_string(), stored.to_string());
+                        let changed = *stale_cache.entry(key).or_insert_with(|| {
+                            crate::provenance::file_changed(root_path.as_deref(), fp, stored)
+                        });
+                        changed.then_some(true)
+                    }
+                    _ => None,
+                };
                 hits.push(SearchHit {
                     node,
                     score,
                     lexical,
                     semantic,
+                    stale,
                 });
             }
         }

@@ -2608,6 +2608,9 @@ fn print_hits(hits: &[SearchHit]) {
         if let Some(url) = &n.source_url {
             println!("   source: {url}");
         }
+        if hit.stale == Some(true) {
+            println!("   STALE: linked file changed since saved");
+        }
     }
 }
 

@@ -46,9 +46,31 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Canonicalise text line endings to LF before hashing or writing the embedded
+/// plugin. Git on Windows may check out `index.js` with CRLF (`core.autocrlf`);
+/// without normalisation the embedded bytes no longer match the LF-pinned hash.
+pub fn normalize_lf_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            out.push(b'\n');
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Verify the embedded plugin source against the pinned hash and manifest.
 pub fn verify_embedded_plugin() -> Result<()> {
-    let actual = sha256_hex(OPENCODE_PLUGIN_SOURCE.as_bytes());
+    let actual = sha256_hex(&normalize_lf_bytes(OPENCODE_PLUGIN_SOURCE.as_bytes()));
     if actual != OPENCODE_PLUGIN_SHA256 {
         return Err(CortexError::security(format!(
             "embedded OpenCode plugin hash mismatch: expected {OPENCODE_PLUGIN_SHA256}, got {actual}"
@@ -132,7 +154,7 @@ pub fn installed_plugin_status(paths: &IntegrationPaths) -> PluginInstallStatus 
         return status;
     }
     let found = match fs::read(&entry) {
-        Ok(bytes) => sha256_hex(&bytes),
+        Ok(bytes) => sha256_hex(&normalize_lf_bytes(&bytes)),
         Err(e) => {
             status.state = "tampered".into();
             status.detail = format!("cannot read plugin entry: {e}");
@@ -192,10 +214,14 @@ pub fn install_opencode_plugin(paths: &IntegrationPaths) -> Result<PluginInstall
     fs::create_dir_all(parent)?;
     let _lock = acquire_lock(parent)?;
     fs::create_dir_all(&dir)?;
-    write_private_atomic(&entry, OPENCODE_PLUGIN_SOURCE.as_bytes())?;
-    write_private_atomic(&manifest, OPENCODE_PLUGIN_MANIFEST.as_bytes())?;
+    let source_lf = normalize_lf_bytes(OPENCODE_PLUGIN_SOURCE.as_bytes());
+    write_private_atomic(&entry, &source_lf)?;
+    write_private_atomic(
+        &manifest,
+        &normalize_lf_bytes(OPENCODE_PLUGIN_MANIFEST.as_bytes()),
+    )?;
     let written = fs::read(&entry)?;
-    let written_hash = sha256_hex(&written);
+    let written_hash = sha256_hex(&normalize_lf_bytes(&written));
     if written_hash != OPENCODE_PLUGIN_SHA256 {
         return Err(CortexError::security(format!(
             "written plugin hash mismatch: expected {OPENCODE_PLUGIN_SHA256}, got {written_hash}"
