@@ -2,13 +2,17 @@
 # Cortex local security gate. Runs dependency audits, format/lint, adversarial
 # security tests, frontend dangerous-sink scan, Tauri CSP/capability checks and
 # a tracked-file secret scan. Read-only: uses no real user config or DB.
+# Usage: security-check.sh [quick]   "quick" runs the fast repo checks (5-7)
+# only — no network, no cargo — and is wired into CI as the fast gate job.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
+QUICK="${1:-}"
 
 section() { printf '\n== %s ==\n' "$1"; }
 
+if [ "$QUICK" != "quick" ]; then
 section "1/7 fmt + clippy"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
@@ -21,6 +25,7 @@ npm --prefix apps/desktop audit --omit=dev
 
 section "4/7 adversarial security test suite"
 cargo test -p cortex-core --test security
+fi
 
 section "5/7 frontend dangerous-sink scan"
 if rg -n "dangerouslySetInnerHTML|innerHTML\s*=|eval\(|new Function\(|document\.write\(|window\.open\(" apps/desktop/src --glob '!mock.ts'; then
@@ -48,17 +53,36 @@ if "script-src 'self' 'unsafe-inline'" in csp or "unsafe-eval" in csp:
 caps = list(pathlib.Path("crates/gui/capabilities").glob("*.json"))
 if not caps:
     sys.exit("no Tauri capability files found")
+# desktop_gate contract (see crates/core/tests/desktop_gate.rs): core:default
+# plus exactly one `allow-<command>` (kebab-case) per registered command in
+# crates/gui/commands.txt. No other permission namespaces (no shell/fs/http...).
+cmds = {c.strip().replace("_", "-")
+        for c in pathlib.Path("crates/gui/commands.txt").read_text().splitlines()
+        if c.strip()}
+if not cmds:
+    sys.exit("crates/gui/commands.txt is empty")
 for cap_path in caps:
     cap = json.loads(cap_path.read_text())
     perms = cap.get("permissions", [])
-    if perms != ["core:default"]:
-        sys.exit(f"unexpected Tauri permissions in {cap_path}: {perms}")
+    if perms.count("core:default") != 1:
+        sys.exit(f"core:default must be present exactly once in {cap_path}: {perms}")
+    allow = {p[len("allow-"):] for p in perms if p.startswith("allow-")}
+    others = [p for p in perms if p != "core:default" and not p.startswith("allow-")]
+    if others:
+        sys.exit(f"unexpected permission namespaces in {cap_path}: {others}")
+    if allow != cmds:
+        sys.exit(
+            f"capability allow-* drift in {cap_path}: "
+            f"missing={sorted(cmds - allow)} extra={sorted(allow - cmds)}"
+        )
     if cap.get("windows") != ["main"]:
         sys.exit(f"unexpected Tauri windows in {cap_path}: {cap.get('windows')}")
-print("CSP strict (style-src inline only) and capability is core:default on main window")
+print(f"CSP strict (style-src inline only); capabilities = core:default + exactly the "
+      f"{len(cmds)} allow-* commands on the main window")
 PY
-# Ensure no shell/fs/http Tauri plugins are linked.
-if rg -n "tauri-plugin-(shell|fs|http|process)|@tauri-apps/plugin-(shell|fs|http|process)" crates apps/desktop/package.json apps/desktop/src; then
+# Ensure no shell/fs/http Tauri plugins are linked. (desktop_gate.rs is exempt:
+# it *lists* the forbidden names as negative assertions; it has no dependencies.)
+if rg -n "tauri-plugin-(shell|fs|http|process)|@tauri-apps/plugin-(shell|fs|http|process)" crates apps/desktop/package.json apps/desktop/src --glob '!crates/core/tests/desktop_gate.rs'; then
   echo "ERROR: unexpected Tauri plugin dependency" >&2
   exit 1
 fi
