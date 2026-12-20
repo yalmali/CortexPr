@@ -2,6 +2,16 @@
 
 All notable changes to Cortex (working title) are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows SemVer once v1.0 is reached.
 
+## [Unreleased] — Safe rollback (20 Dec 2026)
+
+- **Broad-root guard:** checkpoint, preview and rollback refuse the filesystem/drive root, the home folder and any folder containing it (an MCP host started from `~` or `/` could otherwise delete unrelated personal files on a failed `verify`).
+- **Only truly new files are deleted:** a file missing from the checkpoint manifest is removed only if its last change (Unix ctime/mtime, Windows created/modified) is at or after the checkpoint (2 s tolerance); older files (e.g. previously git-ignored) are retained with a warning.
+- **Rollback preview:** `Store::preview_rollback`; `cortex checkpoint rollback <id>` is now a dry run listing files to restore/remove, `--yes` applies.
+- **Status hints:** `fact`+`hypothesis` / `claim`+`unverified` errors suggest the right kind/status; SKILL.md says `fact: unverified, claim: hypothesis`.
+- **Code index:** recently modified files (< 3 s) are re-hashed even when size+mtime match, fixing missed same-size rapid edits on every platform (flaky `rapid_same_size_edit_is_reindexed`).
+- **Turkish detection:** English contractions (`I've`, `we've`) no longer classify text as Turkish.
+- Tests: `rollback_safety.rs` (3).
+
 ## [Unreleased] — Phase 7: ecosystem adoptions (20 Dec 2026)
 
 - **Schema v9 (migration):** `nodes.provenance`, `nodes.file_fingerprint`, `nodes.valid_from`, `nodes.valid_to`; legacy rows get `valid_from = created_at` and terminal-status rows get `valid_to = updated_at`. Pre-migration backup, `BEGIN IMMEDIATE` retry and store-too-new refusal unchanged.
