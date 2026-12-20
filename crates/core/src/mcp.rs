@@ -630,8 +630,43 @@ fn tool_result(text: String, is_error: bool) -> Value {
     })
 }
 
+fn tool_result_structured(text: String, is_error: bool, structured: Value) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error,
+        "structuredContent": structured
+    })
+}
+
+/// Structured machine-readable companion to the text error. The text shape
+/// is unchanged; `allowed` is populated for kind-specific status validation
+/// so an agent can retry without regex-reading prose.
+fn structured_for_error(msg: &str, err: &CortexError) -> Value {
+    let code = match err {
+        CortexError::Conflict(_) => "conflict",
+        CortexError::Validation(_) => "validation_error",
+        CortexError::InvalidInput(_) => "invalid_arguments",
+        CortexError::NotFound(_) => "not_found",
+        CortexError::Security(_) | CortexError::PathEscape(_) => "security_error",
+        _ => "tool_error",
+    };
+    let mut structured = json!({ "code": code, "hint": msg });
+    if let Some((_, allowed)) = msg.split_once("; allowed: ") {
+        let values: Vec<&str> = allowed.split(',').map(str::trim).collect();
+        structured["code"] = json!("invalid_status");
+        structured["allowed"] = json!(values);
+    }
+    structured
+}
+
+fn tool_error_ex(msg: &str, structured: Value) -> Value {
+    tool_result_structured(format!("Error: {msg}"), true, structured)
+}
+
 fn tool_error(msg: impl AsRef<str>) -> Value {
-    tool_result(format!("Error: {}", msg.as_ref()), true)
+    let msg = msg.as_ref();
+    let structured = json!({ "code": "tool_error", "hint": msg });
+    tool_error_ex(msg, structured)
 }
 
 fn parse_args<T: for<'de> Deserialize<'de>>(args: Option<Value>) -> std::result::Result<T, String> {
@@ -1499,15 +1534,20 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
     };
     match result {
         Ok(text) => tool_result(text, false),
-        Err(CortexError::Conflict(conflict)) => tool_result(
+        Err(CortexError::Conflict(conflict)) => tool_result_structured(
             serde_json::to_string(&json!({
                 "error": "conflict",
                 "conflict": conflict.as_ref(),
             }))
             .unwrap_or_else(|_| conflict.message.clone()),
             true,
+            json!({ "code": "conflict", "conflict": conflict.as_ref() }),
         ),
-        Err(e) => tool_error(e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            let structured = structured_for_error(&msg, &e);
+            tool_error_ex(&msg, structured)
+        }
     }
 }
 
@@ -2117,5 +2157,66 @@ mod tests {
             .expect("batch savings event");
         assert_eq!(cat.label, crate::savings::LABEL_POTENTIAL);
         assert_eq!(cat.used_tokens, estimate_tokens(text) as i64);
+    }
+
+    #[test]
+    fn flow4_skill_router_is_compact_and_protocol_resource_matches() {
+        eprintln!("FLOW-4 SKILL.md: {} chars", SKILL_MD.len());
+        assert!(
+            SKILL_MD.len() <= 2_000,
+            "SKILL.md too big: {}",
+            SKILL_MD.len()
+        );
+        assert!(
+            estimate_tokens(SKILL_MD) <= 500,
+            "SKILL.md too many tokens: {}",
+            estimate_tokens(SKILL_MD)
+        );
+        for marker in [
+            "context_pack",
+            "remember",
+            "search",
+            "link",
+            "checkpoint",
+            "verify",
+            "hygiene",
+            "measured-in-process",
+            "potential",
+            "observed-billed",
+            "cortex://protocol",
+        ] {
+            assert!(SKILL_MD.contains(marker), "router lost marker: {marker}");
+        }
+        let (_dir, store, pid) = test_store();
+        let resp = handle_rpc(
+            &store,
+            &pid,
+            &json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"cortex://protocol"}}),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(
+            resp["result"]["contents"][0]["text"].as_str().unwrap(),
+            SKILL_MD
+        );
+    }
+
+    #[test]
+    fn err1_validation_error_has_structured_allowed_list() {
+        let (_dir, store, pid) = test_store();
+        let resp = handle_rpc(
+            &store,
+            &pid,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remember","arguments":{"kind":"decision","title":"T","content":"C","status":"bogus"}}}),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("invalid status 'bogus'"), "{text}");
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(sc["code"], "invalid_status", "{sc}");
+        assert_eq!(sc["allowed"], json!(["proposed", "accepted", "superseded"]));
+        assert!(sc["hint"].as_str().unwrap().contains("bogus"));
     }
 }
