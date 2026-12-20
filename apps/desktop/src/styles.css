@@ -6752,3 +6752,36 @@ kbd {
     grid-template-columns: 1fr;
   }
 }
+
+/* UX-A11Y-LIST: accessible brain node list fallback */
+.brain-node-list {
+  position: absolute;
+  left: 16px;
+  bottom: 76px;
+  z-index: 25;
+  width: min(420px, 90vw);
+  max-height: 46vh;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.brain-node-list-count { margin: 2px 6px 6px; font-size: 12px; color: var(--muted); }
+.brain-node-option {
+  display: flex; gap: 8px; align-items: baseline; text-align: left;
+  padding: 6px 8px; border-radius: 8px; background: transparent; border: 0;
+  color: var(--text-1); font: inherit; font-size: 13px; cursor: pointer;
+}
+.brain-node-option:hover, .brain-node-option:focus-visible { background: var(--bg-2); outline: 2px solid var(--accent); }
+.brain-node-option.is-selected { background: var(--bg-2); }
+.brain-node-option-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* UX-RESPONSIVE: icon-rail sidebar below 900px */
+@media (max-width: 900px) {
+  .sidebar { width: 64px; padding: 14px 8px; }
+  .brand-text, .nav-group-label, .nav-item span, .project-switcher .ps-name, .project-switcher .ps-path { display: none; }
+  .nav-item { justify-content: center; padding: 10px 0; }
+  .lang-toggle { flex-direction: column; }
+  .app-main { min-width: 0; }
+}

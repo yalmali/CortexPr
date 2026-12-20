@@ -14,3 +14,7 @@ Thumbs.db
 *.swo
 *~
 __pycache__/
+
+# Playwright (R5 PLAYWRIGHT-1)
+**/test-results/
+**/playwright-report/

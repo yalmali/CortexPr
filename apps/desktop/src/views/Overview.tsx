@@ -28,6 +28,7 @@ import {
 } from '../utils';
 import { useToast } from '../toast';
 import {
+  CopyButton,
   EmptyState,
   InlineError,
   ProgressRing,
@@ -396,7 +397,10 @@ export function OverviewView({
                   {t('p3.savings.observedBucket')}:{' '}
                   {savings.observedBilled.events > 0
                     ? `~${formatCompact(savings.observedBilled.netSavedTokens, lang)} (${formatNumber(savings.observedBilled.events, lang)})`
-                    : t('p3.savings.observedUnknown')}
+                    : t('p3.savings.observedUnknown')}{' '}
+                  {savings.observedBilled.events === 0 && (
+                    <CopyButton text="cortex usage" label="cortex usage" iconOnly title="cortex usage" />
+                  )}
                 </p>
               </div>
               {savings.computed.length > 0 && (
