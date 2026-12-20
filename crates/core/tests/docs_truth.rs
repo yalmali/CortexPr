@@ -282,3 +282,29 @@ fn no_stale_context_protocol_uri_in_docs() {
         );
     }
 }
+
+#[test]
+fn integrations_plugin_version_and_behaviour_match_code() {
+    let doc = read_doc("docs/INTEGRATIONS.md");
+    let version = cortex_core::opencode_plugin::OPENCODE_PLUGIN_VERSION;
+    let caps = Regex::new(r"plugin v(\d+\.\d+\.\d+)").unwrap();
+    for cap in caps.captures_iter(&doc) {
+        assert_eq!(&cap[1], version, "INTEGRATIONS plugin version is stale");
+    }
+    assert!(
+        !doc.contains("execute.before"),
+        "INTEGRATIONS still claims a removed execute.before branch"
+    );
+}
+
+#[test]
+fn perf_figures_publish_seed_and_match_ratio() {
+    let doc = read_doc("docs/MEASUREMENTS.md");
+    let section = doc
+        .split("## PERF-1")
+        .nth(1)
+        .expect("PERF-1 section present");
+    assert!(section.contains("seed `20261220`") || section.contains("| 20261220 |"));
+    assert!(section.contains("match ratio"));
+    assert!(section.contains("0.561"));
+}
