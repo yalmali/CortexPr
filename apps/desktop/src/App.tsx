@@ -376,7 +376,7 @@ export default function App() {
           onProjectOpened={handleProjectOpened}
         />
 
-        <nav className="sidebar-nav" aria-label="Primary">
+        <nav className="sidebar-nav" aria-label={t('nav.primary')}>
           <div className="nav-group">
             <span className="nav-group-label">{t('nav.groupWorkspace')}</span>
             {NAV_MAIN.map((item) => navButton(item))}

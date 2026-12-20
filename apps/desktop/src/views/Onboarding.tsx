@@ -5,7 +5,7 @@ import { BrandMark, Spinner } from '../components/ui';
 import { useI18n } from '../i18n';
 import { useToast } from '../toast';
 import type { Project, ViewId } from '../types';
-import { normalizeError } from '../utils';
+import { errorHeadline, normalizeError } from '../utils';
 
 export function OnboardingView({
   onOpenProject,
@@ -22,6 +22,25 @@ export function OnboardingView({
   const [opening, setOpening] = useState(false);
   const [openError, setOpenError] = useState<string | null>(null);
   const [demoBusy, setDemoBusy] = useState(false);
+  // UX-3A (Stage A only, no dialog capability): recents from localStorage.
+  const [recents, setRecents] = useState<string[]>(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem('cortex.recentPaths') ?? '[]') as unknown;
+      return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string').slice(0, 5) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const rememberPath = (p: string) => {
+    const next = [p, ...recents.filter((x) => x !== p)].slice(0, 5);
+    setRecents(next);
+    try {
+      localStorage.setItem('cortex.recentPaths', JSON.stringify(next));
+    } catch {
+      /* storage unavailable */
+    }
+  };
 
   const handleOpen = async (event: FormEvent) => {
     event.preventDefault();
@@ -31,12 +50,21 @@ export function OnboardingView({
       setOpenError(t('project.pathLabel'));
       return;
     }
+    // Inline validation mirroring backend limits; backend remains authoritative.
+    const looksAbsolute = trimmed.startsWith('/') || trimmed.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(trimmed);
+    if (!looksAbsolute || trimmed.length > 4096 || /[\r\n]/.test(trimmed)) {
+      setOpenError(t('onboarding.pathInvalid'));
+      return;
+    }
     setOpening(true);
     setOpenError(null);
     try {
       await onOpenProject(trimmed);
+      rememberPath(trimmed);
     } catch (err) {
-      setOpenError(normalizeError(err));
+      const detail = normalizeError(err);
+      const headline = errorHeadline(detail, t);
+      setOpenError(headline === detail ? detail : `${headline} (${detail})`);
     } finally {
       setOpening(false);
     }
@@ -94,6 +122,26 @@ export function OnboardingView({
                 {opening ? t('project.opening') : t('onboarding.openBtn')}
               </button>
             </form>
+            <p className="onboarding-desc">{t('onboarding.pathHint')}</p>
+            {recents.length > 0 && (
+              <div className="onboarding-recents">
+                <p className="onboarding-desc">{t('onboarding.recentTitle')}</p>
+                {recents.map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    className="btn btn-ghost onboarding-action"
+                    disabled={opening}
+                    onClick={() => {
+                      setPath(r);
+                      setOpenError(null);
+                    }}
+                  >
+                    {r}
+                  </button>
+                ))}
+              </div>
+            )}
             {openError && (
               <div className="inline-error" role="alert">
                 {openError}

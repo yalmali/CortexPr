@@ -8,6 +8,23 @@ export function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
 }
 
+// UX-5: known backend (English) errors get a localized headline; raw
+// detail is preserved by callers. Unknown errors pass through unchanged.
+export function errorHeadline<K extends string>(detail: string, t: (key: K) => string): string {
+  const map: Array<[string, string]> = [
+    ['Please enter a folder path', 'error.pathEmpty'],
+    ['Folder path is too long', 'error.pathTooLong'],
+    ['internal state lock was poisoned', 'error.internal'],
+    ['background task failed', 'error.backgroundTask'],
+    ['Revoke currently supports only OpenCode', 'error.revokeOnly'],
+    ['Provide a symbol id or a file path', 'error.symbolNeeded'],
+  ];
+  for (const [needle, key] of map) {
+    if (detail.includes(needle)) return t(key as K);
+  }
+  return detail;
+}
+
 export function normalizeError(err: unknown): string {
   if (typeof err === 'string') return err;
   if (err instanceof Error) return err.message;

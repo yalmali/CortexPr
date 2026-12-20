@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+import { useI18n } from './i18n';
 
 export type ToastKind = 'success' | 'error' | 'info';
 
@@ -17,6 +18,7 @@ interface ToastContextValue {
 const ToastContext = createContext<ToastContextValue | null>(null);
 
 export function ToastProvider({ children }: { children: ReactNode }) {
+  const { t } = useI18n();
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const nextId = useRef(1);
 
@@ -38,7 +40,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={value}>
       {children}
-      <div className="toast-viewport" role="region" aria-live="polite" aria-label="Notifications">
+      <div className="toast-viewport" role="region" aria-live="polite" aria-label={t('toast.notifications')}>
         {toasts.map((item) => {
           const Icon =
             item.kind === 'success' ? CheckCircle2 : item.kind === 'error' ? AlertCircle : Info;
@@ -50,7 +52,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 type="button"
                 className="toast-close"
                 onClick={() => dismiss(item.id)}
-                aria-label="Dismiss notification"
+                aria-label={t('toast.dismiss')}
               >
                 <X size={14} aria-hidden="true" />
               </button>

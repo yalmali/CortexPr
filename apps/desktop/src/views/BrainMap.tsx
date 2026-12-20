@@ -404,7 +404,7 @@ export function BrainMapView({
             <h1 className="brain-title">{t('brain.title')}</h1>
             <p className="brain-subtitle">{t('brain.subtitle')}</p>
           </div>
-          <div className="brain-chips" aria-label="Project graph stats">
+          <div className="brain-chips" aria-label={t('brain.statsLabel')}>
             <span className="graph-chip">
               <span className="graph-chip-dot" style={{ background: '#a78bfa' }} aria-hidden="true" />
               <strong>{formatNumber(nodeCount, lang)}</strong> {t('brain.chip.nodes')}
@@ -485,7 +485,7 @@ export function BrainMapView({
       </aside>
 
       {/* ------------------------------------------------------------ dock */}
-      <div className="brain-dock glass" role="toolbar" aria-label="View controls">
+      <div className="brain-dock glass" role="toolbar" aria-label={t('brain.viewControls')}>
         <DockButton
           icon={<RotateCcw size={16} aria-hidden="true" />}
           label={t('brain.dockReset')}
