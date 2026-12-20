@@ -15,6 +15,9 @@ Subcommands:
   time       --runs N [--cwd DIR] [--env K=V]... -- CMD ARGS...
              Runs CMD N times, prints one "run <i> <millis>" line per run and a
              final "peak_rss_kb <n>" line (children RSS).
+  gen-code   --files N --dir DIR
+             Writes N deterministic Rust files (imports + cross-file calls) used
+             by the code-index storage probe.
 """
 
 import argparse
@@ -58,6 +61,10 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--cwd", default=None)
     t.add_argument("--env", action="append", default=[])
     t.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    g = sub.add_parser("gen-code")
+    g.add_argument("--files", type=int, required=True)
+    g.add_argument("--dir", required=True)
     return p
 
 
@@ -215,6 +222,30 @@ def run_time(args) -> int:
     return 0
 
 
+def gen_code(args) -> int:
+    """Deterministic Rust corpus for the code-index storage probe."""
+    os.makedirs(args.dir, exist_ok=True)
+    template = (
+        "//! synthetic module {i}\n"
+        "use std::collections::HashMap;\n\n"
+        "pub struct Item{i} {{ pub id: u64, pub label: String }}\n\n"
+        "pub fn build{i}(seed: u64) -> HashMap<u64, String> {{\n"
+        "    let mut map = HashMap::new();\n"
+        "    for i in 0..8 {{\n"
+        "        map.insert(seed + i, format!(\"item-{i}-{{}}\", i));\n"
+        "    }}\n"
+        "    map\n"
+        "}}\n\n"
+        "pub fn helper{i}(x: u64) -> u64 {{\n"
+        "    build{i}(x).len() as u64\n"
+        "}}\n"
+    )
+    for i in range(args.files):
+        with open(os.path.join(args.dir, "f%05d.rs" % i), "w") as fh:
+            fh.write(template.format(i=i))
+    return 0
+
+
 def main() -> int:
     args = build_parser().parse_args()
     if args.mode == "build":
@@ -223,6 +254,8 @@ def main() -> int:
         return self_check(args)
     if args.mode == "time":
         return run_time(args)
+    if args.mode == "gen-code":
+        return gen_code(args)
     return 2
 
 

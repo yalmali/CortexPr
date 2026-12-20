@@ -13,6 +13,10 @@
 
 set -euo pipefail
 
+# Stable formatting/number parsing regardless of the user's locale (the
+# Turkish locale uses ',' as the decimal separator, which breaks printf/awk).
+export LC_ALL=C
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PY="${PYTHON:-python3}"
 FIXTURE="$REPO_ROOT/scripts/perf_fixture.py"
@@ -21,6 +25,7 @@ SIZES="1000,5000,25000"
 RUNS=9
 QUERY="auth token cache"
 CODE_FILES=200
+CODE_CORPUS="1000,5000"
 USAGE_DB=""
 BINARY=""
 KEEP=0
@@ -32,6 +37,7 @@ while [ $# -gt 0 ]; do
     --runs) RUNS="$2"; shift 2 ;;
     --query) QUERY="$2"; shift 2 ;;
     --code-files) CODE_FILES="$2"; shift 2 ;;
+    --code-corpus) CODE_CORPUS="$2"; shift 2 ;;
     --usage-db) USAGE_DB="$2"; shift 2 ;;
     --binary) BINARY="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
@@ -45,6 +51,7 @@ if [ "$SELF_TEST" = "1" ]; then
   SIZES=50
   RUNS=3
   CODE_FILES=5
+  CODE_CORPUS=20
 fi
 
 BINARY="${BINARY:-$REPO_ROOT/target/release/cortex}"
@@ -138,6 +145,31 @@ for pass in first unchanged; do
     -- "$BINARY" --project-dir "$code_ws" code index >"$out"
   printf '%-28s %s ms (files=%s)\n' "code index ($pass)" \
     "$(awk '/^run 1/{print $3}' "$out")" "$CODE_FILES"
+done
+echo
+
+# PERF-4-PROBE: code-index storage probe (measurement only, no schema change).
+# Reports DB bytes per table so the "contentless code_fts" trigger (>=15 % win)
+# can be judged with numbers instead of assumptions.
+for files in ${CODE_CORPUS//,/ }; do
+  probe_home="$TMP_ROOT/home-code-$files"
+  probe_ws="$TMP_ROOT/ws-code-$files"
+  mkdir -p "$probe_home" "$probe_ws/src"
+  "$PY" "$FIXTURE" gen-code --files "$files" --dir "$probe_ws/src"
+  CORTEX_HOME="$probe_home" "$BINARY" --project-dir "$probe_ws" init >/dev/null
+  out="$TMP_ROOT/code-index-$files.txt"
+  "$PY" "$FIXTURE" time --runs 1 --cwd "$probe_ws" --env "CORTEX_HOME=$probe_home" \
+    -- "$BINARY" --project-dir "$probe_ws" code index >"$out"
+  indexed=$(sqlite3 "$probe_home/cortex.db" "SELECT COUNT(*) FROM code_files;" 2>/dev/null || echo "?")
+  symbols=$(sqlite3 "$probe_home/cortex.db" "SELECT COUNT(*) FROM code_symbols;" 2>/dev/null || echo "?")
+  edges=$(sqlite3 "$probe_home/cortex.db" "SELECT COUNT(*) FROM code_edges;" 2>/dev/null || echo "?")
+  db_bytes=$(stat -c %s "$probe_home/cortex.db")
+  fts_bytes=$(sqlite3 "$probe_home/cortex.db" \
+    "SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name LIKE 'code_fts%';" 2>/dev/null || echo 0)
+  printf '%-28s %s ms | files=%s symbols=%s edges=%s db=%s B code_fts=%s B (%.1f %%)\n' \
+    "code corpus ($files)" "$(awk '/^run 1/{print $3}' "$out")" "$indexed" "$symbols" "$edges" \
+    "$db_bytes" "$fts_bytes" \
+    "$(awk -v f="$fts_bytes" -v d="$db_bytes" 'BEGIN{ if (d>0) printf "%.1f", 100*f/d; else print "0" }')"
 done
 echo
 
