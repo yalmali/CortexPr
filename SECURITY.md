@@ -14,4 +14,4 @@ Out of scope: vulnerabilities in third-party hosts or model providers, issues re
 
 ## Full security documentation
 
-Our threat model, implemented controls, known limitations and hardening roadmap live in [`docs/SECURITY.md`](docs/SECURITY.md). Independent audit reports are kept in the research workspace (``) and summarised in the release checklist.
+Our threat model, implemented controls, known limitations and hardening roadmap live in [`docs/SECURITY.md`](docs/SECURITY.md). Independent audit reports are maintained privately by the project maintainers and summarised in the release checklist.

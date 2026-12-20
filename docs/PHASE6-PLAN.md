@@ -1,7 +1,7 @@
 # Cortex Phase 6 Plan v4 — Trust, signal, speed (evidence-based)
 
 **Date:** 19 Dec 2026 · **Status:** active implementation plan (supersedes v1–v3; previous versions are in git history at `b587763`)
-**Basis:** Phase 6 baseline measurements; 4 self-use/experience audits; 42 research reports (F1–F42); syntheses R30–R33; independent adversarial review of v3 (`34-faz6-plan-v3-yeniden-sorgulama-ve-akli-yurutme.md`: six audits run on different models + direct code verification); follow-up checks and v4 rationale in `35-faz6-plan-v4-uygulama-plani.md`.
+**Basis:** Phase 6 baseline measurements; 4 self-use/experience audits; 42 research reports (F1–F42); syntheses R30–R33; independent adversarial review of v3 (six audits run on different models + direct code verification) and follow-up checks.
 **Rule:** an item is P0/P1 only if it fixes a *measured* defect or is a *primary-source* capability with a named acceptance test. Everything else is P2 (gated) or dropped. Vendor claims and synthetic prototypes are inputs for experiments, never acceptance evidence.
 
 Evidence tags used below: `[M]` measured in this repo/machine · `[P]` primary source (code/spec/official docs) · `[I]` inference · `[V]` vendor/social/unverified.

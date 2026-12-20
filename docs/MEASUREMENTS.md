@@ -71,7 +71,7 @@ Built-in 20-query bilingual (10 EN + 10 TR) golden set over 20 synthetic dev not
 
 - Token counts are estimates, not tokenizer counts for a specific model.
 - Latency was measured on tiny datasets (single-user prototype); performance at 10k–100k nodes requires the planned benchmarks (column-projected queries, ANN vector index, incremental snapshots).
-- The independent research/audit findings (user's OpenCode usage, token/Go/DeepSeek economics, halo/accuracy/context/quality research, security audit) live in `` and ``; numbers there are from those reports and their cited sources, not from this prototype.
+- The independent research/audit findings (OpenCode usage, token/provider economics, halo/accuracy/context/quality research, security audit) are synthesised in this document and `docs/ARCHITECTURE.md`; numbers there come from those reports and their cited sources, not from this prototype.
 
 ---
 
@@ -156,7 +156,7 @@ CORTEX_HOME=<temp> ./target/release/cortex skills scan && ./target/release/corte
 
 # Phase 4 measurements — rolling context, audit hardening & security gate (19 December 2026, final working tree)
 
-Release binaries built from this tree; measurements on Linux with isolated temp `HOME`/`XDG_*`/`CORTEX_HOME` profiles. Token figures are `chars/4` estimates unless noted. These are engineering checks, not independent benchmarks; external research evidence lives in `P4-*.md` and R28.
+Release binaries built from this tree; measurements on Linux with isolated temp `HOME`/`XDG_*`/`CORTEX_HOME` profiles. Token figures are `chars/4` estimates unless noted. These are engineering checks, not independent benchmarks; external research evidence is summarised in the relevant sections.
 
 ## P4-1. Rolling context correctness, archive & quotas
 
@@ -275,7 +275,7 @@ Measured by `crates/core/tests/heldout_eval.rs` (run: `cargo test -p cortex-core
 - **Queries:** **50** (one per topic, `q mod 30`): 2 own-topic words; odd queries add one generic word. Relevant = the 10 nodes of the query's topic.
 - **Metrics:** Recall@5 = |relevant ∩ top-5| / min(|relevant|, 5), averaged over 50 queries; MRR = mean 1/rank of first relevant hit; off-topic/query = mean number of non-relevant hits in top 5 (0–5 slots; 0.176 per slot).
 
-| Metric | Measured | Registered target (`held-out registration`) | Status |
+| Metric | Measured | Registered target (pre-registered before the run) | Status |
 |---|---|---|---|
 | Recall@5 | **0.824** | ≥ 0.90 | **misses target — measured finding; target not moved** |
 | MRR | **0.970** | ≥ 0.85 | meets |
@@ -283,7 +283,7 @@ Measured by `crates/core/tests/heldout_eval.rs` (run: `cargo test -p cortex-core
 
 - **Regression guards in test (CORE-1 must not lower them):** Recall@5 ≥ **0.80** = measured baseline 0.824 − 0.024. The registered tolerance is −0.02 (floor 0.804); the guard is therefore 0.004 looser than the registered tolerance and is recorded as such. MRR ≥ **0.96** = 0.970 − 0.01 (registered tolerance, exact). Off-topic ≤ 1.0 slot/query (upper bound only).
 - **Coverage gaps vs the registration (not yet covered by this corpus):** no TR/EN cross-lingual queries or pairs, and no negative queries (empty-result check) in `heldout-v1`. Negatives are covered today only by P0-8 tests and frozen `q14_negative`.
-- **Status:** `heldout-v1` is an unreviewed, provisional corpus (rules v1 were chosen after one discarded v0 run that scored 1.0 everywhere). It is **not** a canonical `eval-heldout-v1` fixture until QA research records the amendment. No ranking change may cite these numbers as a pass.
+- **Status:** `heldout-v1` is an unreviewed, provisional corpus (rules v1 were chosen after one discarded v0 run that scored 1.0 everywhere). It is **not** a canonical `eval-heldout-v1` fixture until the held-out registration review records the amendment. No ranking change may cite these numbers as a pass.
 
 ## PERF-1 — reproducible perf harness baseline (`scripts/perf.sh`, 8d84edb, `[M]`)
 

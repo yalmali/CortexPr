@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-// PLAYWRIGHT-1 first executable spec (qa-research red-proof):
+// PLAYWRIGHT-1 first executable spec (red-proof):
 // observed-billed must read "unknown", never a summed/0 value.
 test('savings buckets: observed-billed is unknown, never 0', async ({ page }) => {
   await page.goto('/');

@@ -1,4 +1,4 @@
-//! CORE-2 (+ qa-research-3): deterministic seeded held-out retrieval corpus.
+//! CORE-2: deterministic seeded held-out retrieval corpus.
 //!
 //! Read-only measurement. Does not touch the frozen `eval-v1` fixture and does
 //! not change ranking. Generation rules are fixed here so that a later ranking

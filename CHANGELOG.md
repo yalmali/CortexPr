@@ -2,7 +2,7 @@
 
 All notable changes to Cortex (working title) are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows SemVer once v1.0 is reached.
 
-## [Unreleased] — Phase 6 rounds R3–R5 (company branches, 20 Dec 2026)
+## [Unreleased] — Phase 6 rounds R3–R5 (20 Dec 2026)
 
 Merged on `main` (`c8577d0`, QA-integrated, `--no-ff` merges):
 
@@ -13,7 +13,7 @@ Merged on `main` (`c8577d0`, QA-integrated, `--no-ff` merges):
 
 R4/R5 (decisions and branch-level work, pending QA merge):
 
-- **R4:** consolidated decisions only (`R4 records`, `R4 records`); no code from R4 proposals other than the R5 packages below.
+- **R4:** consolidated decisions only; no code from R4 proposals other than the R5 packages below.
 - **R5 — core:** CORE-2 usage double-invalid logical id counted once (`invalid_tokens == 1`); DOCS-PERF publishes PERF-1 numbers with seed and match ratio, and fixes the INTEGRATIONS plugin version (v0.3.0), `execute.before` claim and CORTEX_BIN wording.
 - **R5 — CORE-1 (AND-first lexical candidates) NOT merged:** it failed its predeclared held-out gate (Recall@5 0.788 < 0.80; off-topic 0.980 vs 0.880). It was reverted; no ranking change ships in this round. Any retry needs a new predeclared design and QA consent.
 
@@ -48,7 +48,7 @@ R4/R5 (decisions and branch-level work, pending QA merge):
 - **Performance:** skill sync preloads rows in one transaction (no N+1), lazy classify embeddings + cached lowercase keywords; skill search scores raw int8 blobs (no decode/clone), single load shared with suggestions; `hybrid_search`/`context_pack` stream lightweight rows + quantized blobs and fetch full nodes only for final candidates; code auto-refresh throttled 2 s with edge-resolution skip/EXISTS and bulk FTS deletes + rowid join; prewarm skips heavy aggregates on large DBs; rolling list/status use SQL aggregates; duplicate roll indexes dropped; lazy BrainMap keeps initial JS ~495 kB (from 1,103 kB); SQLite `cache_size=-4000`, `journal_size_limit=64MiB`. Measured 400 skills: first sync 27.7 ms, incremental 6.9 ms, MCP start+init 5.9 ms, search 2.04 ms; repo `context_pack` 3.8 ms (auto-index overhead 0.2 ms), code search 0.5 ms; 4,000-node search 14.3 ms / pack 19.8 ms.
 - **Savings ledger reconciliation:** signed `saved = baseline − used`, `net = saved − overhead`; `overhead_tokens` exposed; negative events visible; `context_roll` labelled potential (requires host prefix reuse/prune) in CLI/GUI/docs.
 - **Security/tests:** `crates/core/tests/security.rs` expanded to **13 adversarial tests** (MCP error-echo bounds/sanitization, rolling sanitization/escape/hash tamper, rolling quotas/archive/expand/gating/isolation, 8-thread parallel v3→v5 migration race, skill swap/load-hash/verify/provenance/opt-in, `code_fts` cascade trigger, extension control chars, plus fuzz/traversal/SQL/concurrency suites); `code_fts` delete trigger + one-time rebuild; v3/v4→v5 transactional migration with nonce/archive/columns; extension names/descriptions strip control/bidi chars and custom entries report `registered`; ExternalLink uses `safeHttpUrl`; MCP errors truncated/sanitized; redaction adds Basic auth/AccountKey/SharedAccessKey/chained assignments. **104 tests** pass; `scripts/security-check.sh`: PASS.
-- **Audits/docs:** independent P4-A optimization/performance, P4-B cybersecurity, P4-C product/QA + 18-source research reports (`P4-*.md`); docs/measurements/status/screenshots refreshed.
+- **Audits/docs:** independent P4-A optimization/performance, P4-B cybersecurity, P4-C product/QA + 18-source research reports; docs/measurements/status/screenshots refreshed.
 
 ### Known gaps
 - `roll` is still an explicit MCP tool: host hook/plugin that keeps the prefix at a stable prompt position and prunes old turns (plus provider-billed A/B cache measurement) is not implemented, so rolling savings remain potential. MCP protocol remains 2025-11-25 (2026-07-28 stateless `server/discover`/`ttlMs` dual-stack pending). Memory/vector retrieval is still an O(N) scan (ANN/prefilter pending). Analytics retention/pruning, Windows process-tree kill, native Tauri navigation allowlist, rolling archive full-text search, R23 storage/format items, Go/LSP code support, skill body-keyword routing/40-task KPI, >200-skill pagination, toast stacking and automated GUI/CLI tests in CI remain open.
@@ -70,7 +70,7 @@ R4/R5 (decisions and branch-level work, pending QA merge):
 ### Added — GUI / CLI / docs
 - Tauri backend 54 commands (24 v0.1 + 30 new); Settings rebuilt with 5 tabs (General + Compact storage, Features, Skills, Code Brain, Extensions); Overview savings card; EN/TR strings; Playwright mock walkthrough 0 console/page errors; new `p3-*.png` screenshots.
 - CLI commands `settings`, `skills`, `code`, `savings`, `ext`, `optimize`; updated bundled `SKILL.md` for 11 tools, batch remember, code brain and read-only boundaries.
-- Docs rewritten/extended: README, ARCHITECTURE, SECURITY, INTEGRATIONS, MEASUREMENTS, ROADMAP, STATUS; research notes R20–R27 and design/report addenda in ``.
+- Docs rewritten/extended: README, ARCHITECTURE, SECURITY, INTEGRATIONS, MEASUREMENTS, ROADMAP, STATUS; research notes R20–R27 and design/report addenda.
 
 ### Security & hardening (independent Phase 3 audits)
 - **A2 P1 (fixed):** MCP `ext describe` could leak custom extension `environment` values (API keys/tokens). Output now redacts environment values to `[REDACTED]`, redacts secret-like command/URL tokens, sanitises names/descriptions and runs a final `redact_secrets` pass; regression test added.
@@ -109,7 +109,7 @@ First working prototype: local-first brain for vibe coders (Rust core + MCP stdi
 - Documentation with screenshots, architecture, security/threat model, integrations, measurements and roadmap; CI workflow (fmt, clippy, tests, frontend build, cargo audit); MIT license.
 
 ### Security
-- Independent source/claim audit (A1), architecture/security/code audit (A2) and product/UX coverage audit (A3) reports in ``; Phase 1 findings fixed where feasible with regression tests. `cargo audit` reports 0 known vulnerabilities (8 transitive warnings in the Tauri/GTK stack remain and are tracked).
+- Independent source/claim audit (A1), architecture/security/code audit (A2) and product/UX coverage audit (A3) reports; Phase 1 findings fixed where feasible with regression tests. `cargo audit` reports 0 known vulnerabilities (8 transitive warnings in the Tauri/GTK stack remain and are tracked).
 - Known limitations documented in `docs/SECURITY.md`: no at-rest encryption yet, residual same-user symlink TOCTOU (openat2/cap-std planned), best-effort prompt-injection/secret heuristics, MCP 2026-07-28/rmcp not yet implemented, `style-src 'unsafe-inline'` needed by current UI, no packaging/signing yet, “Cortex” is a working name with name collision and must be renamed before public launch.
 
 ### Not yet included (roadmap)

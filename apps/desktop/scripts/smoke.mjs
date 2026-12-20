@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // UX-2 minimal smoke (zero deps, no second harness): serve the built
 // frontend locally and assert the shell + JS bundle load. Real browser
-// rendering is covered by qa-research's manual/native smoke; this guards
+// rendering is covered by manual/native smoke; this guards
 // dist/index/assets regressions in CI without a Playwright download.
 // Usage: npm --prefix apps/desktop run build && npm --prefix apps/desktop run smoke
 import { createServer } from 'node:http';
