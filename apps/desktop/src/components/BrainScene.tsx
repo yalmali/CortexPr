@@ -36,9 +36,9 @@ export interface BrainSceneProps {
 // Constants & pure helpers
 // ---------------------------------------------------------------------------
 
-const HOME_POS = new THREE.Vector3(0.34, 0.46, 3.6);
-const HOME_TARGET = new THREE.Vector3(0, -0.05, -0.06);
-const INTRO_POS = new THREE.Vector3(1.95, 1.2, 5.9);
+const HOME_POS = new THREE.Vector3(0.26, 0.38, 3.42);
+const HOME_TARGET = new THREE.Vector3(0, -0.03, -0.06);
+const INTRO_POS = new THREE.Vector3(1.72, 1.12, 5.45);
 const FOV = 40;
 
 const TONE_COLOR: Record<string, string> = {
@@ -96,8 +96,9 @@ const BRAIN_FRAG = /* glsl */ `
     vec2 uv = gl_PointCoord - 0.5;
     float d = length(uv);
     if (d > 0.5) discard;
-    float a = smoothstep(0.5, 0.04, d);
-    gl_FragColor = vec4(vColor, a * vAlpha);
+    float a = smoothstep(0.5, 0.03, d);
+    float core = smoothstep(0.22, 0.0, d);
+    gl_FragColor = vec4(vColor + vec3(core * 0.2), a * vAlpha);
   }
 `;
 
@@ -128,8 +129,44 @@ const HALO_FRAG = /* glsl */ `
     float d = length(uv);
     if (d > 0.5) discard;
     float core = smoothstep(0.5, 0.0, d);
-    float glow = pow(core, 3.3);
-    gl_FragColor = vec4(vColor, glow * vAlpha);
+    float glow = pow(core, 2.5) * 0.48 + pow(core, 6.0) * 0.55;
+    gl_FragColor = vec4(vColor + vec3(pow(core, 9.0) * 0.22), glow * vAlpha);
+  }
+`;
+
+const PULSE_VERT = /* glsl */ `
+  uniform float uTime;
+  uniform float uPixelRatio;
+  attribute vec3 aControl;
+  attribute vec3 aEnd;
+  attribute vec3 aColor;
+  attribute float aPhase;
+  attribute float aSpeed;
+  attribute float aSize;
+  varying vec3 vColor;
+  varying float vAlpha;
+  void main() {
+    float t = fract(aPhase + uTime * aSpeed);
+    float u = 1.0 - t;
+    vec3 p = u * u * position + 2.0 * u * t * aControl + t * t * aEnd;
+    vec4 mv = modelViewMatrix * vec4(p, 1.0);
+    gl_Position = projectionMatrix * mv;
+    float edgeFade = smoothstep(0.0, 0.12, t) * smoothstep(1.0, 0.86, t);
+    gl_PointSize = aSize * uPixelRatio * edgeFade * (5.0 / max(0.6, -mv.z));
+    vColor = aColor;
+    vAlpha = edgeFade;
+  }
+`;
+
+const PULSE_FRAG = /* glsl */ `
+  varying vec3 vColor;
+  varying float vAlpha;
+  void main() {
+    vec2 uv = gl_PointCoord - 0.5;
+    float d = length(uv);
+    if (d > 0.5) discard;
+    float a = smoothstep(0.5, 0.0, d);
+    gl_FragColor = vec4(vColor + vec3(0.08), a * a * vAlpha);
   }
 `;
 
@@ -238,6 +275,99 @@ function buildBrainCloud(): CloudData {
 }
 
 // ---------------------------------------------------------------------------
+// Atmosphere helpers
+// ---------------------------------------------------------------------------
+
+/** Deterministic wide starfield behind the brain for depth and parallax. */
+function buildStarfield(): CloudData {
+  const rand = mulberry32(20261220);
+  const count = 520;
+  const positions = new Float32Array(count * 3);
+  const colors = new Float32Array(count * 3);
+  const sizes = new Float32Array(count);
+  const seeds = new Float32Array(count);
+  const palette = [
+    new THREE.Color('#8b5cf6'),
+    new THREE.Color('#22d3ee'),
+    new THREE.Color('#60a5fa'),
+    new THREE.Color('#f0abfc'),
+    new THREE.Color('#e2e8f0'),
+  ];
+  const c = new THREE.Color();
+  for (let i = 0; i < count; i++) {
+    const r = 2.15 + rand() * 5.4;
+    const u = rand() * 2 - 1;
+    const th = rand() * Math.PI * 2;
+    const sp = Math.sqrt(Math.max(0, 1 - u * u));
+    positions[i * 3] = sp * Math.cos(th) * r;
+    positions[i * 3 + 1] = u * r * 0.74;
+    positions[i * 3 + 2] = sp * Math.sin(th) * r;
+    c.copy(palette[Math.floor(rand() * palette.length)]).multiplyScalar(0.34 + rand() * 0.42);
+    colors[i * 3] = c.r;
+    colors[i * 3 + 1] = c.g;
+    colors[i * 3 + 2] = c.b;
+    sizes[i] = 0.62 + rand() * 1.05;
+    seeds[i] = rand();
+  }
+  return { positions, colors, sizes, seeds };
+}
+
+/** Sparse, deterministic local connections between nearby brain-cloud points. */
+function buildBrainWeb(cloud: CloudData): { positions: Float32Array; colors: Float32Array } | null {
+  const count = cloud.positions.length / 3;
+  if (count < 2) return null;
+  const rand = mulberry32(20261221);
+  const positions: number[] = [];
+  const colors: number[] = [];
+  const maxLines = 190;
+  const maxDist = 0.24;
+  let tries = 0;
+  while (positions.length / 6 < maxLines && tries < maxLines * 45) {
+    tries++;
+    const i = Math.floor(rand() * count);
+    const j = Math.floor(rand() * count);
+    if (i === j) continue;
+    const ax = cloud.positions[i * 3];
+    const ay = cloud.positions[i * 3 + 1];
+    const az = cloud.positions[i * 3 + 2];
+    const bx = cloud.positions[j * 3];
+    const by = cloud.positions[j * 3 + 1];
+    const bz = cloud.positions[j * 3 + 2];
+    const d2 = (ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2;
+    if (d2 > maxDist * maxDist || d2 < 0.0006) continue;
+    positions.push(ax, ay, az, bx, by, bz);
+    for (const idx of [i, j]) {
+      colors.push(
+        cloud.colors[idx * 3] * 0.58,
+        cloud.colors[idx * 3 + 1] * 0.58,
+        cloud.colors[idx * 3 + 2] * 0.58,
+      );
+    }
+  }
+  return { positions: new Float32Array(positions), colors: new Float32Array(colors) };
+}
+
+/** Soft radial nebula sprite texture (generated locally, no image asset). */
+function makeGlowTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const g = ctx.createRadialGradient(128, 128, 0, 128, 128, 128);
+    g.addColorStop(0, 'rgba(165, 180, 255, 0.9)');
+    g.addColorStop(0.24, 'rgba(99, 102, 241, 0.36)');
+    g.addColorStop(0.55, 'rgba(34, 211, 238, 0.12)');
+    g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 256, 256);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// ---------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------
 
@@ -297,6 +427,14 @@ class BrainEngine {
   // scene objects
   private brainPoints: THREE.Points;
   private brainUniforms: { uTime: { value: number }; uPixelRatio: { value: number }; uOpacity: { value: number } };
+  private starPoints: THREE.Points;
+  private starUniforms: { uTime: { value: number }; uPixelRatio: { value: number }; uOpacity: { value: number } };
+  private brainWeb: THREE.LineSegments | null = null;
+  private orbitRings: THREE.Mesh[] = [];
+  private glowSprites: THREE.Sprite[] = [];
+  private glowTexture: THREE.CanvasTexture | null = null;
+  private pulsePoints: THREE.Points | null = null;
+  private pulseUniforms: { uTime: { value: number }; uPixelRatio: { value: number } } | null = null;
   private neurons: THREE.InstancedMesh | null = null;
   private neuronGeo: THREE.BufferGeometry | null = null;
   private neuronMat: THREE.MeshBasicMaterial | null = null;
@@ -349,7 +487,7 @@ class BrainEngine {
       powerPreference: 'high-performance',
       stencil: false,
     });
-    this.renderer.setClearColor(0x05060d, 1);
+    this.renderer.setClearColor(0x03040c, 1);
     this.renderer.toneMapping = THREE.NoToneMapping;
     this.maxPixelRatio = Math.min(1.75, window.devicePixelRatio || 1);
     this.pixelRatio = this.maxPixelRatio;
@@ -444,7 +582,7 @@ class BrainEngine {
     this.brainUniforms = {
       uTime: { value: 0 },
       uPixelRatio: { value: this.pixelRatio },
-      uOpacity: { value: this.reducedMotion ? 0.36 : 0.46 },
+      uOpacity: { value: this.reducedMotion ? 0.32 : 0.42 },
     };
     const brainMat = new THREE.ShaderMaterial({
       vertexShader: BRAIN_VERT,
@@ -461,11 +599,105 @@ class BrainEngine {
 
     REGIONS.forEach((r) => this.regionColors.set(r, new THREE.Color(REGION_COLOR[r])));
 
+    // Deep-space dust field behind and around the brain.
+    const stars = buildStarfield();
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute('position', new THREE.BufferAttribute(stars.positions, 3));
+    starGeo.setAttribute('aColor', new THREE.BufferAttribute(stars.colors, 3));
+    starGeo.setAttribute('aSize', new THREE.BufferAttribute(stars.sizes, 1));
+    starGeo.setAttribute('aSeed', new THREE.BufferAttribute(stars.seeds, 1));
+    this.starUniforms = {
+      uTime: { value: 0 },
+      uPixelRatio: { value: this.pixelRatio },
+      uOpacity: { value: this.reducedMotion ? 0.32 : 0.58 },
+    };
+    const starMat = new THREE.ShaderMaterial({
+      vertexShader: BRAIN_VERT,
+      fragmentShader: BRAIN_FRAG,
+      uniforms: this.starUniforms,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.starPoints = new THREE.Points(starGeo, starMat);
+    this.starPoints.frustumCulled = false;
+    this.starPoints.renderOrder = -2;
+    this.scene.add(this.starPoints);
+
+    // Faint synaptic web inside the silhouette.
+    const web = buildBrainWeb(cloud);
+    if (web) {
+      const webGeo = new THREE.BufferGeometry();
+      webGeo.setAttribute('position', new THREE.BufferAttribute(web.positions, 3));
+      webGeo.setAttribute('color', new THREE.BufferAttribute(web.colors, 3));
+      const webMat = new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.16,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      });
+      this.brainWeb = new THREE.LineSegments(webGeo, webMat);
+      this.brainWeb.frustumCulled = false;
+      this.brainWeb.renderOrder = -1;
+      this.scene.add(this.brainWeb);
+    }
+
+    // Soft nebula sprites behind the brain volume.
+    this.glowTexture = makeGlowTexture();
+    const makeGlow = (color: number, opacity: number, x: number, y: number, z: number, scale: number) => {
+      const mat = new THREE.SpriteMaterial({
+        map: this.glowTexture,
+        color,
+        transparent: true,
+        opacity,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: false,
+        toneMapped: false,
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.position.set(x, y, z);
+      sprite.scale.setScalar(scale);
+      sprite.renderOrder = -3;
+      sprite.userData.baseOpacity = opacity;
+      this.scene.add(sprite);
+      this.glowSprites.push(sprite);
+    };
+    makeGlow(0x6d5cff, 0.3, -0.05, 0.12, -1.1, 4.6);
+    makeGlow(0x22d3ee, 0.14, 0.85, -0.3, -1.4, 2.8);
+
+    // Two tilted orbital energy rings that slowly breathe around the brain.
+    const ringSpecs: Array<{ radius: number; tube: number; color: number; opacity: number; rot: [number, number, number]; speed: number }> = [
+      { radius: 1.12, tube: 0.003, color: 0x7c8cff, opacity: 0.16, rot: [1.14, 0.16, 0.28], speed: 0.22 },
+      { radius: 1.32, tube: 0.002, color: 0x22d3ee, opacity: 0.09, rot: [-0.96, -0.32, -0.42], speed: -0.15 },
+    ];
+    ringSpecs.forEach((spec, idx) => {
+      const mat = new THREE.MeshBasicMaterial({
+        color: spec.color,
+        transparent: true,
+        opacity: spec.opacity,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      });
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(spec.radius, spec.tube, 8, 160), mat);
+      ring.position.set(0, 0.02, -0.04);
+      ring.rotation.set(spec.rot[0], spec.rot[1], spec.rot[2]);
+      ring.userData.baseRot = spec.rot;
+      ring.userData.phase = idx * 1.7;
+      ring.userData.speed = spec.speed;
+      ring.renderOrder = 1;
+      this.scene.add(ring);
+      this.orbitRings.push(ring);
+    });
+
     // Post-processing: bloom + output.
     this.composer = new EffectComposer(this.renderer);
     this.composer.setPixelRatio(this.pixelRatio);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.68, 0.42, 0.22);
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.5, 0.42, 0.3);
     this.composer.addPass(this.bloomPass);
     this.composer.addPass(new OutputPass());
 
@@ -634,10 +866,32 @@ class BrainEngine {
     this.controls.removeEventListener('start', this.onControlsStart);
     this.controls.dispose();
     this.disposeGraphObjects();
-    // Brain cloud
+    // Brain cloud + atmosphere
     this.scene.remove(this.brainPoints);
     this.brainPoints.geometry.dispose();
     (this.brainPoints.material as THREE.Material).dispose();
+    this.scene.remove(this.starPoints);
+    this.starPoints.geometry.dispose();
+    (this.starPoints.material as THREE.Material).dispose();
+    if (this.brainWeb) {
+      this.scene.remove(this.brainWeb);
+      this.brainWeb.geometry.dispose();
+      (this.brainWeb.material as THREE.Material).dispose();
+      this.brainWeb = null;
+    }
+    for (const ring of this.orbitRings) {
+      this.scene.remove(ring);
+      ring.geometry.dispose();
+      (ring.material as THREE.Material).dispose();
+    }
+    this.orbitRings = [];
+    for (const sprite of this.glowSprites) {
+      this.scene.remove(sprite);
+      (sprite.material as THREE.SpriteMaterial).dispose();
+    }
+    this.glowSprites = [];
+    this.glowTexture?.dispose();
+    this.glowTexture = null;
     this.bloomPass.dispose();
     this.composer.dispose();
     this.renderer.dispose();
@@ -686,6 +940,13 @@ class BrainEngine {
       (this.semanticLines.material as THREE.Material).dispose();
       this.semanticLines = null;
     }
+    if (this.pulsePoints) {
+      this.scene.remove(this.pulsePoints);
+      this.pulsePoints.geometry.dispose();
+      (this.pulsePoints.material as THREE.Material).dispose();
+      this.pulsePoints = null;
+    }
+    this.pulseUniforms = null;
     if (this.ring) {
       this.scene.remove(this.ring);
       this.ring.geometry.dispose();
@@ -706,11 +967,11 @@ class BrainEngine {
   }
 
   private nodeRadius(node: GraphNode): number {
-    return 0.0065 + 0.0095 * Math.sqrt(clamp(node.importance, 0, 1)) + 0.0009 * Math.min(node.degree, 10);
+    return 0.007 + 0.0105 * Math.sqrt(clamp(node.importance, 0, 1)) + 0.001 * Math.min(node.degree, 10);
   }
 
   private haloBaseSize(node: GraphNode): number {
-    return 10 + clamp(node.importance, 0, 1) * 11 + Math.min(node.degree, 10) * 0.65;
+    return 14 + clamp(node.importance, 0, 1) * 15 + Math.min(node.degree, 10) * 0.75;
   }
 
   private applyNodes(): void {
@@ -748,7 +1009,7 @@ class BrainEngine {
 
       // Halo
       let hSize = this.haloBaseSize(node);
-      let hAlpha = 0.42 + 0.26 * node.importance;
+      let hAlpha = 0.44 + 0.26 * node.importance;
       if (hidden) {
         hSize = 0;
         hAlpha = 0;
@@ -801,12 +1062,27 @@ class BrainEngine {
       (this.semanticLines.material as THREE.Material).dispose();
       this.semanticLines = null;
     }
+    if (this.pulsePoints) {
+      this.scene.remove(this.pulsePoints);
+      this.pulsePoints.geometry.dispose();
+      (this.pulsePoints.material as THREE.Material).dispose();
+      this.pulsePoints = null;
+    }
+    this.pulseUniforms = null;
     if (this.nodes.length === 0) return;
 
     const explicitPos: number[] = [];
     const explicitCol: number[] = [];
     const semPos: number[] = [];
     const semCol: number[] = [];
+    const pulsePos: number[] = [];
+    const pulseControl: number[] = [];
+    const pulseEnd: number[] = [];
+    const pulseColor: number[] = [];
+    const pulsePhase: number[] = [];
+    const pulseSpeed: number[] = [];
+    const pulseSize: number[] = [];
+    const MAX_PULSES = 720;
     const baseColor = new THREE.Color();
     const semBase = new THREE.Color(relationColor('similar_to'));
     const hl = this.highlightIds;
@@ -854,6 +1130,16 @@ class BrainEngine {
       const cx = mx * 0.84 + 0.05 * wobble;
       const cy = my * 0.84 + 0.06 * Math.cos(edge.id * 0.77);
       const cz = mz * 0.84 + 0.05 * wobble;
+      if (pulsePos.length / 3 < MAX_PULSES) {
+        pulsePos.push(ax, ay, az);
+        pulseControl.push(cx, cy, cz);
+        pulseEnd.push(bx, by, bz);
+        const pc = baseColor.clone().lerp(this.whiteColor, 0.06);
+        pulseColor.push(pc.r, pc.g, pc.b);
+        pulsePhase.push(((edge.id * 0.6180339887) % 1 + 1) % 1);
+        pulseSpeed.push(0.09 + 0.13 * clamp(edge.weight, 0, 1) + 0.04 * ((edge.id * 0.37) % 1));
+        pulseSize.push(8 + 5 * clamp(edge.weight, 0, 1));
+      }
       const segments = 10;
       let px = ax;
       let py = ay;
@@ -865,7 +1151,8 @@ class BrainEngine {
         const qy = u * u * ay + 2 * u * t * cy + t * t * by;
         const qz = u * u * az + 2 * u * t * cz + t * t * bz;
         explicitPos.push(px, py, pz, qx, qy, qz);
-        const col = baseColor;
+        const arc = Math.sin(Math.PI * t);
+        const col = this.tmpColor.copy(baseColor).lerp(this.whiteColor, 0.04 + 0.12 * arc).multiplyScalar(0.74 + 0.3 * arc);
         explicitCol.push(col.r, col.g, col.b, col.r, col.g, col.b);
         px = qx;
         py = qy;
@@ -880,7 +1167,7 @@ class BrainEngine {
       const mat = new THREE.LineBasicMaterial({
         vertexColors: true,
         transparent: true,
-        opacity: 0.85,
+        opacity: 0.68,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         toneMapped: false,
@@ -889,6 +1176,33 @@ class BrainEngine {
       this.explicitLines.frustumCulled = false;
       this.explicitLines.renderOrder = 2;
       this.scene.add(this.explicitLines);
+    }
+
+    if (pulsePos.length > 0) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pulsePos), 3));
+      geo.setAttribute('aControl', new THREE.BufferAttribute(new Float32Array(pulseControl), 3));
+      geo.setAttribute('aEnd', new THREE.BufferAttribute(new Float32Array(pulseEnd), 3));
+      geo.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(pulseColor), 3));
+      geo.setAttribute('aPhase', new THREE.BufferAttribute(new Float32Array(pulsePhase), 1));
+      geo.setAttribute('aSpeed', new THREE.BufferAttribute(new Float32Array(pulseSpeed), 1));
+      geo.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(pulseSize), 1));
+      this.pulseUniforms = {
+        uTime: { value: this.elapsed },
+        uPixelRatio: { value: this.pixelRatio },
+      };
+      const mat = new THREE.ShaderMaterial({
+        vertexShader: PULSE_VERT,
+        fragmentShader: PULSE_FRAG,
+        uniforms: this.pulseUniforms,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      this.pulsePoints = new THREE.Points(geo, mat);
+      this.pulsePoints.frustumCulled = false;
+      this.pulsePoints.renderOrder = 3;
+      this.scene.add(this.pulsePoints);
     }
 
     if (semPos.length > 0) {
@@ -1066,7 +1380,9 @@ class BrainEngine {
     this.composer.setSize(this.width, this.height);
     this.bloomPass.setSize(this.width, this.height);
     this.brainUniforms.uPixelRatio.value = pr;
+    this.starUniforms.uPixelRatio.value = pr;
     if (this.haloUniforms) this.haloUniforms.uPixelRatio.value = pr;
+    if (this.pulseUniforms) this.pulseUniforms.uPixelRatio.value = pr;
   }
 
   private frame = (nowMs: number): void => {
@@ -1109,9 +1425,23 @@ class BrainEngine {
       this.renderer.domElement.style.cursor = id ? 'pointer' : 'grab';
     }
 
-    // Shader clocks
+    // Shader clocks + slow atmospheric motion
     this.brainUniforms.uTime.value = this.elapsed;
+    this.starUniforms.uTime.value = this.elapsed * 0.6;
     if (this.haloUniforms) this.haloUniforms.uTime.value = this.elapsed;
+    if (this.pulseUniforms) this.pulseUniforms.uTime.value = this.elapsed;
+    for (const ring of this.orbitRings) {
+      const base = ring.userData.baseRot as [number, number, number];
+      const phase = ring.userData.phase as number;
+      const speed = ring.userData.speed as number;
+      ring.rotation.x = base[0] + Math.sin(this.elapsed * speed + phase) * 0.045;
+      ring.rotation.y = base[1] + Math.cos(this.elapsed * speed * 0.8 + phase) * 0.07;
+    }
+    for (const sprite of this.glowSprites) {
+      const baseOpacity = (sprite.userData.baseOpacity as number) ?? 0.2;
+      const mat = sprite.material as THREE.SpriteMaterial;
+      mat.opacity = baseOpacity * (0.86 + 0.14 * Math.sin(this.elapsed * 0.45 + sprite.position.x * 3));
+    }
 
     // Selection ring pulse
     if (this.ring && this.ringMat) {
@@ -1308,6 +1638,7 @@ export function BrainScene(props: BrainSceneProps) {
   return (
     <div className="brain-scene">
       <div ref={mountRef} className="brain-scene-mount" />
+      <div className="brain-atmosphere" aria-hidden="true" />
       <div className="brain-vignette" aria-hidden="true" />
       {failed && (
         <div className="brain-scene-fallback" role="status">

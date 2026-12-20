@@ -201,6 +201,7 @@ const en = {
   // ---------------------------------------------------------------- brain map
   'brain.title': 'Brain Map',
   'brain.subtitle': 'Explore how everything you know about this project connects.',
+  'brain.hint': 'Drag to orbit · Scroll to zoom · Click a node',
   'brain.chip.nodes': 'nodes',
   'brain.chip.edges': 'edges',
   'brain.chip.verified': 'verified',
@@ -1018,6 +1019,7 @@ const tr: Partial<Record<TKey, string>> = {
 
   'brain.title': 'Beyin Haritası',
   'brain.subtitle': 'Bu proje hakkında bildiklerinizin nasıl bağlandığını keşfedin.',
+  'brain.hint': 'Döndürmek için sürükle · Yakınlaştırmak için kaydır · Düğüme tıkla',
   'brain.chip.nodes': 'düğüm',
   'brain.chip.edges': 'bağlantı',
   'brain.chip.verified': 'doğrulandı',

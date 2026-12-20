@@ -434,19 +434,19 @@ export function BrainMapView({
           </div>
           <div className="brain-chips" aria-label={t('brain.statsLabel')}>
             <span className="graph-chip">
-              <span className="graph-chip-dot" style={{ background: '#a78bfa' }} aria-hidden="true" />
+              <span className="graph-chip-dot" style={{ background: '#a78bfa', boxShadow: '0 0 10px rgba(167,139,250,0.85)' }} aria-hidden="true" />
               <strong>{formatNumber(nodeCount, lang)}</strong> {t('brain.chip.nodes')}
             </span>
             <span className="graph-chip">
-              <span className="graph-chip-dot" style={{ background: '#22d3ee' }} aria-hidden="true" />
+              <span className="graph-chip-dot" style={{ background: '#22d3ee', boxShadow: '0 0 10px rgba(34,211,238,0.85)' }} aria-hidden="true" />
               <strong>{formatNumber(edgeCount, lang)}</strong> {t('brain.chip.edges')}
             </span>
             <span className="graph-chip">
-              <span className="graph-chip-dot" style={{ background: '#34d399' }} aria-hidden="true" />
+              <span className="graph-chip-dot" style={{ background: '#34d399', boxShadow: '0 0 10px rgba(52,211,153,0.85)' }} aria-hidden="true" />
               <strong>{verifiedPct}</strong> {t('brain.chip.verified')}
             </span>
             <span className="graph-chip">
-              <span className="graph-chip-dot" style={{ background: '#f59e0b' }} aria-hidden="true" />
+              <span className="graph-chip-dot" style={{ background: '#f59e0b', boxShadow: '0 0 10px rgba(245,158,11,0.85)' }} aria-hidden="true" />
               <strong>{packs ?? '—'}</strong> {t('brain.chip.packs')}
             </span>
           </div>
@@ -555,6 +555,11 @@ export function BrainMapView({
           pressed={listOpen}
           onClick={() => setListOpen((v) => !v)}
         />
+      </div>
+
+      <div className="brain-hint" aria-hidden="true">
+        <span className="brain-hint-dot" />
+        {t('brain.hint')}
       </div>
 
       {/* UX-A11Y-LIST: accessible list fallback (keyboard-first, no 2D canvas) */}
