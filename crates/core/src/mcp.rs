@@ -2057,6 +2057,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bad["result"]["isError"], true);
+
+        for (kind, mapped) in [("idea", "validated"), ("dead_end", "confirmed")] {
+            let resp = handle_rpc(
+                &store,
+                &pid,
+                &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"remember","arguments":{"kind":kind,"title":"T","content":"C","status":"verified"}}}),
+                "0.1.0",
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], false, "{kind}: {resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(&format!("mapped to '{mapped}'")), "{text}");
+        }
     }
 
     #[test]
