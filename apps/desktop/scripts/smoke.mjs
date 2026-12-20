@@ -6,9 +6,10 @@
 // Usage: npm --prefix apps/desktop run build && npm --prefix apps/desktop run smoke
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { extname, resolve } from 'node:path';
+import { dirname, extname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const dist = resolve('apps/desktop/dist');
+const dist = resolve(dirname(fileURLToPath(import.meta.url)), '../dist');
 const html = await readFile(resolve(dist, 'index.html'), 'utf8').catch(() => {
   console.error('smoke: apps/desktop/dist/index.html missing — run `npm --prefix apps/desktop run build` first');
   process.exit(1);
