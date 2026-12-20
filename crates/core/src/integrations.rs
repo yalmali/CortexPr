@@ -26,9 +26,80 @@ pub struct IntegrationPaths {
     pub home: PathBuf,
     pub cortex_home_env: Option<String>,
     pub command: String,
+    /// Set when a validated `CORTEX_BIN` override is in effect (surfaced as a
+    /// warning in preview and apply).
+    pub command_note: Option<String>,
+    /// Set when `CORTEX_BIN` was provided but rejected; `integration_apply`
+    /// refuses so nothing unvalidated is ever persisted.
+    pub command_error: Option<String>,
     /// Canonical project root to bind with `--project-dir` (project-scoped
     /// OpenCode config). `None` keeps the legacy global config behaviour.
     pub project_root: Option<PathBuf>,
+}
+
+/// Validate an explicit `CORTEX_BIN` override before it can be persisted into
+/// host integration configs. An unvalidated env value written as an MCP entry
+/// `command` turns a transient environment hijack (direnv, wrapper scripts)
+/// into a durable autostart executed by every future host session. Returns
+/// `(command, note, error)`: no override → fallback with no note; valid
+/// override → canonical path + warning note; invalid override → fallback +
+/// error (apply refuses; the invalid value is never persisted).
+pub fn resolve_cortex_bin_override(
+    raw: Option<&str>,
+    fallback: &str,
+) -> (String, Option<String>, Option<String>) {
+    let Some(raw) = raw else {
+        return (fallback.to_string(), None, None);
+    };
+    let invalid = |reason: &str| {
+        (
+            fallback.to_string(),
+            None,
+            Some(format!(
+                "refusing to persist invalid CORTEX_BIN override '{raw}' ({reason}); using '{fallback}' instead — remove the env var or point it at an existing, executable file"
+            )),
+        )
+    };
+    let path = Path::new(raw);
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
+            // Note: no file-ownership check — an env hijacker normally runs as
+            // the same uid (ownership would not stop it) and std exposes no
+            // getuid without a new dependency. Shape checks + canonicalization
+            // + an explicit warning are the guard.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if m.permissions().mode() & 0o111 == 0 {
+                    return invalid("not executable");
+                }
+            }
+            #[cfg(windows)]
+            {
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| !e.eq_ignore_ascii_case("exe"))
+                    .unwrap_or(true)
+                {
+                    return invalid("Windows override must point to a .exe file");
+                }
+            }
+        }
+        Ok(_) => return invalid("not a regular file (symlink, directory or special file)"),
+        Err(e) => return invalid(&format!("cannot stat: {e}")),
+    }
+    let Ok(canonical) = path.canonicalize() else {
+        return invalid("cannot canonicalize");
+    };
+    let shown = canonical.display().to_string();
+    (
+        shown.clone(),
+        Some(format!(
+            "CORTEX_BIN override active: persisting {shown} as the MCP command (remove the env var to track the running binary instead)"
+        )),
+        None,
+    )
 }
 
 /// Prefer the absolute running CLI binary over a bare `cortex` name that may
@@ -59,16 +130,19 @@ impl IntegrationPaths {
         let cortex_home_env = std::env::var("CORTEX_HOME")
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let command = std::env::var("CORTEX_BIN")
+        let raw_override = std::env::var("CORTEX_BIN")
             .ok()
-            .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim().to_string())
-            .unwrap_or_else(resolve_cli_command);
+            .filter(|s| !s.is_empty());
+        let (command, command_note, command_error) =
+            resolve_cortex_bin_override(raw_override.as_deref(), &resolve_cli_command());
         Self {
             config_root: user_config_root(),
             home: home_dir(),
             cortex_home_env,
             command,
+            command_note,
+            command_error,
             project_root: None,
         }
     }
@@ -79,6 +153,8 @@ impl IntegrationPaths {
             home: home.into(),
             cortex_home_env: None,
             command: "cortex".to_string(),
+            command_note: None,
+            command_error: None,
             project_root: None,
         }
     }
@@ -945,6 +1021,12 @@ pub(crate) fn unique_backup_path(config_path: &Path) -> PathBuf {
 /// different host cwd is allowed but made explicit.
 fn integration_warnings(paths: &IntegrationPaths) -> Vec<String> {
     let mut out = Vec::new();
+    if let Some(err) = &paths.command_error {
+        out.push(format!("error: {err}"));
+    }
+    if let Some(note) = &paths.command_note {
+        out.push(format!("warning: {note}"));
+    }
     let Some(root) = &paths.project_root else {
         return out;
     };
@@ -1082,6 +1164,10 @@ pub fn run_mcp_self_test(paths: &IntegrationPaths) -> SelfTestReport {
 /// refuses symlink targets and installs the bundled skill atomically.
 /// Other targets return instructions only.
 pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<ApplyOutcome> {
+    if let Some(err) = &paths.command_error {
+        // Never persist an MCP command that failed validation.
+        return Err(CortexError::security(err.clone()));
+    }
     let target_norm = normalize_target(target)?;
     if target_norm != "opencode" {
         let preview = integration_preview(paths, &target_norm)?;
@@ -1374,5 +1460,74 @@ mod tests {
         let open = infos.iter().find(|i| i.target == "opencode").unwrap();
         assert!(open.configured);
         assert!(open.skill_installed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cortex_bin_override_validation_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        let fb = || "cortex".to_string();
+
+        // Missing path -> refused, fallback kept.
+        let (cmd, note, err) =
+            resolve_cortex_bin_override(Some("/nonexistent/cortex-evil"), "cortex");
+        assert_eq!(cmd, "cortex");
+        assert!(note.is_none());
+        assert!(err.unwrap().contains("refusing to persist"));
+
+        // Directory -> refused.
+        let (cmd, _, err) =
+            resolve_cortex_bin_override(Some(&dir.path().display().to_string()), "cortex");
+        assert_eq!(cmd, "cortex");
+        assert!(err.is_some());
+
+        // Regular but non-executable file -> refused.
+        let plain = dir.path().join("plain");
+        fs::write(&plain, b"x").unwrap();
+        let (_, _, err) = resolve_cortex_bin_override(Some(&plain.display().to_string()), "cortex");
+        let err = err.unwrap();
+        assert!(err.contains("not executable"), "{err}");
+
+        // Symlink to an executable file -> refused (no indirection for a
+        // persisted autostart entry).
+        use std::os::unix::fs::PermissionsExt;
+        let exec = dir.path().join("exec");
+        fs::write(&exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&exec, &link).unwrap();
+        let (_, _, err) = resolve_cortex_bin_override(Some(&link.display().to_string()), "cortex");
+        let err = err.unwrap();
+        assert!(err.contains("not a regular file"), "{err}");
+
+        // Valid user-owned executable -> canonical path + explicit note.
+        let (cmd, note, err) =
+            resolve_cortex_bin_override(Some(&exec.display().to_string()), "cortex");
+        assert!(err.is_none(), "{err:?}");
+        assert!(note.unwrap().contains("CORTEX_BIN override active"));
+        assert_eq!(cmd, exec.canonicalize().unwrap().to_string_lossy());
+        assert_eq!(fb(), "cortex");
+
+        // No override at all -> silent fallback, no notes.
+        let (cmd, note, err) = resolve_cortex_bin_override(None, "cortex");
+        assert_eq!(
+            (cmd.as_str(), note.as_deref(), err.as_deref()),
+            ("cortex", None, None)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn integration_apply_refuses_invalid_cortex_bin_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths =
+            IntegrationPaths::custom(dir.path().join("config"), dir.path().join("home"));
+        let (_, _, err) =
+            resolve_cortex_bin_override(Some("/tmp/definitely-not-a-real-cortex-bin"), "cortex");
+        paths.command_error = err;
+        let e = integration_apply(&paths, "opencode").unwrap_err();
+        assert!(e.to_string().contains("refusing to persist"), "{e}");
+        assert!(!paths.opencode_config().exists());
+        assert!(!paths.opencode_skill_path().exists());
     }
 }
