@@ -164,7 +164,13 @@ fn heldout_baseline_metrics_are_reproducible() {
     println!("heldout-v1 Recall@5={recall5:.4} MRR={mrr:.4} off_topic_per_query={off_topic:.3}");
     // Baseline guard at the measured v1 value (Recall@5 0.824); CORE-1 may
     // raise it but must not lower it.
+    // Regression floors at measured baseline minus registered tolerance:
+    // Recall@5 0.824 - 0.02 -> 0.80 (guard is baseline-0.024 vs 0.02 tolerance);
+    // MRR 0.970 - 0.01 -> 0.96. Off-topic is a hard upper bound of 5 slots/query.
     assert!(recall5 >= 0.80, "held-out Recall@5 regressed: {recall5:.4}");
-    assert!((0.0..=1.0).contains(&mrr));
-    assert!(off_topic >= 0.0);
+    assert!(mrr >= 0.96, "held-out MRR regressed: {mrr:.4}");
+    assert!(
+        off_topic <= 1.0,
+        "held-out off-topic/query regressed: {off_topic:.3}"
+    );
 }
