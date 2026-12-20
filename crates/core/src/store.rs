@@ -4127,7 +4127,10 @@ fn is_arabic_stopword(token: &str) -> bool {
 fn is_english_stopword(token: &str) -> bool {
     matches!(
         token,
-        "the"
+        // Contraction tails left after splitting on the apostrophe
+        // ("we've", "it'll"); "re" stays searchable (Python module).
+        "ve" | "ll"
+            | "the"
             | "and"
             | "for"
             | "with"
