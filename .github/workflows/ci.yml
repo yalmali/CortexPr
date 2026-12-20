@@ -23,6 +23,11 @@ jobs:
           persist-credentials: false
       - name: Run quick security checks (frontend sinks, Tauri CSP/capabilities, secret scan)
         run: bash scripts/security-check.sh quick
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: OpenCode plugin unit tests (path matrix, fail-open, no dead hooks)
+        run: node --test plugins/opencode/cortex/index.test.mjs
 
   core:
     name: Core (fmt, clippy, tests)

@@ -70,7 +70,7 @@ const setupMs = performance.now() - started;
 
 assert(hooks.context.length === 1, "context hook registered");
 assert(hooks.compaction.length === 1, "compaction hook registered");
-assert(hooks.before.length === 1, "execute.before hook registered");
+assert(hooks.before.length === 0, "no dead execute.before hook may be registered (SEC-4)");
 assert(hooks.after.length === 1, "execute.after hook registered");
 
 // First context call publishes the card; unchanged call must not re-put it.
@@ -98,12 +98,8 @@ assert(
 );
 assert(puts.length === 2, `expected compaction re-assert put, got ${puts.length}`);
 
-// execute.before: mutating tool is tracked without touching input/output.
-const beforeInput = { file: "src/main.rs", content: "x" };
-const beforeEvent = { sessionID, tool: "write", input: beforeInput };
-await hooks.before[0](beforeEvent);
-assert(beforeEvent.input === beforeInput, "execute.before must not replace tool input");
-assert(beforeInput.content === "x", "execute.before mutated tool input");
+// SEC-4: the dead execute.before branch (tracked lastToolKind, never read) was
+// removed; the plugin must register no execute.before handler at all.
 
 // execute.after: failing check appends a factual hint with a valid checkpoint
 // id, at most once per cooldown.

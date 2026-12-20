@@ -1,4 +1,4 @@
-// Cortex OpenCode plugin v0.2.0 — fail-open, local, read-only, no network or shell.
+// Cortex OpenCode plugin v0.3.0 — fail-open, local, read-only, no network or shell.
 //
 // - Reads Cortex's local SQLite DB read-only via bun:sqlite (OpenCode's runtime).
 // - Publishes a compact (<100 token) persistent session instruction card with
@@ -18,17 +18,34 @@ try {
   // Non-Bun runtime or missing builtin: load as a fail-open no-op plugin.
 }
 
-export const PLUGIN_VERSION = "0.2.0";
+export const PLUGIN_VERSION = "0.3.0";
 export const MAX_CARD_CHARS = 380; // ≤100 chars/4 tokens with margin
 export const FAILURE_HINT_COOLDOWN_MS = 30_000;
-export const CHECKPOINT_HINT_COOLDOWN_MS = 60_000;
 
-function cortexDbPath() {
-  const home = process.env.CORTEX_HOME?.trim();
+/// Mirrors CorePaths::default_data_dir (crates/core/src/config.rs) so the
+/// plugin finds the same DB on all supported platforms:
+/// CORTEX_HOME → XDG_DATA_HOME/cortex → (win32) APPDATA/cortex →
+/// darwin: HOME/Library/Application Support/cortex → HOME/.local/share/cortex.
+/// Exported with injectable env/platform/homedir for unit tests.
+export function cortexDbPath(
+  env = process.env,
+  platform = process.platform,
+  homedir = () => os.homedir(),
+) {
+  const home = env.CORTEX_HOME?.trim();
   if (home) return path.join(home, "cortex.db");
-  const xdg = process.env.XDG_DATA_HOME?.trim();
+  const xdg = env.XDG_DATA_HOME?.trim();
   if (xdg) return path.join(xdg, "cortex", "cortex.db");
-  return path.join(os.homedir(), ".local", "share", "cortex", "cortex.db");
+  if (platform === "win32") {
+    const appdata = env.APPDATA?.trim();
+    if (appdata) return path.join(appdata, "cortex", "cortex.db");
+  }
+  const user = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir() || "";
+  if (!user) return null; // fail-open: no DB path, no card, no crash
+  if (platform === "darwin") {
+    return path.join(user, "Library", "Application Support", "cortex", "cortex.db");
+  }
+  return path.join(user, ".local", "share", "cortex", "cortex.db");
 }
 
 function canonicalDir(dir) {
@@ -138,8 +155,6 @@ export async function setupCortexPlugin(ctx) {
   try {
     const cardHashes = new Map();
     const lastFailureHintAt = new Map();
-    const lastCheckpointHintAt = new Map();
-    const lastToolKind = new Map();
 
     const projectDir = () =>
       ctx?.location?.project?.canonical ??
@@ -174,23 +189,6 @@ export async function setupCortexPlugin(ctx) {
         await putCard(event?.sessionID, true);
       } catch {}
     });
-    await ctx?.tool?.hook?.("execute.before", async (event) => {
-      try {
-        const sessionID = event?.sessionID ?? "global";
-        const tool = String(event?.tool ?? "").toLowerCase();
-        const mutating = /(edit|write|patch|multiedit|apply|create|delete|move|rename)/.test(tool);
-        lastToolKind.set(sessionID, mutating ? "mutating" : "read");
-        if (mutating) {
-          const now = Date.now();
-          const last = lastCheckpointHintAt.get(sessionID) ?? 0;
-          if (now - last >= CHECKPOINT_HINT_COOLDOWN_MS) {
-            lastCheckpointHintAt.set(sessionID, now);
-            // The card already carries the latest checkpoint id; keep this
-            // hook side-effect free for the tool input itself.
-          }
-        }
-      } catch {}
-    });
     await ctx?.tool?.hook?.("execute.after", async (event) => {
       try {
         const sessionID = event?.sessionID ?? "global";
@@ -209,8 +207,6 @@ export async function setupCortexPlugin(ctx) {
     return () => {
       cardHashes.clear();
       lastFailureHintAt.clear();
-      lastCheckpointHintAt.clear();
-      lastToolKind.clear();
     };
   } catch {
     return () => {};
