@@ -74,6 +74,10 @@ jobs:
         run: npm ci --prefix apps/desktop
       - name: Build frontend (type-check + Vite)
         run: npm run build --prefix apps/desktop
+      - name: GUI command parity (UX-2)
+        run: npm --prefix apps/desktop run check:commands
+      - name: GUI smoke (UX-2, built dist)
+        run: npm --prefix apps/desktop run smoke
       - name: Check GUI backend
         run: cargo check --locked -p cortex-gui --features tauri/custom-protocol
       - name: Clippy GUI backend

@@ -7,8 +7,8 @@ use cortex_core::integrations::IntegrationPaths;
 use cortex_core::model::RememberInput;
 use cortex_core::opencode_plugin::{
     OPENCODE_PLUGIN_SHA256, OPENCODE_PLUGIN_SOURCE, OPENCODE_PLUGIN_VERSION,
-    install_opencode_plugin, opencode_plugin_dir, remove_opencode_plugin, sha256_hex,
-    verify_embedded_plugin,
+    install_opencode_plugin, installed_plugin_status, opencode_plugin_dir, remove_opencode_plugin,
+    sha256_hex, verify_embedded_plugin,
 };
 use cortex_core::rolling::{RollChunkInput, RollDecisionInput};
 use cortex_core::store::Store;
@@ -190,4 +190,56 @@ fn scripted_opencode_plugin_hooks_survive_compaction_hint_failure_and_fail_open(
     assert_eq!(report["hints"], 1, "cooldown must suppress duplicate hints");
     assert_eq!(report["fail_open_ok"], true);
     assert_eq!(report["puts"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn installed_plugin_status_absent_ok_tampered_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = IntegrationPaths::custom(dir.path().join("config"), dir.path().join("home"));
+
+    // Absent: nothing installed yet.
+    let s = installed_plugin_status(&paths);
+    assert_eq!(s.state, "absent", "{s:?}");
+    assert_eq!(s.found_sha256, None);
+
+    // OK: after the pinned install.
+    install_opencode_plugin(&paths).unwrap();
+    let s = installed_plugin_status(&paths);
+    assert_eq!(s.state, "ok", "{s:?}");
+    assert_eq!(s.found_sha256.as_deref(), Some(OPENCODE_PLUGIN_SHA256));
+
+    // Tampered: content edited after install.
+    let entry = opencode_plugin_dir(&paths).join("index.js");
+    let mut bytes = fs::read(&entry).unwrap();
+    bytes.push(b'\n');
+    fs::write(&entry, &bytes).unwrap();
+    let s = installed_plugin_status(&paths);
+    assert_eq!(s.state, "tampered", "{s:?}");
+    let found = s.found_sha256.clone().unwrap();
+    assert_ne!(found, OPENCODE_PLUGIN_SHA256.to_string());
+    assert_eq!(found.len(), 64, "hash output must be bounded hex");
+
+    // Tampered: entry replaced by a symlink to the pinned source.
+    fs::remove_file(&entry).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/opencode/cortex/index.js"),
+        &entry,
+    )
+    .unwrap();
+    #[cfg(not(unix))]
+    std::fs::hard_link(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/opencode/cortex/index.js"),
+        &entry,
+    )
+    .unwrap();
+    let s = installed_plugin_status(&paths);
+    assert_eq!(s.state, "tampered", "{s:?}");
+
+    // Partial: manifest removed while the entry is intact again.
+    fs::remove_file(&entry).unwrap();
+    install_opencode_plugin(&paths).unwrap();
+    fs::remove_file(opencode_plugin_dir(&paths).join("manifest.json")).unwrap();
+    let s = installed_plugin_status(&paths);
+    assert_eq!(s.state, "partial", "{s:?}");
 }

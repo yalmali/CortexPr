@@ -1418,3 +1418,59 @@ fn mkfifo_created(path: &std::path::Path) -> bool {
         .map(|s| s.success())
         .unwrap_or(false)
 }
+
+/// SEC-R4-4: pin the ls-files-based untracked enumeration against filename
+/// edges (spaces/quotes/UTF-8 must survive NUL-splitting intact; nested
+/// untracked dirs collapse; gitignored paths stay out).
+#[cfg(unix)]
+#[test]
+fn hygiene_untracked_list_handles_awkward_filenames() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("d")).unwrap();
+    fs::create_dir_all(repo.join("ignored")).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "."]);
+    git(&["commit", "-q", "--allow-empty", "-m", "seed"]);
+    let odd = "ünï \"sp ace\" 'q'.txt";
+    fs::write(repo.join(odd), b"note\n").unwrap();
+    fs::write(repo.join("d/y.txt"), b"nested\n").unwrap();
+    fs::write(repo.join("ignored/skip.txt"), b"x\n").unwrap();
+    fs::write(repo.join(".gitignore"), "ignored/\n.gitignore\n").unwrap();
+
+    let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+    let pid = store.ensure_project_at(&repo).unwrap().id;
+    let report = store.hygiene_scan(&pid).unwrap();
+    let untracked: Vec<&str> = report
+        .issues
+        .iter()
+        .filter(|i| i.kind == "untracked")
+        .map(|i| i.path.as_str())
+        .collect();
+    assert!(
+        untracked.contains(&odd),
+        "space/quote/UTF-8 filename must appear exactly, got {untracked:?}"
+    );
+    assert!(
+        untracked.contains(&"d/") || untracked.contains(&"d/y.txt"),
+        "nested untracked dir must be listed (collapsed or expanded), got {untracked:?}"
+    );
+    assert!(
+        !untracked
+            .iter()
+            .any(|p| p.contains("skip.txt") || *p == "ignored/"),
+        "gitignored paths must stay out, got {untracked:?}"
+    );
+}

@@ -14,7 +14,9 @@ use cortex_core::integrations::{
 };
 use cortex_core::mcp::serve_stdio;
 use cortex_core::model::{NodeKind, Project, RememberInput, SearchHit};
-use cortex_core::opencode_plugin::{install_opencode_plugin, remove_opencode_plugin};
+use cortex_core::opencode_plugin::{
+    install_opencode_plugin, installed_plugin_status, remove_opencode_plugin,
+};
 use cortex_core::store::Store;
 use cortex_core::usage::{PriceTable, UsageReport, default_opencode_db_path, read_opencode_usage};
 use cortex_core::util::iso_from_ms;
@@ -2173,6 +2175,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 .map(|i| i.configured && i.skill_installed)
                 .unwrap_or(false);
             let desktop = desktop_doctor();
+            let plugin_status = installed_plugin_status(&ipaths);
             if json {
                 print_json(&json!({
                     "ok": integrity == "ok" && data_writable && root_ok,
@@ -2182,6 +2185,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                     "databaseBytes": stats.db_bytes,
                     "totalNodes": stats.total_nodes,
                     "opencodeConnected": open_ok,
+                    "pluginStatus": plugin_status,
                     "dataDir": store.paths().root,
                     "projectRoot": project.root_path,
                     "desktop": desktop,
@@ -2220,6 +2224,10 @@ fn run(cli: Cli) -> AnyResult<()> {
                     "  bwrap sandbox    : {} ({})",
                     desktop["bwrapAvailable"],
                     desktop["sandboxNote"].as_str().unwrap_or("")
+                );
+                println!(
+                    "  plugin           : {} — {} (dir {})",
+                    plugin_status.state, plugin_status.detail, plugin_status.plugin_dir
                 );
             }
         }

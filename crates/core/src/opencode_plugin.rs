@@ -71,6 +71,104 @@ pub fn opencode_plugin_dir(paths: &IntegrationPaths) -> PathBuf {
     paths.opencode_config_dir().join("plugins").join("cortex")
 }
 
+/// Read-only report of the *installed* plugin state on disk, for `cortex
+/// doctor`. Never trusts symlinks; hash output is bounded fixed-length hex.
+/// `state`: `absent` | `ok` | `tampered` | `partial`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInstallStatus {
+    pub state: String,
+    pub version: String,
+    pub expected_sha256: String,
+    pub found_sha256: Option<String>,
+    pub manifest_version: Option<String>,
+    pub plugin_dir: String,
+    pub detail: String,
+}
+
+pub fn installed_plugin_status(paths: &IntegrationPaths) -> PluginInstallStatus {
+    let dir = opencode_plugin_dir(paths);
+    let entry = dir.join("index.js");
+    let manifest = dir.join("manifest.json");
+    let mut status = PluginInstallStatus {
+        state: "absent".into(),
+        version: OPENCODE_PLUGIN_VERSION.into(),
+        expected_sha256: OPENCODE_PLUGIN_SHA256.into(),
+        found_sha256: None,
+        manifest_version: None,
+        plugin_dir: dir.display().to_string(),
+        detail: format!("no installed plugin entry at {}", entry.display()),
+    };
+    if let Ok(m) = fs::symlink_metadata(&dir)
+        && (m.file_type().is_symlink() || !m.is_dir())
+    {
+        status.state = "tampered".into();
+        status.detail = format!("plugin path is not a real directory: {}", dir.display());
+        return status;
+    }
+    let manifest_text = fs::read_to_string(&manifest).ok();
+    if let Some(text) = &manifest_text {
+        status.manifest_version = serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|v| {
+                v.get("version")
+                    .and_then(|x| x.as_str())
+                    .map(|s| crate::util::truncate_chars(s, 32))
+            });
+    }
+    let meta = match fs::symlink_metadata(&entry) {
+        Ok(m) => m,
+        Err(_) => {
+            if manifest_text.is_some() {
+                status.state = "partial".into();
+                status.detail = "manifest present but entry missing".into();
+            }
+            return status;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        status.state = "tampered".into();
+        status.detail = "plugin entry is not a regular file".into();
+        return status;
+    }
+    let found = match fs::read(&entry) {
+        Ok(bytes) => sha256_hex(&bytes),
+        Err(e) => {
+            status.state = "tampered".into();
+            status.detail = format!("cannot read plugin entry: {e}");
+            return status;
+        }
+    };
+    status.found_sha256 = Some(found.clone());
+    let manifest_ok = manifest_text
+        .as_ref()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+        .map(|v| {
+            v.get("sha256").and_then(|x| x.as_str()) == Some(OPENCODE_PLUGIN_SHA256)
+                && v.get("version").and_then(|x| x.as_str()) == Some(OPENCODE_PLUGIN_VERSION)
+        })
+        .unwrap_or(false);
+    if found != OPENCODE_PLUGIN_SHA256 {
+        status.state = "tampered".into();
+        status.detail = format!(
+            "content hash mismatch: expected {}…, got {}…",
+            &OPENCODE_PLUGIN_SHA256[..12],
+            &found[..12]
+        );
+    } else if !manifest_ok {
+        status.state = if manifest_text.is_none() {
+            "partial".into()
+        } else {
+            "tampered".into()
+        };
+        status.detail = "manifest missing or does not match the pinned version/sha256".into();
+    } else {
+        status.state = "ok".into();
+        status.detail = format!("pinned v{OPENCODE_PLUGIN_VERSION} verified");
+    }
+    status
+}
+
 /// Install/update the pinned plugin into the global OpenCode config directory.
 /// Explicit opt-in only (CLI `--plugin`).
 pub fn install_opencode_plugin(paths: &IntegrationPaths) -> Result<PluginInstallOutcome> {
