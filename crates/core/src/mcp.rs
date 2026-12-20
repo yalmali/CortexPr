@@ -4,6 +4,7 @@
 //! Tool descriptions are deliberately terse because every tool schema is paid
 //! for in the host's context when it is not using Code Mode.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
 use serde::Deserialize;
@@ -69,14 +70,43 @@ struct RememberItem {
     meta: Option<Value>,
 }
 
+/// `skill list` follows the schema's documented `limit` default (8) and max (50).
+fn effective_skill_list_limit(requested: Option<u32>) -> usize {
+    requested.unwrap_or(8).clamp(1, 50) as usize
+}
+
+/// Common status a fresh agent learns from `initialize` ("verified needs
+/// evidence") is not accepted for a few kinds. Map only those kinds at the
+/// MCP boundary and say so in the reply — never on fact/claim/note, where
+/// `verified` must still carry evidence.
+fn alias_status(kind: &str, status: Option<String>) -> (Option<String>, Option<String>) {
+    let Some(raw) = status else {
+        return (None, None);
+    };
+    if raw.trim() != "verified" {
+        return (Some(raw), None);
+    }
+    let mapped = match kind {
+        "decision" => "accepted",
+        "idea" => "validated",
+        "dead_end" => "confirmed",
+        _ => return (Some(raw), None),
+    };
+    (
+        Some(mapped.to_string()),
+        Some(format!("status 'verified' mapped to '{mapped}' for {kind}")),
+    )
+}
+
 impl RememberItem {
     fn into_input(self) -> RememberInput {
+        let (status, _) = alias_status(&self.kind, self.status);
         RememberInput {
             kind: Some(self.kind),
             title: self.title,
             content: self.content,
             summary: self.summary,
-            status: self.status,
+            status,
             confidence: self.confidence,
             source_url: self.source_url,
             file_path: self.file_path,
@@ -331,14 +361,14 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "context_pack",
-            "description": "Budgeted context pack for a task: memories, dead ends, files, relevant code snippets and suggested skills. Start here.",
+            "description": "Budgeted context pack. Start here.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "task": { "type": "string", "description": "One-line goal + relevant file paths." },
+                    "task": { "type": "string" },
                     "budget_tokens": { "type": "integer", "minimum": 300, "maximum": 8000, "default": 1200 },
-                    "focus_files": { "type": "array", "items": { "type": "string" }, "description": "Workspace-relative paths to prioritise." },
-                    "preview": { "type": "boolean", "default": false, "description": "Do not record analytics or savings." }
+                    "focus_files": { "type": "array", "items": { "type": "string" } },
+                    "preview": { "type": "boolean", "default": false }
                 },
                 "required": ["task"],
                 "additionalProperties": false
@@ -347,23 +377,23 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "remember",
-            "description": "Save durable project knowledge (single or items[]). verified/derived needs source_url or evidence_ids.",
+            "description": "Save durable knowledge (single or items[]). verified/derived needs evidence.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "kind": { "type": "string", "enum": ["fact","decision","dead_end","file","symbol","source","claim","idea","task","note"] },
-                    "title": { "type": "string", "description": "Short title, <=300 chars." },
-                    "content": { "type": "string", "description": "Focused content, usually <=150 words." },
+                    "title": { "type": "string" },
+                    "content": { "type": "string" },
                     "summary": { "type": "string" },
-                    "status": { "type": "string", "description": "Kind-specific; invalid values return the allowed list." },
+                    "status": { "type": "string" },
                     "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
-                    "source_url": { "type": "string", "description": "Primary http/https source URL." },
+                    "source_url": { "type": "string" },
                     "file_path": { "type": "string" },
                     "tags": { "type": "array", "items": { "type": "string" } },
-                    "evidence_ids": { "type": "array", "items": { "type": "string" }, "description": "Supporting node ids." },
-                    "contradicts_ids": { "type": "array", "items": { "type": "string" }, "description": "Contradicted node ids." },
-                    "meta": { "type": "object", "description": "Structured extras, e.g. idea scores." },
-                    "items": { "type": "array", "maxItems": 50, "description": "Batch: objects using the same field names as top-level (kind+content required, e.g. {\"kind\":\"fact\",\"title\":\"...\",\"content\":\"...\"}).", "items": { "type": "object", "additionalProperties": true } }
+                    "evidence_ids": { "type": "array", "items": { "type": "string" } },
+                    "contradicts_ids": { "type": "array", "items": { "type": "string" } },
+                    "meta": { "type": "object" },
+                    "items": { "type": "array", "maxItems": 50, "description": "Batch of top-level-shaped objects (kind+content required).", "items": { "type": "object", "additionalProperties": true } }
                 },
                 "additionalProperties": false
             },
@@ -371,7 +401,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search",
-            "description": "Hybrid keyword+vector search over project memory; compact hits with ids.",
+            "description": "Hybrid memory search; compact hits with ids.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -402,7 +432,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "checkpoint",
-            "description": "Workspace checkpoints: create a snapshot before risky edits, list, rollback (restores files, removes new files; reversible).",
+            "description": "Checkpoints: create/list/rollback (restores files).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -419,7 +449,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "verify",
-            "description": "Record a check after edits; fail/error with checkpoint_id auto-rolls back that checkpoint.",
+            "description": "Record a check; fail/error with checkpoint_id auto-rolls back.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -437,7 +467,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hygiene",
-            "description": "Scan workspace for junk/secrets/untracked files (read-only). Cleaning junk is an explicit user action in the CLI (`cortex hygiene clean --yes`) or GUI confirmation.",
+            "description": "Read-only workspace junk/secret scan. Cleanup is a CLI/GUI user action.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -450,23 +480,23 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "code",
-            "description": "Unified code brain: index|stats|search|read|outline|refs|edit. Search returns symbol ids, ranges and file sha. read/search/outline/refs/stats are read-only; edit is sha-guarded and creates a recovery checkpoint.",
+            "description": "Code brain: index|stats|search|read|outline|refs|edit (edits sha-guarded).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["index","stats","search","read","outline","refs","edit"] },
                     "query": { "type": "string" },
-                    "id": { "type": "string", "description": "Symbol id from search/outline (a unique symbol name also resolves; ambiguous names error)." },
-                    "file": { "type": "string", "description": "Workspace-relative path." },
+                    "id": { "type": "string" },
+                    "file": { "type": "string" },
                     "start_line": { "type": "integer", "minimum": 1 },
                     "end_line": { "type": "integer", "minimum": 1 },
-                    "sha": { "type": "string", "description": "8+ hex file sha prefix from search/outline." },
-                    "kind": { "type": "string", "description": "Symbol kind filter (function, method, struct, class...)." },
-                    "path": { "type": "string", "description": "File or directory prefix." },
+                    "sha": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "path": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 30, "default": 8 },
                     "max_chars": { "type": "integer", "minimum": 200, "maximum": 20000, "default": 6000 },
-                    "new_text": { "type": "string", "description": "Single edit replacement text." },
-                    "edits": { "type": "array", "maxItems": 12, "description": "Batch edits (each: id or file+start_line+end_line+sha, plus new_text).",
+                    "new_text": { "type": "string" },
+                    "edits": { "type": "array", "maxItems": 12, "description": "Batch edits (id or file+range+sha, plus new_text).",
                         "items": { "type": "object", "properties": { "id": { "type": "string" }, "file": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" }, "sha": { "type": "string" }, "new_text": { "type": "string" } }, "required": ["new_text"], "additionalProperties": false }
                     }
                 },
@@ -477,16 +507,16 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "skill",
-            "description": "Skill router: search|tree|list|load|stats|sync. Only compact cards are listed; load a body only when useful (provenance marks project/custom skills untrusted).",
+            "description": "Skill router: search|tree|list|load|stats|sync. Cards are compact; load bodies on demand.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["search","tree","list","load","stats","sync"] },
                     "query": { "type": "string" },
-                    "category": { "type": "string", "description": "Category path prefix, e.g. coding/backend." },
-                    "id": { "type": "string", "description": "Skill id or name for load." },
+                    "category": { "type": "string" },
+                    "id": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 },
-                    "verify": { "type": "boolean", "description": "For sync: re-read/hash every skill file even when stat data is unchanged." }
+                    "verify": { "type": "boolean" }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -495,7 +525,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "settings",
-            "description": "Read Cortex feature flags and settings (read-only; changes happen in the GUI/CLI).",
+            "description": "Read settings (read-only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -510,7 +540,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "ext",
-            "description": "List registered tool extensions and integrations (read-only; install/enable happens in the GUI/CLI).",
+            "description": "List extensions (read-only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -524,22 +554,22 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "roll",
-            "description": "Rolling context: append|compact|render|status|rebase|list|expand|decide. Compact tail into immutable blocks (raw archived). Decisions supersede by key/ids; render adds Active Decisions register. Rebase resets prefix.",
+            "description": "Rolling context: append|compact|render|status|rebase|list|expand|decide. Immutable blocks; decisions supersede by key/ids.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["append","compact","render","status","rebase","list","expand","decide"] },
-                    "stream": { "type": "string", "description": "Stream slug (default: default)." },
+                    "stream": { "type": "string" },
                     "chunks": { "type": "array", "maxItems": 100, "items": { "type": "object", "properties": { "kind": { "type": "string" }, "text": { "type": "string" } }, "required": ["text"], "additionalProperties": false } },
-                    "text": { "type": "string", "description": "Single chunk text for append, or decision text for decide." },
-                    "kind": { "type": "string", "description": "Chunk kind for single append (text, tool, code, note...)." },
-                    "summary": { "type": "string", "description": "For compact/rebase: your compact summary of ONLY the uncompacted tail (or of all blocks for rebase). Raw chunks are archived, not lost. Omit for deterministic extractive compaction (default compacts the whole tail when it fits the keep budget)." },
-                    "keep_recent_tokens": { "type": "integer", "minimum": 0, "maximum": 32000, "description": "Extractive compact only: keep newest raw tail chunks up to this token budget. Explicit values >= tail tokens fail; omitted compacts all when small." },
-                    "block_seq": { "type": "integer", "minimum": 1, "description": "For expand: block sequence number (default: latest block)." },
-                    "key": { "type": "string", "description": "For decide: topic key; reusing an active key supersedes that decision." },
-                    "supersedes": { "type": "array", "items": { "type": "string" }, "description": "For decide: decision ids (d1, d2...) to supersede." },
-                    "expected_active": { "type": "string", "description": "For decide: CAS guard — expected active decision id (e.g. d3) or 'none' when no active decision exists; mismatch returns a structured conflict. Omit for legacy last-writer-wins." },
-                    "decisions": { "type": "array", "maxItems": 20, "description": "For compact: structured decisions recorded atomically with the new block. Same key or supersedes ids mark older decisions superseded; render shows only active ones.", "items": { "type": "object", "properties": { "key": { "type": "string" }, "text": { "type": "string" }, "supersedes": { "type": "array", "items": { "type": "string" } }, "expected_active": { "type": "string" } }, "required": ["text"], "additionalProperties": false } }
+                    "text": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "summary": { "type": "string", "description": "Compact summary of ONLY the uncompacted tail; omit for extractive compaction." },
+                    "keep_recent_tokens": { "type": "integer", "minimum": 0, "maximum": 32000, "description": "Extractive compact: keep newest raw tail chunks within this token budget." },
+                    "block_seq": { "type": "integer", "minimum": 1 },
+                    "key": { "type": "string" },
+                    "supersedes": { "type": "array", "items": { "type": "string" } },
+                    "expected_active": { "type": "string", "description": "CAS guard: expected active decision id or \'none\'; mismatch returns a conflict." },
+                    "decisions": { "type": "array", "maxItems": 20, "description": "Decisions recorded atomically with compact (max 20).", "items": { "type": "object", "properties": { "key": { "type": "string" }, "text": { "type": "string" }, "supersedes": { "type": "array", "items": { "type": "string" } }, "expected_active": { "type": "string" } }, "required": ["text"], "additionalProperties": false } }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -660,19 +690,37 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
             .map_err(CortexError::invalid)
             .and_then(|a| {
                 let items = a.into_items().map_err(CortexError::invalid)?;
+                let mut alias_notes: Vec<String> = items
+                    .iter()
+                    .filter_map(|i| alias_status(&i.kind, i.status.clone()).1)
+                    .collect();
+                alias_notes.sort();
+                alias_notes.dedup();
                 if items.len() == 1 {
                     let outcome = store.remember(project_id, items.into_iter().next().unwrap().into_input())?;
-                    return Ok(format_remember_outcome(&outcome));
+                    let mut text = format_remember_outcome(&outcome);
+                    for note in alias_notes {
+                        text.push_str(&format!("\nnote: {note}"));
+                    }
+                    return Ok(text);
                 }
                 let batch_len = items.len();
                 let mut out = String::new();
                 let mut saved = 0usize;
                 let mut failed = 0usize;
+                let mut edges = 0usize;
+                let mut similar = 0usize;
+                let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+                let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
                 for item in items {
                     match store.remember(project_id, item.into_input()) {
                         Ok(o) => {
                             saved += 1;
-                            out.push_str(&format_remember_outcome(&o));
+                            edges += o.edges_added;
+                            similar += o.similar.len();
+                            *kinds.entry(o.node.kind.as_str().to_string()).or_default() += 1;
+                            *statuses.entry(o.node.status.clone()).or_default() += 1;
+                            out.push_str(&format_remember_batch_line(&o));
                             out.push('\n');
                         }
                         Err(e) => {
@@ -687,15 +735,32 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         truncate_chars(&out, 300)
                     )));
                 }
-                let mut header = format!("batch: saved {saved}/{batch_len} item(s) in one call");
+                let mut reply = format!("batch: saved {saved}/{batch_len} item(s) in one call");
                 if failed > 0 {
-                    header.push_str(&format!(", {failed} failed"));
+                    reply.push_str(&format!(", {failed} failed"));
                 }
-                header.push('\n');
+                reply.push('\n');
+                reply.push_str(&out);
+                let tally = |m: &BTreeMap<String, usize>| {
+                    m.iter()
+                        .map(|(k, v)| format!("{k}:{v}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                reply.push_str(&format!(
+                    "totals: kinds({}) statuses({}) edges+{edges} similar{similar}\n",
+                    tally(&kinds),
+                    tally(&statuses)
+                ));
+                for note in alias_notes {
+                    reply.push_str(&format!("note: {note}\n"));
+                }
+                let reply = reply.trim_end().to_string();
                 if saved >= 2 {
-                    // Estimated: `saved` avoided calls x 120 tok overhead vs one batch call.
+                    // Potential bucket only: avoided per-call framing estimate vs
+                    // the actual bytes this compact batch reply cost.
                     let baseline = saved * 120;
-                    let used = 120;
+                    let used = estimate_tokens(&reply);
                     store.record_savings_ex(
                         Some(project_id),
                         "remember_batch",
@@ -708,8 +773,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         ),
                     )?;
                 }
-                out.insert_str(0, &header);
-                Ok(out.trim_end().to_string())
+                Ok(reply)
             }),
         "search" => parse_args::<SearchArgs>(args)
             .map_err(CortexError::invalid)
@@ -1078,7 +1142,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     }
                     "tree" => store.skill_tree_text(),
                     "list" => {
-                        let limit = a.limit.unwrap_or(30).clamp(1, 100) as usize;
+                        let limit = effective_skill_list_limit(a.limit);
                         let mut hits = store.search_skills("", a.category.as_deref(), limit)?;
                         hits.truncate(limit);
                         Ok(crate::skills::format_skill_hits(&hits))
@@ -1445,6 +1509,13 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
         ),
         Err(e) => tool_error(e.to_string()),
     }
+}
+
+/// One compact line per batch item: citation id + short title. Kind/status
+/// totals are reported once in the trailing aggregate, not per item.
+fn format_remember_batch_line(outcome: &crate::model::RememberOutcome) -> String {
+    let (safe_title, _) = sanitize_untrusted(&outcome.node.title);
+    format!("{} {}", outcome.node.id, truncate_chars(&safe_title, 14))
 }
 
 fn format_remember_outcome(outcome: &crate::model::RememberOutcome) -> String {
@@ -1821,8 +1892,15 @@ mod tests {
             let desc = t["description"].as_str().unwrap();
             assert!(desc.len() < 220, "tool description too long: {desc}");
         }
+        let payload = json!({ "tools": tool_definitions() }).to_string();
+        eprintln!("FLOW-5 tools/list payload: {} bytes", payload.len());
+        assert!(
+            payload.len() <= 7_500,
+            "tools/list payload too heavy: {} bytes",
+            payload.len()
+        );
         let tokens = tool_list_tokens();
-        assert!(tokens < 3200, "tools/list is too heavy: {tokens} tokens");
+        assert!(tokens <= 1_875, "tools/list is too heavy: {tokens} tokens");
     }
 
     #[test]
@@ -1940,5 +2018,104 @@ mod tests {
         let out2 = store.remember(&pid, input).unwrap();
         assert!(out2.deduped);
         assert_eq!(out.node.id, out2.node.id);
+    }
+
+    #[test]
+    fn flow3_skill_list_limit_defaults_to_eight() {
+        assert_eq!(effective_skill_list_limit(None), 8);
+        assert_eq!(effective_skill_list_limit(Some(3)), 3);
+        assert_eq!(effective_skill_list_limit(Some(50)), 50);
+        assert_eq!(effective_skill_list_limit(Some(1000)), 50);
+    }
+
+    #[test]
+    fn flow2_verified_alias_for_decision_is_explicit() {
+        let (_dir, store, pid) = test_store();
+        let resp = handle_rpc(
+            &store,
+            &pid,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remember","arguments":{"kind":"decision","title":"Adopt WAL","content":"Use SQLite WAL","status":"verified"}}}),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "alias must avoid a retry: {resp}"
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("status 'verified' mapped to 'accepted'"),
+            "{text}"
+        );
+        assert!(text.contains("accepted"), "{text}");
+
+        // Facts still require evidence for verified (truth rules unchanged).
+        let bad = handle_rpc(
+            &store,
+            &pid,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"remember","arguments":{"kind":"fact","title":"F","content":"C","status":"verified"}}}),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(bad["result"]["isError"], true);
+
+        for (kind, mapped) in [("idea", "validated"), ("dead_end", "confirmed")] {
+            let resp = handle_rpc(
+                &store,
+                &pid,
+                &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"remember","arguments":{"kind":kind,"title":"T","content":"C","status":"verified"}}}),
+                "0.1.0",
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], false, "{kind}: {resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(&format!("mapped to '{mapped}'")), "{text}");
+        }
+    }
+
+    #[test]
+    fn flow1_batch_reply_is_compact_and_ledger_uses_measured_bytes() {
+        let (_dir, store, pid) = test_store();
+        let items: Vec<Value> = (0..50)
+            .map(|i| {
+                json!({"kind":"fact","title":format!("Bulk {i}"),"content":format!("fact {i} about WAL"),"status":"verified","source_url":"https://sqlite.org/wal.html"})
+            })
+            .collect();
+        let resp = handle_rpc(
+            &store,
+            &pid,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remember","arguments":{"items":items}}}),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        eprintln!(
+            "FLOW-1 batch reply: {} bytes, {} tokens",
+            text.len(),
+            estimate_tokens(text)
+        );
+        assert!(
+            text.len() <= 2_000,
+            "batch reply too big: {} bytes",
+            text.len()
+        );
+        assert!(estimate_tokens(text) <= 500, "batch reply too many tokens");
+        assert!(
+            !text.contains("similar:"),
+            "no per-item similar lines: {text}"
+        );
+        assert!(
+            text.lines().count() <= 52,
+            "one line per item + header + aggregate"
+        );
+        let summary = store.savings_summary(&pid, 10).unwrap();
+        let cat = summary
+            .by_category
+            .iter()
+            .find(|c| c.category == "remember_batch")
+            .expect("batch savings event");
+        assert_eq!(cat.label, crate::savings::LABEL_POTENTIAL);
+        assert_eq!(cat.used_tokens, estimate_tokens(text) as i64);
     }
 }
