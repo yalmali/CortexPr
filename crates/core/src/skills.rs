@@ -572,19 +572,19 @@ pub struct SkillSuggestionBlock {
 }
 
 #[derive(Debug, Clone)]
-struct ParsedSkill {
+pub(crate) struct ParsedSkill {
     name: String,
     description: String,
     tags: String,
     category: Option<String>,
-    body: String,
+    pub(crate) body: String,
     body_chars: usize,
     body_tokens: i64,
 }
 
 /// Read at most `max` bytes (plus one to detect oversize) from a regular file.
 /// Returns None if the file is missing, unreadable, or larger than `max`.
-fn read_limited_utf8(path: &Path, max: usize) -> Option<String> {
+pub(crate) fn read_limited_utf8(path: &Path, max: usize) -> Option<String> {
     use std::io::Read;
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max as u64 {
@@ -599,7 +599,7 @@ fn read_limited_utf8(path: &Path, max: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn parse_frontmatter(content: &str) -> ParsedSkill {
+pub(crate) fn parse_frontmatter(content: &str) -> ParsedSkill {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut name = String::new();
     let mut description = String::new();
@@ -1477,22 +1477,15 @@ impl Store {
         let managed_catalog_tokens: usize = catalog_tokens(enabled.iter().map(|(s, _)| s), true);
         // Cap at 2 cards: noisy suggestions cost more trust than they save.
         let max_items = max_items.clamp(1, 2);
-        let hits = search_skill_rows(enabled, task, None, 64);
-        // Precision gate: real lexical evidence or a strong semantic match,
-        // followed by a margin check (top1 - top2). If the two best candidates
-        // are too close, emit no cards rather than guessing.
-        let strong: Vec<&SkillHit> = hits
-            .iter()
-            .filter(|h| h.lexical >= 0.20 || h.semantic >= 0.72)
-            .collect();
-        if strong.is_empty() {
+        // Same precision-gated router the host hooks use (BM25F over name,
+        // tags, description and body terms; silent when evidence is weak).
+        let records: Vec<SkillRecord> = enabled.into_iter().map(|(s, _)| s).collect();
+        let body = self.skill_body_terms(&records)?;
+        let routed = crate::skill_route::route_skill_records(&records, &body, task, max_items);
+        if routed.hits.is_empty() {
             return Ok(None);
         }
-        if let Some(second) = strong.get(1)
-            && strong[0].score - second.score < 0.06
-        {
-            return Ok(None);
-        }
+        let strong: Vec<&crate::skill_route::RouteHit> = routed.hits.iter().collect();
         let mut text = String::from(
             "## Suggested Skills (call `skill` action=load with id; load only if useful)\n",
         );

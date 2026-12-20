@@ -2,6 +2,15 @@
 
 All notable changes to Cortex (working title) are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows SemVer once v1.0 is reached.
 
+## [Unreleased] — Harness helper: skill routing hooks (20 Dec 2026)
+
+- **Skill router (`crates/core/src/skill_route.rs`):** BM25F over skill name, tags, description, category and cached body terms (headings, "use when"/trigger lines, opening text), light English stemming, a Turkish→English glossary and format aliases (excel→xlsx, powerpoint→pptx, word→docx). Scores are normalised by ln(1+N) so one gate works for small and large catalogs; the top card needs two matched terms, a second card must be within 80%, and a three-way tie yields no card. `context_pack` skill suggestions now use the same router.
+- **Schema v10:** `skill_route_terms(skill_id, content_hash, terms)` caches body terms per skill content hash (filled lazily on first route).
+- **Claude Code hooks:** `cortex hook user-prompt-submit` (≤2 skill cards, per-session de-duplication, silent on slash commands and weak evidence) and `cortex hook session-start` (git + recent decisions/dead ends/open tasks brief, ≤1.8 KB). `cortex hook install|uninstall [--scope user|project] [--yes]` previews, backs up and merges only Cortex entries. Hooks fail open and never register projects; they respect `skills.enabled`.
+- **CLI/MCP:** `cortex skills route`, `cortex skills route-eval <jsonl>` (with threshold sweep); MCP `skill` gains `action=route` (+8 schema bytes).
+- **Eval:** `evals/skill_routing.jsonl` (56 TR/EN prompts, 6 negatives). On 834 public skills: expected skill shown for 44/50 (was 19/50), top card right 39/50, 1/6 negatives fired, ~40 ms per hook process.
+- Tests: `harness_hooks.rs` (4), router/stemming/glossary and settings merge unit tests; `skills_precision.rs` tie policy updated.
+
 ## [Unreleased] — Safe rollback (20 Dec 2026)
 
 - **Broad-root guard:** checkpoint, preview and rollback refuse the filesystem/drive root, the home folder and any folder containing it (an MCP host started from `~` or `/` could otherwise delete unrelated personal files on a failed `verify`).

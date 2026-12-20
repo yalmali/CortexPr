@@ -112,7 +112,7 @@ fn safe_defaults_disable_suggestions_and_cap_two() {
 }
 
 #[test]
-fn margin_gate_suppresses_ambiguous_candidates_and_clear_match_caps_at_two() {
+fn tie_gate_suppresses_generic_tasks_and_clear_match_caps_at_two() {
     let f = fixture();
     seed_skills(&f);
     seed_memory(&f);
@@ -145,7 +145,8 @@ fn margin_gate_suppresses_ambiguous_candidates_and_clear_match_caps_at_two() {
         block.suggested
     );
 
-    // Two near-identical skills: low margin => no-card (precision over recall).
+    // Two equivalent skills tie: both may be named (still at most 2 cards),
+    // never a third, weaker one.
     let host2 = f._dir.path().join("ambiguous-skills");
     write_skill(
         &host2,
@@ -162,13 +163,32 @@ fn margin_gate_suppresses_ambiguous_candidates_and_clear_match_caps_at_two() {
     f.store
         .sync_skills_from_roots(&[SkillRoot::new(&host2, "global", "opencode")])
         .unwrap();
+    let tie = f
+        .store
+        .suggest_skill_block("debug crash failure root cause hypothesis", 3)
+        .unwrap()
+        .expect("tied equivalent skills are both relevant");
+    assert_eq!(tie.suggested.len(), 2, "{}", tie.text);
+    assert!(tie.text.contains("debug-helper-a") && tie.text.contains("debug-helper-b"));
+
+    // A three-way near tie means the task is too generic: no card at all.
+    let host3 = f._dir.path().join("generic-skills");
+    write_skill(
+        &host3,
+        "debug-helper-c",
+        "debug-helper-c",
+        "Diagnose debug crash failure root cause with hypothesis testing",
+    );
+    f.store
+        .sync_skills_from_roots(&[SkillRoot::new(&host3, "global", "opencode")])
+        .unwrap();
     let ambiguous = f
         .store
         .suggest_skill_block("debug crash failure root cause hypothesis", 3)
         .unwrap();
     assert!(
         ambiguous.is_none(),
-        "low-margin ambiguous candidates must be suppressed: {:?}",
+        "three-way tie must be suppressed: {:?}",
         ambiguous.map(|b| b.text)
     );
     let pack = f
