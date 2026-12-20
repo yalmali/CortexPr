@@ -38,6 +38,14 @@ const W_DESC: f32 = 1.0;
 const W_CAT: f32 = 0.4;
 /// Terms from the skill body (headings, "use when" lines, opening text).
 const W_BODY: f32 = 0.6;
+/// Terms learned from prompts after which the user's agent loaded the skill
+/// (usage-driven representation, as in Tool2Vec): strongest evidence.
+const W_LEARNED: f32 = 1.5;
+/// Below the card gate but above this, the best few names are offered as a
+/// names-only shortlist and the model, already running, picks or ignores.
+pub const SHORTLIST_MIN_SCORE: f32 = 0.55;
+/// Most names in a shortlist (SkillSeek: 3-5 returned skills worked best).
+pub const SHORTLIST_MAX: usize = 4;
 /// Cap on body terms kept per skill.
 const MAX_BODY_TERMS: usize = 96;
 const K1: f32 = 1.2;
@@ -59,9 +67,22 @@ pub struct RouteHit {
 pub struct RouteOutcome {
     /// Cards that passed the confidence gate (0..=max).
     pub hits: Vec<RouteHit>,
+    /// Names-only shortlist when no card passed the gate but a few skills are
+    /// plausible (the model chooses; costs ~10 tokens per name).
+    #[serde(default)]
+    pub shortlist: Vec<RouteHit>,
     /// Best candidates before the gate, for debugging and evals.
     pub candidates: Vec<RouteHit>,
     pub terms: Vec<String>,
+}
+
+/// Per-skill routing data kept outside the skills table.
+#[derive(Debug, Clone, Default)]
+pub struct SkillExtra {
+    /// Stems from the skill body (see `extract_body_terms`).
+    pub body: String,
+    /// Stems learned from prompts that led to loading the skill, with counts.
+    pub learned: Vec<(String, f32)>,
 }
 
 struct DocTerms {
@@ -110,7 +131,7 @@ fn is_stopword(t: &str) -> bool {
             | "need" | "needs" | "want" | "wants" | "like" | "work" | "works" | "actually"
             | "sure" | "done" | "saying" | "say" | "start" | "us" | "one" | "two" | "three"
             // Words almost every skill description contains: no routing signal.
-            | "use" | "used" | "uses" | "using" | "user" | "users" | "skill" | "skills" | "asks"
+            | "use" | "used" | "uses" | "using" | "user" | "users" | "asks"
             | "ask" | "asked" | "request" | "requests" | "requested" | "help" | "helps"
             | "including" | "include" | "includes" | "covers" | "cover" | "provides"
             | "provide" | "guide" | "guidance" | "master" | "mastering" | "comprehensive"
@@ -359,7 +380,7 @@ pub fn query_terms(prompt: &str) -> Vec<(String, f32)> {
     map
 }
 
-fn build_doc(skill: &SkillRecord, body_terms: Option<&str>) -> DocTerms {
+fn build_doc(skill: &SkillRecord, extra: Option<&SkillExtra>) -> DocTerms {
     let mut tf: HashMap<String, f32> = HashMap::new();
     let mut len = 0.0f32;
     let add = |text: &str, w: f32, tf: &mut HashMap<String, f32>| {
@@ -372,10 +393,13 @@ fn build_doc(skill: &SkillRecord, body_terms: Option<&str>) -> DocTerms {
     add(&skill.tags, W_TAGS, &mut tf);
     add(&skill.description, W_DESC, &mut tf);
     add(&skill.category_path, W_CAT, &mut tf);
-    if let Some(body) = body_terms {
+    if let Some(extra) = extra {
         // Already stemmed and unique; count once, without growing `len`.
-        for t in body.split_whitespace() {
+        for t in extra.body.split_whitespace() {
             *tf.entry(t.to_string()).or_insert(0.0) += W_BODY;
+        }
+        for (t, count) in &extra.learned {
+            *tf.entry(t.clone()).or_insert(0.0) += W_LEARNED * (1.0 + count.max(1.0).ln()).min(3.0);
         }
     }
     len += doc_terms(&skill.description).len() as f32;
@@ -389,7 +413,7 @@ fn build_doc(skill: &SkillRecord, body_terms: Option<&str>) -> DocTerms {
 /// `max_items`, capped at 3) and the top candidates for diagnostics.
 pub fn route_skill_records(
     skills: &[SkillRecord],
-    body_terms: &HashMap<String, String>,
+    extras: &HashMap<String, SkillExtra>,
     prompt: &str,
     max_items: usize,
 ) -> RouteOutcome {
@@ -402,7 +426,7 @@ pub fn route_skill_records(
     }
     let docs: Vec<DocTerms> = skills
         .iter()
-        .map(|s| build_doc(s, body_terms.get(&s.id).map(String::as_str)))
+        .map(|s| build_doc(s, extras.get(&s.id)))
         .collect();
     let n = docs.len() as f32;
     let avg_len = docs.iter().map(|d| d.len).sum::<f32>() / n;
@@ -470,8 +494,28 @@ pub fn route_skill_records(
         }
     }
     let hits = gate_candidates(&candidates, terms.len(), ROUTE_MIN_SCORE, max_items);
+    let shortlist: Vec<RouteHit> = if hits.is_empty() {
+        shortlist_candidates(&candidates, terms.len(), SHORTLIST_MIN_SCORE)
+    } else {
+        // Cards cover the clear winners; close runners-up are named so the
+        // model can still pick them (top-3 recall is far above top-1).
+        let top = hits[0].score;
+        let shown: HashSet<&str> = hits.iter().map(|h| h.skill.name.as_str()).collect();
+        candidates
+            .iter()
+            .filter(|c| !shown.contains(c.skill.name.as_str()))
+            .filter(|c| {
+                c.score >= SHORTLIST_MIN_SCORE
+                    && c.score >= top * 0.6
+                    && c.matched.len() >= 2.min(terms.len())
+            })
+            .take(SHORTLIST_MAX.saturating_sub(hits.len()))
+            .cloned()
+            .collect()
+    };
     RouteOutcome {
         hits,
+        shortlist,
         candidates,
         terms: terms.into_iter().map(|(t, _)| t).collect(),
     }
@@ -593,6 +637,52 @@ pub fn gate_candidates(
     hits
 }
 
+/// Most learned terms kept per skill.
+pub const MAX_LEARNED_TERMS: usize = 48;
+
+fn encode_learned(terms: &[(String, f32)]) -> String {
+    terms
+        .iter()
+        .map(|(t, c)| format!("{t}:{}", *c as u32))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn decode_learned(text: &str) -> Vec<(String, f32)> {
+    text.split_whitespace()
+        .filter_map(|p| {
+            let (t, c) = p.rsplit_once(':')?;
+            Some((t.to_string(), c.parse::<f32>().ok()?))
+        })
+        .collect()
+}
+
+/// Names-only shortlist for the uncertain middle: candidates with at least
+/// two matched terms and `min_score`, at most `SHORTLIST_MAX`, kept within
+/// half of the best score so a long tail of weak names is not listed.
+pub fn shortlist_candidates(
+    candidates: &[RouteHit],
+    term_count: usize,
+    min_score: f32,
+) -> Vec<RouteHit> {
+    let Some(top) = candidates.first() else {
+        return Vec::new();
+    };
+    if top.score < min_score {
+        return Vec::new();
+    }
+    candidates
+        .iter()
+        .filter(|c| {
+            c.score >= min_score
+                && c.score >= top.score * 0.5
+                && c.matched.len() >= 2.min(term_count)
+        })
+        .take(SHORTLIST_MAX)
+        .cloned()
+        .collect()
+}
+
 /// One labelled routing case: `expect` empty means "no card should fire".
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteCase {
@@ -624,6 +714,8 @@ pub struct RouteEvalReport {
     pub positives: usize,
     pub negatives: usize,
     pub router: RouteEvalSide,
+    /// Cards plus the names-only shortlist (what the model actually sees).
+    pub with_shortlist: RouteEvalSide,
     /// What `context_pack` suggests (`suggest_skill_block`); should match.
     pub context_pack: RouteEvalSide,
     /// Ungated: an expected skill appears in the top-3 candidates.
@@ -661,8 +753,94 @@ impl crate::store::Store {
     /// Route a prompt to at most `max_items` enabled skills (see module docs).
     pub fn route_skills(&self, prompt: &str, max_items: usize) -> crate::Result<RouteOutcome> {
         let skills = self.list_skills(true)?;
-        let body = self.skill_body_terms(&skills)?;
-        Ok(route_skill_records(&skills, &body, prompt, max_items))
+        let extras = self.skill_route_extras(&skills)?;
+        Ok(route_skill_records(&skills, &extras, prompt, max_items))
+    }
+
+    /// Body terms plus learned prompt terms for each skill id.
+    pub fn skill_route_extras(
+        &self,
+        skills: &[SkillRecord],
+    ) -> crate::Result<HashMap<String, SkillExtra>> {
+        let body = self.skill_body_terms(skills)?;
+        let learned = self.learned_skill_terms()?;
+        let mut out = HashMap::with_capacity(skills.len());
+        for s in skills {
+            out.insert(
+                s.id.clone(),
+                SkillExtra {
+                    body: body.get(&s.id).cloned().unwrap_or_default(),
+                    learned: learned
+                        .get(&s.name.to_lowercase())
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Learned terms keyed by lower-case skill name (survives re-scans and
+    /// adopt/restore, which change ids or paths).
+    pub fn learned_skill_terms(&self) -> crate::Result<HashMap<String, Vec<(String, f32)>>> {
+        let mut out = HashMap::new();
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT skill_name, terms FROM skill_learned_terms")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (name, terms) = row?;
+            out.insert(name, decode_learned(&terms));
+        }
+        Ok(out)
+    }
+
+    /// Record that `skill_name` was loaded right after `prompt`: the prompt's
+    /// terms become part of how the router recognises that skill. Bounded to
+    /// `MAX_LEARNED_TERMS` terms per skill (least-seen dropped).
+    pub fn learn_skill_use(&self, skill_name: &str, prompt: &str) -> crate::Result<bool> {
+        let name = skill_name.trim().to_lowercase();
+        if name.is_empty() || prompt.trim().is_empty() {
+            return Ok(false);
+        }
+        let new_terms: Vec<String> = query_terms(prompt)
+            .into_iter()
+            .filter(|(_, w)| *w >= 1.0)
+            .map(|(t, _)| t)
+            .filter(|t| t.chars().count() >= 3)
+            .take(16)
+            .collect();
+        if new_terms.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT terms FROM skill_learned_terms WHERE skill_name = ?1",
+                rusqlite::params![name],
+                |r| r.get(0),
+            )
+            .ok();
+        let mut terms = existing.as_deref().map(decode_learned).unwrap_or_default();
+        for t in new_terms {
+            if let Some(e) = terms.iter_mut().find(|(x, _)| *x == t) {
+                e.1 += 1.0;
+            } else {
+                terms.push((t, 1.0));
+            }
+        }
+        terms.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        terms.truncate(MAX_LEARNED_TERMS);
+        conn.execute(
+            "INSERT INTO skill_learned_terms(skill_name, terms, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(skill_name) DO UPDATE SET terms = excluded.terms, updated_at = excluded.updated_at",
+            rusqlite::params![name, encode_learned(&terms), crate::util::now_ms()],
+        )?;
+        Ok(true)
     }
 
     /// Cached body routing terms per skill id. Missing or stale entries (by
@@ -733,7 +911,7 @@ impl crate::store::Store {
     /// router with what `context_pack` suggests.
     pub fn route_eval(&self, cases: &[RouteCase]) -> crate::Result<RouteEvalReport> {
         let skills = self.list_skills(true)?;
-        let body = self.skill_body_terms(&skills)?;
+        let body = self.skill_route_extras(&skills)?;
         let mut rep = RouteEvalReport {
             skills: skills.len(),
             ..Default::default()
@@ -755,6 +933,9 @@ impl crate::store::Store {
             total_us += t.elapsed().as_micros();
             let shown: Vec<String> = out.hits.iter().map(|h| h.skill.name.clone()).collect();
             score_side(&mut rep.router, case, &shown);
+            let mut seen_all = shown.clone();
+            seen_all.extend(out.shortlist.iter().map(|h| h.skill.name.clone()));
+            score_side(&mut rep.with_shortlist, case, &seen_all);
             for (t, side) in sweep.iter_mut() {
                 let g: Vec<String> = gate_candidates(&out.candidates, out.terms.len(), *t, 2)
                     .iter()

@@ -7,12 +7,13 @@ Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir �
 
 **Faz 6 planı:** `docs/PHASE6-PLAN.md` **v4** — v3'ün bağımsız karşıt denetimi (R34) ve R35 takip kontrolleri sonrası kanıta dayalı yol haritası. **P0 ve P1 tamamlandı (19–20 Ara 2026); P2'den yalnız doğrulanmış tetikleyicilerle açılan `usage.v2` ve retrieval precision düzeltmesi tamamlandı; diğer P2 kapıları kapalı.** Dayanaklar: Phase 6 ölçümleri, denetimler ve R30–R33/R34–R35 sentezleri. Yol haritası: `docs/ROADMAP.md` üstündeki “Next — Phase 6 Plan v4” bölümü.
 
-## Harness yardımcısı — skill yönlendirme kancaları (20 Ara 2026, şema v10)
+## Harness yardımcısı — skill yönlendirme kancaları (21 Ara 2026, şema v11)
 
 | İş | Durum | Not |
 |---|---|---|
 | Skill yönlendirici | **Bitti** | `skill_route.rs`: BM25F (ad, etiket, açıklama, gövde başlıkları), Türkçe→İngilizce sözlük, ln(1+N) ölçekli eşik. 834 skill üzerinde doğru skill 44/50 (eski kapı 19/50). |
 | Claude Code kancaları | **Bitti** | `cortex hook user-prompt-submit` / `session-start`, `cortex hook install/uninstall`. Hata olursa sessiz kalır. |
+| Kısa liste + kullanımdan öğrenme | **Bitti** | Emin değilse ≤4 isim (model seçer); `post-tool-use` kancası yüklenen skill'e istemin kelimelerini ekler (şema v11). Kart+liste 49/50. |
 | Ölçüm seti | **Bitti** | `evals/skill_routing.jsonl`, `cortex skills route-eval`. |
 | OpenCode eklentisinde aynı kanca | Açık | Eklenti `chat.message` ile aynı yönlendiriciyi çağırabilir. |
 

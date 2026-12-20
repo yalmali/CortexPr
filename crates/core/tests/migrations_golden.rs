@@ -47,7 +47,7 @@ fn golden_v1_v3_v5_v6_v7_databases_migrate_to_v9_with_backup() {
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_version, 10, "{version}");
+        assert_eq!(user_version, 11, "{version}");
         let integrity: String = store
             .conn()
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))

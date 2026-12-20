@@ -356,6 +356,8 @@ enum SettingsAction {
 enum HookAction {
     /// Claude Code UserPromptSubmit: name at most two matching skills (silent when unsure)
     UserPromptSubmit,
+    /// Claude Code PostToolUse (Skill): learn which prompts lead to which skill
+    PostToolUse,
     /// Claude Code SessionStart: short project brief (git + Cortex decisions/dead ends/tasks)
     SessionStart,
     /// Add Cortex hooks to Claude Code settings (preview unless --yes; keeps other hooks)
@@ -914,6 +916,10 @@ fn run(cli: Cli) -> AnyResult<()> {
             }
             HookAction::SessionStart => {
                 run_hook_event(cli.data_dir.clone(), "session-start");
+                return Ok(());
+            }
+            HookAction::PostToolUse => {
+                run_hook_event(cli.data_dir.clone(), "post-tool-use");
                 return Ok(());
             }
             _ => {}
@@ -1641,8 +1647,16 @@ fn run(cli: Cli) -> AnyResult<()> {
                 if json {
                     print_json(&serde_json::to_value(&out)?)?;
                 } else {
-                    if out.hits.is_empty() {
+                    if out.hits.is_empty() && out.shortlist.is_empty() {
                         println!("no confident skill match");
+                    }
+                    if !out.shortlist.is_empty() {
+                        let names: Vec<String> = out
+                            .shortlist
+                            .iter()
+                            .map(|h| format!("{} ({:.2})", h.skill.name, h.score))
+                            .collect();
+                        println!("shortlist: {}", names.join(", "));
                     }
                     for h in &out.hits {
                         println!(
@@ -1702,6 +1716,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                     };
                     println!("{} skills, {} cases", rep.skills, cases.len());
                     side("router", &rep.router);
+                    side("+short", &rep.with_shortlist);
                     side("pack", &rep.context_pack);
                     println!(
                         "candidate recall@3 {}/{}  avg route {} µs",

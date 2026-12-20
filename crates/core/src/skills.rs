@@ -1480,7 +1480,7 @@ impl Store {
         // Same precision-gated router the host hooks use (BM25F over name,
         // tags, description and body terms; silent when evidence is weak).
         let records: Vec<SkillRecord> = enabled.into_iter().map(|(s, _)| s).collect();
-        let body = self.skill_body_terms(&records)?;
+        let body = self.skill_route_extras(&records)?;
         let routed = crate::skill_route::route_skill_records(&records, &body, task, max_items);
         if routed.hits.is_empty() {
             return Ok(None);

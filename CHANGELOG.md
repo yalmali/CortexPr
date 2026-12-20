@@ -2,6 +2,13 @@
 
 All notable changes to Cortex (working title) are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows SemVer once v1.0 is reached.
 
+## [Unreleased] — Harness helper: shortlist and usage learning (21 Dec 2026)
+
+- **Flat retrieval, no category gate:** published skill/tool routing studies show category-first routing loses recall (the category step's errors are unrecoverable) and LLM-navigated hierarchies cost ~30 model calls per query; Cortex keeps flat skill-level scoring and uses categories only for browsing.
+- **Shortlist:** below the card gate, or next to cards when runners-up are close, the router returns up to 4 names (no descriptions) and the model picks. Eval: cards+shortlist 49/50, no wrong-only answers.
+- **Usage learning (schema v11 `skill_learned_terms`):** `cortex hook post-tool-use` records the last prompt's terms against the skill the agent loaded (Claude Code `Skill` tool or Cortex MCP `skill` load), ≤48 terms per skill, weighted above body terms. `cortex hook install` adds the PostToolUse entry.
+- `skill`/`skills` are no longer router stopwords ("create a new skill" now finds skill-creator).
+
 ## [Unreleased] — Harness helper: skill routing hooks (20 Dec 2026)
 
 - **Skill router (`crates/core/src/skill_route.rs`):** BM25F over skill name, tags, description, category and cached body terms (headings, "use when"/trigger lines, opening text), light English stemming, a Turkish→English glossary and format aliases (excel→xlsx, powerpoint→pptx, word→docx). Scores are normalised by ln(1+N) so one gate works for small and large catalogs; the top card needs two matched terms, a second card must be within 80%, and a three-way tie yields no card. `context_pack` skill suggestions now use the same router.
