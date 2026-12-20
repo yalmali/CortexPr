@@ -2,6 +2,21 @@
 
 All notable changes to Cortex (working title) are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows SemVer once v1.0 is reached.
 
+## [Unreleased] — Phase 6 rounds R3–R5 (company branches, 20 Dec 2026)
+
+Merged on `main` (`c8577d0`, QA-integrated, `--no-ff` merges):
+
+- **R3 — security/platform:** SEC-1 OpenCode integration gate repaired (`scripts/security-check.sh`, `docs/SECURITY.md` truth); SEC-2 hygiene git subprocess isolated (no repo-config filters), symlink-safe reads; SEC-3 `CORTEX_BIN` validated before persistence (apply refuses invalid paths; warning when an override is active); SEC-4 plugin v0.3.0 (platform DB paths, dead `execute.before` branch removed); SEC-5 CI pins and job timeouts.
+- **R3 — agent workflow:** FLOW-1 compact batch `remember` reply; FLOW-3 `skill list` default 8 (max 50); FLOW-5 12-tool schema 7,466 bytes (search limit advertised 25, handler clamp 25).
+- **R3 — core:** CORE-3 savings detail states the context-pack bucket is truncation-only (withheld candidates not counted); CORE-4 usage.v2 invalid v2 rows no longer shadow valid legacy rows, DB labels stripped of control characters; CORE-2 seeded held-out retrieval corpus (`heldout-v1`, read-only baseline Recall@5 0.824 / MRR 0.970 / off-topic 0.880; registered ≥0.90 Recall@5 target missed and recorded, target not moved); DOCS-1 claim-scoped `docs_truth` gate.
+- **R3 — perf / UX:** PERF-1 reproducible perf harness (`scripts/perf.sh`, seeded 1k/5k/25k, match ratio per row); UX-1 savings buckets with observed-billed shown as unknown; UX-2 command-parity and GUI smoke check; UX-3A recent/validated project path; UX-5 localized error headline.
+
+R4/R5 (decisions and branch-level work, pending QA merge):
+
+- **R4:** consolidated decisions only (`R4 records`, `R4 records`); no code from R4 proposals other than the R5 packages below.
+- **R5 — core:** CORE-2 usage double-invalid logical id counted once (`invalid_tokens == 1`); DOCS-PERF publishes PERF-1 numbers with seed and match ratio, and fixes the INTEGRATIONS plugin version (v0.3.0), `execute.before` claim and CORTEX_BIN wording.
+- **R5 — CORE-1 (AND-first lexical candidates) NOT merged:** it failed its predeclared held-out gate (Recall@5 0.788 < 0.80; off-topic 0.980 vs 0.880). It was reverted; no ranking change ships in this round. Any retry needs a new predeclared design and QA consent.
+
 ## [Unreleased] — Phase 6: P0/P1/P2 hardening (2026-12-20)
 
 - **Safety/truth (P0):** repo git-hook suppression, fail-closed `hygiene clean`, scan-only MCP hygiene, installer env hardening, docs-truth gate.

@@ -24,6 +24,8 @@ Host model follows the lazily-loaded `cortex` skill protocol
 
 ## Token footprint in the host
 
+_Historical v0.1 footprint (see the version note above). Current 12-tool figures are in README and gated by `docs_truth`._
+
 | Item | Size | When paid |
 |---|---|---|
 | MCP `tools/list` (7 tools: `context_pack`, `remember`, `search`, `link`, `checkpoint`, `verify`, `hygiene`) | 4,170 bytes JSON ≈ 950–1,050 tokens depending on tokenizer (952 in o200k per R17) | Directly only if the host exposes full tool schemas. OpenCode Code Mode instead catalogs MCP tools compactly: R17's live OpenCode 2.5.0/2.6.3 measurement showed only ~9 / ~2 marginal tokens per request. |
