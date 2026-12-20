@@ -216,7 +216,8 @@ cortex search "wal timeout" --limit 5
 cortex pack "fix WAL busy timeout in src/db.rs" --budget 800 --file src/db.rs
 cortex checkpoint create "before auth fix"
 cortex checkpoint list
-cortex checkpoint rollback c_...         # recoverable: creates recovery checkpoint first
+cortex checkpoint rollback c_...         # dry run: lists files to restore/remove
+cortex checkpoint rollback c_... --yes   # apply; creates recovery checkpoint first
 cortex verify "unit tests" --result fail --checkpoint c_... --command "cargo test"   # exits 2 on fail/error
 cortex hygiene scan                      # exits 2 when suspected secrets are found
 cortex hygiene clean --yes               # only high-confidence junk files (skips git-tracked files)

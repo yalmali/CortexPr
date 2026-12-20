@@ -281,6 +281,9 @@ enum CheckpointAction {
         /// Keep files created after the checkpoint instead of removing them
         #[arg(long)]
         keep_created: bool,
+        /// Apply the rollback. Without it, only show what would change.
+        #[arg(long)]
+        yes: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1163,7 +1166,41 @@ fn run(cli: Cli) -> AnyResult<()> {
                 CheckpointAction::Rollback {
                     checkpoint_id,
                     keep_created,
+                    yes,
                     json,
+                } if !yes => {
+                    let mut preview = store.preview_rollback(&project.id, &checkpoint_id)?;
+                    if keep_created {
+                        preview.would_remove.clear();
+                    }
+                    if json {
+                        print_json(&serde_json::to_value(&preview)?)?;
+                    } else {
+                        println!(
+                            "dry run for [{}]: would restore {} file(s), remove {} new file(s); nothing changed",
+                            preview.checkpoint_id,
+                            preview.would_restore.len(),
+                            preview.would_remove.len()
+                        );
+                        for p in preview.would_restore.iter().take(50) {
+                            println!("  restore {p}");
+                        }
+                        for p in preview.would_remove.iter().take(50) {
+                            println!("  remove  {p}");
+                        }
+                        for r in preview.retained.iter().take(10) {
+                            println!("  keep    {r}");
+                        }
+                        println!(
+                            "re-run with --yes to apply (a recovery checkpoint is created first)"
+                        );
+                    }
+                }
+                CheckpointAction::Rollback {
+                    checkpoint_id,
+                    keep_created,
+                    json,
+                    ..
                 } => {
                     let outcome =
                         store.rollback_checkpoint(&project.id, &checkpoint_id, !keep_created)?;
