@@ -69,6 +69,11 @@ struct RememberItem {
     meta: Option<Value>,
 }
 
+/// `skill list` follows the schema's documented `limit` default (8).
+fn effective_skill_list_limit(requested: Option<u32>) -> usize {
+    requested.unwrap_or(8).clamp(1, 100) as usize
+}
+
 impl RememberItem {
     fn into_input(self) -> RememberInput {
         RememberInput {
@@ -1078,7 +1083,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     }
                     "tree" => store.skill_tree_text(),
                     "list" => {
-                        let limit = a.limit.unwrap_or(30).clamp(1, 100) as usize;
+                        let limit = effective_skill_list_limit(a.limit);
                         let mut hits = store.search_skills("", a.category.as_deref(), limit)?;
                         hits.truncate(limit);
                         Ok(crate::skills::format_skill_hits(&hits))
@@ -1821,8 +1826,14 @@ mod tests {
             let desc = t["description"].as_str().unwrap();
             assert!(desc.len() < 220, "tool description too long: {desc}");
         }
+        let payload = json!({ "tools": tool_definitions() }).to_string();
+        assert!(
+            payload.len() <= 7_500,
+            "tools/list payload too heavy: {} bytes",
+            payload.len()
+        );
         let tokens = tool_list_tokens();
-        assert!(tokens < 3200, "tools/list is too heavy: {tokens} tokens");
+        assert!(tokens <= 1_875, "tools/list is too heavy: {tokens} tokens");
     }
 
     #[test]
@@ -1940,5 +1951,69 @@ mod tests {
         let out2 = store.remember(&pid, input).unwrap();
         assert!(out2.deduped);
         assert_eq!(out.node.id, out2.node.id);
+    }
+
+    #[test]
+    fn flow3_skill_list_limit_defaults_to_eight() {
+        assert_eq!(effective_skill_list_limit(None), 8);
+        assert_eq!(effective_skill_list_limit(Some(3)), 3);
+        assert_eq!(effective_skill_list_limit(Some(1000)), 100);
+    }
+
+    #[test]
+    fn flow2_verified_alias_for_decision_is_explicit() {
+        let (_dir, store, pid) = test_store();
+        let resp = handle_rpc(
+            &store,
+            &pid,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remember","arguments":{"kind":"decision","title":"Adopt WAL","content":"Use SQLite WAL","status":"verified"}}}),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "alias must avoid a retry: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("status 'verified' mapped to 'accepted'"), "{text}");
+        assert!(text.contains("accepted"), "{text}");
+
+        // Facts still require evidence for verified (truth rules unchanged).
+        let bad = handle_rpc(
+            &store,
+            &pid,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"remember","arguments":{"kind":"fact","title":"F","content":"C","status":"verified"}}}),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(bad["result"]["isError"], true);
+    }
+
+    #[test]
+    fn flow1_batch_reply_is_compact_and_ledger_uses_measured_bytes() {
+        let (_dir, store, pid) = test_store();
+        let items: Vec<Value> = (0..50)
+            .map(|i| {
+                json!({"kind":"fact","title":format!("Bulk {i}"),"content":format!("fact {i} about WAL"),"status":"verified","source_url":"https://sqlite.org/wal.html"})
+            })
+            .collect();
+        let resp = handle_rpc(
+            &store,
+            &pid,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remember","arguments":{"items":items}}}),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() <= 2_000, "batch reply too big: {} bytes", text.len());
+        assert!(estimate_tokens(text) <= 500, "batch reply too many tokens");
+        assert!(!text.contains("similar:"), "no per-item similar lines: {text}");
+        assert!(text.lines().count() <= 52, "one line per item + header + aggregate");
+        let summary = store.savings_summary(&pid, 10).unwrap();
+        let cat = summary
+            .by_category
+            .iter()
+            .find(|c| c.category == "remember_batch")
+            .expect("batch savings event");
+        assert_eq!(cat.label, crate::savings::LABEL_POTENTIAL);
+        assert_eq!(cat.used_tokens, estimate_tokens(text) as i64);
     }
 }
