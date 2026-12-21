@@ -1847,15 +1847,31 @@ fn backup_via_vacuum_into_is_integrity_checked_and_restorable() {
         )
         .unwrap();
 
+    let file = f.ws.join("backup-checkpoint.txt");
+    fs::write(&file, "checkpoint original").unwrap();
+    let checkpoint = f
+        .store
+        .create_checkpoint(pid, Some("before backup"), "manual")
+        .unwrap();
+    fs::write(&file, "edited after checkpoint").unwrap();
     let dest = f._dir.path().join("backup.db");
     let rep = f.store.backup_to(&dest).unwrap();
     assert!(rep.integrity_ok, "{rep:?}");
+    assert_eq!(rep.scope, "sqlite_only");
     assert_eq!(rep.nodes, 2);
     assert_eq!(rep.context_packs, 1);
     assert_eq!(rep.roll_streams, 1);
     assert_eq!(rep.roll_decisions, 1);
     assert!(rep.bytes > 0);
     assert!(dest.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     // Existing destination is never overwritten.
     assert!(f.store.backup_to(&dest).is_err());
 
@@ -1885,6 +1901,40 @@ fn backup_via_vacuum_into_is_integrity_checked_and_restorable() {
     assert_eq!(restored.roll_list(&project.id).unwrap().len(), 1);
     let status = restored.roll_status(&project.id, "work").unwrap();
     assert_eq!(status.active_decisions, 1);
+    use cortex_core::checkpoint::RollbackStatus;
+    let failed = restored
+        .rollback_checkpoint(&project.id, &checkpoint.id, false)
+        .unwrap();
+    assert_eq!(failed.status, RollbackStatus::Failed);
+    assert_eq!(failed.restored_count, 0);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "edited after checkpoint"
+    );
+    let mcp = cortex_core::mcp::call_tool(
+        &restored,
+        &project.id,
+        "checkpoint",
+        Some(
+            serde_json::json!({ "action": "rollback", "checkpoint_id": checkpoint.id, "remove_created": false }),
+        ),
+    );
+    assert_eq!(mcp["isError"], true, "{mcp}");
+    let response = mcp["content"][0]["text"].as_str().unwrap();
+    assert!(response.contains("rollback failed") && response.contains("recovery checkpoint"));
+    for blob in fs::read_dir(&f.store.paths().blobs_dir).unwrap() {
+        let blob = blob.unwrap();
+        fs::copy(
+            blob.path(),
+            restored.paths().blobs_dir.join(blob.file_name()),
+        )
+        .unwrap();
+    }
+    let complete = restored
+        .rollback_checkpoint(&project.id, &checkpoint.id, false)
+        .unwrap();
+    assert_eq!(complete.status, RollbackStatus::Complete);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "checkpoint original");
 }
 
 #[test]
@@ -1945,7 +1995,7 @@ fn workspace_equal_to_data_dir_is_refused() {
 }
 
 #[test]
-fn partial_rollback_is_reported_as_incomplete_auto_revert() {
+fn rollback_without_a_restored_file_is_reported_as_failed_auto_revert() {
     let f = fixture();
     let pid = &f.project_id;
     fs::write(f.ws.join("a.txt"), "v1").unwrap();
@@ -1977,7 +2027,7 @@ fn partial_rollback_is_reported_as_incomplete_auto_revert() {
         .rollback_summary
         .clone()
         .unwrap_or_default();
-    assert!(summary.contains("INCOMPLETE"), "summary: {summary}");
+    assert!(summary.contains("FAILED"), "summary: {summary}");
     assert!(summary.contains("skipped"), "summary: {summary}");
 }
 

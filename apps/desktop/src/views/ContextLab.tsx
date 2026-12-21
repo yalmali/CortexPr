@@ -466,6 +466,24 @@ export function ContextLabView({
                 )}
               </div>
 
+              {sections.some((section) => section.items.some((item) => item.selectionReasons?.length)) && (
+                <details>
+                  <summary>{t('context.whySelected')}</summary>
+                  <ul>
+                    {sections.flatMap((section) => section.items).map((item) => item.selectionReasons?.length ? (
+                      <li key={item.nodeId}>
+                        <strong>{item.title}</strong>
+                        {' — '}
+                        {item.selectionReasons.map((reason) => t(`context.reason.${reason}`)).join(' · ')}
+                        {' · '}
+                        {t('context.reason.budget', { tokens: item.tokensEst })}
+                        {item.provenance?.grade === 'resolved' && ` · ${t('context.reason.reference')}`}
+                        {item.stale && ` · ${t('context.reason.stale')}`}
+                      </li>
+                    ) : null)}
+                  </ul>
+                </details>
+              )}
               <pre className="pack-text" tabIndex={0} aria-label={t('context.result')}>
                 {pack.text}
               </pre>

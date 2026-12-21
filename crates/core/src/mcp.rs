@@ -421,6 +421,12 @@ struct RollArgs {
     #[serde(default)]
     block_seq: Option<i64>,
     #[serde(default)]
+    generation: Option<String>,
+    #[serde(default)]
+    budget_tokens: Option<usize>,
+    #[serde(default)]
+    after_chunk: Option<i64>,
+    #[serde(default)]
     key: Option<String>,
     #[serde(default)]
     supersedes: Vec<String>,
@@ -638,7 +644,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "roll",
-            "description": "Immutable rolling context; decisions supersede key/ids. compact summary=ONLY raw tail (omit=extractive, keep_recent_tokens=budget); expected_active=CAS (active id/none, mismatch=conflict); decisions[] atomic in compact.",
+            "description": "Rolling context; compact raw tail only. Expand with generation and cursor.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -650,6 +656,9 @@ pub fn tool_definitions() -> Vec<Value> {
                     "summary": { "type": "string" },
                     "keep_recent_tokens": { "type": "integer", "minimum": 0, "maximum": 32000 },
                     "block_seq": { "type": "integer", "minimum": 1 },
+                    "generation": { "type": "string" },
+                    "budget_tokens": { "type": "integer" },
+                    "after_chunk": { "type": "integer" },
                     "key": { "type": "string" },
                     "supersedes": { "type": "array", "items": { "type": "string" } },
                     "expected_active": { "type": "string" },
@@ -822,39 +831,10 @@ fn diag_action_for(name: &str, args: Option<&Value>) -> String {
 }
 
 /// Map an MCP `initialize` clientInfo to a finite, privacy-safe label:
-/// known host names stay readable, anything else becomes `other`; versions
-/// keep only short alphanumeric/dot/dash tokens.
-fn diag_client_label(name: &str, version: &str) -> String {
+/// known host names stay readable, anything else becomes `other`.
+fn diag_client_label(name: &str) -> String {
     let normalized = name.trim().to_ascii_lowercase().replace(' ', "-");
-    let known = [
-        "claude-code",
-        "claude",
-        "opencode",
-        "cursor",
-        "codex",
-        "gemini-cli",
-        "vscode",
-        "windsurf",
-        "cline",
-        "roo-code",
-        "zed",
-    ];
-    let name = if known.contains(&normalized.as_str()) {
-        normalized
-    } else {
-        "other".to_string()
-    };
-    let ver: String = version
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .take(16)
-        .collect();
-    if ver.is_empty() {
-        format!("{name}/unknown")
-    } else {
-        format!("{name}/{ver}")
-    }
+    crate::diag::host_category(&normalized).to_owned()
 }
 
 /// Dispatch a `tools/call` for the given project. Never panics on user input.
@@ -1111,8 +1091,15 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     let cid = require_checkpoint_id(&a).map_err(CortexError::invalid)?;
                     let remove_created = a.remove_created.unwrap_or(true);
                     let outcome = store.rollback_checkpoint(project_id, &cid, remove_created)?;
+                    use crate::checkpoint::RollbackStatus;
+                    outcome_label = match outcome.status {
+                        RollbackStatus::Complete => None,
+                        RollbackStatus::Incomplete => Some("rollback_incomplete"),
+                        RollbackStatus::Failed => Some("rollback_failed"),
+                    };
                     let mut out = format!(
-                        "rolled back to [{}]: restored {}, unchanged {}, removed {} new file(s), skipped {}; recovery checkpoint [{}]",
+                        "rollback {} for [{}]: restored {}, unchanged {}, removed {} new file(s), skipped {}; recovery checkpoint [{}]",
+                        outcome.status.as_str(),
                         outcome.checkpoint_id,
                         outcome.restored_count,
                         outcome.unchanged_count,
@@ -1707,7 +1694,10 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         ))
                     }
                     "render" => {
-                        let rep = store.roll_render(project_id, stream)?;
+                        let rep = store.roll_render_with_budget(project_id, stream, a.budget_tokens)?;
+                        if a.budget_tokens.is_some() {
+                            return Ok(rep.text);
+                        }
                         Ok(format!(
                             "{}\n<!-- roll stream={} blocks={} tail_chunks={} prefix_tokens~{} tail_tokens~{} tokens~{} prefix_hash={} hash_verified={} rebase_suggested={} -->",
                             rep.text.trim_end(),
@@ -1784,7 +1774,14 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         }
                     }
                     "expand" => {
-                        let rep = store.roll_expand(project_id, stream, a.block_seq)?;
+                        let opts = crate::rolling::RollExpandOptions {
+                            generation: a.generation.as_deref(),
+                            after_chunk: a.after_chunk,
+                            // Preserve legacy unpaged calls. Generation-bound
+                            // requests use the core's bounded page size.
+                            limit: None,
+                        };
+                        let rep = store.roll_expand_with(project_id, stream, a.block_seq, &opts)?;
                         let mut out = format!(
                             "archived raw chunks for stream '{}' block #{} (seq {}-{}, {} chunk(s) ~{} tok): {}",
                             rep.stream,
@@ -1801,6 +1798,9 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                                 c.seq, c.kind, c.tokens, c.text
                             ));
                         }
+                        if let (Some(cursor), Some(generation)) = (rep.next_after_chunk, rep.archive_generation.as_deref()) {
+                            out.push_str(&format!("\nMore chunks: use block_seq={}, after_chunk={cursor}, generation={generation}.", rep.block_seq));
+                        }
                         Ok(out)
                     }
                     other => Err(CortexError::invalid(format!(
@@ -1813,7 +1813,12 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
             return tool_error(format!("unknown tool '{}'", truncate_chars(other, 60)));
         }
     };
+    let incomplete_rollback = matches!(
+        outcome_label,
+        Some("rollback_incomplete" | "rollback_failed")
+    );
     let (outcome, error_kind) = match &result {
+        Ok(_) if incomplete_rollback => ("error", outcome_label.unwrap_or("other")),
         Ok(_) => (outcome_label.unwrap_or("ok"), ""),
         Err(e) => ("error", crate::diag::error_kind(e)),
     };
@@ -1844,7 +1849,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
         );
     }
     match result {
-        Ok(text) => tool_result(text, false),
+        Ok(text) => tool_result(text, incomplete_rollback),
         Err(CortexError::Conflict(conflict)) => tool_result_structured(
             serde_json::to_string(&json!({
                 "error": "conflict",
@@ -2023,8 +2028,7 @@ pub fn handle_rpc_with_session(
                 .and_then(Value::as_object)
                 .map(|ci| {
                     let name = ci.get("name").and_then(Value::as_str).unwrap_or("");
-                    let version = ci.get("version").and_then(Value::as_str).unwrap_or("");
-                    diag_client_label(name, version)
+                    diag_client_label(name)
                 })
                 .unwrap_or_else(|| "unknown".to_string());
             crate::diag::record(store, "mcp", "initialize", &client_label, "ok", "", 0);

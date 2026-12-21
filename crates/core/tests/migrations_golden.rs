@@ -6,6 +6,63 @@ use cortex_core::model::RememberInput;
 use cortex_core::store::Store;
 use rusqlite::Connection;
 
+#[test]
+fn v13_rolling_archive_survives_migration_and_rebase() {
+    use cortex_core::rolling::{RollChunkInput, RollExpandOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = CorePaths::new(dir.path().join("data"));
+    let workspace = dir.path().join("work");
+    fs::create_dir(&workspace).unwrap();
+    let store = Store::open(&paths).unwrap();
+    let project = store.ensure_project_at(&workspace).unwrap().id;
+    for text in ["first archived task", "second archived task"] {
+        store
+            .roll_append(
+                &project,
+                "legacy",
+                &[RollChunkInput {
+                    kind: None,
+                    text: format!("{text} {}", "more captured detail ".repeat(20)),
+                }],
+            )
+            .unwrap();
+        store
+            .roll_compact(&project, "legacy", Some(text), None, &[])
+            .unwrap();
+    }
+    let legacy = store.roll_render(&project, "legacy").unwrap().text;
+    store
+        .conn()
+        .execute_batch("DROP TABLE roll_retired_ranges; PRAGMA user_version = 13;")
+        .unwrap();
+    drop(store);
+
+    let store = Store::open(&paths).unwrap();
+    assert_eq!(store.roll_render(&project, "legacy").unwrap().text, legacy);
+    let generation = store
+        .roll_render_with_budget(&project, "legacy", Some(1000))
+        .unwrap()
+        .archive_generation
+        .unwrap();
+    let options = RollExpandOptions {
+        generation: Some(&generation),
+        ..Default::default()
+    };
+    let before = store
+        .roll_expand_with(&project, "legacy", Some(1), &options)
+        .unwrap();
+    store
+        .roll_rebase(&project, "legacy", Some("tasks"))
+        .unwrap();
+    let after = store
+        .roll_expand_with(&project, "legacy", Some(1), &options)
+        .unwrap();
+    assert_eq!(before.chunks[0].text, after.chunks[0].text);
+    assert_eq!(before.chunks[0].seq, after.chunks[0].seq);
+    assert_eq!(after.chunks.len(), 1);
+}
+
 fn fixture_sql(version: &str) -> String {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/db/{version}.sql"));
@@ -23,7 +80,7 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
 }
 
 #[test]
-fn golden_v1_v3_v5_v6_v7_databases_migrate_to_v9_with_backup() {
+fn golden_v1_v3_v5_v6_v7_databases_migrate_with_backup() {
     for version in ["v1", "v3", "v5", "v6", "v7"] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -47,7 +104,7 @@ fn golden_v1_v3_v5_v6_v7_databases_migrate_to_v9_with_backup() {
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_version, 13, "{version}");
+        assert_eq!(user_version, 14, "{version}");
         let integrity: String = store
             .conn()
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
@@ -77,6 +134,7 @@ fn golden_v1_v3_v5_v6_v7_databases_migrate_to_v9_with_backup() {
             "diag_meta",
             "review_items",
             "review_events",
+            "roll_retired_ranges",
         ] {
             let n: i64 = store
                 .conn()

@@ -14,6 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -163,6 +164,151 @@ fn confined_file(root: &str, reference: &str) -> Option<(std::path::PathBuf, fs:
 
 fn reference_resolves(root: &str, reference: &str) -> bool {
     confined_file(root, reference).is_some()
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum QuoteCheck {
+    Matched { line: usize },
+    NotFound,
+    Ambiguous,
+    Unavailable,
+}
+
+impl crate::store::Store {
+    /// Check only a node's explicit local file. No source text is returned.
+    pub fn check_node_quote(
+        &self,
+        project_id: &str,
+        node_id: &str,
+        quote: &str,
+        before: &str,
+        after: &str,
+    ) -> crate::error::Result<QuoteCheck> {
+        if quote.trim().is_empty() || quote.len() > 4096 || before.len() > 512 || after.len() > 512
+        {
+            return Err(crate::error::CortexError::invalid(
+                "quote must be nonempty and at most 4096 bytes; before/after are limited to 512 bytes",
+            ));
+        }
+        let project = self.require_project(project_id)?;
+        let node = self.get_node_scoped(project_id, node_id)?;
+        if crate::model::tags_mark_secret(&node.tags) {
+            return Ok(QuoteCheck::Unavailable);
+        }
+        let (Some(root), Some(relative)) =
+            (project.root_path.as_deref(), node.file_path.as_deref())
+        else {
+            return Ok(QuoteCheck::Unavailable);
+        };
+        let mut bytes = Vec::new();
+        let Some(file) = open_quote_source(root, relative) else {
+            return Ok(QuoteCheck::Unavailable);
+        };
+        if !file
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FINGERPRINT_BYTES)
+            || file
+                .take(MAX_FINGERPRINT_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            || bytes.len() as u64 > MAX_FINGERPRINT_BYTES
+        {
+            return Ok(QuoteCheck::Unavailable);
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(QuoteCheck::Unavailable);
+        };
+        Ok(locate_quote(text, quote, before, after))
+    }
+}
+
+#[cfg(unix)]
+fn open_quote_source(root: &str, relative: &str) -> Option<fs::File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    if relative.is_empty() || relative.starts_with(['/', '\\']) || relative.contains([':', '\0']) {
+        return None;
+    }
+    let mut parts = relative
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .peekable();
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut parent = open("/", directory, Mode::empty()).ok()?;
+    for component in Path::new(root).strip_prefix("/").ok()?.components() {
+        let std::path::Component::Normal(part) = component else {
+            return None;
+        };
+        parent = openat(&parent, part, directory, Mode::empty()).ok()?;
+    }
+    while let Some(part) = parts.next() {
+        if part == ".." {
+            return None;
+        }
+        if parts.peek().is_none() {
+            let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            return openat(&parent, part, flags, Mode::empty())
+                .ok()
+                .map(fs::File::from);
+        }
+        parent = openat(&parent, part, directory, Mode::empty()).ok()?;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn open_quote_source(root: &str, relative: &str) -> Option<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    if relative.is_empty() || relative.starts_with(['/', '\\']) || relative.contains([':', '\0']) {
+        return None;
+    }
+    let mut path = std::path::PathBuf::from(root);
+    for component in relative
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+    {
+        if component == ".." || crate::util::windows_component_invalid(component).is_some() {
+            return None;
+        }
+        path.push(component);
+    }
+    if path == Path::new(root) {
+        return None;
+    }
+    let _directories = crate::config::pin_windows_directories(path.parent()?).ok()?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    if file.metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+    Some(file)
+}
+
+fn locate_quote(text: &str, quote: &str, before: &str, after: &str) -> QuoteCheck {
+    let pattern = format!("{before}{quote}{after}");
+    let Some(start) = text.find(&pattern) else {
+        return QuoteCheck::NotFound;
+    };
+    // Skip only the first character to detect overlapping occurrences.
+    let next = start + pattern.chars().next().expect("nonempty quote").len_utf8();
+    if text[next..].contains(&pattern) {
+        return QuoteCheck::Ambiguous;
+    }
+    QuoteCheck::Matched {
+        line: text.as_bytes()[..start + before.len()]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+            + 1,
+    }
 }
 
 /// Check the references found in `text` plus an optional explicit `file_path`.

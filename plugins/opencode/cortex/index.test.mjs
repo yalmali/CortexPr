@@ -70,7 +70,7 @@ test("registers no execute.before hook (dead branch removed)", async () => {
 });
 
 test("plugin version bumped", () => {
-  assert.equal(PLUGIN_VERSION, "0.3.1");
+  assert.equal(PLUGIN_VERSION, "0.3.2");
 });
 
 test("Windows project paths normalize case, slashes and verbatim prefixes", () => {
@@ -99,7 +99,7 @@ test("POSIX project paths stay case-sensitive and trailing slash is ignored", ()
   );
 });
 
-test("readCortexState matches stored project root despite Windows path style", async (t) => {
+test("reads the project despite path style and retries a failed instruction write", async (t) => {
   let sqlite;
   try {
     sqlite = await import("node:sqlite");
@@ -109,6 +109,7 @@ test("readCortexState matches stored project root despite Windows path style", a
   }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cortex-plugin-"));
   const dbPath = path.join(dir, "cortex.db");
+  const previousHome = process.env.CORTEX_HOME;
   try {
     const db = new sqlite.DatabaseSync(dbPath);
     db.exec(`
@@ -140,7 +141,53 @@ test("readCortexState matches stored project root despite Windows path style", a
     assert.equal(state?.projectId, "p_test000000000001");
     assert.equal(state?.decisions[0]?.text, "Use SQLite WAL for local storage");
     assert.equal(state?.checkpointId, "c_test000000000001");
+    process.env.CORTEX_HOME = dir;
+    const hooks = {};
+    let attempts = 0;
+    let latest;
+    let unblockWrite;
+    let firstWriteStarted;
+    const writing = new Promise((resolve) => { firstWriteStarted = resolve; });
+    const dispose = await setupCortexPlugin({
+      location: { project: { canonical: dir } },
+      session: {
+        hook: async (name, callback) => { hooks[name] = callback; },
+        instructions: { entry: { put: async ({ value }) => {
+          attempts += 1;
+          if (attempts === 1) throw new Error("temporary fixture failure");
+          if (attempts === 3) {
+            const blocked = new Promise((resolve) => { unblockWrite = resolve; });
+            firstWriteStarted();
+            await blocked;
+          }
+          latest = value;
+        } } },
+      },
+    });
+    const event = { sessionID: "synthetic" };
+    await hooks.context(event);
+    await hooks.context(event);
+    await hooks.context(event);
+    assert.equal(attempts, 2);
+    const compaction = hooks.compaction(event);
+    await writing;
+    const update = new sqlite.DatabaseSync(dbPath);
+    update.prepare("UPDATE roll_decisions SET text = ?").run("Keep the newer decision");
+    update.close();
+    const following = hooks.context(event);
+    await new Promise((resolve) => setImmediate(resolve));
+    try {
+      assert.equal(attempts, 3);
+    } finally {
+      unblockWrite();
+      await Promise.all([compaction, following]);
+    }
+    assert.equal(attempts, 4);
+    assert.match(latest, /Keep the newer decision/);
+    dispose();
   } finally {
+    if (previousHome === undefined) delete process.env.CORTEX_HOME;
+    else process.env.CORTEX_HOME = previousHome;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

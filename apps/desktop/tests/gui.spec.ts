@@ -22,6 +22,16 @@ test('usage lite: copies `cortex usage` from savings card', async ({ page, conte
   expect(copied).toContain('cortex usage');
 });
 
+test('context lab: expands why memories were included', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Context Lab' }).click();
+  await page.getByLabel('Task', { exact: true }).fill('SQLite WAL busy timeout');
+  await page.getByRole('button', { name: 'Build context pack' }).click();
+  const explanation = page.locator('details').filter({ hasText: 'Why were these memories included?' });
+  await explanation.locator('summary').click();
+  await expect(explanation.getByText('Text match', { exact: false }).first()).toBeVisible();
+});
+
 // UX-A11Y-LIST: keyboard-only traversal of the accessible list fallback.
 test('brain map list: arrows move, Enter opens inspector', async ({ page }) => {
   await page.goto('/');

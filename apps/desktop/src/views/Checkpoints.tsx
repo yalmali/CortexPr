@@ -162,7 +162,11 @@ export function CheckpointsView({
       const res = await api.rollbackCheckpoint(project.id, target.id, removeCreated);
       setOutcome({ result: res, label: target.label });
       setTarget(null);
-      toast('success', t('checkpoints.rollbackDone', { restored: res.restoredCount, removed: res.removedCreatedCount }));
+      if (res.status === 'complete') {
+        toast('success', t('checkpoints.rollbackDone', { restored: res.restoredCount, removed: res.removedCreatedCount }));
+      } else {
+        toast('error', t(res.status === 'failed' ? 'checkpoints.resultFailed' : 'checkpoints.resultIncomplete'));
+      }
       await load();
       onRefresh();
     } catch (err) {
@@ -190,9 +194,10 @@ export function CheckpointsView({
         <div className="result-banner glass" role="status">
           <div className="result-banner-head">
             <span className="result-banner-icon" aria-hidden="true">
-              <CheckCircle2 size={18} />
+              {outcome.result.status === 'complete' ? <CheckCircle2 size={18} /> : <AlertTriangle size={18} />}
             </span>
-            <h2>{t('checkpoints.resultTitle')}</h2>
+            <h2>{t(outcome.result.status === 'complete' ? 'checkpoints.resultTitle'
+              : outcome.result.status === 'failed' ? 'checkpoints.resultFailed' : 'checkpoints.resultIncomplete')}</h2>
             <button
               type="button"
               className="icon-btn"
@@ -234,6 +239,14 @@ export function CheckpointsView({
                 {outcome.result.errors.map((e, i) => (
                   <li key={i}>{e}</li>
                 ))}
+              </ul>
+            </div>
+          )}
+          {outcome.result.warnings.length > 0 && (
+            <div className="result-banner-section">
+              <h3>{t('checkpoints.resultWarnings')}</h3>
+              <ul className="error-list">
+                {outcome.result.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
               </ul>
             </div>
           )}

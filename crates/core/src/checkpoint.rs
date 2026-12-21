@@ -62,6 +62,7 @@ pub struct CheckpointInfo {
 #[serde(rename_all = "camelCase")]
 pub struct RollbackOutcome {
     pub checkpoint_id: String,
+    pub status: RollbackStatus,
     pub recovery_checkpoint_id: String,
     pub restored_count: usize,
     pub unchanged_count: usize,
@@ -70,6 +71,24 @@ pub struct RollbackOutcome {
     pub skipped_count: usize,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollbackStatus {
+    Complete,
+    Incomplete,
+    Failed,
+}
+
+impl RollbackStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Incomplete => "incomplete",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -547,6 +566,12 @@ impl Store {
             .get("truncated")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        if truncated_snapshot {
+            warnings.push(
+                "the target checkpoint hit the file-count limit; some files were not captured"
+                    .into(),
+            );
+        }
         if remove_created {
             if skipped > 0 || !errors.is_empty() {
                 warnings.push("incomplete restore: retained newly created files".into());
@@ -612,8 +637,16 @@ impl Store {
             }
         }
 
+        let status = if errors.is_empty() && skipped == 0 && warnings.is_empty() {
+            RollbackStatus::Complete
+        } else if !errors.is_empty() && restored == 0 && unchanged == 0 && removed_count == 0 {
+            RollbackStatus::Failed
+        } else {
+            RollbackStatus::Incomplete
+        };
         Ok(RollbackOutcome {
             checkpoint_id: checkpoint_id.to_string(),
+            status,
             recovery_checkpoint_id: recovery.id,
             restored_count: restored,
             unchanged_count: unchanged,
@@ -675,9 +708,7 @@ impl Store {
         {
             match self.rollback_checkpoint(project_id, cid, true) {
                 Ok(outcome) => {
-                    let complete = outcome.errors.is_empty()
-                        && outcome.skipped_count == 0
-                        && outcome.warnings.is_empty();
+                    let complete = outcome.status == RollbackStatus::Complete;
                     auto_reverted = complete;
                     let mut summary = if complete {
                         format!(
@@ -690,11 +721,13 @@ impl Store {
                         )
                     } else {
                         format!(
-                            "auto-rollback INCOMPLETE for {}: restored {}, skipped {}, removed {}; manual review required",
+                            "auto-rollback {} for {}: restored {}, skipped {}, removed {}; recovery {}; manual review required",
+                            outcome.status.as_str().to_ascii_uppercase(),
                             cid,
                             outcome.restored_count,
                             outcome.skipped_count,
-                            outcome.removed_created_count
+                            outcome.removed_created_count,
+                            outcome.recovery_checkpoint_id
                         )
                     };
                     if !outcome.errors.is_empty() {

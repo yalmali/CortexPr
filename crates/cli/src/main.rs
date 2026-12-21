@@ -125,6 +125,20 @@ enum Command {
         /// Build the pack without recording analytics or savings (MCP parity)
         #[arg(long)]
         preview: bool,
+        /// Explain selected memory items in the JSON output
+        #[arg(long, requires = "json")]
+        explain: bool,
+    },
+    /// Check a literal quote against a memory's explicit local source file
+    CheckQuote {
+        node_id: String,
+        quote: String,
+        /// Optional exact text immediately before the quote
+        #[arg(long, default_value = "")]
+        before: String,
+        /// Optional exact text immediately after the quote
+        #[arg(long, default_value = "")]
+        after: String,
     },
     /// Workspace checkpoints: create, list, rollback
     Checkpoint {
@@ -292,11 +306,18 @@ enum DiagnosticsAction {
         /// Output file (.json) or directory (default: ~/Downloads or the Cortex data dir)
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Include combined token/message totals from all local OpenCode projects
+        #[arg(long)]
+        include_host_usage: bool,
         #[arg(long)]
         json: bool,
     },
     /// Print the diagnostics bundle JSON without writing a file
-    Show,
+    Show {
+        /// Include combined token/message totals from all local OpenCode projects
+        #[arg(long)]
+        include_host_usage: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -756,6 +777,9 @@ enum RollAction {
     /// Print stable prefix (blocks) + uncompacted tail
     Render {
         stream: String,
+        /// Use a separate budgeted view with older blocks represented by archive references
+        #[arg(long)]
+        budget: Option<usize>,
         #[arg(long)]
         json: bool,
     },
@@ -776,6 +800,15 @@ enum RollAction {
         /// Block sequence number (default: latest block)
         #[arg(long)]
         block: Option<i64>,
+        /// Generation printed by the budgeted view (refuses references after reset)
+        #[arg(long, requires = "block")]
+        generation: Option<String>,
+        /// Resume after this chunk sequence number
+        #[arg(long, requires_all = ["block", "generation"])]
+        after_chunk: Option<i64>,
+        /// Page size (generation-bound expansions default to 8)
+        #[arg(long)]
+        limit: Option<u32>,
         #[arg(long)]
         json: bool,
     },
@@ -828,6 +861,7 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
         Command::Forget { .. } => ("forget", ""),
         Command::Search { .. } => ("search", ""),
         Command::Pack { preview, .. } => ("pack", if *preview { "preview" } else { "build" }),
+        Command::CheckQuote { .. } => ("check-quote", ""),
         Command::Checkpoint { action } => (
             "checkpoint",
             match action {
@@ -930,7 +964,7 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
             "diagnostics",
             match action {
                 DiagnosticsAction::Export { .. } => "export",
-                DiagnosticsAction::Show => "show",
+                DiagnosticsAction::Show { .. } => "show",
             },
         ),
         Command::Review { action } => (
@@ -1558,22 +1592,30 @@ fn run(cli: Cli) -> AnyResult<()> {
             files,
             json,
             preview,
+            explain,
         } => {
             let project = resolve_project(&store, cli.project_dir.clone())?;
-            let pack = if preview {
-                let opts = ContextPackOptions {
-                    record: false,
-                    ..Default::default()
-                };
-                store.build_context_pack_with(&project.id, &task, budget, &files, &opts)?
-            } else {
-                store.build_context_pack(&project.id, &task, budget, &files)?
+            let opts = ContextPackOptions {
+                record: !preview,
+                explain,
+                ..Default::default()
             };
+            let pack = store.build_context_pack_with(&project.id, &task, budget, &files, &opts)?;
             if json {
                 print_json(&serde_json::to_value(&pack)?)?;
             } else {
                 print!("{}", pack.text);
             }
+        }
+        Command::CheckQuote {
+            node_id,
+            quote,
+            before,
+            after,
+        } => {
+            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let result = store.check_node_quote(&project.id, &node_id, &quote, &before, &after)?;
+            print_json(&serde_json::to_value(result)?)?;
         }
         Command::Checkpoint { action } => {
             let project = resolve_project(&store, cli.project_dir.clone())?;
@@ -1657,7 +1699,8 @@ fn run(cli: Cli) -> AnyResult<()> {
                         print_json(&serde_json::to_value(&outcome)?)?;
                     } else {
                         println!(
-                            "rolled back to [{}]: restored {}, unchanged {}, removed {} new file(s), skipped {}; recovery [{}]",
+                            "rollback {} for [{}]: restored {}, unchanged {}, removed {} new file(s), skipped {}; recovery [{}]",
+                            outcome.status.as_str(),
                             outcome.checkpoint_id,
                             outcome.restored_count,
                             outcome.unchanged_count,
@@ -1674,6 +1717,12 @@ fn run(cli: Cli) -> AnyResult<()> {
                         for w in &outcome.warnings {
                             println!("  warning: {w}");
                         }
+                    }
+                    if outcome.status != cortex_core::checkpoint::RollbackStatus::Complete {
+                        anyhow::bail!(
+                            "rollback {}; inspect the result and recovery checkpoint",
+                            outcome.status.as_str()
+                        );
                     }
                 }
             }
@@ -2461,12 +2510,19 @@ fn run(cli: Cli) -> AnyResult<()> {
             }
         }
         Command::Diagnostics { action } => match action {
-            DiagnosticsAction::Export { out, json } => {
+            DiagnosticsAction::Export {
+                out,
+                json,
+                include_host_usage,
+            } => {
                 let outcome = cortex_core::diag::write_export(
                     &store,
                     env!("CARGO_PKG_VERSION"),
                     out.as_deref(),
-                    cortex_core::diag::ExportOptions::default(),
+                    cortex_core::diag::ExportOptions {
+                        include_host_usage,
+                        ..Default::default()
+                    },
                 )?;
                 if json {
                     print_json(&serde_json::to_value(&outcome)?)?;
@@ -2481,11 +2537,14 @@ fn run(cli: Cli) -> AnyResult<()> {
                     );
                 }
             }
-            DiagnosticsAction::Show => {
+            DiagnosticsAction::Show { include_host_usage } => {
                 let bundle = cortex_core::diag::build_bundle(
                     &store,
                     env!("CARGO_PKG_VERSION"),
-                    cortex_core::diag::ExportOptions::default(),
+                    cortex_core::diag::ExportOptions {
+                        include_host_usage,
+                        ..Default::default()
+                    },
                 )?;
                 println!("{}", serde_json::to_string_pretty(&bundle)?);
             }
@@ -2610,7 +2669,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             if json {
                 print_json(&serde_json::to_value(&rep)?)?;
             } else {
-                println!("backup written: {}", rep.path);
+                println!("SQLite database backup written: {}", rep.path);
                 println!("  bytes           : {}", rep.bytes);
                 println!("  integrity_check : ok (schema v{})", rep.schema_version);
                 println!(
@@ -2622,7 +2681,10 @@ fn run(cli: Cli) -> AnyResult<()> {
                     rep.savings_events
                 );
                 println!(
-                    "  restore         : stop Cortex, copy this file to <data-dir>/cortex.db (remove old cortex.db-wal/-shm first), or open a copy with `cortex --data-dir <new-dir> status`."
+                    "  scope           : database only; checkpoint blobs and managed skill files are not included"
+                );
+                println!(
+                    "  inspect         : copy to <new-dir>/cortex.db and run `cortex --data-dir <new-dir> status`"
                 );
             }
         }
@@ -2807,8 +2869,12 @@ fn run(cli: Cli) -> AnyResult<()> {
                         println!("{}", rep.note);
                     }
                 }
-                RollAction::Render { stream, json } => {
-                    let rep = store.roll_render(pid, &stream)?;
+                RollAction::Render {
+                    stream,
+                    budget,
+                    json,
+                } => {
+                    let rep = store.roll_render_with_budget(pid, &stream, budget)?;
                     if json {
                         print_json(&serde_json::to_value(&rep)?)?;
                     } else {
@@ -2872,9 +2938,17 @@ fn run(cli: Cli) -> AnyResult<()> {
                 RollAction::Expand {
                     stream,
                     block,
+                    generation,
+                    after_chunk,
+                    limit,
                     json,
                 } => {
-                    let rep = store.roll_expand(pid, &stream, block)?;
+                    let opts = cortex_core::rolling::RollExpandOptions {
+                        generation: generation.as_deref(),
+                        after_chunk,
+                        limit,
+                    };
+                    let rep = store.roll_expand_with(pid, &stream, block, &opts)?;
                     if json {
                         print_json(&serde_json::to_value(&rep)?)?;
                     } else {
@@ -2891,6 +2965,14 @@ fn run(cli: Cli) -> AnyResult<()> {
                         for c in &rep.chunks {
                             println!("- [seq {} · {} · ~{} tok]", c.seq, c.kind, c.tokens);
                             println!("{}", c.text);
+                        }
+                        if let (Some(cursor), Some(generation)) =
+                            (rep.next_after_chunk, rep.archive_generation.as_deref())
+                        {
+                            println!(
+                                "more archived chunks: pass --block {} --after-chunk {cursor} --generation {generation}",
+                                rep.block_seq
+                            );
                         }
                     }
                 }

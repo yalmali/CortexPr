@@ -221,7 +221,7 @@ fn bundle_aggregates_and_never_leaks_user_content() {
     assert_eq!(bundle["kind"], "cortex-diagnostics");
     assert_eq!(bundle["schemaVersion"], diag::DIAG_BUNDLE_SCHEMA);
     assert_eq!(bundle["app"]["version"], "0.1.0");
-    assert_eq!(bundle["app"]["schemaVersion"], 13);
+    assert_eq!(bundle["app"]["schemaVersion"], 14);
     let install_id = bundle["app"]["installId"].as_str().unwrap();
     assert!(
         install_id.starts_with("i_"),
@@ -340,6 +340,22 @@ fn mcp_initialize_tools_and_hooks_record_categorical_activity() {
         }),
     );
     assert!(init.get("result").is_some());
+    let day = diag::utc_day(cortex_core::util::now_ms());
+    f.store.conn().execute(
+        "INSERT INTO diag_counters(day, surface, name, action, outcome, error_kind, count, total_ms, max_ms)
+         VALUES (?1, 'mcp', 'initialize', 'claude-code/private-client-version', 'ok', '', 2, 0, 0),
+                (?1, 'private-surface', 'private-name', 'private-action', 'error', 'private-error', 2, 6, 3)",
+        [&day],
+    ).unwrap();
+    diag::record(
+        &f.store,
+        "private-surface",
+        "private-name",
+        "private-action",
+        "error",
+        "private-error",
+        5,
+    );
 
     // Invalid arguments produce an error counter, not a content log.
     let _ = call_tool(&f.store, &f.project_id, "search", json!({}));
@@ -393,13 +409,32 @@ fn mcp_initialize_tools_and_hooks_record_categorical_activity() {
                 && c["outcome"] == outcome
         })
     };
-    assert!(has("mcp", "initialize", "claude-code/9.9", "ok"));
+    assert!(has("mcp", "initialize", "claude-code", "ok"));
+    let initialize: Vec<_> = counters
+        .iter()
+        .filter(|row| row["name"] == "initialize")
+        .collect();
+    assert_eq!(initialize.len(), 1);
+    assert_eq!(initialize[0]["count"], 3);
+    assert!(
+        counters.iter().any(|row| row["surface"] == "other"
+            && row["errorKind"] == "other"
+            && row["count"] == 3)
+    );
+    assert!(
+        bundle["errors"]["byKind"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["surface"] == "other" && row["count"] == 3)
+    );
     assert!(has("mcp", "search", "", "error"));
     assert!(has("mcp", "code", "search", "error"));
     assert!(has("mcp", "skill", "list", "ok"));
     // Unknown attacker-supplied action is replaced by the finite "other" label.
     assert!(has("mcp", "roll", "other", "error"));
     let text = serde_json::to_string(&bundle).unwrap();
+    assert!(!text.contains("private-"));
     assert!(!text.contains("secret-action-value"));
     assert!(!text.contains(&f.ws.display().to_string()));
     assert!(has("hook", "user-prompt-submit", "skip", "none"));
