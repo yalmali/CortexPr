@@ -75,11 +75,11 @@ fn seed_memory(f: &Fixture) {
 }
 
 #[test]
-fn safe_defaults_disable_suggestions_and_cap_two() {
+fn defaults_suggest_with_the_gated_router_and_cap_two() {
     let f = fixture();
     assert!(
-        !f.store.setting_bool("skills.suggest"),
-        "skills.suggest must default to false"
+        f.store.setting_bool("skills.suggest"),
+        "skills.suggest defaults to true (precision-gated router)"
     );
     assert!(
         !f.store.setting_bool("skills.include_project"),
@@ -97,6 +97,19 @@ fn safe_defaults_disable_suggestions_and_cap_two() {
     f.store
         .set_setting_str("context.include_code", "false")
         .unwrap();
+    // On by default: a clear task gets the matching card (never more than 2).
+    let pack = f
+        .store
+        .build_context_pack(&f.pid, "debug crash root cause failure", 900, &[])
+        .unwrap();
+    assert!(
+        pack.text.contains("Suggested Skills") && pack.text.contains("systematic-debugging"),
+        "default pack should name the debugging skill:\n{}",
+        pack.text
+    );
+    assert!(pack.text.matches("[sk_").count() <= 2, "{}", pack.text);
+    // Turning it off removes every card.
+    f.store.set_setting_str("skills.suggest", "false").unwrap();
     for task in [
         "debug crash root cause failure",
         "review frontend React CSS layout for accessibility",
@@ -105,7 +118,7 @@ fn safe_defaults_disable_suggestions_and_cap_two() {
         let pack = f.store.build_context_pack(&f.pid, task, 900, &[]).unwrap();
         assert!(
             !pack.text.contains("Suggested Skills"),
-            "default pack must have 0 skill cards for {task:?}:\n{}",
+            "disabled pack must have 0 skill cards for {task:?}:\n{}",
             pack.text
         );
     }
