@@ -2483,6 +2483,36 @@ fn normalize_slashes(raw: &str) -> String {
     }
 }
 
+fn fs_native_path(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        path.replace('/', "\\")
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string()
+    }
+}
+
+/// Resolve an existing absolute path (or its existing parent directory) so
+/// filesystem aliases such as Windows 8.3 short names and symlinks compare
+/// against the canonical project root. Returns a slash-normalized path.
+fn resolve_absolute_for_compare(path: &str) -> Option<String> {
+    if let Ok(canon) = std::fs::canonicalize(fs_native_path(path)) {
+        return Some(normalize_slashes(&canon.to_string_lossy()));
+    }
+    let p = std::path::Path::new(path);
+    let parent = p.parent()?;
+    let name = p.file_name()?;
+    if name.is_empty() {
+        return None;
+    }
+    let parent_path = normalize_slashes(&parent.to_string_lossy());
+    let parent_canon = std::fs::canonicalize(fs_native_path(&parent_path)).ok()?;
+    let full = parent_canon.join(name);
+    Some(normalize_slashes(&full.to_string_lossy()))
+}
+
 pub fn normalize_file_path(raw: &str, project_root: Option<&str>) -> Result<String> {
     if raw.contains('\0') {
         return Err(CortexError::invalid("file_path contains NUL byte"));
@@ -2490,13 +2520,33 @@ pub fn normalize_file_path(raw: &str, project_root: Option<&str>) -> Result<Stri
     if raw.chars().count() > 1024 {
         return Err(CortexError::invalid("file_path too long (max 1024 chars)"));
     }
-    let path = normalize_slashes(raw);
-    let is_abs = path.starts_with('/')
-        || (path.len() >= 2
-            && path.as_bytes()[0].is_ascii_alphabetic()
-            && path.as_bytes()[1] == b':');
+    let path_original = normalize_slashes(raw);
+    let is_abs = path_original.starts_with('/')
+        || (path_original.len() >= 2
+            && path_original.as_bytes()[0].is_ascii_alphabetic()
+            && path_original.as_bytes()[1] == b':');
+    // For an existing absolute path resolve filesystem aliases first (e.g.
+    // Windows `RUNNER~1` short names) so a path inside the workspace is not
+    // rejected merely because its spelling differs from the canonical root.
+    let (path, root_override) = if is_abs && project_root.is_some() {
+        match resolve_absolute_for_compare(&path_original) {
+            Some(resolved) => {
+                let resolved_root = project_root
+                    .map(normalize_slashes)
+                    .and_then(|r| std::fs::canonicalize(fs_native_path(&r)).ok())
+                    .map(|p| normalize_slashes(&p.to_string_lossy()));
+                (resolved, resolved_root)
+            }
+            None => (path_original.clone(), None),
+        }
+    } else {
+        (path_original.clone(), None)
+    };
     let rel: String = if let Some(root) = project_root {
-        let root_norm = normalize_slashes(root);
+        let root_norm = match &root_override {
+            Some(r) => r.clone(),
+            None => normalize_slashes(root),
+        };
         let root_trim = root_norm.trim_end_matches('/');
         // Case-insensitive comparison with identical byte length on Windows; exact elsewhere.
         let path_cmp = if cfg!(windows) {
