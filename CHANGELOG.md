@@ -2,6 +2,13 @@
 
 All notable changes to Cortex (working title) are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows SemVer once v1.0 is reached.
 
+## [Unreleased] — Harness helper: fewer turns (21 Dec 2026)
+
+- **Batched MCP calls:** `search` takes `queries` (≤5 extra; overlapping hits are cited by id, not repeated), `code` search takes `queries`, and `code` read takes `reads` (≤8 symbol ids or file ranges, one shared `max_chars` budget; a bad entry reports its own error). One call replaces N agent turns; tools/list grows by 168 bytes (6,925).
+- **Skill cards on by default:** `skills.suggest` now defaults to `true`, so `context_pack` (and therefore OpenCode, Cursor, Codex) gets the same precision-gated router cards as the Claude Code hook. `cortex settings set skills.suggest false` turns it off.
+- SKILL.md tells agents to batch searches/reads and to use `skill route`.
+- Tests: `batch_tools.rs` (2); suggestion-default test updated.
+
 ## [Unreleased] — Harness helper: shortlist and usage learning (21 Dec 2026)
 
 - **Flat retrieval, no category gate:** published skill/tool routing studies show category-first routing loses recall (the category step's errors are unrecoverable) and LLM-navigated hierarchies cost ~30 model calls per query; Cortex keeps flat skill-level scoring and uses categories only for browsing.

@@ -178,10 +178,76 @@ impl RememberArgs {
     }
 }
 
+/// Most extra queries one batched `search` / `code` call may carry.
+const MAX_BATCH_QUERIES: usize = 5;
+
+fn format_memory_hits(store: &Store, project_id: &str, hits: &[crate::model::SearchHit]) -> String {
+    let mut out = String::new();
+    for (idx, hit) in hits.iter().enumerate() {
+        let n = &hit.node;
+        if idx > 0 {
+            out.push('\n');
+        }
+        let (safe_title, title_flagged) = sanitize_untrusted(&n.title);
+        let (safe_text, content_flagged) =
+            sanitize_untrusted(n.summary.as_deref().unwrap_or(&n.content));
+        if title_flagged || content_flagged {
+            out.push_str("⚠ ");
+        }
+        out.push_str(&format!(
+            "[{}] {}/{} {:.2}: ",
+            n.id,
+            n.kind.as_str(),
+            crate::context::display_status_for_node(store, project_id, n),
+            hit.score,
+        ));
+        let excerpt = truncate_words(&safe_text, 160);
+        crate::util::append_distinct_title(&mut out, &truncate_words(&safe_title, 90), &excerpt);
+        out.push_str(&excerpt);
+        if let Some(fp) = &n.file_path {
+            out.push_str(&format!(" (file: {})", truncate_chars(fp, 60)));
+        }
+        if let Some(url) = &n.source_url {
+            out.push_str(&format!(" (source: {})", truncate_chars(url, 80)));
+        }
+        if hit.stale == Some(true) {
+            out.push_str(" (STALE: linked file changed since saved)");
+        }
+        if let Some(prov) = &n.provenance
+            && prov.grade == "unverifiable"
+        {
+            out.push_str(&format!(
+                " (provenance: unverifiable, {} dead ref(s))",
+                prov.dead_refs.len()
+            ));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeReadArg {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    start_line: Option<u32>,
+    #[serde(default)]
+    end_line: Option<u32>,
+}
+
+/// Most reads one batched `code` read may carry.
+const MAX_BATCH_READS: usize = 8;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
     query: String,
+    /// Extra queries answered in the same call (fewer agent turns).
+    #[serde(default)]
+    queries: Vec<String>,
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
@@ -239,6 +305,12 @@ struct CodeArgs {
     action: String,
     #[serde(default)]
     query: Option<String>,
+    /// Extra symbol searches in the same call.
+    #[serde(default)]
+    queries: Vec<String>,
+    /// Several reads (symbol ids or file ranges) in one call.
+    #[serde(default)]
+    reads: Vec<CodeReadArg>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
@@ -410,6 +482,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
+                    "queries": { "type": "array", "maxItems": 5 },
                     "kind": { "type": "string", "enum": ["fact","decision","dead_end","file","symbol","source","claim","idea","task","note"] },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 8 }
                 },
@@ -490,6 +563,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "action": { "type": "string", "enum": ["index","stats","search","read","outline","refs","edit"] },
                     "query": { "type": "string" },
+                    "queries": { "type": "array", "maxItems": 5 },
+                    "reads": { "type": "array", "maxItems": 8, "description": "[{id}|{file,start_line,end_line}]" },
                     "id": { "type": "string" },
                     "file": { "type": "string" },
                     "start_line": { "type": "integer", "minimum": 1 },
@@ -823,50 +898,48 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     Some(k) => Some(NodeKind::parse(k)?),
                     None => None,
                 };
-                let limit = a.limit.map(|l| l as usize).unwrap_or(8);
-                let hits = store.hybrid_search(project_id, &a.query, kind, limit)?;
-                if hits.is_empty() {
-                    return Ok("no matches".to_string());
+                if a.queries.len() > MAX_BATCH_QUERIES {
+                    return Err(CortexError::invalid(format!(
+                        "at most {MAX_BATCH_QUERIES} extra queries per call"
+                    )));
                 }
+                if a.queries.is_empty() {
+                    let limit = a.limit.map(|l| l as usize).unwrap_or(8);
+                    let hits = store.hybrid_search(project_id, &a.query, kind, limit)?;
+                    if hits.is_empty() {
+                        return Ok("no matches".to_string());
+                    }
+                    return Ok(format_memory_hits(store, project_id, &hits));
+                }
+                // Batch: one section per query; a node already shown is
+                // referenced by id only, so overlapping queries cost little.
+                let limit = a.limit.map(|l| l as usize).unwrap_or(5);
+                let mut shown = std::collections::HashSet::new();
                 let mut out = String::new();
-                for (idx, hit) in hits.iter().enumerate() {
-                    let n = &hit.node;
-                    if idx > 0 {
-                        out.push('\n');
+                for q in std::iter::once(a.query.as_str()).chain(a.queries.iter().map(String::as_str)) {
+                    if q.trim().is_empty() {
+                        continue;
                     }
-                    let (safe_title, title_flagged) = sanitize_untrusted(&n.title);
-                    let (safe_text, content_flagged) = sanitize_untrusted(
-                        n.summary.as_deref().unwrap_or(&n.content),
-                    );
-                    if title_flagged || content_flagged {
-                        out.push_str("⚠ ");
+                    if !out.is_empty() {
+                        out.push_str("\n\n");
                     }
-                    out.push_str(&format!(
-                        "[{}] {}/{} {:.2}: ",
-                        n.id,
-                        n.kind.as_str(),
-                        crate::context::display_status_for_node(store, project_id, n),
-                        hit.score,
-                    ));
-                    let excerpt = truncate_words(&safe_text, 160);
-                    crate::util::append_distinct_title(&mut out, &truncate_words(&safe_title, 90), &excerpt);
-                    out.push_str(&excerpt);
-                    if let Some(fp) = &n.file_path {
-                        out.push_str(&format!(" (file: {})", truncate_chars(fp, 60)));
+                    out.push_str(&format!("## {}\n", truncate_words(&sanitize_untrusted(q).0, 80)));
+                    let hits = store.hybrid_search(project_id, q, kind, limit)?;
+                    let (fresh, repeat): (Vec<_>, Vec<_>) =
+                        hits.into_iter().partition(|h| shown.insert(h.node.id.clone()));
+                    if fresh.is_empty() && repeat.is_empty() {
+                        out.push_str("no matches");
+                        continue;
                     }
-                    if let Some(url) = &n.source_url {
-                        out.push_str(&format!(" (source: {})", truncate_chars(url, 80)));
+                    if !fresh.is_empty() {
+                        out.push_str(&format_memory_hits(store, project_id, &fresh));
                     }
-                    if hit.stale == Some(true) {
-                        out.push_str(" (STALE: linked file changed since saved)");
-                    }
-                    if let Some(prov) = &n.provenance
-                        && prov.grade == "unverifiable"
-                    {
-                        out.push_str(&format!(
-                            " (provenance: unverifiable, {} dead ref(s))",
-                            prov.dead_refs.len()
-                        ));
+                    if !repeat.is_empty() {
+                        let ids: Vec<String> = repeat.iter().map(|h| h.node.id.clone()).collect();
+                        if !fresh.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(&format!("also: {} (shown above)", ids.join(", ")));
                     }
                 }
                 Ok(out)
@@ -1049,37 +1122,97 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     }
                     "search" => {
                         let _ = store.auto_refresh_code(project_id)?;
-                        let query = a
-                            .query
-                            .as_deref()
-                            .filter(|q| !q.trim().is_empty())
-                            .ok_or_else(|| CortexError::invalid("query is required for code search"))?;
-                        let hits = store.search_code(
-                            project_id,
-                            query,
-                            a.kind.as_deref(),
-                            a.path.as_deref(),
-                            a.limit.unwrap_or(8) as usize,
-                        )?;
-                        if hits.is_empty() {
+                        if a.queries.len() > MAX_BATCH_QUERIES {
+                            return Err(CortexError::invalid(format!(
+                                "at most {MAX_BATCH_QUERIES} extra queries per call"
+                            )));
+                        }
+                        let mut list: Vec<&str> = Vec::new();
+                        if let Some(q) = a.query.as_deref().filter(|q| !q.trim().is_empty()) {
+                            list.push(q);
+                        }
+                        list.extend(a.queries.iter().map(String::as_str).filter(|q| !q.trim().is_empty()));
+                        if list.is_empty() {
+                            return Err(CortexError::invalid("query is required for code search"));
+                        }
+                        let batch = list.len() > 1;
+                        let limit = a.limit.unwrap_or(if batch { 5 } else { 8 }) as usize;
+                        let mut out = String::new();
+                        let mut total_hits = 0usize;
+                        let mut seen_files = std::collections::HashSet::new();
+                        let mut baseline = 0usize;
+                        for q in list {
+                            let hits = store.search_code(project_id, q, a.kind.as_deref(), a.path.as_deref(), limit)?;
+                            total_hits += hits.len();
+                            // Baseline: opening each matched file in full; actual: the compact hit lines.
+                            baseline += hits
+                                .iter()
+                                .filter(|h| seen_files.insert(h.symbol.file_path.clone()))
+                                .map(|h| h.file_tokens.max(0) as usize)
+                                .sum::<usize>();
+                            if batch {
+                                if !out.is_empty() {
+                                    out.push_str("\n\n");
+                                }
+                                out.push_str(&format!("## {}\n", truncate_words(&sanitize_untrusted(q).0, 80)));
+                            }
+                            if hits.is_empty() {
+                                out.push_str("no matching symbols");
+                            } else {
+                                out.push_str(&crate::code_index::format_code_hits(&hits));
+                            }
+                        }
+                        if total_hits == 0 {
                             return Ok("no matching symbols; try action=index or a different query".to_string());
                         }
-                        // Baseline: opening each matched file in full; actual: the compact hit lines.
-                        let baseline: usize = {
-                            let mut seen = std::collections::HashSet::new();
-                            hits.iter()
-                                .filter(|h| seen.insert(h.symbol.file_path.clone()))
-                                .map(|h| h.file_tokens.max(0) as usize)
-                                .sum()
-                        };
-                        let out = crate::code_index::format_code_hits(&hits);
                         let used = estimate_tokens(&out);
                         store.record_savings(
                             Some(project_id),
                             "code_search",
                             baseline,
                             used,
-                            &format!("{} symbol hit(s) vs full matched files", hits.len()),
+                            &format!("{total_hits} symbol hit(s) vs full matched files"),
+                        )?;
+                        Ok(out)
+                    }
+                    "read" if !a.reads.is_empty() => {
+                        if a.reads.len() > MAX_BATCH_READS {
+                            return Err(CortexError::invalid(format!(
+                                "at most {MAX_BATCH_READS} reads per call"
+                            )));
+                        }
+                        // One shared character budget, split evenly.
+                        let total = a.max_chars.unwrap_or(12000).clamp(200, 20000) as usize;
+                        let each = (total / a.reads.len()).max(200);
+                        let mut out = String::new();
+                        let mut baseline = 0usize;
+                        for r in &a.reads {
+                            if !out.is_empty() {
+                                out.push_str("\n\n");
+                            }
+                            let block = if let Some(id) = r.id.as_deref().filter(|s| !s.trim().is_empty()) {
+                                store.read_code_symbol(project_id, id.trim())
+                            } else if let Some(file) = r.file.as_deref().filter(|s| !s.trim().is_empty()) {
+                                store.read_code_lines(project_id, file, r.start_line, r.end_line)
+                            } else {
+                                Err(CortexError::invalid("each read needs id or file"))
+                            };
+                            match block {
+                                Ok(block) => {
+                                    baseline += block.file_tokens;
+                                    out.push_str(&crate::code_index::format_code_block(&block, each));
+                                }
+                                // One bad entry must not hide the others.
+                                Err(e) => out.push_str(&format!("error: {}", truncate_words(&e.to_string(), 200))),
+                            }
+                        }
+                        let used = estimate_tokens(&out);
+                        store.record_savings(
+                            Some(project_id),
+                            "code_read",
+                            baseline,
+                            used,
+                            &format!("{} batched read(s) vs full files", a.reads.len()),
                         )?;
                         Ok(out)
                     }
@@ -1970,12 +2103,12 @@ mod tests {
         let payload = json!({ "tools": tool_definitions() }).to_string();
         eprintln!("FLOW-5 tools/list payload: {} bytes", payload.len());
         assert!(
-            payload.len() <= 6_800,
+            payload.len() <= 7_000,
             "tools/list payload too heavy: {} bytes",
             payload.len()
         );
         let tokens = tool_list_tokens();
-        assert!(tokens <= 1_700, "tools/list is too heavy: {tokens} tokens");
+        assert!(tokens <= 1_750, "tools/list is too heavy: {tokens} tokens");
     }
 
     #[test]
