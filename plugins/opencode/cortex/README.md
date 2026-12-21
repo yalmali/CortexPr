@@ -1,4 +1,6 @@
-# Cortex OpenCode plugin v0.3.1
+# Cortex OpenCode plugin v0.3.2
+
+A context card is deduplicated after a successful host write. If the host write fails, the next context hook can retry the same card.
 
 Explicit opt-in, fail-open, local-only V2 plugin for OpenCode (verified against the
 official `docs/build/plugins/server` V2 API and installed OpenCode 2.6.x; the

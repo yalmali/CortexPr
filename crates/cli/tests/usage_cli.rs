@@ -87,4 +87,42 @@ fn usage_cli_reads_opencode_db_read_only_with_builtin_prices_and_json() {
     let text = String::from_utf8_lossy(&human.stdout);
     assert!(text.contains("observed billed"), "{text}");
     assert!(text.contains("normalized rows"), "{text}");
+
+    let host = Connection::open(&db).unwrap();
+    host.execute_batch(
+        "INSERT INTO session_v2 VALUES ('private-session','/private/host-project',0,2,3,0,0,0);
+         INSERT INTO session_message VALUES ('private-message', 'private-session', 'assistant', 1700000000000,
+             '{\"model\":{\"providerID\":\"private-provider\",\"id\":\"private-model\"},\"tokens\":{\"input\":2,\"output\":3}}');
+         CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+         INSERT INTO message VALUES ('private-message', 'private-session', 1700000000000,
+             '{\"role\":\"assistant\",\"tokens\":{\"input\":2,\"output\":3}}');"
+    ).unwrap();
+    host.close().unwrap();
+    let before = fs::read(&db).unwrap();
+    let bundle = |opts: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_cortex"))
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .args(["diagnostics", "show"])
+            .args(opts)
+            .env("OPENCODE_DB", &db)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bundle: Value = serde_json::from_slice(&out.stdout).unwrap();
+        bundle["hostUsage"].clone()
+    };
+    assert_eq!(bundle(&[])["reason"], "excluded");
+    let included = bundle(&["--include-host-usage"]);
+    assert_eq!(included["scope"], "all_host_projects");
+    assert_eq!(included["totals"]["totalTokens"], 2_000_005);
+    assert_eq!(included["totals"]["messages"], 2);
+    assert!(included.get("models").is_none());
+    assert!(!included.to_string().contains("deepseek-v4"));
+    assert!(!included.to_string().contains("private-"));
+    assert_eq!(fs::read(&db).unwrap(), before);
 }

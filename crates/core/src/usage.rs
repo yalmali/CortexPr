@@ -196,20 +196,18 @@ pub struct UsageTotals {
 }
 
 impl UsageTotals {
-    fn add_record(&mut self, record: &UsageRecord, price: Option<&PriceEntry>) {
+    fn add_tokens(&mut self, tokens: &TokenCounts) {
         self.messages += 1;
-        self.input_tokens = self.input_tokens.saturating_add(record.tokens.input);
-        self.output_tokens = self.output_tokens.saturating_add(record.tokens.output);
-        self.reasoning_tokens = self
-            .reasoning_tokens
-            .saturating_add(record.tokens.reasoning);
-        self.cache_read_tokens = self
-            .cache_read_tokens
-            .saturating_add(record.tokens.cache_read);
-        self.cache_write_tokens = self
-            .cache_write_tokens
-            .saturating_add(record.tokens.cache_write);
-        self.total_tokens = self.total_tokens.saturating_add(record.tokens.total());
+        self.input_tokens = self.input_tokens.saturating_add(tokens.input);
+        self.output_tokens = self.output_tokens.saturating_add(tokens.output);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(tokens.reasoning);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(tokens.cache_read);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(tokens.cache_write);
+        self.total_tokens = self.total_tokens.saturating_add(tokens.total());
+    }
+
+    fn add_record(&mut self, record: &UsageRecord, price: Option<&PriceEntry>) {
+        self.add_tokens(&record.tokens);
         if let Some(cost) = record.reported_cost_usd {
             self.reported_cost_usd += cost;
             self.reported_cost_messages += 1;
@@ -815,13 +813,7 @@ fn build_report(
     }
 }
 
-/// Read an OpenCode SQLite usage database read-only and build a normalized,
-/// reconciled report. The host database is never modified.
-pub fn read_opencode_usage(
-    db_path: &Path,
-    filter_project: Option<&Path>,
-    prices: &PriceTable,
-) -> Result<UsageReport> {
+fn open_usage_db(db_path: &Path) -> Result<Connection> {
     if !db_path.is_file() {
         return Err(CortexError::validation(format!(
             "OpenCode database not found: {}",
@@ -838,20 +830,24 @@ pub fn read_opencode_usage(
             db_path.display()
         ))
     })?;
-    conn.execute_batch("PRAGMA query_only = ON;")?;
+    conn.execute_batch("PRAGMA query_only = ON; BEGIN;")?;
+    Ok(conn)
+}
 
-    let has_v2 = table_exists(&conn, "session_message")?;
-    let has_legacy = table_exists(&conn, "message")?;
+fn scan_usage(
+    conn: &Connection,
+    sessions: &HashMap<String, SessionInfo>,
+    filter_project: Option<&Path>,
+    compare_duplicates: bool,
+    mut accept: impl FnMut(UsageRecord),
+) -> Result<(UsageSkips, Vec<String>)> {
+    let has_v2 = table_exists(conn, "session_message")?;
+    let has_legacy = table_exists(conn, "message")?;
     if !has_v2 && !has_legacy {
         return Err(CortexError::validation(
             "not an OpenCode usage database: missing session_message and message tables",
         ));
     }
-    let mut sessions: HashMap<String, SessionInfo> = HashMap::new();
-    let has_v2_sessions = load_sessions(&conn, "session_v2", &mut sessions)?;
-    let has_legacy_sessions = load_sessions(&conn, "session", &mut sessions)?;
-    let _ = (has_v2_sessions, has_legacy_sessions);
-
     let mut filter = filter_project.map(Filter::new);
     let session_included = |session_id: &str, filter: &mut Option<Filter>| -> bool {
         match filter {
@@ -873,8 +869,7 @@ pub fn read_opencode_usage(
         surfaces.push("message".to_string());
     }
     let mut skips = UsageSkips::default();
-    let mut records: Vec<UsageRecord> = Vec::new();
-    let mut seen: HashMap<String, Option<UsageRecord>> = HashMap::new();
+    let mut seen: HashMap<String, Option<Box<UsageRecord>>> = HashMap::new();
     let mut invalid_ids: BTreeSet<String> = BTreeSet::new();
 
     if has_v2 {
@@ -930,8 +925,8 @@ pub fn read_opencode_usage(
                     if record.reported_cost_usd.is_none() {
                         skips.missing_cost += 1;
                     }
-                    seen.insert(id, Some(record.clone()));
-                    records.push(record);
+                    seen.insert(id, compare_duplicates.then(|| Box::new(record.clone())));
+                    accept(record);
                 }
                 Err("missing_tokens") => {
                     if invalid_ids.insert(id.clone()) {
@@ -1011,8 +1006,8 @@ pub fn read_opencode_usage(
                     if record.reported_cost_usd.is_none() {
                         skips.missing_cost += 1;
                     }
-                    seen.insert(id, Some(record.clone()));
-                    records.push(record);
+                    seen.insert(id, compare_duplicates.then(|| Box::new(record.clone())));
+                    accept(record);
                 }
                 Err("missing_tokens") => {
                     seen.insert(id.clone(), None);
@@ -1033,6 +1028,24 @@ pub fn read_opencode_usage(
         }
     }
 
+    Ok((skips, surfaces))
+}
+
+/// Read an OpenCode SQLite usage database read-only and build a normalized,
+/// reconciled report. The host database is never modified.
+pub fn read_opencode_usage(
+    db_path: &Path,
+    filter_project: Option<&Path>,
+    prices: &PriceTable,
+) -> Result<UsageReport> {
+    let conn = open_usage_db(db_path)?;
+    let mut sessions = HashMap::new();
+    load_sessions(&conn, "session_v2", &mut sessions)?;
+    load_sessions(&conn, "session", &mut sessions)?;
+    let mut records = Vec::new();
+    let (skips, surfaces) = scan_usage(&conn, &sessions, filter_project, true, |record| {
+        records.push(record);
+    })?;
     Ok(build_report(
         &records,
         skips,
@@ -1041,6 +1054,17 @@ pub fn read_opencode_usage(
         prices,
         filter_project.map(|p| p.display().to_string()),
     ))
+}
+
+/// Installation-wide counts for diagnostics. Keep only the IDs needed for
+/// deduplication, without loading session metadata or building per-model reports.
+pub(crate) fn read_opencode_totals(db_path: &Path) -> Result<UsageTotals> {
+    let conn = open_usage_db(db_path)?;
+    let mut totals = UsageTotals::default();
+    scan_usage(&conn, &HashMap::new(), None, false, |record| {
+        totals.add_tokens(&record.tokens);
+    })?;
+    Ok(totals)
 }
 
 /// Default OpenCode database path for this platform (read-only source).

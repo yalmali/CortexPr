@@ -296,6 +296,15 @@ CREATE TABLE IF NOT EXISTS roll_archive (
     archived_at INTEGER NOT NULL,
     PRIMARY KEY(project_id, stream, chunk_seq)
 );
+CREATE TABLE IF NOT EXISTS roll_retired_ranges (
+    project_id TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    covers_from INTEGER NOT NULL,
+    covers_to INTEGER NOT NULL,
+    PRIMARY KEY(project_id, stream, seq),
+    FOREIGN KEY(project_id, stream) REFERENCES roll_streams(project_id, stream) ON DELETE CASCADE
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS roll_decisions (
     project_id TEXT NOT NULL,
     stream TEXT NOT NULL,
@@ -530,7 +539,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 13;
+        const SCHEMA_VERSION: i64 = 14;
         let initial = self.read_user_version()?;
         if initial > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -544,10 +553,17 @@ impl Store {
         // Best-effort consistent pre-migration backup for existing databases.
         if initial > 0 && initial < SCHEMA_VERSION {
             let backups = self.paths.root.join("backups");
-            if std::fs::create_dir_all(&backups).is_ok() {
+            if std::fs::create_dir_all(&backups).is_ok()
+                && let Ok(backups) = canonicalize_path(&backups)
+            {
                 let dest = backups.join(format!("pre-migration-v{}-{}.db", initial, now_ms()));
-                if std::fs::symlink_metadata(&dest).is_err() {
-                    let _ = self.vacuum_into(&dest);
+                if let Ok((_directory, staged, verified)) = self.stage_database_backup(&backups) {
+                    let version =
+                        verified.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
+                    drop(verified);
+                    if version.is_ok_and(|version| version == initial) {
+                        let _ = staged.persist_noclobber(&dest);
+                    }
                 }
             }
         }
@@ -593,7 +609,7 @@ impl Store {
 
     /// Runs inside an open IMMEDIATE transaction; returns the pre-migration version.
     fn migrate_locked(&self) -> Result<i64> {
-        const SCHEMA_VERSION: i64 = 13;
+        const SCHEMA_VERSION: i64 = 14;
         let version = self.read_user_version()?;
         if version > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -757,8 +773,8 @@ impl Store {
                     AND status IN ('superseded', 'refuted', 'rejected', 'missing');",
             )?;
         }
-        // v12: diag_counters/diag_meta and v13: review_items/review_events are
-        // created by SCHEMA (CREATE TABLE IF NOT EXISTS).
+        // v12 diagnostics, v13 review queue, and v14 retired rolling ranges
+        // are created by SCHEMA (CREATE TABLE IF NOT EXISTS).
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(version)
@@ -4469,6 +4485,7 @@ pub struct StorageOptimizeReport {
 #[serde(rename_all = "camelCase")]
 pub struct BackupReport {
     pub path: String,
+    pub scope: String,
     pub bytes: u64,
     pub integrity_ok: bool,
     pub schema_version: i64,
@@ -4479,13 +4496,167 @@ pub struct BackupReport {
     pub savings_events: i64,
 }
 
+#[cfg(unix)]
+type BackupDirectory = tempfile::TempDir;
+
+#[cfg(unix)]
+fn backup_directory(parent: &Path) -> Result<BackupDirectory> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let uid = rustix::process::geteuid().as_raw();
+    // Check top-down: a writable ancestor is safe only when sticky and
+    // controlled by the caller or root. Refuse replaced or untrusted children.
+    for ancestor in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let metadata = std::fs::symlink_metadata(ancestor)?;
+        let mode = metadata.mode();
+        if !metadata.is_dir()
+            || (metadata.uid() != uid && metadata.uid() != 0)
+            || (mode & 0o022 != 0 && mode & 0o1000 == 0)
+        {
+            return Err(CortexError::Security(
+                "backup destination must be beneath directories controlled by you or the system"
+                    .into(),
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        if !macos_backup_acl_is_safe(ancestor)? {
+            return Err(CortexError::Security(
+                "backup destination must not have extended ACL grants".into(),
+            ));
+        }
+    }
+    Ok(tempfile::Builder::new()
+        .prefix(".cortex-backup-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_backup_acl_is_safe(path: &Path) -> std::io::Result<bool> {
+    use std::{
+        ffi::{CString, c_char, c_int, c_void},
+        os::unix::ffi::OsStrExt,
+        ptr::null_mut,
+    };
+
+    // Darwin extended ACLs can grant write/delete independently of POSIX
+    // mode bits. Deny-only ACLs are safe and common on home directories.
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    const ACL_EXTENDED_DENY: c_int = 2;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    const ACL_NEXT_ENTRY: c_int = -1;
+    const EINVAL: i32 = 22;
+    unsafe extern "C" {
+        fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, index: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_int) -> c_int;
+        fn acl_free(object: *mut c_void) -> c_int;
+    }
+
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the path is terminated; entry pointers are used only while
+    // their ACL is live. A successfully allocated ACL is freed once.
+    unsafe {
+        let acl = acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED);
+        if acl.is_null() {
+            let error = std::io::Error::last_os_error();
+            return if error.kind() == std::io::ErrorKind::NotFound {
+                Ok(true)
+            } else {
+                Err(error)
+            };
+        }
+        let mut index = ACL_FIRST_ENTRY;
+        let result = loop {
+            let mut entry = null_mut();
+            if acl_get_entry(acl, index, &mut entry) != 0 {
+                let error = std::io::Error::last_os_error();
+                break if error.raw_os_error() == Some(EINVAL) {
+                    Ok(true)
+                } else {
+                    Err(error)
+                };
+            }
+            let mut tag = 0;
+            if acl_get_tag_type(entry, &mut tag) != 0 {
+                break Err(std::io::Error::last_os_error());
+            }
+            if tag != ACL_EXTENDED_DENY {
+                break Ok(false);
+            }
+            index = ACL_NEXT_ENTRY;
+        };
+        acl_free(acl);
+        result
+    }
+}
+
+#[cfg(windows)]
+struct BackupDirectory {
+    path: std::path::PathBuf,
+    ancestors: Vec<std::fs::File>,
+}
+
+#[cfg(windows)]
+impl BackupDirectory {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BackupDirectory {
+    fn drop(&mut self) {
+        self.ancestors.pop(); // Unpin the staging directory; keep the parent anchored.
+        let _ = std::fs::remove_dir(&self.path);
+    }
+}
+
+#[cfg(windows)]
+fn backup_directory(parent: &Path) -> Result<BackupDirectory> {
+    let mut ancestors = crate::config::pin_windows_directories(parent)?;
+    let path = parent.join(format!(".cortex-backup-{}", crate::ids::new_id("b")?));
+    crate::config::windows_backup_permissions(&path, true, true)?;
+    let mut pinned = crate::config::pin_windows_directories(&path)?;
+    if !crate::config::windows_directory_owned_by_caller(&path)? {
+        return Err(CortexError::Security(
+            "backup staging directory owner changed".into(),
+        ));
+    }
+    ancestors.push(
+        pinned
+            .pop()
+            .ok_or_else(|| CortexError::invalid("missing staging directory"))?,
+    );
+    let directory = BackupDirectory { path, ancestors };
+    crate::config::windows_backup_permissions(directory.path(), true, false)?;
+    Ok(directory)
+}
+
 impl Store {
-    fn vacuum_into(&self, dest: &Path) -> Result<()> {
-        let dest_str = dest
+    fn stage_database_backup(
+        &self,
+        parent: &Path,
+    ) -> Result<(BackupDirectory, tempfile::NamedTempFile, Connection)> {
+        let directory = backup_directory(parent)?;
+        let staged = tempfile::NamedTempFile::new_in(directory.path())?;
+        #[cfg(windows)]
+        crate::config::windows_backup_permissions(staged.path(), false, false)?;
+        let dest_str = staged
+            .path()
             .to_str()
             .ok_or_else(|| CortexError::validation("backup path must be valid UTF-8"))?;
         self.conn.execute("VACUUM INTO ?1", params![dest_str])?;
-        Ok(())
+        staged.as_file().sync_all()?;
+        let verified =
+            Connection::open_with_flags(staged.path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let integrity: String = verified.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if integrity != "ok" {
+            return Err(CortexError::Config(format!(
+                "backup integrity_check failed: {integrity}"
+            )));
+        }
+        Ok((directory, staged, verified))
     }
 
     /// Write a consistent, read-only-verifiable backup using `VACUUM INTO`.
@@ -4505,7 +4676,10 @@ impl Store {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let check_parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        let check_parent = dest
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         if let (Ok(dest_dir), Ok(db_path), Ok(live_dir)) = (
             canonicalize_path(check_parent),
             canonicalize_path(&self.paths.db_path),
@@ -4522,24 +4696,21 @@ impl Store {
                 "backup destination must differ from the live database",
             ));
         }
-        self.vacuum_into(dest)?;
-        let outcome = (|| -> Result<BackupReport> {
-            let conn =
-                Connection::open_with_flags(dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-            if integrity != "ok" {
-                return Err(CortexError::Config(format!(
-                    "backup integrity_check failed: {integrity}"
-                )));
-            }
+        let parent = canonicalize_path(check_parent)?;
+        let filename = dest
+            .file_name()
+            .ok_or_else(|| CortexError::invalid("backup filename is required"))?;
+        let (_directory, staged, conn) = self.stage_database_backup(&parent)?;
+        let report = {
             let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             let count = |table: &str| -> Result<i64> {
                 conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                     .map_err(Into::into)
             };
-            Ok(BackupReport {
+            BackupReport {
                 path: dest.display().to_string(),
-                bytes: std::fs::metadata(dest)?.len(),
+                scope: "sqlite_only".into(),
+                bytes: staged.as_file().metadata()?.len(),
                 integrity_ok: true,
                 schema_version,
                 nodes: count("nodes")?,
@@ -4547,12 +4718,13 @@ impl Store {
                 roll_streams: count("roll_streams")?,
                 roll_decisions: count("roll_decisions")?,
                 savings_events: count("savings_events")?,
-            })
-        })();
-        if outcome.is_err() {
-            let _ = std::fs::remove_file(dest);
-        }
-        outcome
+            }
+        };
+        drop(conn);
+        staged
+            .persist_noclobber(parent.join(filename))
+            .map_err(|e| e.error)?;
+        Ok(report)
     }
 
     fn db_files_bytes(&self) -> u64 {

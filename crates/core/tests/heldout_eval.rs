@@ -174,3 +174,180 @@ fn heldout_baseline_metrics_are_reproducible() {
         "held-out off-topic/query regressed: {off_topic:.3}"
     );
 }
+
+#[test]
+fn bilingual_retrieval_keeps_updated_decisions_and_abstains_outside_scope() {
+    let (dir, store, pid) = open_store();
+    use cortex_core::context::{ContextPackOptions, SelectionReason};
+
+    let workspace = dir.path().join("workspace");
+    fs::create_dir(workspace.join("src")).unwrap();
+    fs::write(workspace.join("src/storage.rs"), "// SQLite WAL\n").unwrap();
+    let other_workspace = dir.path().join("other");
+    fs::create_dir(&other_workspace).unwrap();
+    let other = store.ensure_project_at(&other_workspace).unwrap();
+    let remember = |project: &str, kind: &str, status: &str, text: &str, path: Option<&str>| {
+        store
+            .remember(
+                project,
+                RememberInput {
+                    kind: Some(kind.into()),
+                    status: Some(status.into()),
+                    content: text.into(),
+                    file_path: path.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .node
+            .id
+    };
+    let active = remember(
+        &pid,
+        "decision",
+        "accepted",
+        "SQLite WAL, eşzamanlı okuma ve concurrent readers",
+        None,
+    );
+    let old = remember(
+        &pid,
+        "decision",
+        "superseded",
+        "SQLite WAL, eşzamanlı okuma ve concurrent readers için eski yöntem",
+        None,
+    );
+    let other_only = remember(
+        &other.id,
+        "fact",
+        "unverified",
+        "SQLite WAL, eşzamanlı okuma ve concurrent readers",
+        None,
+    );
+    let file = remember(
+        &pid,
+        "file",
+        "current",
+        "Storage adapter file",
+        Some("src/storage.rs"),
+    );
+    let other_path = remember(
+        &pid,
+        "file",
+        "current",
+        "Storage prototype",
+        Some("prototype/storage.rs"),
+    );
+    let turkish = remember(
+        &pid,
+        "fact",
+        "unverified",
+        "İzin ayarları ve ışık sinyali",
+        None,
+    );
+
+    let cases: [(&str, &[&str], Option<&str>); 6] = [
+        ("SQLite WAL eşzamanlı okuma", &[], Some(active.as_str())),
+        ("SQLite WAL concurrent readers", &[], Some(active.as_str())),
+        ("İZİN ayarları ışık", &[], Some(turkish.as_str())),
+        ("izin ayarları IŞIK", &[], Some(turkish.as_str())),
+        ("zrqplm", &["src/storage.rs"], Some(file.as_str())),
+        ("zzzxq plmnb vcxsd qwert", &[], None),
+    ];
+    let opts = ContextPackOptions {
+        record: false,
+        explain: true,
+        ..Default::default()
+    };
+    for (query, focus, expected) in cases {
+        let paths = focus
+            .iter()
+            .map(|path| path.to_string())
+            .collect::<Vec<_>>();
+        let plain = store
+            .build_context_pack_with(
+                &pid,
+                query,
+                900,
+                &paths,
+                &ContextPackOptions {
+                    explain: false,
+                    ..opts.clone()
+                },
+            )
+            .unwrap();
+        let explained = store
+            .build_context_pack_with(&pid, query, 900, &paths, &opts)
+            .unwrap();
+        assert_eq!(explained.text, plain.text, "{query}");
+        let items: Vec<_> = explained
+            .sections
+            .iter()
+            .flat_map(|section| &section.items)
+            .collect();
+        assert!(
+            items
+                .iter()
+                .all(|item| item.node_id != old && item.node_id != other_only)
+        );
+        if let Some(expected) = expected {
+            let matched = items
+                .iter()
+                .find(|item| item.node_id == expected)
+                .unwrap_or_else(|| panic!("missing expected memory for {query}"));
+            if !focus.is_empty() {
+                assert!(
+                    matched
+                        .selection_reasons
+                        .contains(&SelectionReason::FocusFile)
+                );
+                assert!(items.iter().all(|item| item.node_id != other_path
+                    || !item.selection_reasons.contains(&SelectionReason::FocusFile)));
+            } else {
+                assert!(
+                    matched
+                        .selection_reasons
+                        .contains(&SelectionReason::TextMatch)
+                );
+            }
+        } else {
+            assert!(items.is_empty(), "{query}");
+            assert_eq!(explained.abstain_reason.as_deref(), Some("nothing_known"));
+        }
+    }
+    assert!(
+        store
+            .build_context_pack_with(&pid, "  ", 900, &[], &opts)
+            .is_err()
+    );
+
+    use cortex_core::provenance::QuoteCheck;
+    assert_eq!(
+        store
+            .check_node_quote(&pid, &file, "SQLite WAL", "// ", "\n")
+            .unwrap(),
+        QuoteCheck::Matched { line: 1 }
+    );
+    fs::write(
+        workspace.join("src/storage.rs"),
+        "// SQLite WAL\n// SQLite WAL\n",
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .check_node_quote(&pid, &file, "SQLite WAL", "", "")
+            .unwrap(),
+        QuoteCheck::Ambiguous
+    );
+    assert!(
+        store
+            .check_node_quote(&other.id, &file, "SQLite WAL", "", "")
+            .is_err()
+    );
+    fs::write(workspace.join("src/storage.rs"), "// SQLite rollback\n").unwrap();
+    assert_eq!(
+        store
+            .check_node_quote(&pid, &file, "SQLite WAL", "", "")
+            .unwrap(),
+        QuoteCheck::NotFound
+    );
+}

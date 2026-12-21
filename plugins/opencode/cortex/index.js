@@ -36,7 +36,7 @@ try {
   }
 }
 
-export const PLUGIN_VERSION = "0.3.1";
+export const PLUGIN_VERSION = "0.3.2";
 export const MAX_CARD_CHARS = 380; // ≤100 chars/4 tokens with margin
 export const FAILURE_HINT_COOLDOWN_MS = 30_000;
 
@@ -204,6 +204,7 @@ function appendHint(event, hint) {
 export async function setupCortexPlugin(ctx) {
   try {
     const cardHashes = new Map();
+    const pendingCards = new Map();
     const lastFailureHintAt = new Map();
 
     const projectDir = () =>
@@ -213,30 +214,43 @@ export async function setupCortexPlugin(ctx) {
       process.cwd();
 
     const putCard = async (sessionID, force) => {
-      if (!sessionID) return false;
       const state = readCortexState(projectDir());
       const built = buildCard(state);
       if (!built) return false;
       if (!force && cardHashes.get(sessionID) === built.card) return false;
-      cardHashes.set(sessionID, built.card);
-      await ctx?.session?.instructions?.entry?.put?.({
+      const entry = ctx?.session?.instructions?.entry;
+      if (typeof entry?.put !== "function") return false;
+      await entry.put({
         sessionID,
         key: "cortex.state",
         value: built.card,
       });
+      cardHashes.set(sessionID, built.card);
       return true;
+    };
+
+    const queueCard = async (sessionID, force) => {
+      if (!sessionID) return;
+      const previous = pendingCards.get(sessionID) ?? Promise.resolve();
+      const pending = previous.catch(() => {}).then(() => putCard(sessionID, force));
+      pendingCards.set(sessionID, pending);
+      try {
+        await pending;
+      } finally {
+        if (pendingCards.get(sessionID) === pending) pendingCards.delete(sessionID);
+      }
     };
 
     await ctx?.session?.hook?.("context", async (event) => {
       try {
-        await putCard(event?.sessionID, false);
+        await queueCard(event?.sessionID, false);
       } catch {}
     });
     await ctx?.session?.hook?.("compaction", async (event) => {
       // Re-assert the persisted card after compaction; never override the
       // host's summary (event.result is left untouched).
       try {
-        await putCard(event?.sessionID, true);
+        await queueCard(event?.sessionID, true);
       } catch {}
     });
     await ctx?.tool?.hook?.("execute.after", async (event) => {

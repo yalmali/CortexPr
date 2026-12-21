@@ -298,6 +298,7 @@ async fn context_preview(
             record: false,
             include_code: true,
             include_skills: true,
+            explain: true,
         };
         store
             .build_context_pack_with(&project, &task, budget as usize, &files, &opts)

@@ -42,8 +42,13 @@ pub const DIAG_ACTIVITY_DAYS: i64 = 30;
 /// Upper bound on activity counter rows included in one export.
 const MAX_EXPORT_ROWS: usize = 5000;
 
-type ActivityKey = (String, String, String, String);
-type ActivityTotals = (i64, i64, i64);
+type ActivityLabels = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
 
 pub const LATENCY_BUCKETS: [&str; 6] = [
     "lt10ms", "lt50ms", "lt250ms", "lt1000ms", "lt5000ms", "ge5000ms",
@@ -52,8 +57,7 @@ pub const LATENCY_BUCKETS: [&str; 6] = [
 /// Options for building/exporting the diagnostics bundle.
 #[derive(Debug, Clone, Copy)]
 pub struct ExportOptions {
-    /// Also aggregate the host's local OpenCode usage table (read-only, totals
-    /// and per-model rows only; no paths, sessions or prompts).
+    /// Also include installation-wide token and message totals from OpenCode.
     pub include_host_usage: bool,
     /// How many days of activity counters to include.
     pub activity_days: i64,
@@ -62,7 +66,7 @@ pub struct ExportOptions {
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
-            include_host_usage: true,
+            include_host_usage: false,
             activity_days: DIAG_ACTIVITY_DAYS,
         }
     }
@@ -97,30 +101,60 @@ pub fn latency_bucket(ms: u64) -> usize {
     }
 }
 
-/// Reduce an arbitrary label to a short, finite ASCII token. Empty input stays
-/// empty (used for optional fields); otherwise the result is never empty.
-pub fn clean_token(raw: &str) -> String {
-    if raw.trim().is_empty() {
-        return String::new();
-    }
-    let mut out = String::new();
-    for ch in raw.trim().chars() {
-        let c = ch.to_ascii_lowercase();
-        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '@') {
-            out.push(c);
-        } else if c.is_ascii_whitespace() && !out.ends_with('-') {
-            out.push('-');
-        }
-        if out.len() >= 48 {
-            break;
-        }
-    }
-    let out = out.trim_matches('-').to_string();
-    if out.is_empty() {
-        "other".to_string()
+fn category(raw: &str, allowed: &'static str) -> &'static str {
+    allowed
+        .split_ascii_whitespace()
+        .find(|value| *value == raw)
+        .unwrap_or("other")
+}
+
+pub(crate) fn host_category(raw: &str) -> &'static str {
+    category(
+        raw,
+        "claude-code claude opencode cursor codex gemini-cli vscode windsurf cline roo-code zed unknown",
+    )
+}
+
+fn activity_labels(
+    surface: &str,
+    name: &str,
+    action: &str,
+    outcome: &str,
+    error: &str,
+) -> ActivityLabels {
+    let surface = category(surface, "cli gui mcp hook");
+    let names = match surface {
+        "cli" => "init hook integrate mcp status remember update forget search pack check-quote checkpoint
+            verify hygiene skill doctor eval demo settings skills code savings usage ext optimize backup roll diagnostics review",
+        "gui" => include_str!("../../gui/commands.txt"),
+        "mcp" => "initialize context_pack remember search link checkpoint verify hygiene code skill settings ext roll",
+        "hook" => "user-prompt-submit post-tool-use session-start unknown-event",
+        _ => "",
+    };
+    let name = category(name, names);
+    let action = if surface == "mcp" && name == "initialize" {
+        // v12/v13 counters may still contain the free-form client version.
+        host_category(action.split('/').next().unwrap_or(""))
+    } else if action.is_empty() {
+        ""
     } else {
-        out
-    }
+        category(action, "ab add adopt append apply apply-plugin approve batch brief build category clean compact
+            create decide describe disable disabled edit enable expand export frozen get index install integrate
+            learned list load none outline plan preview read rebase refs reject remove render reset restore revoke
+            revoke-plugin rollback route route-eval scan search session-start set show skip stats status suggested
+            sync tree uninstall unintegrate user-prompt-submit post-tool-use")
+    };
+    let outcome = category(
+        if outcome.is_empty() { "ok" } else { outcome },
+        "ok error none empty abstain_nothing_known abstain_budget_exhausted abstain_other",
+    );
+    let error = if error.is_empty() {
+        ""
+    } else {
+        category(error, "database io serialization invalid_input validation not_found security path_escape config
+            conflict rollback_incomplete rollback_failed")
+    };
+    (surface, name, action, outcome, error)
 }
 
 /// Map a core error to a stable category (never includes the message).
@@ -205,28 +239,8 @@ fn try_record(
 ) -> Result<()> {
     let now = now_ms();
     let day = utc_day(now);
-    let surface = {
-        let t = clean_token(surface);
-        if t.is_empty() {
-            "unknown".to_string()
-        } else {
-            t
-        }
-    };
-    let name = {
-        let t = clean_token(name);
-        if t.is_empty() {
-            "unknown".to_string()
-        } else {
-            t
-        }
-    };
-    let action = clean_token(action);
-    let outcome = {
-        let t = clean_token(outcome);
-        if t.is_empty() { "ok".to_string() } else { t }
-    };
-    let error_kind = clean_token(error_kind);
+    let (surface, name, action, outcome, error_kind) =
+        activity_labels(surface, name, action, outcome, error_kind);
     let dur = duration_ms.min(i64::MAX as u64) as i64;
     let (lt10, lt50, lt250, lt1000, lt5000, ge5000) = match latency_bucket(duration_ms) {
         0 => (1, 0, 0, 0, 0, 0),
@@ -311,7 +325,11 @@ fn count(store: &Store, sql: &str) -> Result<i64> {
     Ok(store.conn().query_row(sql, [], |r| r.get(0))?)
 }
 
-fn grouped_counts(store: &Store, sql: &str) -> Result<BTreeMap<String, i64>> {
+fn grouped_counts(
+    store: &Store,
+    sql: &str,
+    allowed: &'static str,
+) -> Result<BTreeMap<&'static str, i64>> {
     let mut stmt = store.conn().prepare(sql)?;
     let rows = stmt.query_map([], |r| {
         Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
@@ -319,7 +337,8 @@ fn grouped_counts(store: &Store, sql: &str) -> Result<BTreeMap<String, i64>> {
     let mut map = BTreeMap::new();
     for row in rows {
         let (key, value) = row?;
-        map.insert(key.unwrap_or_else(|| "unknown".into()), value);
+        *map.entry(category(key.as_deref().unwrap_or(""), allowed))
+            .or_default() += value;
     }
     Ok(map)
 }
@@ -362,7 +381,7 @@ fn savings_section(store: &Store) -> Result<Value> {
     for label in [LABEL_MEASURED, LABEL_POTENTIAL, LABEL_OBSERVED] {
         buckets.insert(label, SavingsAgg::default());
     }
-    let mut by_category = Vec::new();
+    let mut categories = BTreeMap::<_, SavingsAgg>::new();
     let mut stmt = store.conn().prepare(
         "SELECT category, label, COUNT(*),
                 COALESCE(SUM(baseline_tokens), 0), COALESCE(SUM(used_tokens), 0),
@@ -386,30 +405,28 @@ fn savings_section(store: &Store) -> Result<Value> {
     })?;
     for row in rows {
         let (category, label, events, baseline, used, overhead, saved, net) = row?;
-        let category = {
-            let clean = clean_token(&category);
-            if clean.is_empty() {
-                "other".to_string()
-            } else {
-                clean
-            }
-        };
+        let category = self::category(
+            &category,
+            "context_pack code_read code_search skill_route remember_batch tool_hide context_roll",
+        );
         let bucket = normalize_savings_label(&label);
         buckets
             .entry(bucket)
             .or_default()
             .add(events, baseline, used, overhead, saved, net);
-        by_category.push(json!({
-            "category": category,
-            "label": bucket,
-            "events": events,
-            "baselineTokens": baseline,
-            "usedTokens": used,
-            "overheadTokens": overhead,
-            "savedTokens": saved,
-            "netSavedTokens": net,
-        }));
+        categories
+            .entry((category, bucket))
+            .or_default()
+            .add(events, baseline, used, overhead, saved, net);
     }
+    let by_category = categories
+        .into_iter()
+        .map(|((category, label), totals)| {
+            let mut row = totals.to_json(label);
+            row["category"] = json!(category);
+            row
+        })
+        .collect::<Vec<_>>();
     Ok(json!({
         "estimatorId": crate::savings::ESTIMATOR_ID,
         "measured": buckets[LABEL_MEASURED].to_json(LABEL_MEASURED),
@@ -424,52 +441,20 @@ fn host_usage_section() -> Value {
     let Some(db) = crate::usage::default_opencode_db_path().filter(|p| p.is_file()) else {
         return json!({ "available": false, "reason": "no_host_usage_db" });
     };
-    let Ok(price) = crate::usage::PriceTable::builtin() else {
-        return json!({ "available": false, "reason": "price_table_unavailable" });
-    };
-    match crate::usage::read_opencode_usage(&db, None, &price) {
-        Ok(report) => {
-            let models: Vec<Value> = report
-                .models
-                .iter()
-                .map(|m| {
-                    let provider = {
-                        let t = clean_token(&m.provider);
-                        if t.is_empty() { "other".to_string() } else { t }
-                    };
-                    let model = {
-                        let t = clean_token(&m.model);
-                        if t.is_empty() { "other".to_string() } else { t }
-                    };
-                    json!({
-                        "provider": provider,
-                        "model": model,
-                        "totals": m.totals,
-                    })
-                })
-                .collect();
+    match crate::usage::read_opencode_totals(&db) {
+        Ok(totals) => {
             json!({
                 "available": true,
-                "priceTable": {
-                    "version": report.price_table.version,
-                    "asOf": report.price_table.as_of,
-                    "entries": report.price_table.entries,
+                "scope": "all_host_projects",
+                "totals": {
+                    "messages": totals.messages,
+                    "inputTokens": totals.input_tokens,
+                    "outputTokens": totals.output_tokens,
+                    "reasoningTokens": totals.reasoning_tokens,
+                    "cacheReadTokens": totals.cache_read_tokens,
+                    "cacheWriteTokens": totals.cache_write_tokens,
+                    "totalTokens": totals.total_tokens,
                 },
-                "totals": report.totals,
-                "models": models,
-                "skips": report.skips,
-                "reconciliation": {
-                    "comparedSessions": report.reconciliation.compared_sessions,
-                    "matchedSessions": report.reconciliation.matched_sessions,
-                    "mismatchedSessions": report.reconciliation.mismatched_sessions,
-                },
-                "costReconciliation": {
-                    "comparedMessages": report.cost_reconciliation.compared_messages,
-                    "reportedCostUsd": report.cost_reconciliation.reported_cost_usd,
-                    "computedCostUsd": report.cost_reconciliation.computed_cost_usd,
-                    "deltaUsd": report.cost_reconciliation.delta_usd,
-                },
-                "note": "Aggregated from the host's local OpenCode SQLite usage table (read-only); no prompts, paths, session ids or message text are included.",
             })
         }
         Err(_) => json!({ "available": false, "reason": "read_failed" }),
@@ -506,11 +491,10 @@ fn activity_section(store: &Store, days: i64) -> Result<Value> {
             r.get::<_, i64>(14)?,
         ))
     })?;
-    let mut counters = Vec::new();
+    let mut counters = BTreeMap::<_, (i64, i64, i64, [i64; 6])>::new();
     let mut truncated = false;
-    let mut totals: BTreeMap<ActivityKey, ActivityTotals> = BTreeMap::new();
-    for row in rows {
-        if counters.len() >= MAX_EXPORT_ROWS {
+    for (index, row) in rows.enumerate() {
+        if index >= MAX_EXPORT_ROWS {
             truncated = true;
             break;
         }
@@ -531,14 +515,23 @@ fn activity_section(store: &Store, days: i64) -> Result<Value> {
             lt5000,
             ge5000,
         ) = row?;
-        let entry = totals
-            .entry((
-                surface.clone(),
-                name.clone(),
-                action.clone(),
-                outcome.clone(),
-            ))
-            .or_default();
+        let labels = activity_labels(&surface, &name, &action, &outcome, &error_kind);
+        let Some(day) = date_label(day) else { continue };
+        let entry = counters.entry((day, labels)).or_default();
+        entry.0 += count;
+        entry.1 += total_ms;
+        entry.2 = entry.2.max(max_ms);
+        for (total, count) in entry
+            .3
+            .iter_mut()
+            .zip([lt10, lt50, lt250, lt1000, lt5000, ge5000])
+        {
+            *total += count;
+        }
+    }
+    let mut totals = BTreeMap::<_, (i64, i64, i64)>::new();
+    let counters = counters.into_iter().map(|((day, (surface, name, action, outcome, error_kind)), (count, total_ms, max_ms, buckets))| {
+        let entry = totals.entry((surface, name, action, outcome)).or_default();
         entry.0 += count;
         entry.1 += total_ms;
         entry.2 = entry.2.max(max_ms);
@@ -553,19 +546,19 @@ fn activity_section(store: &Store, days: i64) -> Result<Value> {
             "maxMs": max_ms,
             "avgMs": if count > 0 { (total_ms as f64 / count as f64 * 10.0).round() / 10.0 } else { 0.0 },
             "latencyBuckets": {
-                "lt10ms": lt10,
-                "lt50ms": lt50,
-                "lt250ms": lt250,
-                "lt1000ms": lt1000,
-                "lt5000ms": lt5000,
-                "ge5000ms": ge5000,
+                "lt10ms": buckets[0],
+                "lt50ms": buckets[1],
+                "lt250ms": buckets[2],
+                "lt1000ms": buckets[3],
+                "lt5000ms": buckets[4],
+                "ge5000ms": buckets[5],
             },
         });
         if !error_kind.is_empty() {
             item["errorKind"] = json!(error_kind);
         }
-        counters.push(item);
-    }
+        item
+    }).collect::<Vec<_>>();
     let totals: Vec<Value> = totals
         .into_iter()
         .map(|((surface, name, action, outcome), (count, total_ms, max_ms))| {
@@ -590,6 +583,18 @@ fn activity_section(store: &Store, days: i64) -> Result<Value> {
     }))
 }
 
+fn date_label(day: String) -> Option<String> {
+    (day.len() == 10
+        && day.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 4 | 7) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        }))
+    .then_some(day)
+}
+
 fn errors_section(store: &Store, days: i64) -> Result<Value> {
     let days = days.clamp(1, DIAG_RETENTION_DAYS);
     let since = utc_day(now_ms() - days * 86_400_000);
@@ -610,20 +615,37 @@ fn errors_section(store: &Store, days: i64) -> Result<Value> {
             r.get::<_, String>(5)?,
         ))
     })?;
-    let mut by_kind: Vec<Value> = Vec::new();
+    let mut groups = BTreeMap::<_, (i64, String)>::new();
     let mut total = 0i64;
     for row in rows {
         let (surface, name, action, kind, count, last_day) = row?;
+        let (surface, name, action, _, kind) =
+            activity_labels(&surface, &name, &action, "error", &kind);
         total += count;
-        by_kind.push(json!({
-            "surface": surface,
-            "name": name,
-            "action": action,
-            "errorKind": if kind.is_empty() { "unknown" } else { kind.as_str() },
-            "count": count,
-            "lastDay": last_day,
-        }));
+        let kind = if kind.is_empty() { "unknown" } else { kind };
+        let entry = groups.entry((surface, name, action, kind)).or_default();
+        entry.0 += count;
+        if let Some(last_day) = date_label(last_day)
+            && last_day > entry.1
+        {
+            entry.1 = last_day;
+        }
     }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+    let by_kind = groups
+        .into_iter()
+        .map(|((surface, name, action, kind), (count, last_day))| {
+            json!({
+                "surface": surface,
+                "name": name,
+                "action": action,
+                "errorKind": kind,
+                "count": count,
+                "lastDay": last_day,
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(json!({
         "total": total,
         "byKind": by_kind,
@@ -649,7 +671,11 @@ fn data_profile(store: &Store) -> Result<Value> {
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(json!({
-                "model": r.get::<_, String>(0)?,
+                "model": if r.get::<_, String>(0)? == crate::embed::EMBEDDING_MODEL {
+                    crate::embed::EMBEDDING_MODEL
+                } else {
+                    "other"
+                },
                 "dim": r.get::<_, i64>(1)?,
                 "count": r.get::<_, i64>(2)?,
             }))
@@ -681,13 +707,15 @@ fn data_profile(store: &Store) -> Result<Value> {
         "nodes": {
             "total": count(store, "SELECT COUNT(*) FROM nodes WHERE NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')")?,
             "active": active,
-            "byKind": grouped_counts(store, "SELECT kind, COUNT(*) FROM nodes WHERE NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved') GROUP BY kind ORDER BY kind")?,
-            "byStatus": grouped_counts(store, "SELECT status, COUNT(*) FROM nodes WHERE NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved') GROUP BY status ORDER BY status")?,
+            "byKind": grouped_counts(store, "SELECT kind, COUNT(*) FROM nodes WHERE NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved') GROUP BY kind ORDER BY kind",
+                "fact decision dead_end file symbol source claim idea task note")?,
+            "byStatus": grouped_counts(store, "SELECT status, COUNT(*) FROM nodes WHERE NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved') GROUP BY status ORDER BY status",
+                "verified unverified derived refuted proposed accepted superseded confirmed suspected current stale missing retrieved unreachable paywalled suspicious hypothesis exploring validated parked rejected open in_progress done blocked")?,
         },
         "reviewQueue": {
-            "pending": grouped_counts(store, "SELECT state, COUNT(*) FROM review_items GROUP BY state")?.get("pending").copied().unwrap_or(0),
-            "approved": grouped_counts(store, "SELECT state, COUNT(*) FROM review_items GROUP BY state")?.get("approved").copied().unwrap_or(0),
-            "rejected": grouped_counts(store, "SELECT state, COUNT(*) FROM review_items GROUP BY state")?.get("rejected").copied().unwrap_or(0),
+            "pending": count(store, "SELECT COUNT(*) FROM review_items WHERE state = 'pending'")?,
+            "approved": count(store, "SELECT COUNT(*) FROM review_items WHERE state = 'approved'")?,
+            "rejected": count(store, "SELECT COUNT(*) FROM review_items WHERE state = 'rejected'")?,
         },
         "edges": count(store, "SELECT COUNT(*) FROM edges e WHERE NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = e.from_id AND ri.state <> 'approved') AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = e.to_id AND ri.state <> 'approved')")?,
         "embeddings": {
@@ -707,7 +735,8 @@ fn data_profile(store: &Store) -> Result<Value> {
         },
         "verifications": {
             "total": count(store, "SELECT COUNT(*) FROM verifications")?,
-            "byResult": grouped_counts(store, "SELECT result, COUNT(*) FROM verifications GROUP BY result ORDER BY result")?,
+            "byResult": grouped_counts(store, "SELECT result, COUNT(*) FROM verifications GROUP BY result ORDER BY result",
+                "pass fail error skip")?,
             "autoReverted": count(store, "SELECT COUNT(*) FROM verifications WHERE auto_reverted = 1")?,
         },
         "rolling": {
@@ -769,6 +798,7 @@ pub fn build_bundle(store: &Store, version: &str, opts: ExportOptions) -> Result
             "containsQueries": false,
             "containsProjectNames": false,
             "containsErrorMessages": false,
+            "cortexScope": "all_cortex_projects",
             "installIdNote": "random local identifier; not derived from hardware, account or filesystem",
         },
         "dataProfile": data_profile(store)?,

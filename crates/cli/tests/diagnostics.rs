@@ -120,6 +120,7 @@ fn cli_diagnostics_export_is_private_and_cli_commands_are_recorded() {
     let bundle: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(bundle["kind"], "cortex-diagnostics");
     assert_eq!(bundle["privacy"]["automatedUpload"], false);
+    assert_eq!(bundle["hostUsage"]["reason"], "excluded");
     assert_eq!(bundle["dataProfile"]["nodes"]["total"], 1);
     assert_eq!(bundle["settings"]["skills.suggest"], true);
     let counters = bundle["activity"]["counters"].as_array().unwrap();

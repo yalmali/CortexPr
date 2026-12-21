@@ -23,6 +23,8 @@ pub struct ContextPackOptions {
     pub include_code: bool,
     /// Allow skill-router suggestions when the feature settings permit it.
     pub include_skills: bool,
+    /// Include local metadata explaining which retrieval signals matched.
+    pub explain: bool,
 }
 
 impl Default for ContextPackOptions {
@@ -31,6 +33,7 @@ impl Default for ContextPackOptions {
             record: true,
             include_code: true,
             include_skills: true,
+            explain: false,
         }
     }
 }
@@ -54,6 +57,17 @@ pub struct ContextItem {
     /// Present (`true`) only when the linked workspace file changed since save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selection_reasons: Vec<SelectionReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SelectionReason {
+    TextMatch,
+    Similarity,
+    FocusFile,
+    TaskFile,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -446,6 +460,7 @@ impl Store {
         };
 
         let mut scored: Vec<(usize, f32)> = Vec::new();
+        let mut explanations = HashMap::new();
         for (i, node) in lite.iter().enumerate() {
             if status_is_invalid(&node.status) || node.secret {
                 continue;
@@ -485,43 +500,45 @@ impl Store {
             if node.kind == NodeKind::DeadEnd {
                 score += 0.02;
             }
-            if let Some(fp) = &node.file_path {
+            let (focus_hit, task_hit) = if let Some(fp) = &node.file_path {
                 let fp_l = fp.to_lowercase();
-                let base_l = fp_l.rsplit('/').next().unwrap_or("").to_string();
+                let base_l = fp_l.rsplit('/').next().unwrap_or("");
                 let focus_hit = focus_lower
                     .iter()
-                    .any(|f| f == &fp_l || f == &base_l || fp_l.ends_with(f));
+                    .any(|f| f == &fp_l || f == base_l || fp_l.ends_with(f));
                 let task_hit = task_lower.contains(&fp_l)
-                    || (base_l.chars().count() >= 4 && task_lower.contains(&base_l));
+                    || (base_l.chars().count() >= 4 && task_lower.contains(base_l));
                 if focus_hit {
                     score += 0.22;
                 } else if task_hit {
                     score += 0.14;
                 }
-            }
+                (focus_hit, task_hit)
+            } else {
+                (false, false)
+            };
             score += (node.importance.clamp(0.0, 1.0) as f32) * 0.025;
             score = score.clamp(0.0, 1.5);
 
             // Never admit a candidate from kind/status priors alone: it needs
             // a lexical hit, a semantic score above the hash-embedding noise
             // floor, or an explicit file-focus match.
-            let focus_match = matches!(node.kind, NodeKind::File | NodeKind::Symbol)
-                && node
-                    .file_path
-                    .as_deref()
-                    .map(|fp| {
-                        let fp_l = fp.to_lowercase();
-                        let base = fp_l.rsplit('/').next().unwrap_or("").to_string();
-                        focus_lower
-                            .iter()
-                            .any(|f| f == &fp_l || f == &base || fp_l.ends_with(f))
-                            || task_lower.contains(&fp_l)
-                            || (base.chars().count() >= 4 && task_lower.contains(&base))
-                    })
-                    .unwrap_or(false);
-            let relevant = focus_match || lex > 0.0 || sem >= crate::store::SEMANTIC_ONLY_MIN;
+            let focus_match =
+                matches!(node.kind, NodeKind::File | NodeKind::Symbol) && (focus_hit || task_hit);
+            let text_match = lex > 0.0;
+            let similarity = sem >= crate::store::SEMANTIC_ONLY_MIN;
+            let relevant = focus_match || text_match || similarity;
             if relevant {
                 scored.push((i, score));
+                if opts.explain {
+                    let reasons = [
+                        text_match.then_some(SelectionReason::TextMatch),
+                        similarity.then_some(SelectionReason::Similarity),
+                        focus_hit.then_some(SelectionReason::FocusFile),
+                        (task_hit && !focus_hit).then_some(SelectionReason::TaskFile),
+                    ];
+                    explanations.insert(&node.id, reasons.into_iter().flatten().collect());
+                }
             }
         }
         scored.sort_by(|a, b| {
@@ -743,6 +760,7 @@ impl Store {
                     file_path: c.node.file_path.clone(),
                     provenance: c.node.provenance.clone(),
                     stale: c.stale.then_some(true),
+                    selection_reasons: explanations.remove(&c.node.id).unwrap_or_default(),
                 });
             }
             if !items.is_empty() {

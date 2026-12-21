@@ -250,6 +250,9 @@ export interface ContextItem {
   snippet: string;
   sourceUrl: string | null;
   filePath: string | null;
+  selectionReasons?: ('textMatch' | 'similarity' | 'focusFile' | 'taskFile')[];
+  stale?: boolean;
+  provenance?: { grade: string };
 }
 
 export interface ContextSection {
@@ -296,6 +299,7 @@ export interface CheckpointInfo {
 
 export interface RollbackOutcome {
   checkpointId: string;
+  status: 'complete' | 'incomplete' | 'failed';
   recoveryCheckpointId: string;
   restoredCount: number;
   unchangedCount: number;
@@ -303,6 +307,7 @@ export interface RollbackOutcome {
   removedCreatedPaths: string[];
   skippedCount: number;
   errors: string[];
+  warnings: string[];
 }
 
 export interface Verification {

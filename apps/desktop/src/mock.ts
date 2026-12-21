@@ -1310,10 +1310,14 @@ function mockContextPreview(projectId: string, taskRaw: string, budgetRaw: numbe
   }
 
   const tokens = tokenize(`${task} ${focusFiles.join(' ')}`);
-  const scored: Array<{ node: Node; score: number }> = [];
+  type ScoredMemory = { node: Node; score: number; reasons: NonNullable<ContextItem['selectionReasons']> };
+  const scored: ScoredMemory[] = [];
   for (const node of nodes) {
     if (node.kind === 'task' && (node.status === 'done' || node.status === 'blocked')) continue;
     const { lexical, semantic } = scoreNodeForQuery(node, tokens, `${task} ${focusFiles.join(' ')}`);
+    const reasons: ScoredMemory['reasons'] = [];
+    if (lexical > 0) reasons.push('textMatch');
+    if (semantic > 0) reasons.push('similarity');
     let score = 0.42 * lexical + 0.58 * semantic;
     if (node.kind === 'dead_end') score += 0.12;
     else if (node.kind === 'decision') score += 0.055;
@@ -1328,12 +1332,17 @@ function mockContextPreview(projectId: string, taskRaw: string, budgetRaw: numbe
       const base = fp.split('/').pop() ?? '';
       const focusHit = focusFiles.some((f) => f === fp || f === base || fp.endsWith(f));
       const taskHit = taskLower.includes(fp) || (base.length >= 4 && taskLower.includes(base));
-      if (focusHit) score += 0.22;
-      else if (taskHit) score += 0.14;
+      if (focusHit) {
+        score += 0.22;
+        reasons.push('focusFile');
+      } else if (taskHit) {
+        score += 0.14;
+        reasons.push('taskFile');
+      }
     }
     score += node.importance * 0.025;
     score = Math.min(1.5, Math.max(0, score));
-    if (score >= 0.06) scored.push({ node, score });
+    if (score >= 0.06) scored.push({ node, score, reasons });
   }
   scored.sort((a, b) => b.score - a.score || a.node.id.localeCompare(b.node.id));
   scored.splice(60);
@@ -1342,15 +1351,14 @@ function mockContextPreview(projectId: string, taskRaw: string, budgetRaw: numbe
   const footerEst = estimateTokens(PACK_FOOTER) + 30;
   let remaining = Math.max(80, budget - headerEst - footerEst);
 
-  interface Chosen {
-    node: Node;
-    score: number;
+  interface Chosen extends ScoredMemory {
     section: number;
     line: string;
     tokens: number;
   }
   const chosen: Chosen[] = [];
-  for (const { node, score } of scored) {
+  for (const memory of scored) {
+    const { node } = memory;
     const idx = sectionIndex(node.kind, node.status);
     const spec = SECTION_SPECS[idx];
     const snippet = truncate(collapseWs(node.content), spec.maxChars);
@@ -1366,7 +1374,7 @@ function mockContextPreview(projectId: string, taskRaw: string, budgetRaw: numbe
     const tokensEstItem = estimateTokens(line) + 1;
     if (remaining < tokensEstItem) continue;
     remaining -= tokensEstItem;
-    chosen.push({ node, score, section: idx, line, tokens: tokensEstItem });
+    chosen.push({ ...memory, section: idx, line, tokens: tokensEstItem });
   }
   const omitted = Math.max(0, scored.length - chosen.length);
 
@@ -1397,6 +1405,7 @@ function mockContextPreview(projectId: string, taskRaw: string, budgetRaw: numbe
           snippet: truncate(collapseWs(c.node.content), spec.maxChars),
           sourceUrl: c.node.sourceUrl,
           filePath: c.node.filePath,
+          selectionReasons: c.reasons,
         });
       }
       sections.push({ name: spec.key, title: spec.title, tokensEst: sectionTokens, items: ctxItems });
@@ -1482,6 +1491,7 @@ function mockRollback(projectId: string, checkpointId: string, removeCreated?: b
   project.updatedAt = now();
   return {
     checkpointId,
+    status: skippedCount > 0 ? 'incomplete' : 'complete',
     recoveryCheckpointId: recoveryId,
     restoredCount,
     unchangedCount: Math.max(0, target.fileCount - restoredCount - skippedCount),
@@ -1489,6 +1499,7 @@ function mockRollback(projectId: string, checkpointId: string, removeCreated?: b
     removedCreatedPaths: remove ? createdPaths : [],
     skippedCount,
     errors: [],
+    warnings: [],
   };
 }
 

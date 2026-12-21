@@ -29,6 +29,22 @@ pub const MAX_DECISIONS_PER_CALL: usize = 20;
 pub const MAX_DECISION_CHARS: usize = 2_000;
 pub const MAX_DECISION_KEY_CHARS: usize = 48;
 
+// Estimate the SQLite key and range metadata, in addition to stored text.
+const RETIRED_RANGE_BYTES: i64 = 128;
+
+fn rolling_storage_bytes(conn: &rusqlite::Connection, project_id: &str) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT
+           COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_chunks WHERE project_id = ?1), 0)
+         + COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_blocks WHERE project_id = ?1), 0)
+         + COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_archive WHERE project_id = ?1), 0)
+         + COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_decisions WHERE project_id = ?1), 0)
+         + ?2 * (SELECT COUNT(*) FROM roll_retired_ranges WHERE project_id = ?1)",
+        params![project_id, RETIRED_RANGE_BYTES],
+        |r| r.get(0),
+    )?)
+}
+
 fn normalize_stream(raw: &str) -> Result<String> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() || s.len() > 64 {
@@ -379,6 +395,10 @@ pub struct RollRenderReport {
     pub rebase_suggested: bool,
     pub hash_verified: bool,
     pub active_decisions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_generation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -407,7 +427,18 @@ pub struct RollExpandReport {
     pub covers_to: i64,
     pub chunks: Vec<RollChunk>,
     pub tokens: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after_chunk: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_generation: Option<String>,
     pub note: String,
+}
+
+#[derive(Debug, Default)]
+pub struct RollExpandOptions<'a> {
+    pub generation: Option<&'a str>,
+    pub after_chunk: Option<i64>,
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,22 +462,26 @@ fn render_prefix(blocks: &[RollBlock], nonce: &str) -> String {
     }
     let mut out = String::from("## Compacted History (immutable append-only blocks)\n");
     for b in blocks {
-        let (clean, _) = clean_roll_text(&b.text);
-        out.push_str(&format!(
-            "### Block {} · covers chunk seq {}-{} · ~{} tok · {}\n<<<ROLL:{}:BLOCK {} BEGIN>>>\n{}\n<<<ROLL:{}:BLOCK {} END>>>\n",
-            b.seq,
-            b.covers_from,
-            b.covers_to,
-            b.tokens,
-            b.mode.replace(['\n', '\r'], " "),
-            nonce,
-            b.seq,
-            clean.trim_end(),
-            nonce,
-            b.seq
-        ));
+        out.push_str(&render_block(b, nonce));
     }
     out
+}
+
+fn render_block(b: &RollBlock, nonce: &str) -> String {
+    let (clean, _) = clean_roll_text(&b.text);
+    format!(
+        "### Block {} · covers chunk seq {}-{} · ~{} tok · {}\n<<<ROLL:{}:BLOCK {} BEGIN>>>\n{}\n<<<ROLL:{}:BLOCK {} END>>>\n",
+        b.seq,
+        b.covers_from,
+        b.covers_to,
+        b.tokens,
+        b.mode.replace(['\n', '\r'], " "),
+        nonce,
+        b.seq,
+        clean.trim_end(),
+        nonce,
+        b.seq
+    )
 }
 
 fn render_tail(chunks: &[RollChunk], nonce: &str) -> String {
@@ -938,15 +973,7 @@ impl Store {
                 "rolling render size (~{projected_chars} chars) would exceed the {MAX_RENDER_CHARS}-char limit; compact the tail, rebase, or reset first"
             )));
         }
-        let current_bytes: i64 = tx.query_row(
-            "SELECT
-               COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_chunks WHERE project_id = ?1), 0)
-             + COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_blocks WHERE project_id = ?1), 0)
-             + COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_archive WHERE project_id = ?1), 0)
-             + COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_decisions WHERE project_id = ?1), 0)",
-            params![project_id],
-            |r| r.get(0),
-        )?;
+        let current_bytes = rolling_storage_bytes(&tx, project_id)?;
         if current_bytes + incoming_bytes + 128 * prepared.len() as i64
             > MAX_ROLLING_BYTES_PER_PROJECT
         {
@@ -1238,15 +1265,7 @@ impl Store {
                 "rolling render size (~{projected_chars} chars) would exceed the {MAX_RENDER_CHARS}-char limit after compacting; rebase or reset the stream first"
             )));
         }
-        let current_bytes: i64 = tx.query_row(
-            "SELECT
-               COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_chunks WHERE project_id = ?1), 0)
-             + COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_blocks WHERE project_id = ?1), 0)
-             + COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_archive WHERE project_id = ?1), 0)
-             + COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_decisions WHERE project_id = ?1), 0)",
-            params![project_id],
-            |r| r.get(0),
-        )?;
+        let current_bytes = rolling_storage_bytes(&tx, project_id)?;
         if current_bytes
             + text.len() as i64
             + decisions_added_bytes
@@ -1435,15 +1454,7 @@ impl Store {
                 "rolling render size (~{projected_chars} chars) would exceed the {MAX_RENDER_CHARS}-char limit; shorten the decision or compact/reset first"
             )));
         }
-        let current_bytes: i64 = tx.query_row(
-            "SELECT
-               COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_chunks WHERE project_id = ?1), 0)
-             + COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_blocks WHERE project_id = ?1), 0)
-             + COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_archive WHERE project_id = ?1), 0)
-             + COALESCE((SELECT SUM(LENGTH(CAST(text AS BLOB))) FROM roll_decisions WHERE project_id = ?1), 0)",
-            params![project_id],
-            |r| r.get(0),
-        )?;
+        let current_bytes = rolling_storage_bytes(&tx, project_id)?;
         if current_bytes + text.len() as i64 + 256 > MAX_ROLLING_BYTES_PER_PROJECT {
             return Err(CortexError::validation(format!(
                 "rolling storage quota would be exceeded (limit {} KB per project); reset an unused stream first",
@@ -1467,21 +1478,127 @@ impl Store {
 
     /// Render compacted blocks (stable prefix) followed by uncompacted tail.
     pub fn roll_render(&self, project_id: &str, stream: &str) -> Result<RollRenderReport> {
+        self.roll_render_with_budget(project_id, stream, None)
+    }
+
+    pub fn roll_render_with_budget(
+        &self,
+        project_id: &str,
+        stream: &str,
+        budget: Option<usize>,
+    ) -> Result<RollRenderReport> {
         self.rolling_enabled()?;
         self.require_project(project_id)?;
         let stream = normalize_stream(stream)?;
-        if !self.roll_stream_exists(project_id, &stream)? {
-            return Err(CortexError::NotFound(format!("roll stream '{stream}'")));
+        if budget.is_some_and(|tokens| !(1..=MAX_TAIL_TOKENS).contains(&tokens)) {
+            return Err(CortexError::validation(format!(
+                "rolling view budget must be between 1 and {MAX_TAIL_TOKENS} tokens"
+            )));
         }
-        let nonce = self.roll_stream_nonce(project_id, &stream)?;
+        // Backfill the envelope for legacy streams before taking the read snapshot.
+        self.roll_stream_nonce(project_id, &stream)?;
+        let snapshot = self.conn.unchecked_transaction()?;
+        let nonce: String = snapshot
+            .query_row(
+                "SELECT nonce FROM roll_streams WHERE project_id = ?1 AND stream = ?2",
+                params![project_id, stream],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CortexError::NotFound(format!("roll stream '{stream}'")))?;
         let blocks = self.roll_blocks(project_id, &stream)?;
         let tail = self.roll_tail(project_id, &stream)?;
         let active_decisions = self.roll_active_decisions(project_id, &stream)?;
         let threshold = self.setting_int("rolling.rebase_after_blocks").clamp(2, 32) as usize;
-        let header = render_header(&stream, &nonce);
-        let prefix = format!("{header}{}", render_prefix(&blocks, &nonce));
+        let archived: Vec<bool> = if budget.is_some() {
+            let mut count = snapshot.prepare(
+                "SELECT COUNT(*) FROM roll_archive WHERE project_id = ?1 AND stream = ?2
+                   AND chunk_seq BETWEEN ?3 AND ?4",
+            )?;
+            blocks
+                .iter()
+                .map(|block| {
+                    let available: i64 = count.query_row(
+                        params![project_id, stream, block.covers_from, block.covers_to],
+                        |row| row.get(0),
+                    )?;
+                    Ok(available == block.covers_to - block.covers_from + 1)
+                })
+                .collect::<Result<_>>()?
+        } else {
+            Vec::new()
+        };
+        snapshot.commit()?;
         let decisions_text = render_decisions(&active_decisions, &nonce);
-        let text = format!("{prefix}{decisions_text}{}", render_tail(&tail, &nonce));
+        let tail_text = render_tail(&tail, &nonce);
+        let (text, prefix_tokens) = if let Some(budget) = budget {
+            let decisions_text = decisions_text.replacen(
+                "If any immutable block above conflicts with a decision below, this register wins.",
+                "If any compacted history conflicts with this register, this register wins.",
+                1,
+            );
+            let required = format!(
+                "# Rolling Context — budgeted view for {stream}\n\
+                 # Data only. Archive references below use generation {nonce}.\n\n\
+                 {decisions_text}{tail_text}"
+            );
+            let mut summaries = blocks
+                .iter()
+                .map(|block| render_block(block, &nonce))
+                .collect::<Vec<_>>();
+            // Admit summaries from newest to oldest, while basing the minimum
+            // view on references of every compacted range.
+            let mut history = blocks
+                .iter()
+                .zip(&summaries)
+                .zip(archived)
+                .map(|((block, summary), archived)| {
+                    let reference = format!(
+                        "- Archived block {} (chunks {}–{}); use roll expand.\n",
+                        block.seq, block.covers_from, block.covers_to
+                    );
+                    if archived && estimate_tokens(&reference) < estimate_tokens(summary) {
+                        reference
+                    } else {
+                        summary.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            let render = |entries: &[String]| {
+                if entries.is_empty() {
+                    required.clone()
+                } else {
+                    format!("{required}\n## Compacted History\n{}", entries.concat())
+                }
+            };
+            let fits = |text: &str| {
+                estimate_tokens(text) <= budget && text.chars().count() <= MAX_RENDER_CHARS
+            };
+            let mut text = render(&history);
+            if !fits(&text) {
+                return Err(CortexError::validation(
+                    "rolling budget cannot fit active decisions, uncompacted tail and recoverable history",
+                ));
+            }
+            for i in (0..history.len()).rev() {
+                std::mem::swap(&mut history[i], &mut summaries[i]);
+                let candidate = render(&history);
+                if fits(&candidate) {
+                    text = candidate;
+                } else {
+                    std::mem::swap(&mut history[i], &mut summaries[i]);
+                }
+            }
+            (text, 0)
+        } else {
+            let header = render_header(&stream, &nonce);
+            let prefix = format!("{header}{}", render_prefix(&blocks, &nonce));
+            let prefix_tokens = estimate_tokens(&prefix) as i64;
+            (
+                format!("{prefix}{decisions_text}{tail_text}"),
+                prefix_tokens,
+            )
+        };
         let char_count = text.chars().count();
         if char_count > MAX_RENDER_CHARS {
             return Err(CortexError::validation(format!(
@@ -1493,7 +1610,7 @@ impl Store {
         Ok(RollRenderReport {
             stream,
             tokens: estimate_tokens(&text) as i64,
-            prefix_tokens: estimate_tokens(&prefix) as i64,
+            prefix_tokens,
             prefix_hash,
             tail_tokens,
             blocks: blocks.len(),
@@ -1501,6 +1618,8 @@ impl Store {
             rebase_suggested: blocks.len() >= threshold,
             hash_verified: verify_block_chain(&blocks),
             active_decisions: active_decisions.len(),
+            budget_tokens: budget,
+            archive_generation: budget.map(|_| nonce),
             text,
         })
     }
@@ -1627,11 +1746,26 @@ impl Store {
         let covers_from = blocks.first().map(|b| b.covers_from).unwrap_or(0);
         let covers_to = blocks.last().map(|b| b.covers_to).unwrap_or(0);
         let blocks_merged = blocks.len();
+        let old_bytes: i64 = blocks.iter().map(|block| block.text.len() as i64).sum();
+        let growth = text.len() as i64 - old_bytes + RETIRED_RANGE_BYTES * blocks_merged as i64;
+        if growth > 0
+            && rolling_storage_bytes(&tx, project_id)? + growth > MAX_ROLLING_BYTES_PER_PROJECT
+        {
+            return Err(CortexError::validation(
+                "rebase would exceed the rolling storage quota; use a shorter summary or reset an unused stream",
+            ));
+        }
         let source_tokens: i64 = blocks.iter().map(|b| b.source_tokens).sum();
         let prev_hash = blocks.last().map(|b| b.hash.clone()).unwrap_or_default();
         let block_hash =
             full_hash(format!("rebase|{prev_hash}|{covers_from}-{covers_to}|{text}").as_bytes());
         let now = now_ms();
+        tx.execute(
+            "INSERT INTO roll_retired_ranges(project_id, stream, seq, covers_from, covers_to)
+             SELECT project_id, stream, seq, covers_from, covers_to FROM roll_blocks
+             WHERE project_id = ?1 AND stream = ?2",
+            params![project_id, stream],
+        )?;
         tx.execute(
             "DELETE FROM roll_blocks WHERE project_id = ?1 AND stream = ?2",
             params![project_id, stream],
@@ -1692,14 +1826,61 @@ impl Store {
         stream: &str,
         block_seq: Option<i64>,
     ) -> Result<RollExpandReport> {
+        self.roll_expand_with(project_id, stream, block_seq, &RollExpandOptions::default())
+    }
+
+    /// A generation-bound reference cannot resolve into a recreated stream.
+    pub fn roll_expand_with(
+        &self,
+        project_id: &str,
+        stream: &str,
+        block_seq: Option<i64>,
+        opts: &RollExpandOptions<'_>,
+    ) -> Result<RollExpandReport> {
         self.rolling_enabled()?;
         self.require_project(project_id)?;
         let stream = normalize_stream(stream)?;
+        let tx = self.conn.unchecked_transaction()?;
+        if opts.limit.is_some_and(|limit| !(1..=16).contains(&limit)) {
+            return Err(CortexError::validation(
+                "archive page limit must be between 1 and 16",
+            ));
+        }
+        if opts.after_chunk.is_some() && (block_seq.is_none() || opts.generation.is_none()) {
+            return Err(CortexError::invalid(
+                "after_chunk requires an explicit block and archive generation",
+            ));
+        }
+        let limit = opts
+            .limit
+            .or_else(|| opts.generation.is_some().then_some(8));
+        let archive_generation = if limit.is_some() {
+            let nonce: Option<String> = tx
+                .query_row(
+                    "SELECT nonce FROM roll_streams WHERE project_id = ?1 AND stream = ?2",
+                    params![project_id, stream],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if opts.generation.is_some_and(|expected| {
+                expected.is_empty() || block_seq.is_none() || nonce.as_deref() != Some(expected)
+            }) {
+                return Err(CortexError::NotFound(
+                    "rolling archive reference does not match this project and stream generation"
+                        .into(),
+                ));
+            }
+            nonce.filter(|key| !key.is_empty())
+        } else {
+            None
+        };
         let (seq, covers_from, covers_to) = match block_seq {
-            Some(seq) => self
-                .conn
+            Some(seq) => tx
                 .query_row(
                     "SELECT seq, covers_from, covers_to FROM roll_blocks
+                     WHERE project_id = ?1 AND stream = ?2 AND seq = ?3
+                     UNION ALL
+                     SELECT seq, covers_from, covers_to FROM roll_retired_ranges
                      WHERE project_id = ?1 AND stream = ?2 AND seq = ?3",
                     params![project_id, stream, seq],
                     |r| {
@@ -1711,8 +1892,7 @@ impl Store {
                     },
                 )
                 .optional()?,
-            None => self
-                .conn
+            None => tx
                 .query_row(
                     "SELECT seq, covers_from, covers_to FROM roll_blocks
                      WHERE project_id = ?1 AND stream = ?2 ORDER BY seq DESC LIMIT 1",
@@ -1731,25 +1911,55 @@ impl Store {
             Some(s) => CortexError::NotFound(format!("roll block {s} in stream '{stream}'")),
             None => CortexError::NotFound(format!("no compacted blocks in stream '{stream}'")),
         })?;
-        let mut stmt = self.conn.prepare(
+        let after_chunk = opts
+            .after_chunk
+            .unwrap_or_else(|| covers_from.saturating_sub(1));
+        if after_chunk < covers_from.saturating_sub(1) || after_chunk > covers_to {
+            return Err(CortexError::invalid(
+                "archive cursor is outside this block's range",
+            ));
+        }
+        let mut stmt = tx.prepare(
             "SELECT chunk_seq, kind, text, tokens FROM roll_archive
-             WHERE project_id = ?1 AND stream = ?2 AND chunk_seq BETWEEN ?3 AND ?4 ORDER BY chunk_seq ASC",
+             WHERE project_id = ?1 AND stream = ?2 AND chunk_seq BETWEEN ?3 AND ?4
+               AND chunk_seq > ?5 ORDER BY chunk_seq ASC LIMIT ?6",
         )?;
-        let rows = stmt.query_map(params![project_id, stream, covers_from, covers_to], |r| {
-            Ok(RollChunk {
-                seq: r.get(0)?,
-                kind: r.get(1)?,
-                text: r.get(2)?,
-                tokens: r.get(3)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![
+                project_id,
+                stream,
+                covers_from,
+                covers_to,
+                after_chunk,
+                limit.map_or(-1, |n| i64::from(n) + 1)
+            ],
+            |r| {
+                Ok(RollChunk {
+                    seq: r.get(0)?,
+                    kind: r.get(1)?,
+                    text: r.get(2)?,
+                    tokens: r.get(3)?,
+                })
+            },
+        )?;
         let mut chunks = Vec::new();
         for r in rows {
             chunks.push(r?);
         }
+        let next_after_chunk = if limit.is_some_and(|n| chunks.len() > n as usize) {
+            chunks.pop();
+            chunks.last().map(|chunk| chunk.seq)
+        } else {
+            None
+        };
         let tokens = chunks.iter().map(|c| c.tokens).sum();
-        let note = if chunks.is_empty() {
-            "no archived raw chunks for this range (compacted before archiving was enabled)"
+        let consecutive = chunks
+            .iter()
+            .enumerate()
+            .all(|(i, chunk)| chunk.seq == after_chunk.saturating_add(1).saturating_add(i as i64));
+        let reaches_end = after_chunk.saturating_add(chunks.len() as i64) == covers_to;
+        let note = if !consecutive || (next_after_chunk.is_none() && !reaches_end) {
+            "archive is incomplete for this range (older compacted chunks may not have been stored)"
                 .to_string()
         } else {
             "raw archived chunks (already redacted/sanitized at append time)".to_string()
@@ -1761,6 +1971,8 @@ impl Store {
             covers_to,
             chunks,
             tokens,
+            next_after_chunk,
+            archive_generation,
             note,
         })
     }
@@ -2304,9 +2516,15 @@ mod tests {
             .unwrap();
         let before = store.roll_render(&pid, "s").unwrap();
         assert!(!before.rebase_suggested);
+        let archived_before = store.roll_expand(&pid, "s", Some(1)).unwrap();
         let reb = store
             .roll_rebase(&pid, "s", Some("Merged: first and second summaries."))
             .unwrap();
+        let archived_after = store.roll_expand(&pid, "s", Some(1)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&archived_before).unwrap(),
+            serde_json::to_value(&archived_after).unwrap()
+        );
         assert!(reb.cache_invalidated);
         assert_eq!(reb.blocks_merged, 2);
         let after = store.roll_render(&pid, "s").unwrap();
@@ -2320,6 +2538,166 @@ mod tests {
         let list = store.roll_list(&pid).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].stream, "s");
+    }
+
+    #[test]
+    fn budgeted_archives_are_paged_and_bound_to_the_stream_generation() {
+        let (_dir, store, pid) = setup();
+        let older = "The original search query uses SQLite indexes. ".repeat(18);
+        let newer = "Türkçe arama için güncel karar kayıtlarını doğrula. ".repeat(16);
+        for content in [&older, &newer] {
+            store
+                .roll_append(&pid, "view", &[chunk("text", content)])
+                .unwrap();
+            let summary = content.lines().next().unwrap();
+            let summary = &summary[..summary.char_indices().nth(450).unwrap().0];
+            store
+                .roll_compact(&pid, "view", Some(summary), None, &[])
+                .unwrap();
+        }
+        store
+            .roll_decide(
+                &pid,
+                "view",
+                &decision(Some("search"), "Active search policy", &[]),
+            )
+            .unwrap();
+        store
+            .roll_append(
+                &pid,
+                "view",
+                &[chunk("text", "Open task: verify the replay")],
+            )
+            .unwrap();
+        let legacy = store.roll_render(&pid, "view").unwrap();
+        let view = store
+            .roll_render_with_budget(&pid, "view", Some(250))
+            .unwrap();
+        assert!(view.tokens <= 250 && view.tokens * 4 < legacy.tokens * 3);
+        assert!(view.text.contains("Archived block 1"));
+        assert!(view.text.contains("Active search policy"));
+        assert!(view.text.contains("Open task: verify the replay"));
+        let mcp = crate::mcp::call_tool(
+            &store,
+            &pid,
+            "roll",
+            Some(serde_json::json!({ "action": "render", "stream": "view", "budget_tokens": 250 })),
+        );
+        assert_eq!(mcp["content"][0]["text"].as_str(), Some(view.text.as_str()));
+        assert_eq!(store.roll_render(&pid, "view").unwrap().text, legacy.text);
+        assert!(
+            store
+                .roll_render_with_budget(&pid, "view", Some(1))
+                .is_err()
+        );
+        let generation = view.archive_generation.as_deref();
+        let opts = RollExpandOptions {
+            generation,
+            limit: Some(1),
+            after_chunk: None,
+        };
+        let rebased = store
+            .roll_rebase(&pid, "view", Some("Bilingual index plan."))
+            .unwrap();
+        let previous = store
+            .roll_expand_with(&pid, "view", Some(1), &opts)
+            .unwrap();
+        assert_eq!(previous.chunks[0].text, older.trim_end());
+        assert!(previous.next_after_chunk.is_none());
+        let page1 = store
+            .roll_expand_with(&pid, "view", Some(rebased.block_seq), &opts)
+            .unwrap();
+        let cursor = page1.next_after_chunk.unwrap();
+        let page2 = store
+            .roll_expand_with(
+                &pid,
+                "view",
+                Some(rebased.block_seq),
+                &RollExpandOptions {
+                    after_chunk: Some(cursor),
+                    ..opts
+                },
+            )
+            .unwrap();
+        assert_eq!(page2.chunks[0].text, newer.trim_end());
+        assert!(page2.next_after_chunk.is_none());
+        let mcp_replay_tokens: usize = [1, 2].into_iter().map(|block| {
+            let reply = crate::mcp::call_tool(
+                &store, &pid, "roll",
+                Some(serde_json::json!({ "action": "expand", "stream": "view", "block_seq": block, "generation": generation })),
+            );
+            assert_ne!(reply["isError"], true, "{reply}");
+            estimate_tokens(reply["content"][0]["text"].as_str().unwrap())
+        }).sum();
+        eprintln!(
+            "rolling fixture: legacy={} budgeted={} archived raw replay={} MCP expand response={} estimated tokens",
+            legacy.tokens,
+            view.tokens,
+            page1.tokens + page2.tokens,
+            mcp_replay_tokens
+        );
+        assert!(
+            store
+                .roll_expand_with(
+                    &pid,
+                    "view",
+                    Some(rebased.block_seq),
+                    &RollExpandOptions {
+                        after_chunk: Some(cursor),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        store.roll_reset(&pid, "view").unwrap();
+        store
+            .roll_append(
+                &pid,
+                "view",
+                &[chunk(
+                    "text",
+                    "a different generation with new archived content",
+                )],
+            )
+            .unwrap();
+        store
+            .roll_compact(&pid, "view", Some("reset"), None, &[])
+            .unwrap();
+        assert!(
+            store
+                .roll_expand_with(&pid, "view", Some(1), &opts)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn budget_does_not_replace_a_legacy_summary_with_an_empty_archive_reference() {
+        let (_dir, store, pid) = setup();
+        store
+            .roll_append(
+                &pid,
+                "legacy",
+                &[chunk("text", &"Detailed item. ".repeat(100))],
+            )
+            .unwrap();
+        let summary = "Only surviving summary. ".repeat(25);
+        store
+            .roll_compact(&pid, "legacy", Some(&summary), None, &[])
+            .unwrap();
+        store
+            .conn()
+            .execute("DELETE FROM roll_archive WHERE project_id = ?1", [&pid])
+            .unwrap();
+        let view = store
+            .roll_render_with_budget(&pid, "legacy", Some(500))
+            .unwrap();
+        assert!(view.text.contains(summary.trim_end()));
+        assert!(!view.text.contains("Archived block"));
+        assert!(
+            store
+                .roll_render_with_budget(&pid, "legacy", Some(75))
+                .is_err()
+        );
     }
 
     #[test]

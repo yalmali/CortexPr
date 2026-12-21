@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{CortexError, Result};
@@ -255,6 +257,141 @@ pub fn hide_console_window(cmd: &mut std::process::Command) {
 /// Canonicalize a path, normalizing away the Windows verbatim prefix.
 pub fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(path).map(strip_verbatim_prefix)
+}
+
+#[cfg(windows)]
+pub(crate) fn pin_windows_directories(path: &Path) -> std::io::Result<Vec<fs::File>> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let mut directories = Vec::new();
+    for component in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if !component.has_root() {
+            continue;
+        }
+        let directory = fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            // Hold each directory without FILE_SHARE_DELETE so the next open
+            // resolves through the same chain.
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(component)?;
+        let meta = directory.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::other(
+                "expected a directory without a reparse point",
+            ));
+        }
+        directories.push(directory);
+    }
+    Ok(directories)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_directory_owned_by_caller(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{CheckTokenMembership, OWNER_SECURITY_INFORMATION};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL};
+
+    let file = fs::OpenOptions::new()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut owner = null_mut();
+    let mut descriptor = null_mut();
+    // SAFETY: the directory is already pinned and the owner SID is used
+    // only while its returned security descriptor is live.
+    unsafe {
+        let error = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        if error != 0 {
+            return Err(std::io::Error::from_raw_os_error(error as i32));
+        }
+        let mut member = 0;
+        let result = if CheckTokenMembership(null_mut(), owner, &mut member) == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(member != 0)
+        };
+        LocalFree(descriptor);
+        result
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_backup_permissions(
+    path: &Path,
+    directory: bool,
+    create: bool,
+) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
+        SetFileSecurityW,
+    };
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    // Protect the DACL from inheritance. OW is the file or directory's owner.
+    // Apply this before the staging path contains database pages.
+    let rights = if directory {
+        "D:P(A;OICI;GA;;;OW)"
+    } else {
+        "D:P(A;;GA;;;OW)"
+    };
+    let sddl: Vec<u16> = rights.encode_utf16().chain([0]).collect();
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut descriptor = null_mut();
+    // SAFETY: both UTF-16 inputs are NUL-terminated, and the converted
+    // descriptor is freed exactly once after the filesystem call.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let success = if create {
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: 0,
+            };
+            CreateDirectoryW(path.as_ptr(), &attributes)
+        } else {
+            SetFileSecurityW(
+                path.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor,
+            )
+        };
+        let result = if success == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        LocalFree(descriptor);
+        result
+    }
 }
 
 /// Resolve an existing workspace directory, following symlinks once at the root.

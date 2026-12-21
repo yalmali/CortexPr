@@ -36,7 +36,16 @@ This roadmap combines the v0.1 prototype and Phases 3–9 with the research find
 
 **Tests:** `crates/core/tests/review_queue.rs` (4: hidden until approved + visible after; reject tombstone + re-approve; validation/evidence/transitions/pending-as-evidence; MCP capture flag/setting/batch), CLI `crates/cli/tests/review.rs` (end-to-end capture→approve/reject + validation), golden/security schema v13, docs-truth/desktop-gate at 67 commands.
 
-**Next:** rolling context decay + lossless stubs/expand, edge-text FTS, code health/named undo, 2D accessible graph/stories, exact-quote verification, TTL task KV, hash-chained ledger mirror, one-way Markdown/JSON export, prediction calibration; trigger-gated Phase 6 P2 stays gated; launch prep (packaging/signing, real host automation, cross-platform smoke, user tests, brand).
+### Phase 10 — Recoverable rolling references and explainable context (schema v14)
+
+- **Recovery and diagnostics:** private, no-clobber SQLite snapshots; backup scope explicitly excludes checkpoint blobs and managed skill files. Rollback reports complete, incomplete, or failed. Shareable diagnostics exclude host usage by default; CLI opt-in returns combined token/message totals only, and MCP client versions are excluded from exports.
+- **Rolling:** existing render is still the default. `roll render --budget` prioritizes active decisions and the uncompacted tail and uses archive references for older blocks. New references include a stream generation, survive subsequent `rebase` operations and refuse resolution into a recreated stream. Earlier rebases that discarded block mappings cannot be reconstructed.
+- **Context:** Context Lab and `pack --json --explain` report selection signals separately from rendered model context. `check-quote` checks literal text in a memory's local source file and distinguishes missing, ambiguous and unreadable sources from a unique line match. No external fetch or change to memory status is involved.
+- **Evaluation:** the frozen fixture and ranking are retained. The separate bilingual cases exercise Turkish case folding, English/Turkish recall, superseded decisions, project scope, file focus and abstention.
+
+In the synthetic `budgeted_archives_are_paged_and_bound_to_the_stream_generation` fixture, the initial render dropped from 714 to 185 estimated tokens (74%, above the 25% initial-view target). Expanding both archived blocks added 590 estimated MCP response tokens, for 775 in total before counting request overhead. This fixture measures local output size, not provider billing or cache reuse.
+
+**Next:** edge-text FTS, code health/named undo, decision timeline using the accessible list, TTL task KV, hash-chained ledger mirror, one-way Markdown/JSON export and prediction calibration. Phase 6 P2 remains trigger-gated. Pilot and release evidence remains separate: real host sessions, cross-platform native smoke, user testing, packaging/signing and brand.
 
 ## Next — Phase 6 Plan v4 (19 Dec 2026)
 
