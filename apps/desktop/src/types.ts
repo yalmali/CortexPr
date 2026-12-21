@@ -660,6 +660,15 @@ export interface StorageOptimizeReport {
   walTruncated: boolean;
 }
 
+export interface DiagnosticsExportOutcome {
+  path: string;
+  fileName: string;
+  bytes: number;
+  generatedAt: string;
+  counters: number;
+  errorEvents: number;
+}
+
 // ---------------------------------------------------------------- Phase 4: rolling context
 export interface RollChunkInput {
   kind?: string | null;

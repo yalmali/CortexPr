@@ -61,3 +61,4 @@ extension_remove
 extension_install
 extension_integrate
 extension_unintegrate
+diagnostics_export

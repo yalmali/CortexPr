@@ -2913,6 +2913,16 @@ export async function mockInvoke<T>(cmd: string, args?: Args): Promise<T> {
       mockSavingsCleared = true;
       result = 24;
       break;
+    case 'diagnostics_export':
+      result = {
+        path: '/home/demo/.local/share/cortex/exports/cortex-diagnostics-20261221-120000.json',
+        fileName: 'cortex-diagnostics-20261221-120000.json',
+        bytes: 4821,
+        generatedAt: '2026-12-21T12:00:00Z',
+        counters: 12,
+        errorEvents: 0,
+      };
+      break;
     case 'extensions_list':
       result = mockExtensionList();
       break;

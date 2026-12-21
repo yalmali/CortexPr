@@ -25,7 +25,7 @@ fn handler_list_manifest_capability_and_docs_are_synced() {
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect();
-    assert_eq!(commands_txt.len(), 63, "expected 63 Tauri commands");
+    assert_eq!(commands_txt.len(), 64, "expected 64 Tauri commands");
 
     let lib = read("crates/gui/src/lib.rs");
     let start = lib
@@ -78,7 +78,7 @@ fn handler_list_manifest_capability_and_docs_are_synced() {
         "docs/ROADMAP.md",
     ] {
         let text = read(doc);
-        assert!(text.contains("63"), "{doc} missing 63 command count");
+        assert!(text.contains("64"), "{doc} missing 64 command count");
     }
 }
 

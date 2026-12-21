@@ -6,6 +6,7 @@ import type {
   CleanOutcome,
   ContextHistoryItem,
   ContextPack,
+  DiagnosticsExportOutcome,
   GraphData,
   HygieneReport,
   IntegrationInfo,
@@ -203,6 +204,8 @@ export const api = {
   savingsSummary: (project: string, limit?: number) =>
     call<SavingsSummary>('savings_summary', { project, limit }),
   savingsReset: (project: string) => call<number>('savings_reset', { project }),
+
+  diagnosticsExport: () => call<DiagnosticsExportOutcome>('diagnostics_export'),
 
   extensionsList: () => call<ExtensionInfo[]>('extensions_list'),
   extensionInstallPlan: (id: string) => call<string>('extension_install_plan', { id }),

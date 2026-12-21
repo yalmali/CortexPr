@@ -1,6 +1,32 @@
 # Roadmap
 
-This roadmap combines the v0.1 prototype and Phases 3–5 with the research findings (R01–R35, 42 Phase 6 reports, independent audits). Everything in v0.1 and the Phase 3–5 sections below is implemented and tested; later items are plans, not promises.
+This roadmap combines the v0.1 prototype and Phases 3–8 with the research findings (R01–R35, 42 Phase 6 reports, ecosystem review, independent audits). Everything in v0.1 and the Phase 3–8 sections below is implemented and tested; later items are plans, not promises.
+
+## Now — R7 harness helper + Phase 8 local product analytics (21 Dec 2026)
+
+**Shipped in R7 (`r7-windows`, schema v11, on top of R6):** multilingual token estimator (`chars/4-tr-script@v3`), embedding v2 (`cortex-hash-v2` + maintenance re-embed), skill router (`skill_route.rs`, BM25F, Turkish→English glossary, shortlist + usage learning schema v11, `evals/skill_routing.jsonl`), Claude Code hooks (`hook install/user-prompt-submit/session-start/post-tool-use`), Windows hardening (Job Object process-tree timeout, hidden consoles, handle identity checks, verbatim paths, `windows-latest` CI), rollback safety (dry-run default, only files created after the checkpoint removed, root/home refusal), same-tick code re-hash, Turkish contraction fix, batched MCP `search`/`code` calls, `skills.suggest` on by default. Clean-room/philosophy constraints unchanged: local-first, zero telemetry/egress, no LLM in core, SQLite single source, no new network/analytics dependency.
+
+### Phase 8 — Local product analytics & one-click diagnostics export (implemented in this round, schema v12)
+
+**Why:** Cortex sends no telemetry, so without local evidence we cannot see which machines save tokens, where money is spent, which errors occur and where latency bottlenecks are. The goal is a local, content-free dataset plus a single user-triggered export so friends using the app can hand over one JSON file and development priorities follow real evidence instead of guesses.
+
+**Privacy contract (non-negotiable):** SQLite-only (`diag_counters`, `diag_meta`); no network call or upload code path; **no** memory titles/content, queries, prompts, file paths, project names, URLs, session ids, hostnames, hardware/account identifiers or error-message text; only aggregate daily counters, finite categorical labels, integer millisecond sums and fixed latency buckets; one random local 128-bit `installId` (OS RNG, never derived from machine/account/filesystem); 90-day retention; recording is best-effort and never blocks or fails a user operation; export happens only on explicit user action and writes a local JSON file (mode 0600 where supported).
+
+**What is collected (field-level):**
+- **Activity/outcomes per surface** (`mcp` tools + `initialize` client/version label, `cli` command/action, `gui` command, `hook` event): count, outcome (`ok`/`error`/`empty`/`none`/`abstain_*`), categorical `errorKind`, total/max/avg ms and 6 fixed latency buckets (`<10ms`, `<50ms`, `<250ms`, `<1s`, `<5s`, `≥5s`). `mcp` action values are strictly allowlisted; unknown values collapse to `other`.
+- **Product value:** savings ledger across all projects in the three honest buckets (`measured-in-process`, `potential`, `observed-billed`, never summed) plus per-category rows and totals; optional read-only aggregate of the host's local OpenCode usage table (`cortex usage` totals, per provider/model tokens + cost/cache hit, reconciliation counts — no paths/messages/sessions) when present.
+- **Data profile:** project count; node totals/active and counts by kind/status; edges; embedding models/dims/rows; skills total/enabled/managed/learned-term rows; context-pack totals; checkpoint/verification counts by result and auto-reverts; rolling stream/block/decision counts; code file/symbol/edge counts; extension count; DB bytes.
+- **Environment/config:** app version, DB schema version, OS/arch, bool/int feature settings, random `installId`.
+- **Errors:** aggregated error counts by surface/name/action/errorKind with last day; no messages.
+- **Declared contract in the bundle:** `privacy` object states `localOnly`, `automatedUpload:false`, `containsUserContent:false`, `containsFilePaths:false`, `containsQueries:false`, `containsErrorMessages:false`.
+
+**Export surfaces:** GUI Settings → General → **Export diagnostics file** (one click; writes `~/Downloads/cortex-diagnostics-<UTC stamp>.json`, falling back to `<data>/exports/`, then shows the path with copy button); CLI `cortex diagnostics export [--out <dir|file>] [--json]` and `cortex diagnostics show`. Bundle shape versioned (`kind: "cortex-diagnostics"`, `schemaVersion: 1`).
+
+**Non-goals / anti-goals:** no cloud endpoint or automatic upload, no raw content/query logging, no third-party analytics SDK, no network crate, no hardware/account fingerprinting, no background reporting daemon.
+
+**Verification:** `crates/core/tests/diagnostics.rs` (counter aggregation/buckets/retention, privacy leak scan across content/paths/queries/errors/savings details, private file write, MCP/hook classification), CLI `crates/cli/tests/diagnostics.rs` (export/show, error recording, no overwrite), migration/security tests for schema v12, docs-truth/desktop-gate updated to **64 Tauri commands**.
+
+**Next after Phase 8 (in order):** (1) collect the first friend exports and rank friction by real counters/latencies/errors; (2) land the R7 branch including the Windows onboarding short-path test fix; (3) continue the deferred product backlog below — capture≠belief review queue, rolling decay + lossless stubs, edge-text FTS, code health/named undo, 2D accessible graph/stories, exact-quote verification, TTL task KV, hash-chained ledger mirror, one-way export, prediction calibration; (4) keep trigger-gated Phase 6 P2 items gated; (5) launch prep (packaging/signing, real host automation, Windows/macOS smoke, 5–8 user tests, brand decision).
 
 ## Next — Phase 6 Plan v4 (19 Dec 2026)
 
@@ -58,7 +84,7 @@ Implemented on top of v0.1 (`cortex/` working tree, not yet committed/tagged/rel
 - **Extension hub:** SQLite `extensions` + `extension_events`, built-in pinned DeskDive v0.4.0 manifest (official GitHub repo, MIT OR Apache-2.0, per-platform URL/size/SHA-256), confirmed install via HTTPS curl + size/SHA-256 verify + single-member extract + `--version` probe into `CORTEX_HOME/extensions/deskdive/0.4.0/` (no curl|sh, no PATH change), OpenCode JSONC CST merge/remove with backup/no-clobber, custom MCP entry add/validate/remove/enable, read-only `ext` MCP tool, CLI `ext`, GUI Settings → Extensions; R25 DeskDive verification documented (deskdive.org is not official).
 - **Storage optimizer:** int8 quantized embedding blob format (389 vs 1,536 bytes per 384-d vector, legacy f32 still decodable), automatic v2→v3 requantization + VACUUM on migration, `optimize_storage` CLI/GUI "Compact storage", test proves >50 KB reclaimed on 120 legacy embeddings.
 - **Cache decision:** R26 evaluated; no provider prompt-cache ping implemented. `cache.local_prewarm` (default on) warms SQLite/FTS/embeddings locally at MCP start only.
-- **GUI:** Settings rebuilt with 5 tabs (General + Compact storage, Features, Skills, Code Brain, Extensions), Overview savings card, Playwright mock walkthrough with 0 console/page errors and TR screenshots; release binary at Phase 3 was 17,093,864 bytes. Tauri command count: 63 (54 at Phase 3; rolling/decision commands added 9).
+- **GUI:** Settings rebuilt with 5 tabs (General + Compact storage, Features, Skills, Code Brain, Extensions), Overview savings card, Playwright mock walkthrough with 0 console/page errors and TR screenshots; release binary at Phase 3 was 17,093,864 bytes. Tauri command count: 64 (54 at Phase 3; rolling/decision commands added 9, diagnostics export added 1).
 
 **Phase 3 explicit non-goals / deferred:** FTS5 contentless tables and auto-summary removal (R23 P0 remainder), full body/keyword skill routing, LSP/Go/JSON/YAML code indexing, automatic Claude Code/Cursor/Codex extension config writers, signed extension catalog/updater, OpenCode plugin auto-install for skill hiding, provider prompt-cache ping, and real end-to-end DeskDive download test (manifest values sourced from R25's primary verification).
 
