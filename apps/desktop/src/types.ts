@@ -210,6 +210,7 @@ export interface RememberInput {
   evidenceIds: string[];
   contradictsIds: string[];
   meta?: JsonValue;
+  capture?: boolean;
 }
 
 export interface SimilarNode {
@@ -225,6 +226,17 @@ export interface RememberOutcome {
   redacted: boolean;
   edgesAdded: number;
   similar: SimilarNode[];
+  reviewState: string;
+}
+
+export interface ReviewItem {
+  node: Node;
+  state: string;
+  reason: string;
+  evidenceKind: string;
+  evidenceRef: string;
+  capturedAt: number;
+  reviewedAt: number | null;
 }
 
 export interface ContextItem {

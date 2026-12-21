@@ -25,6 +25,7 @@ pub mod model;
 pub mod opencode_plugin;
 pub mod provenance;
 pub mod redact;
+pub mod review;
 pub mod rolling;
 pub mod savings;
 pub mod settings;

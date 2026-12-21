@@ -15,6 +15,7 @@ import type {
   Overview,
   Project,
   RememberInput,
+  ReviewItem,
   RememberOutcome,
   RollbackOutcome,
   SearchHit,
@@ -206,6 +207,25 @@ export const api = {
   savingsReset: (project: string) => call<number>('savings_reset', { project }),
 
   diagnosticsExport: () => call<DiagnosticsExportOutcome>('diagnostics_export'),
+
+  reviewQueue: (project: string, state?: string, kind?: string, limit?: number) =>
+    call<ReviewItem[]>('review_queue', { project, state, kind, limit }),
+  reviewApprove: (
+    project: string,
+    id: string,
+    reason: string,
+    evidenceKind: string,
+    evidenceRef: string,
+  ) =>
+    call<ReviewItem>('review_approve', {
+      project,
+      id,
+      reason,
+      evidence_kind: evidenceKind,
+      evidence_ref: evidenceRef,
+    }),
+  reviewReject: (project: string, id: string, reason: string) =>
+    call<ReviewItem>('review_reject', { project, id, reason }),
 
   extensionsList: () => call<ExtensionInfo[]>('extensions_list'),
   extensionInstallPlan: (id: string) => call<string>('extension_install_plan', { id }),

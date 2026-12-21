@@ -221,7 +221,7 @@ fn bundle_aggregates_and_never_leaks_user_content() {
     assert_eq!(bundle["kind"], "cortex-diagnostics");
     assert_eq!(bundle["schemaVersion"], diag::DIAG_BUNDLE_SCHEMA);
     assert_eq!(bundle["app"]["version"], "0.1.0");
-    assert_eq!(bundle["app"]["schemaVersion"], 12);
+    assert_eq!(bundle["app"]["schemaVersion"], 13);
     let install_id = bundle["app"]["installId"].as_str().unwrap();
     assert!(
         install_id.starts_with("i_"),

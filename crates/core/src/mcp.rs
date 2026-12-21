@@ -99,7 +99,7 @@ fn alias_status(kind: &str, status: Option<String>) -> (Option<String>, Option<S
 }
 
 impl RememberItem {
-    fn into_input(self) -> RememberInput {
+    fn into_input(self, capture: bool) -> RememberInput {
         let (status, _) = alias_status(&self.kind, self.status);
         RememberInput {
             kind: Some(self.kind),
@@ -114,6 +114,7 @@ impl RememberItem {
             evidence_ids: self.evidence_ids,
             contradicts_ids: self.contradicts_ids,
             meta: self.meta,
+            capture,
         }
     }
 }
@@ -145,6 +146,9 @@ struct RememberArgs {
     contradicts_ids: Vec<String>,
     #[serde(default)]
     meta: Option<Value>,
+    /// Store as a pending capture (hidden from recall until reviewed).
+    #[serde(default)]
+    capture: Option<bool>,
     /// Batch mode: save up to 50 items in one call.
     #[serde(default)]
     items: Vec<RememberItem>,
@@ -453,7 +457,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "remember",
-            "description": "Save memory/items[] (same fields; kind+content required). verified/derived needs evidence.",
+            "description": "Save memory/items[]; kind+content required. verified/derived needs evidence. capture=true hides a pending candidate until human review.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -469,6 +473,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "evidence_ids": { "type": "array", "items": { "type": "string" } },
                     "contradicts_ids": { "type": "array", "items": { "type": "string" } },
                     "meta": { "type": "object" },
+                    "capture": { "type": "boolean" },
                     "items": { "type": "array", "maxItems": 50, "items": { "type": "object" } }
                 },
                 "additionalProperties": false
@@ -892,6 +897,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
         "remember" => parse_args::<RememberArgs>(args)
             .map_err(CortexError::invalid)
             .and_then(|a| {
+                let capture = store.setting_bool("capture.review") || a.capture.unwrap_or(false);
                 let items = a.into_items().map_err(CortexError::invalid)?;
                 let mut alias_notes: Vec<String> = items
                     .iter()
@@ -900,7 +906,10 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                 alias_notes.sort();
                 alias_notes.dedup();
                 if items.len() == 1 {
-                    let outcome = store.remember(project_id, items.into_iter().next().unwrap().into_input())?;
+                    let outcome = store.remember(
+                        project_id,
+                        items.into_iter().next().unwrap().into_input(capture),
+                    )?;
                     let mut text = format_remember_outcome(&outcome);
                     for note in alias_notes {
                         text.push_str(&format!("\nnote: {note}"));
@@ -915,10 +924,14 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                 let mut similar = 0usize;
                 let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
                 let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
+                let mut pending = 0usize;
                 for item in items {
-                    match store.remember(project_id, item.into_input()) {
+                    match store.remember(project_id, item.into_input(capture)) {
                         Ok(o) => {
                             saved += 1;
+                            if o.review_state == "pending" {
+                                pending += 1;
+                            }
                             edges += o.edges_added;
                             similar += o.similar.len();
                             *kinds.entry(o.node.kind.as_str().to_string()).or_default() += 1;
@@ -955,6 +968,11 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     tally(&kinds),
                     tally(&statuses)
                 ));
+                if pending > 0 {
+                    reply.push_str(&format!(
+                        "pending review: {pending} capture(s) hidden from recall until a human approves them (cortex review approve <id> --reason ... --evidence test --ref ...)\n"
+                    ));
+                }
                 for note in alias_notes {
                     reply.push_str(&format!("note: {note}\n"));
                 }
@@ -1870,6 +1888,11 @@ fn format_remember_outcome(outcome: &crate::model::RememberOutcome) -> String {
             truncate_words(&sanitize_untrusted(&outcome.node.title).0, 100)
         )
     };
+    if outcome.review_state == "pending" {
+        out.push_str(
+            "\npending review: hidden from recall until a human approves it (cortex review approve <id> --reason ... --evidence test --ref ...)",
+        );
+    }
     if outcome.redacted {
         out.push_str("\nnote: secret-like text was redacted before saving");
     }

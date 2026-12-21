@@ -28,6 +28,7 @@ use cortex_core::integrations::{
     integration_preview as core_integration_preview, integration_revoke_opencode,
 };
 use cortex_core::model::{Node, NodeKind, Project, RememberInput, RememberOutcome, SearchHit};
+use cortex_core::review::ReviewItem;
 use cortex_core::rolling::{
     RollAppendReport, RollChunkInput, RollCompactReport, RollDecision, RollDecisionInput,
     RollExpandReport, RollRebaseReport, RollRenderReport, RollResetReport, RollStreamSummary,
@@ -1020,6 +1021,63 @@ async fn diagnostics_export() -> Result<cortex_core::diag::DiagExportOutcome, St
     .await
 }
 
+#[tauri::command(rename_all = "snake_case")]
+async fn review_queue(
+    app_state: State<'_, AppState>,
+    project: String,
+    state: Option<String>,
+    kind: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<ReviewItem>, String> {
+    run_store_named(app_state, "review_queue", move |store| {
+        let kind = match kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => Some(NodeKind::parse(k).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        store
+            .review_queue(
+                &project,
+                state.as_deref(),
+                kind,
+                limit.unwrap_or(50).clamp(1, 200) as usize,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn review_approve(
+    app_state: State<'_, AppState>,
+    project: String,
+    id: String,
+    reason: String,
+    evidence_kind: String,
+    evidence_ref: String,
+) -> Result<ReviewItem, String> {
+    run_store_named(app_state, "review_approve", move |store| {
+        store
+            .review_approve(&project, &id, &reason, &evidence_kind, &evidence_ref)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn review_reject(
+    app_state: State<'_, AppState>,
+    project: String,
+    id: String,
+    reason: String,
+) -> Result<ReviewItem, String> {
+    run_store_named(app_state, "review_reject", move |store| {
+        store
+            .review_reject(&project, &id, &reason)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
 #[tauri::command]
 async fn skill_text(state: State<'_, AppState>) -> Result<String, String> {
     run_store_named(state, "skill_text", |_store| Ok(SKILL_MD.to_string())).await
@@ -1105,7 +1163,10 @@ pub fn run() {
             extension_install,
             extension_integrate,
             extension_unintegrate,
-            diagnostics_export
+            diagnostics_export,
+            review_queue,
+            review_approve,
+            review_reject
         ])
         .run(tauri::generate_context!())
         .expect("error while running Cortex desktop");

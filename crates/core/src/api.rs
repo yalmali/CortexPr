@@ -132,7 +132,8 @@ pub fn graph_data(store: &Store, project_id: &str) -> Result<GraphData> {
     // `meta` (a 25k-node project serialized megabytes of memory text into the
     // webview). The summary falls back to a short SQL prefix instead.
     let total: i64 = store.conn().query_row(
-        "SELECT COUNT(*) FROM nodes WHERE project_id = ?1",
+        "SELECT COUNT(*) FROM nodes WHERE project_id = ?1
+         AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')",
         rusqlite::params![project_id],
         |r| r.get(0),
     )?;
@@ -144,6 +145,7 @@ pub fn graph_data(store: &Store, project_id: &str) -> Result<GraphData> {
                 importance, access_count, created_at, updated_at, tags
          FROM nodes
          WHERE project_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
          ORDER BY importance DESC, updated_at DESC, id
          LIMIT ?2",
     )?;
@@ -214,6 +216,7 @@ pub fn graph_data(store: &Store, project_id: &str) -> Result<GraphData> {
     let mut edge_stmt = store.conn().prepare(
         "WITH kept(id) AS (
              SELECT id FROM nodes WHERE project_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
              ORDER BY importance DESC, updated_at DESC, id LIMIT ?2
          )
          SELECT e.id, e.from_id, e.to_id, e.relation, e.weight, e.note
@@ -353,13 +356,15 @@ pub fn node_detail(store: &Store, project_id: &str, node_id: &str) -> Result<Nod
         } else {
             (&edge.from_id, "in")
         };
-        if edge.relation == "supports" && edge.to_id == node_id {
-            evidence_count += 1;
-        }
-        if edge.relation == "contradicts" {
-            contradiction_count += 1;
-        }
-        if let Ok(other) = store.get_node_scoped(project_id, other_id) {
+        if let Ok(other) = store.get_node_scoped(project_id, other_id)
+            && crate::review::is_approved(store.conn(), &other.id)?
+        {
+            if edge.relation == "supports" && edge.to_id == node_id {
+                evidence_count += 1;
+            }
+            if edge.relation == "contradicts" {
+                contradiction_count += 1;
+            }
             links.push(LinkView {
                 edge,
                 other: NodeLite::from_node(&other),

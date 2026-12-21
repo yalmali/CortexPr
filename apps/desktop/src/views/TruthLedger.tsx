@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { DetailPanel } from '../components/DetailPanel';
+import { ReviewQueuePanel } from '../components/p3/ReviewQueuePanel';
 import {
   ConfidenceBar,
   EmptyState,
@@ -159,6 +160,12 @@ export function TruthLedgerView({
   return (
     <div className="view view-truth">
       <PageHeader title={t('truth.title')} subtitle={t('truth.subtitle')} />
+
+      <ReviewQueuePanel
+        projectId={project.id}
+        refreshKey={refreshKey}
+        onChanged={() => setReloadTick((n) => n + 1)}
+      />
 
       <div className="truth-banner glass">
         <span className="truth-banner-icon" aria-hidden="true">

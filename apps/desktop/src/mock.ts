@@ -32,6 +32,7 @@ import type {
   RegionCount,
   RememberInput,
   RememberOutcome,
+  ReviewItem,
   RollbackOutcome,
   SearchLite,
   Verification,
@@ -73,6 +74,22 @@ import { formatRelative, shortId, truncate } from './utils';
 // ---------------------------------------------------------------------------
 // Small deterministic helpers
 // ---------------------------------------------------------------------------
+
+const mockReviewStates = new Map<
+  string,
+  { state: string; reason: string; evidenceKind: string; evidenceRef: string; capturedAt: number; reviewedAt: number | null }
+>();
+
+function mockReviewItems(projectId: string, stateFilter: string): ReviewItem[] {
+  const db = getDb();
+  const out: ReviewItem[] = [];
+  for (const [nodeId, meta] of mockReviewStates) {
+    if (stateFilter !== 'all' && meta.state !== stateFilter) continue;
+    const node = db.nodes.find((n) => n.id === nodeId && n.projectId === projectId);
+    if (node) out.push({ node, ...meta });
+  }
+  return out.sort((a, b) => b.capturedAt - a.capturedAt);
+}
 
 function hashBytes(input: string): Uint8Array {
   // xmur3-style 32-bit hashes -> 16 bytes, good enough for stable mock ids/positions.
@@ -1174,7 +1191,7 @@ function mockRemember(projectId: string, input: RememberInput): RememberOutcome 
     existing.updatedAt = now();
     existing.accessCount += 1;
     const edgesAdded = addSemanticEdges(state, projectId, existing, 4);
-    return { node: existing, deduped: true, redacted: false, edgesAdded, similar: [] };
+    return { node: existing, deduped: true, redacted: false, edgesAdded, similar: [], reviewState: mockReviewStates.get(existing.id)?.state ?? 'approved' };
   }
   const id = makeId('n', `${projectId}:${dedupeKey}:${state.seq++}`);
   const statusConfidence = input.confidence ?? defaultConfidence(kind, status);
@@ -1221,7 +1238,17 @@ function mockRemember(projectId: string, input: RememberInput): RememberOutcome 
       return other ? { id: other.id, title: other.title, kind: other.kind, score: e.weight } : null;
     })
     .filter((x): x is { id: string; title: string; kind: NodeKind; score: number } => x !== null);
-  return { node, deduped: false, redacted: false, edgesAdded, similar };
+  if (input.capture) {
+    mockReviewStates.set(id, {
+      state: 'pending',
+      reason: '',
+      evidenceKind: '',
+      evidenceRef: '',
+      capturedAt: now(),
+      reviewedAt: null,
+    });
+  }
+  return { node, deduped: false, redacted: false, edgesAdded, similar, reviewState: input.capture ? 'pending' : 'approved' };
 }
 
 // ---- context packs ---------------------------------------------------------
@@ -2923,6 +2950,48 @@ export async function mockInvoke<T>(cmd: string, args?: Args): Promise<T> {
         errorEvents: 0,
       };
       break;
+    case 'review_queue': {
+      const project = str(args, 'project');
+      const stateFilter = str(args, 'state') || 'pending';
+      const kind = optStr(args, 'kind');
+      const limit = optNum(args, 'limit') ?? 50;
+      result = mockReviewItems(project, stateFilter)
+        .filter((i) => !kind || i.node.kind === kind)
+        .slice(0, limit);
+      break;
+    }
+    case 'review_approve': {
+      const nodeId = str(args, 'id');
+      const meta = mockReviewStates.get(nodeId);
+      if (!meta) throw new Error(`node '${nodeId}' is not in the review queue`);
+      const reason = str(args, 'reason').trim();
+      if (!reason) throw new Error('a review reason is required');
+      const kind = str(args, 'evidence_kind').trim().toLowerCase();
+      if (!['test', 'commit', 'file', 'user'].includes(kind)) {
+        throw new Error('evidence kind must be one of: test, commit, file, user');
+      }
+      const ref = str(args, 'evidence_ref').trim();
+      if (!ref) throw new Error('evidence ref is required');
+      if (meta.state === 'approved') throw new Error('capture is already approved');
+      Object.assign(meta, { state: 'approved', reason, evidenceKind: kind, evidenceRef: ref, reviewedAt: now() });
+      const node = getDb().nodes.find((n) => n.id === nodeId);
+      if (!node) throw new Error('node not found');
+      result = { node, ...meta };
+      break;
+    }
+    case 'review_reject': {
+      const nodeId = str(args, 'id');
+      const meta = mockReviewStates.get(nodeId);
+      if (!meta) throw new Error(`node '${nodeId}' is not in the review queue`);
+      const reason = str(args, 'reason').trim();
+      if (!reason) throw new Error('a review reason is required');
+      if (meta.state === 'rejected') throw new Error('capture is already rejected');
+      Object.assign(meta, { state: 'rejected', reason, evidenceKind: '', evidenceRef: '', reviewedAt: now() });
+      const node = getDb().nodes.find((n) => n.id === nodeId);
+      if (!node) throw new Error('node not found');
+      result = { node, ...meta };
+      break;
+    }
     case 'extensions_list':
       result = mockExtensionList();
       break;

@@ -237,6 +237,52 @@ enum Command {
         #[command(subcommand)]
         action: DiagnosticsAction,
     },
+    /// Capture review queue: list/show/approve/reject pending agent captures
+    Review {
+        #[command(subcommand)]
+        action: ReviewAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ReviewAction {
+    /// List captured candidates (default: pending)
+    List {
+        #[arg(long, default_value = "pending")]
+        state: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one candidate with its review metadata and event history
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve a capture with a reason and evidence (test|commit|file|user + ref)
+    Approve {
+        id: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        evidence: String,
+        #[arg(long = "ref")]
+        evidence_ref: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reject a capture with a mandatory reason (node stays as tombstone, hidden from recall)
+    Reject {
+        id: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -279,6 +325,9 @@ struct RememberArgs {
     contradicts_ids: Vec<String>,
     #[arg(long)]
     meta: Option<String>,
+    /// Store as a pending capture (hidden from recall until reviewed)
+    #[arg(long)]
+    capture: bool,
     #[arg(long)]
     json: bool,
 }
@@ -884,6 +933,15 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
                 DiagnosticsAction::Show => "show",
             },
         ),
+        Command::Review { action } => (
+            "review",
+            match action {
+                ReviewAction::List { .. } => "list",
+                ReviewAction::Show { .. } => "show",
+                ReviewAction::Approve { .. } => "approve",
+                ReviewAction::Reject { .. } => "reject",
+            },
+        ),
     }
 }
 
@@ -1390,6 +1448,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 evidence_ids: args.evidence_ids,
                 contradicts_ids: args.contradicts_ids,
                 meta,
+                capture: args.capture,
             };
             let outcome = store.remember(&project.id, input)?;
             if args.json {
@@ -1404,6 +1463,12 @@ fn run(cli: Cli) -> AnyResult<()> {
                     outcome.node.confidence.unwrap_or(0.5),
                     outcome.node.title
                 );
+                if outcome.review_state == "pending" {
+                    println!(
+                        "pending review: hidden from recall until approved (cortex review approve {} --reason ... --evidence test --ref ...)",
+                        outcome.node.id
+                    );
+                }
                 if outcome.redacted {
                     println!("note: secret-like text was redacted before saving");
                 }
@@ -2270,6 +2335,131 @@ fn run(cli: Cli) -> AnyResult<()> {
                 print_usage_report(&report, &db_path, quiet);
             }
         }
+        Command::Review { action } => {
+            let project = resolve_project(&store, cli.project_dir.clone())?;
+            match action {
+                ReviewAction::List {
+                    state,
+                    kind,
+                    limit,
+                    json,
+                } => {
+                    let kind_parsed = match kind.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        Some(k) => Some(NodeKind::parse(k)?),
+                        None => None,
+                    };
+                    let items =
+                        store.review_queue(&project.id, Some(&state), kind_parsed, limit)?;
+                    if json {
+                        print_json(&serde_json::to_value(&items)?)?;
+                    } else if items.is_empty() {
+                        println!("no captures in state '{state}'");
+                    } else {
+                        println!("{} capture(s) [{}]:", items.len(), state);
+                        for it in &items {
+                            let n = &it.node;
+                            println!(
+                                "- [{}] {} {}/{} conf={:.2} — {}",
+                                it.state,
+                                n.id,
+                                n.kind.as_str(),
+                                n.status,
+                                n.confidence.unwrap_or(0.5),
+                                safe_cli_text(&n.title)
+                            );
+                            if !it.reason.is_empty() {
+                                println!("  reason: {}", safe_cli_text(&it.reason));
+                            }
+                            if !it.evidence_kind.is_empty() {
+                                println!(
+                                    "  evidence: {} — {}",
+                                    safe_cli_text(&it.evidence_kind),
+                                    safe_cli_text(&it.evidence_ref)
+                                );
+                            }
+                        }
+                    }
+                }
+                ReviewAction::Show { id, json } => {
+                    let item = store.review_item(&project.id, &id)?;
+                    let events = store.review_events(&project.id, &id)?;
+                    if json {
+                        print_json(&json!({ "item": item, "events": events }))?;
+                    } else {
+                        println!(
+                            "[{}] {} {}/{} — {}",
+                            item.state,
+                            item.node.id,
+                            item.node.kind.as_str(),
+                            item.node.status,
+                            safe_cli_text(&item.node.title)
+                        );
+                        println!("  content: {}", safe_cli_text(&item.node.content));
+                        if !item.reason.is_empty() {
+                            println!("  reason: {}", safe_cli_text(&item.reason));
+                        }
+                        if !item.evidence_kind.is_empty() {
+                            println!(
+                                "  evidence: {} — {}",
+                                safe_cli_text(&item.evidence_kind),
+                                safe_cli_text(&item.evidence_ref)
+                            );
+                        }
+                        for e in &events {
+                            println!(
+                                "  event: {} {} {}",
+                                iso_from_ms(e.created_at),
+                                safe_cli_text(&e.decision),
+                                safe_cli_text(&e.reason)
+                            );
+                        }
+                    }
+                }
+                ReviewAction::Approve {
+                    id,
+                    reason,
+                    evidence,
+                    evidence_ref,
+                    json,
+                } => {
+                    let item = store.review_approve(
+                        &project.id,
+                        &id,
+                        &reason,
+                        &evidence,
+                        &evidence_ref,
+                    )?;
+                    if json {
+                        print_json(&serde_json::to_value(&item)?)?;
+                    } else {
+                        println!(
+                            "approved [{}] {}/{} — {} (evidence {}: {})",
+                            item.node.id,
+                            item.node.kind.as_str(),
+                            item.node.status,
+                            safe_cli_text(&item.node.title),
+                            safe_cli_text(&item.evidence_kind),
+                            safe_cli_text(&item.evidence_ref)
+                        );
+                    }
+                }
+                ReviewAction::Reject { id, reason, json } => {
+                    let item = store.review_reject(&project.id, &id, &reason)?;
+                    if json {
+                        print_json(&serde_json::to_value(&item)?)?;
+                    } else {
+                        println!(
+                            "rejected [{}] {}/{} — {} (hidden from recall; node kept as tombstone)",
+                            item.node.id,
+                            item.node.kind.as_str(),
+                            item.node.status,
+                            safe_cli_text(&item.node.title)
+                        );
+                    }
+                }
+            }
+        }
         Command::Diagnostics { action } => match action {
             DiagnosticsAction::Export { out, json } => {
                 let outcome = cortex_core::diag::write_export(
@@ -2933,6 +3123,11 @@ fn print_ext_report(
         }
     }
     Ok(())
+}
+
+/// Strip ANSI/control/bidi characters from human-readable CLI output.
+fn safe_cli_text(s: &str) -> String {
+    cortex_core::redact::strip_control_chars(s)
 }
 
 fn print_json(v: &Value) -> AnyResult<()> {

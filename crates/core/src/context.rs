@@ -375,7 +375,8 @@ impl Store {
                  FROM nodes n
                  LEFT JOIN embeddings e ON e.node_id = n.id AND e.model = ?3 AND e.dim = ?4
                  WHERE n.project_id = ?1 AND n.valid_from <= ?2
-                   AND (n.valid_to IS NULL OR n.valid_to > ?2)",
+                   AND (n.valid_to IS NULL OR n.valid_to > ?2)
+                   AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = n.id AND ri.state <> 'approved')",
             )?;
             let rows = stmt.query_map(
                 rusqlite::params![project_id, now_ms(), EMBEDDING_MODEL, EMBEDDING_DIM as i64],
