@@ -390,6 +390,29 @@ CREATE TABLE IF NOT EXISTS diag_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+-- v13: capture != belief review queue. No row for a node means approved.
+CREATE TABLE IF NOT EXISTS review_items (
+    node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    state TEXT NOT NULL CHECK(state IN ('pending', 'approved', 'rejected')),
+    reason TEXT NOT NULL DEFAULT '',
+    evidence_kind TEXT NOT NULL DEFAULT '',
+    evidence_ref TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    reviewed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_review_items_project_state ON review_items(project_id, state);
+CREATE TABLE IF NOT EXISTS review_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('captured', 'approved', 'rejected')),
+    reason TEXT NOT NULL DEFAULT '',
+    evidence_kind TEXT NOT NULL DEFAULT '',
+    evidence_ref TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_review_events_node ON review_events(node_id, created_at);
 "#;
 
 pub(crate) fn is_busy_db_error(e: &rusqlite::Error) -> bool {
@@ -507,7 +530,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 12;
+        const SCHEMA_VERSION: i64 = 13;
         let initial = self.read_user_version()?;
         if initial > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -570,7 +593,7 @@ impl Store {
 
     /// Runs inside an open IMMEDIATE transaction; returns the pre-migration version.
     fn migrate_locked(&self) -> Result<i64> {
-        const SCHEMA_VERSION: i64 = 12;
+        const SCHEMA_VERSION: i64 = 13;
         let version = self.read_user_version()?;
         if version > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -734,7 +757,8 @@ impl Store {
                     AND status IN ('superseded', 'refuted', 'rejected', 'missing');",
             )?;
         }
-        // v12: diag_counters/diag_meta are created by SCHEMA (CREATE IF NOT EXISTS).
+        // v12: diag_counters/diag_meta and v13: review_items/review_events are
+        // created by SCHEMA (CREATE TABLE IF NOT EXISTS).
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(version)
@@ -1275,7 +1299,9 @@ impl Store {
 
     pub fn recent_nodes(&self, project_id: &str, limit: usize) -> Result<Vec<Node>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {} FROM nodes WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT ?2",
+            "SELECT {} FROM nodes WHERE project_id = ?1
+             AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
+             ORDER BY updated_at DESC LIMIT ?2",
             Self::NODE_COLS
         ))?;
         let rows = stmt.query_map(params![project_id, limit as i64], Self::row_to_node)?;
@@ -1373,6 +1399,17 @@ impl Store {
                     "referenced node '{eid}' does not exist in this project; create evidence nodes first"
                 ))
             })?;
+        }
+        // Review state is enforced for every evidence link, regardless of the
+        // target status: a pending/rejected capture can never act as support.
+        for eid in &evidence_ids {
+            let ev = self.get_node_scoped(project_id, eid)?;
+            if !crate::review::is_approved(&self.conn, &ev.id)? {
+                return Err(CortexError::validation(format!(
+                    "evidence node '{}' is pending review or rejected and cannot support a '{status}' node; approve it first",
+                    ev.id
+                )));
+            }
         }
         if NodeKind::status_requires_evidence(&status) {
             for eid in &evidence_ids {
@@ -1496,6 +1533,20 @@ impl Store {
             .optional()?;
         if let Some(existing_id) = existing {
             let existing_node = self.get_node_scoped(project_id, &existing_id)?;
+            let existing_review = crate::review::review_state_for(&self.conn, &existing_id)?;
+            // A capture (or any interaction with a pending/rejected capture)
+            // must not mutate the existing row, add evidence edges or promote
+            // its status: review is the only way out of the queue.
+            if input.capture || existing_review != "approved" {
+                return Ok(RememberOutcome {
+                    node: existing_node,
+                    deduped: true,
+                    redacted,
+                    edges_added: 0,
+                    similar: Vec::new(),
+                    review_state: existing_review,
+                });
+            }
             let mut edges_added = 0usize;
             for eid in &evidence_ids {
                 if self.insert_edge(project_id, eid, &existing_id, "supports", 1.0, None)? {
@@ -1587,6 +1638,7 @@ impl Store {
                 redacted,
                 edges_added,
                 similar: Vec::new(),
+                review_state: existing_review,
             });
         }
 
@@ -1714,6 +1766,9 @@ impl Store {
                 ],
             )?;
         }
+        if input.capture {
+            crate::review::record_capture(&tx, project_id, &id, now)?;
+        }
         tx.execute(
             "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
             params![now, project_id],
@@ -1723,12 +1778,18 @@ impl Store {
         let node = self
             .get_node(&id)?
             .ok_or_else(|| CortexError::NotFound(id.clone()))?;
+        let review_state = if input.capture {
+            "pending".to_string()
+        } else {
+            "approved".to_string()
+        };
         Ok(RememberOutcome {
             node,
             deduped: false,
             redacted,
             edges_added,
             similar,
+            review_state,
         })
     }
 
@@ -1753,6 +1814,14 @@ impl Store {
         }
         self.get_node_scoped(project_id, from_id)?;
         self.get_node_scoped(project_id, to_id)?;
+        if relation == "supports" {
+            let state = crate::review::review_state_for(&self.conn, from_id)?;
+            if state != "approved" {
+                return Err(CortexError::validation(format!(
+                    "node '{from_id}' is {state} in the review queue and cannot support another node; approve the capture first"
+                )));
+            }
+        }
         let note_clean = note.map(|n| {
             let (s, _) = redact_secrets(n.trim());
             truncate_chars(&s, 500)
@@ -1819,7 +1888,8 @@ impl Store {
     pub fn node_has_trusted_support(&self, project_id: &str, node_id: &str) -> Result<bool> {
         let mut stmt = self.conn.prepare(
             "SELECT n.status FROM edges e JOIN nodes n ON n.id = e.from_id
-             WHERE e.project_id = ?1 AND e.to_id = ?2 AND e.relation = 'supports'",
+             WHERE e.project_id = ?1 AND e.to_id = ?2 AND e.relation = 'supports'
+               AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = n.id AND ri.state <> 'approved')",
         )?;
         let rows = stmt.query_map(params![project_id, node_id], |r| r.get::<_, String>(0))?;
         for r in rows {
@@ -1881,7 +1951,9 @@ impl Store {
         for edge in self.node_edges(project_id, node_id)? {
             if edge.to_id == node_id && edge.relation == "supports" {
                 let from = self.get_node_scoped(project_id, &edge.from_id)?;
-                if status_is_trusted_evidence(&from.status) {
+                if status_is_trusted_evidence(&from.status)
+                    && crate::review::is_approved(&self.conn, &from.id)?
+                {
                     has_trusted_support = true;
                     break;
                 }
@@ -2014,7 +2086,8 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT e.node_id, e.dim, e.vector FROM embeddings e
              JOIN nodes n ON n.id = e.node_id
-             WHERE n.project_id = ?1 AND e.model = ?2 AND e.dim = ?3",
+             WHERE n.project_id = ?1 AND e.model = ?2 AND e.dim = ?3
+               AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = n.id AND ri.state <> 'approved')",
         )?;
         let rows = stmt.query_map(
             params![project_id, EMBEDDING_MODEL, EMBEDDING_DIM as i64],
@@ -2054,6 +2127,7 @@ impl Store {
             "SELECT nodes.id, bm25(node_fts) FROM node_fts JOIN nodes ON nodes.seq = node_fts.rowid
              WHERE node_fts MATCH ?1 AND nodes.project_id = ?2
                AND nodes.valid_from <= ?4 AND (nodes.valid_to IS NULL OR nodes.valid_to > ?4)
+               AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
              ORDER BY bm25(node_fts) LIMIT ?3",
         ) {
             Ok(s) => s,
@@ -2143,7 +2217,8 @@ impl Store {
                 "SELECT n.id, n.kind, e.dim, e.vector FROM nodes n
                  LEFT JOIN embeddings e ON e.node_id = n.id AND e.model = ?3 AND e.dim = ?4
                  WHERE n.project_id = ?1 AND n.valid_from <= ?2
-                   AND (n.valid_to IS NULL OR n.valid_to > ?2)",
+                   AND (n.valid_to IS NULL OR n.valid_to > ?2)
+                   AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = n.id AND ri.state <> 'approved')",
             )?;
             let rows = stmt.query_map(
                 params![project_id, now, EMBEDDING_MODEL, EMBEDDING_DIM as i64],
@@ -2178,7 +2253,8 @@ impl Store {
                 "SELECT n.id, e.dim, e.vector FROM nodes n
                  LEFT JOIN embeddings e ON e.node_id = n.id AND e.model = ?3 AND e.dim = ?4
                  WHERE n.project_id = ?1 AND n.valid_from <= ?2
-                   AND (n.valid_to IS NULL OR n.valid_to > ?2)",
+                   AND (n.valid_to IS NULL OR n.valid_to > ?2)
+                   AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = n.id AND ri.state <> 'approved')",
             )?;
             let rows = stmt.query_map(
                 params![project_id, now, EMBEDDING_MODEL, EMBEDDING_DIM as i64],
@@ -2332,12 +2408,15 @@ impl Store {
     pub fn stats(&self, project_id: &str) -> Result<ProjectStats> {
         self.require_project(project_id)?;
         let total_nodes: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1",
+            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1
+             AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')",
             params![project_id],
             |r| r.get(0),
         )?;
         let total_edges: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM edges WHERE project_id = ?1",
+            "SELECT COUNT(*) FROM edges e WHERE e.project_id = ?1
+             AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = e.from_id AND ri.state <> 'approved')
+             AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = e.to_id AND ri.state <> 'approved')",
             params![project_id],
             |r| r.get(0),
         )?;
@@ -2345,7 +2424,9 @@ impl Store {
         let mut by_kind = BTreeMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT kind, COUNT(*) FROM nodes WHERE project_id = ?1 GROUP BY kind ORDER BY kind",
+                "SELECT kind, COUNT(*) FROM nodes WHERE project_id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
+                 GROUP BY kind ORDER BY kind",
             )?;
             let rows = stmt.query_map(params![project_id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
@@ -2358,7 +2439,9 @@ impl Store {
         let mut by_status = BTreeMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT status, COUNT(*) FROM nodes WHERE project_id = ?1 GROUP BY status ORDER BY status",
+                "SELECT status, COUNT(*) FROM nodes WHERE project_id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
+                 GROUP BY status ORDER BY status",
             )?;
             let rows = stmt.query_map(params![project_id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
@@ -2369,12 +2452,14 @@ impl Store {
             }
         }
         let claims_total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1 AND kind IN ('claim','fact')",
+            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1 AND kind IN ('claim','fact')
+             AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')",
             params![project_id],
             |r| r.get(0),
         )?;
         let claims_verified: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1 AND kind IN ('claim','fact') AND status = 'verified'",
+            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1 AND kind IN ('claim','fact') AND status = 'verified'
+             AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')",
             params![project_id],
             |r| r.get(0),
         )?;

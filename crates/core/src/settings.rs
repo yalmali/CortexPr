@@ -244,6 +244,13 @@ pub const SETTINGS: &[SettingDef] = &[
         2,
         32
     ),
+    bool_setting!(
+        "capture.review",
+        "capture",
+        "Review agent captures before recall",
+        "When on, MCP remember calls are stored as pending captures (hidden from search, context packs and evidence checks) until a human approves them via cortex review or the GUI review queue.",
+        false
+    ),
 ];
 
 pub fn setting_def(key: &str) -> Option<&'static SettingDef> {

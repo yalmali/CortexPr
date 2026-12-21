@@ -634,14 +634,18 @@ fn errors_section(store: &Store, days: i64) -> Result<Value> {
 fn data_profile(store: &Store) -> Result<Value> {
     let now = now_ms();
     let active: i64 = store.conn().query_row(
-        "SELECT COUNT(*) FROM nodes WHERE valid_to IS NULL OR valid_to > ?1",
+        "SELECT COUNT(*) FROM nodes WHERE (valid_to IS NULL OR valid_to > ?1)
+           AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')",
         params![now],
         |r| r.get(0),
     )?;
     let mut models = Vec::new();
     {
         let mut stmt = store.conn().prepare(
-            "SELECT model, dim, COUNT(*) FROM embeddings GROUP BY model, dim ORDER BY model, dim",
+            "SELECT e.model, e.dim, COUNT(*) FROM embeddings e
+             JOIN nodes n ON n.id = e.node_id
+             WHERE NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = n.id AND ri.state <> 'approved')
+             GROUP BY e.model, e.dim ORDER BY e.model, e.dim",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(json!({
@@ -675,14 +679,19 @@ fn data_profile(store: &Store) -> Result<Value> {
     Ok(json!({
         "projects": count(store, "SELECT COUNT(*) FROM projects")?,
         "nodes": {
-            "total": count(store, "SELECT COUNT(*) FROM nodes")?,
+            "total": count(store, "SELECT COUNT(*) FROM nodes WHERE NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')")?,
             "active": active,
-            "byKind": grouped_counts(store, "SELECT kind, COUNT(*) FROM nodes GROUP BY kind ORDER BY kind")?,
-            "byStatus": grouped_counts(store, "SELECT status, COUNT(*) FROM nodes GROUP BY status ORDER BY status")?,
+            "byKind": grouped_counts(store, "SELECT kind, COUNT(*) FROM nodes WHERE NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved') GROUP BY kind ORDER BY kind")?,
+            "byStatus": grouped_counts(store, "SELECT status, COUNT(*) FROM nodes WHERE NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved') GROUP BY status ORDER BY status")?,
         },
-        "edges": count(store, "SELECT COUNT(*) FROM edges")?,
+        "reviewQueue": {
+            "pending": grouped_counts(store, "SELECT state, COUNT(*) FROM review_items GROUP BY state")?.get("pending").copied().unwrap_or(0),
+            "approved": grouped_counts(store, "SELECT state, COUNT(*) FROM review_items GROUP BY state")?.get("approved").copied().unwrap_or(0),
+            "rejected": grouped_counts(store, "SELECT state, COUNT(*) FROM review_items GROUP BY state")?.get("rejected").copied().unwrap_or(0),
+        },
+        "edges": count(store, "SELECT COUNT(*) FROM edges e WHERE NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = e.from_id AND ri.state <> 'approved') AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = e.to_id AND ri.state <> 'approved')")?,
         "embeddings": {
-            "total": count(store, "SELECT COUNT(*) FROM embeddings")?,
+            "total": count(store, "SELECT COUNT(*) FROM embeddings e JOIN nodes n ON n.id = e.node_id WHERE NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = n.id AND ri.state <> 'approved')")?,
             "models": models,
         },
         "skills": {

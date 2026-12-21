@@ -302,6 +302,9 @@ pub struct RememberInput {
     pub contradicts_ids: Vec<String>,
     #[serde(default)]
     pub meta: Option<serde_json::Value>,
+    /// Store as a pending capture (hidden from recall until reviewed).
+    #[serde(default)]
+    pub capture: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,6 +315,9 @@ pub struct RememberOutcome {
     pub redacted: bool,
     pub edges_added: usize,
     pub similar: Vec<SimilarNode>,
+    /// `approved` or `pending` (capture queue state; rejected nodes never
+    /// reach this outcome).
+    pub review_state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -7071,3 +7071,14 @@ kbd {
     animation: none;
   }
 }
+
+/* Capture review queue (R9) */
+.truth-review { margin-bottom: 16px; }
+.truth-review-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.truth-review-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; text-align: left; padding: 9px 11px; border-radius: 10px; border: 1px solid var(--border); background: rgba(255, 255, 255, 0.02); color: var(--text); cursor: pointer; }
+.truth-review-item:hover, .truth-review-item.is-active { border-color: rgba(34, 211, 238, 0.55); background: rgba(34, 211, 238, 0.08); }
+.truth-review-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.truth-review-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.truth-review-meta { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.truth-review-form { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+.truth-review-content { white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.5; color: var(--text-2); margin: 0; padding: 10px; border-radius: 10px; background: rgba(255, 255, 255, 0.03); }

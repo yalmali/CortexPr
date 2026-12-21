@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-review-reject"
+description = "Enables the review_reject command without any pre-configured scope."
+commands.allow = ["review_reject"]
+
+[[permission]]
+identifier = "deny-review-reject"
+description = "Denies the review_reject command without any pre-configured scope."
+commands.deny = ["review_reject"]

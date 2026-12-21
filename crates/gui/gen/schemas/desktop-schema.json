@@ -381,6 +381,24 @@
           "markdownDescription": "Enables the remember command without any pre-configured scope."
         },
         {
+          "description": "Enables the review_approve command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-review-approve",
+          "markdownDescription": "Enables the review_approve command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the review_queue command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-review-queue",
+          "markdownDescription": "Enables the review_queue command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the review_reject command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-review-reject",
+          "markdownDescription": "Enables the review_reject command without any pre-configured scope."
+        },
+        {
           "description": "Enables the roll_append command without any pre-configured scope.",
           "type": "string",
           "const": "allow-roll-append",
@@ -763,6 +781,24 @@
           "type": "string",
           "const": "deny-remember",
           "markdownDescription": "Denies the remember command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the review_approve command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-review-approve",
+          "markdownDescription": "Denies the review_approve command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the review_queue command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-review-queue",
+          "markdownDescription": "Denies the review_queue command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the review_reject command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-review-reject",
+          "markdownDescription": "Denies the review_reject command without any pre-configured scope."
         },
         {
           "description": "Denies the roll_append command without any pre-configured scope.",

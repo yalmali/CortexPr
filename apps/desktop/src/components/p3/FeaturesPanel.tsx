@@ -7,13 +7,14 @@ import type { SettingItem } from '../../types';
 import { cx, formatNumber, normalizeError } from '../../utils';
 import { InlineError, Spinner, Switch } from '../ui';
 
-const CATEGORY_ORDER = ['context', 'code', 'skills', 'savings', 'tools', 'extensions', 'rolling', 'cache'];
+const CATEGORY_ORDER = ['context', 'code', 'skills', 'savings', 'capture', 'tools', 'extensions', 'rolling', 'cache'];
 
 const CATEGORY_KEYS: Record<string, TKey> = {
   context: 'p3.cat.context',
   code: 'p3.cat.code',
   skills: 'p3.cat.skills',
   savings: 'p3.cat.savings',
+  capture: 'p3.cat.capture',
   tools: 'p3.cat.tools',
   extensions: 'p3.cat.extensions',
   rolling: 'p3.cat.rolling',
@@ -26,6 +27,7 @@ const SETTING_TEXT: Record<string, { label: TKey; desc: TKey }> = {
   'rolling.max_summary_tokens': { label: 'p3.setting.rolling.max_summary_tokens.label', desc: 'p3.setting.rolling.max_summary_tokens.desc' },
   'rolling.rebase_after_blocks': { label: 'p3.setting.rolling.rebase_after_blocks.label', desc: 'p3.setting.rolling.rebase_after_blocks.desc' },
   'skills.include_project': { label: 'p3.setting.skills.include_project.label', desc: 'p3.setting.skills.include_project.desc' },
+  'capture.review': { label: 'p3.setting.capture.review.label', desc: 'p3.setting.capture.review.desc' },
 };
 
 function dependencyOf(key: string): string | null {

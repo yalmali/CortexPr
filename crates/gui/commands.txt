@@ -62,3 +62,6 @@ extension_install
 extension_integrate
 extension_unintegrate
 diagnostics_export
+review_queue
+review_approve
+review_reject
