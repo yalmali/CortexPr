@@ -126,12 +126,20 @@ pub fn user_prompt_context(
     prompt: &str,
     session_id: Option<&str>,
 ) -> Result<Option<String>> {
+    Ok(user_prompt_context_labeled(store, prompt, session_id)?.0)
+}
+
+fn user_prompt_context_labeled(
+    store: &Store,
+    prompt: &str,
+    session_id: Option<&str>,
+) -> Result<(Option<String>, &'static str)> {
     if prompt.trim().is_empty() || prompt.trim_start().starts_with('/') {
         // Slash commands already name what they run.
-        return Ok(None);
+        return Ok((None, "skip"));
     }
     if !store.setting_bool("skills.enabled") {
-        return Ok(None);
+        return Ok((None, "disabled"));
     }
     let state = session_id.and_then(|s| session_state_path(store, s));
     // Remember the prompt so a skill loaded next can learn from it.
@@ -145,7 +153,7 @@ pub fn user_prompt_context(
     }
     let routed = store.route_skills(prompt, 2)?;
     if routed.hits.is_empty() && routed.shortlist.is_empty() {
-        return Ok(None);
+        return Ok((None, "none"));
     }
     let mut seen: HashSet<String> = state
         .as_ref()
@@ -163,7 +171,7 @@ pub fn user_prompt_context(
         .filter(|h| !seen.contains(&h.skill.name))
         .collect();
     if cards.is_empty() && names.is_empty() {
-        return Ok(None);
+        return Ok((None, "none"));
     }
     if let Some(path) = &state {
         for h in cards.iter().chain(names.iter()) {
@@ -187,7 +195,13 @@ pub fn user_prompt_context(
     if !names.is_empty() {
         text.push_str(&format_skill_shortlist(&names, !cards.is_empty()));
     }
-    Ok(Some(truncate_words(&text, HOOK_MAX_CHARS)))
+    let label = match (!cards.is_empty(), !names.is_empty()) {
+        (true, true) => "cards+shortlist",
+        (true, false) => "cards",
+        (false, true) => "shortlist",
+        (false, false) => "none",
+    };
+    Ok((Some(truncate_words(&text, HOOK_MAX_CHARS)), label))
 }
 
 /// Skill name loaded by a tool call: Claude Code's `Skill` tool, or the
@@ -277,6 +291,13 @@ pub fn project_for_dir(store: &Store, cwd: &Path) -> Result<Option<crate::model:
 
 /// Short project brief for session start. `None` when there is nothing useful.
 pub fn session_start_context(store: &Store, cwd: &Path) -> Result<Option<String>> {
+    Ok(session_start_context_labeled(store, cwd)?.0)
+}
+
+fn session_start_context_labeled(
+    store: &Store,
+    cwd: &Path,
+) -> Result<(Option<String>, &'static str)> {
     let mut out =
         String::from("Cortex project brief (from local memory; verify before relying on it):\n");
     let mut useful = false;
@@ -329,9 +350,9 @@ pub fn session_start_context(store: &Store, cwd: &Path) -> Result<Option<String>
         ));
     }
     if !useful {
-        return Ok(None);
+        return Ok((None, "none"));
     }
-    Ok(Some(truncate_words(&out, HOOK_MAX_CHARS)))
+    Ok((Some(truncate_words(&out, HOOK_MAX_CHARS)), "brief"))
 }
 
 /// Claude Code hook answer carrying `additionalContext`.
@@ -347,18 +368,42 @@ pub fn claude_hook_output(event: &str, context: &str) -> Value {
 /// Dispatch one hook event from its stdin JSON. Returns the JSON to print, or
 /// `None` to print nothing.
 pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Option<Value>> {
+    let started = std::time::Instant::now();
+    let canonical = match event {
+        "user-prompt-submit" | "UserPromptSubmit" => "user-prompt-submit",
+        "post-tool-use" | "PostToolUse" => "post-tool-use",
+        "session-start" | "SessionStart" => "session-start",
+        other => {
+            let err = CortexError::InvalidInput(format!(
+                "unknown hook event '{other}' (use user-prompt-submit, post-tool-use or session-start)"
+            ));
+            crate::diag::record(
+                store,
+                "hook",
+                "unknown-event",
+                "",
+                "error",
+                crate::diag::error_kind(&err),
+                started.elapsed().as_millis().min(i64::MAX as u128) as u64,
+            );
+            return Err(err);
+        }
+    };
     let session = input.get("session_id").and_then(Value::as_str);
-    match event {
-        "user-prompt-submit" | "UserPromptSubmit" => {
+    let outcome: Result<(Option<Value>, &'static str)> = (|| match canonical {
+        "user-prompt-submit" => {
             let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("");
-            Ok(user_prompt_context(store, prompt, session)?
-                .map(|c| claude_hook_output("UserPromptSubmit", &c)))
+            let (ctx, label) = user_prompt_context_labeled(store, prompt, session)?;
+            Ok((
+                ctx.map(|c| claude_hook_output("UserPromptSubmit", &c)),
+                label,
+            ))
         }
-        "post-tool-use" | "PostToolUse" => {
-            learn_from_tool_use(store, input)?;
-            Ok(None)
+        "post-tool-use" => {
+            let learned = learn_from_tool_use(store, input)?;
+            Ok((None, if learned { "learned" } else { "none" }))
         }
-        "session-start" | "SessionStart" => {
+        _ => {
             // A new or cleared session may re-suggest skills.
             if let Some(path) = session.and_then(|s| session_state_path(store, s)) {
                 let _ = fs::remove_file(&path);
@@ -370,13 +415,34 @@ pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Opti
                 .map(PathBuf::from)
                 .or_else(|| std::env::current_dir().ok());
             let Some(cwd) = cwd else {
-                return Ok(None);
+                return Ok((None, "none"));
             };
-            Ok(session_start_context(store, &cwd)?.map(|c| claude_hook_output("SessionStart", &c)))
+            let (ctx, label) = session_start_context_labeled(store, &cwd)?;
+            Ok((ctx.map(|c| claude_hook_output("SessionStart", &c)), label))
         }
-        other => Err(CortexError::InvalidInput(format!(
-            "unknown hook event '{other}' (use user-prompt-submit, post-tool-use or session-start)"
-        ))),
+    })();
+    let elapsed = started.elapsed().as_millis().min(i64::MAX as u128) as u64;
+    match outcome {
+        Ok((value, label)) => {
+            let outcome_label = match label {
+                "none" | "disabled" | "skip" => "none",
+                _ => "ok",
+            };
+            crate::diag::record(store, "hook", canonical, label, outcome_label, "", elapsed);
+            Ok(value)
+        }
+        Err(err) => {
+            crate::diag::record(
+                store,
+                "hook",
+                canonical,
+                "",
+                "error",
+                crate::diag::error_kind(&err),
+                elapsed,
+            );
+            Err(err)
+        }
     }
 }
 

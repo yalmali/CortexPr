@@ -6,6 +6,7 @@ import {
   Command,
   Cpu,
   Database,
+  Download,
   FolderOpen,
   Globe,
   Info,
@@ -26,7 +27,7 @@ import { SkillsPanel } from '../components/p3/SkillsPanel';
 import { RollingPanel } from '../components/p3/RollingPanel';
 import { useI18n, type Lang } from '../i18n';
 import { useToast } from '../toast';
-import type { Boot, Project, StorageOptimizeReport } from '../types';
+import type { Boot, DiagnosticsExportOutcome, Project, StorageOptimizeReport } from '../types';
 import { cx, formatBytes, formatNumber } from '../utils';
 
 export type SettingsTab = 'general' | 'features' | 'skills' | 'code' | 'extensions' | 'rolling';
@@ -48,6 +49,8 @@ function GeneralPanel({
   const { toast } = useToast();
   const [storageBusy, setStorageBusy] = useState(false);
   const [storageReport, setStorageReport] = useState<StorageOptimizeReport | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [diagOutcome, setDiagOutcome] = useState<DiagnosticsExportOutcome | null>(null);
 
   const handleReset = () => {
     onResetPreferences();
@@ -64,6 +67,19 @@ function GeneralPanel({
       toast('error', err instanceof Error ? err.message : String(err));
     } finally {
       setStorageBusy(false);
+    }
+  };
+
+  const handleDiagnosticsExport = async () => {
+    setDiagBusy(true);
+    try {
+      const outcome = await api.diagnosticsExport();
+      setDiagOutcome(outcome);
+      toast('success', t('settings.diagnosticsDone', { file: outcome.fileName, bytes: formatBytes(outcome.bytes, lang) }));
+    } catch (err) {
+      toast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiagBusy(false);
     }
   };
 
@@ -238,6 +254,44 @@ function GeneralPanel({
             <div className="security-note">
               <ShieldCheck size={15} aria-hidden="true" />
               <span>{t('settings.localNote')}</span>
+            </div>
+          </section>
+
+          <section className="glass panel-card settings-card">
+            <div className="settings-card-head">
+              <span className="settings-icon" style={{ color: '#38bdf8', background: '#0ea5e91a', borderColor: '#0ea5e93a' }} aria-hidden="true">
+                <Download size={17} />
+              </span>
+              <div>
+                <h2 className="section-title section-title-sm">{t('settings.diagnostics')}</h2>
+                <p className="section-subtitle">{t('settings.diagnosticsDesc')}</p>
+              </div>
+            </div>
+            <div className="p3-storage-row">
+              <button type="button" className="btn btn-ghost btn-sm" disabled={diagBusy} onClick={() => void handleDiagnosticsExport()}>
+                <Download size={14} aria-hidden="true" />
+                {t('settings.diagnosticsBtn')}
+              </button>
+              <span className="p3-muted">
+                {diagOutcome
+                  ? t('settings.diagnosticsDone', { file: diagOutcome.fileName, bytes: formatBytes(diagOutcome.bytes, lang) })
+                  : t('settings.diagnosticsHint')}
+              </span>
+            </div>
+            {diagOutcome && (
+              <div className="setting-rows">
+                <div className="setting-row">
+                  <span className="setting-key">{t('settings.diagnosticsPath')}</span>
+                  <span className="setting-val setting-val-path">
+                    <code>{diagOutcome.path}</code>
+                    <CopyButton text={diagOutcome.path} iconOnly title={t('common.copy')} />
+                  </span>
+                </div>
+              </div>
+            )}
+            <div className="security-note">
+              <ShieldCheck size={15} aria-hidden="true" />
+              <span>{t('settings.diagnosticsPrivacy')}</span>
             </div>
           </section>
 

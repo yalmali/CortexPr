@@ -232,6 +232,25 @@ enum Command {
         #[command(subcommand)]
         action: RollAction,
     },
+    /// Local development diagnostics: content-free usage counters and manual export
+    Diagnostics {
+        #[command(subcommand)]
+        action: DiagnosticsAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DiagnosticsAction {
+    /// Write a local JSON bundle (aggregate counters only; no content, paths or queries)
+    Export {
+        /// Output file (.json) or directory (default: ~/Downloads or the Cortex data dir)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the diagnostics bundle JSON without writing a file
+    Show,
 }
 
 #[derive(Args, Debug)]
@@ -721,10 +740,208 @@ enum RollAction {
     },
 }
 
+/// Fixed CLI command/action labels for local diagnostics (never includes args).
+fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
+    match cmd {
+        Command::Init { .. } => ("init", ""),
+        Command::Hook { action } => (
+            "hook",
+            match action {
+                HookAction::UserPromptSubmit => "user-prompt-submit",
+                HookAction::PostToolUse => "post-tool-use",
+                HookAction::SessionStart => "session-start",
+                HookAction::Install { .. } => "install",
+                HookAction::Uninstall { .. } => "uninstall",
+            },
+        ),
+        Command::Integrate {
+            target,
+            apply,
+            revoke,
+            plugin,
+            ..
+        } => (
+            "integrate",
+            if *revoke {
+                if *plugin { "revoke-plugin" } else { "revoke" }
+            } else if *apply {
+                if *plugin { "apply-plugin" } else { "apply" }
+            } else if target == "list" || target == "status" {
+                "list"
+            } else {
+                "preview"
+            },
+        ),
+        Command::Mcp => ("mcp", ""),
+        Command::Status { .. } => ("status", ""),
+        Command::Remember(_) => ("remember", ""),
+        Command::Update { .. } => ("update", ""),
+        Command::Forget { .. } => ("forget", ""),
+        Command::Search { .. } => ("search", ""),
+        Command::Pack { preview, .. } => ("pack", if *preview { "preview" } else { "build" }),
+        Command::Checkpoint { action } => (
+            "checkpoint",
+            match action {
+                CheckpointAction::Create { .. } => "create",
+                CheckpointAction::List { .. } => "list",
+                CheckpointAction::Rollback { .. } => "rollback",
+            },
+        ),
+        Command::Verify { .. } => ("verify", ""),
+        Command::Hygiene { action } => (
+            "hygiene",
+            match action {
+                HygieneAction::Scan { .. } => "scan",
+                HygieneAction::Clean { .. } => "clean",
+            },
+        ),
+        Command::Skill { action } => (
+            "skill",
+            match action {
+                SkillAction::Show => "show",
+                SkillAction::Export { .. } => "export",
+            },
+        ),
+        Command::Doctor { .. } => ("doctor", ""),
+        Command::Eval { ab, .. } => ("eval", if *ab { "ab" } else { "frozen" }),
+        Command::Demo { .. } => ("demo", ""),
+        Command::Settings { action } => (
+            "settings",
+            match action {
+                SettingsAction::List { .. } => "list",
+                SettingsAction::Get { .. } => "get",
+                SettingsAction::Set { .. } => "set",
+                SettingsAction::Reset { .. } => "reset",
+            },
+        ),
+        Command::Skills { action } => (
+            "skills",
+            match action {
+                SkillsAction::Scan { .. } => "scan",
+                SkillsAction::List { .. } => "list",
+                SkillsAction::Tree { .. } => "tree",
+                SkillsAction::Stats { .. } => "stats",
+                SkillsAction::Search { .. } => "search",
+                SkillsAction::Route { .. } => "route",
+                SkillsAction::RouteEval { .. } => "route-eval",
+                SkillsAction::Load { .. } => "load",
+                SkillsAction::Adopt { .. } => "adopt",
+                SkillsAction::Restore { .. } => "restore",
+                SkillsAction::Category { .. } => "category",
+                SkillsAction::Enable { .. } => "enable",
+                SkillsAction::Disable { .. } => "disable",
+            },
+        ),
+        Command::Code { action } => (
+            "code",
+            match action {
+                CodeAction::Index { .. } => "index",
+                CodeAction::Stats { .. } => "stats",
+                CodeAction::Search { .. } => "search",
+                CodeAction::Read { .. } => "read",
+                CodeAction::Outline { .. } => "outline",
+                CodeAction::Refs { .. } => "refs",
+                CodeAction::Edit { .. } => "edit",
+            },
+        ),
+        Command::Savings { .. } => ("savings", ""),
+        Command::Usage { .. } => ("usage", ""),
+        Command::Ext { action } => (
+            "ext",
+            match action {
+                ExtAction::List { .. } => "list",
+                ExtAction::Show { .. } => "show",
+                ExtAction::Plan { .. } => "plan",
+                ExtAction::Install { .. } => "install",
+                ExtAction::Integrate { .. } => "integrate",
+                ExtAction::Unintegrate { .. } => "unintegrate",
+                ExtAction::Add { .. } => "add",
+                ExtAction::Remove { .. } => "remove",
+                ExtAction::Enable { .. } => "enable",
+                ExtAction::Disable { .. } => "disable",
+            },
+        ),
+        Command::Optimize { .. } => ("optimize", ""),
+        Command::Backup { .. } => ("backup", ""),
+        Command::Roll { action } => (
+            "roll",
+            match action {
+                RollAction::Append { .. } => "append",
+                RollAction::Compact { .. } => "compact",
+                RollAction::Decide { .. } => "decide",
+                RollAction::Rebase { .. } => "rebase",
+                RollAction::Render { .. } => "render",
+                RollAction::Status { .. } => "status",
+                RollAction::List { .. } => "list",
+                RollAction::Expand { .. } => "expand",
+                RollAction::Reset { .. } => "reset",
+            },
+        ),
+        Command::Diagnostics { action } => (
+            "diagnostics",
+            match action {
+                DiagnosticsAction::Export { .. } => "export",
+                DiagnosticsAction::Show => "show",
+            },
+        ),
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     init_tracing();
-    if let Err(e) = run(cli) {
+    let diag_label = cli_diag_label(&cli.command);
+    // MCP server and hook executions record their own per-call diagnostics;
+    // hook install/uninstall are ordinary CLI admin commands.
+    let skip_cli_diag = match &cli.command {
+        Command::Mcp => true,
+        Command::Hook { action } => matches!(
+            action,
+            HookAction::UserPromptSubmit | HookAction::PostToolUse | HookAction::SessionStart
+        ),
+        _ => false,
+    };
+    let data_dir = cli.data_dir.clone();
+    let started = std::time::Instant::now();
+    let result = run(cli);
+    let elapsed = started.elapsed().as_millis().min(i64::MAX as u128) as u64;
+    if !skip_cli_diag {
+        let paths = match data_dir {
+            Some(d) => CorePaths::new(d),
+            None => CorePaths::from_env(),
+        };
+        if paths.db_path.is_file()
+            && let Ok(store) = Store::open(&paths)
+        {
+            match &result {
+                Ok(()) => cortex_core::diag::record(
+                    &store,
+                    "cli",
+                    diag_label.0,
+                    diag_label.1,
+                    "ok",
+                    "",
+                    elapsed,
+                ),
+                Err(e) => {
+                    let kind = e
+                        .downcast_ref::<cortex_core::CortexError>()
+                        .map(cortex_core::diag::error_kind)
+                        .unwrap_or_else(|| cortex_core::diag::error_kind_text(&e.to_string()));
+                    cortex_core::diag::record(
+                        &store,
+                        "cli",
+                        diag_label.0,
+                        diag_label.1,
+                        "error",
+                        kind,
+                        elapsed,
+                    );
+                }
+            }
+        }
+    }
+    if let Err(e) = result {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
@@ -2053,6 +2270,36 @@ fn run(cli: Cli) -> AnyResult<()> {
                 print_usage_report(&report, &db_path, quiet);
             }
         }
+        Command::Diagnostics { action } => match action {
+            DiagnosticsAction::Export { out, json } => {
+                let outcome = cortex_core::diag::write_export(
+                    &store,
+                    env!("CARGO_PKG_VERSION"),
+                    out.as_deref(),
+                    cortex_core::diag::ExportOptions::default(),
+                )?;
+                if json {
+                    print_json(&serde_json::to_value(&outcome)?)?;
+                } else {
+                    println!("Diagnostics bundle written: {}", outcome.path);
+                    println!(
+                        "  bytes: {} · activity rows: {} · errors: {}",
+                        outcome.bytes, outcome.counters, outcome.error_events
+                    );
+                    println!(
+                        "  privacy: local file only; no memory content, paths, queries or error messages. Share it manually if you want to help development."
+                    );
+                }
+            }
+            DiagnosticsAction::Show => {
+                let bundle = cortex_core::diag::build_bundle(
+                    &store,
+                    env!("CARGO_PKG_VERSION"),
+                    cortex_core::diag::ExportOptions::default(),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&bundle)?);
+            }
+        },
         Command::Ext { action } => {
             let ipaths = IntegrationPaths::from_env();
             match action {

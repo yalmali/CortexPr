@@ -581,6 +581,13 @@ const en = {
   'settings.resetBtn': 'Reset preferences',
   'settings.resetDone': 'UI preferences reset to defaults',
   'settings.localNote': 'Cortex data lives in the OS app-data directory, never inside your project folders.',
+  'settings.diagnostics': 'Development diagnostics',
+  'settings.diagnosticsDesc': 'Help improve Cortex with privacy-safe usage statistics from this device.',
+  'settings.diagnosticsBtn': 'Export diagnostics file',
+  'settings.diagnosticsHint': 'One click writes a local JSON file. Nothing is sent automatically.',
+  'settings.diagnosticsDone': 'Saved {file} ({bytes})',
+  'settings.diagnosticsPath': 'Last export',
+  'settings.diagnosticsPrivacy': 'Contains only aggregate counters, latency buckets, error categories, savings totals, settings and data counts — never memory content, queries, file paths, project names or error messages.',
 
   // ---------------------------------------------------------------- Phase 3 (EN)
   'p3.settings.subtitle': 'Feature toggles, skill vault, code brain, token savings and extension hub.',
@@ -1391,6 +1398,13 @@ const tr: Partial<Record<TKey, string>> = {
   'settings.resetBtn': 'Tercihleri sıfırla',
   'settings.resetDone': 'Arayüz tercihleri varsayılana sıfırlandı',
   'settings.localNote': 'Cortex verileri işletim sisteminin uygulama verisi dizininde yaşar, asla proje klasörlerinizde değil.',
+  'settings.diagnostics': 'Geliştirme tanılaması',
+  'settings.diagnosticsDesc': "Cortex'i bu cihazdan gelen gizlilik dostu kullanım istatistikleriyle geliştirmeye yardım edin.",
+  'settings.diagnosticsBtn': 'Tanılama dosyasını dışa aktar',
+  'settings.diagnosticsHint': 'Tek tıkla yerel bir JSON dosyası yazar. Hiçbir şey otomatik gönderilmez.',
+  'settings.diagnosticsDone': '{file} kaydedildi ({bytes})',
+  'settings.diagnosticsPath': 'Son dışa aktarma',
+  'settings.diagnosticsPrivacy': 'Yalnızca toplu sayaçlar, gecikme kovaları, hata kategorileri, tasarruf toplamları, ayarlar ve veri sayıları içerir — asla anı içeriği, sorgular, dosya yolları, proje adları veya hata mesajları.',
 
   // ---------------------------------------------------------------- Phase 3 (TR)
   'p3.settings.subtitle': 'Özellik anahtarları, beceri kasası, kod beyni, token tasarrufu ve eklenti merkezi.',

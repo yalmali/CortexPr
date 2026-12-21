@@ -11,6 +11,7 @@ pub mod code_index;
 pub mod config;
 pub mod context;
 pub mod demo;
+pub mod diag;
 pub mod embed;
 pub mod error;
 pub mod eval;

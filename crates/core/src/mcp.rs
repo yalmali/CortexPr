@@ -772,8 +772,91 @@ fn require_checkpoint_id(args: &CheckpointArgs) -> std::result::Result<String, S
         .ok_or_else(|| "checkpoint_id is required for rollback".to_string())
 }
 
+/// Finite, allowlisted action label for diagnostics (never echoes arbitrary
+/// user-supplied strings).
+fn diag_action_for(name: &str, args: Option<&Value>) -> String {
+    let Some(obj) = args.and_then(Value::as_object) else {
+        return String::new();
+    };
+    let raw = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !raw.is_empty() {
+        let allowed: &[&str] = match name {
+            "checkpoint" => &["create", "list", "rollback"],
+            "hygiene" => &["scan", "clean"],
+            "code" => &[
+                "index", "stats", "search", "read", "outline", "refs", "edit",
+            ],
+            "skill" => &["route", "search", "tree", "list", "load", "stats", "sync"],
+            "settings" => &["list", "get"],
+            "ext" => &["list", "describe"],
+            "roll" => &[
+                "append", "compact", "decide", "rebase", "render", "status", "list", "expand",
+                "reset",
+            ],
+            _ => &[],
+        };
+        return if allowed.contains(&raw.as_str()) {
+            raw
+        } else {
+            "other".to_string()
+        };
+    }
+    match name {
+        "context_pack" if obj.get("preview").and_then(Value::as_bool) == Some(true) => {
+            "preview".into()
+        }
+        "remember" if obj.contains_key("items") => "batch".into(),
+        "search" if obj.contains_key("queries") => "batch".into(),
+        _ => String::new(),
+    }
+}
+
+/// Map an MCP `initialize` clientInfo to a finite, privacy-safe label:
+/// known host names stay readable, anything else becomes `other`; versions
+/// keep only short alphanumeric/dot/dash tokens.
+fn diag_client_label(name: &str, version: &str) -> String {
+    let normalized = name.trim().to_ascii_lowercase().replace(' ', "-");
+    let known = [
+        "claude-code",
+        "claude",
+        "opencode",
+        "cursor",
+        "codex",
+        "gemini-cli",
+        "vscode",
+        "windsurf",
+        "cline",
+        "roo-code",
+        "zed",
+    ];
+    let name = if known.contains(&normalized.as_str()) {
+        normalized
+    } else {
+        "other".to_string()
+    };
+    let ver: String = version
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(16)
+        .collect();
+    if ver.is_empty() {
+        format!("{name}/unknown")
+    } else {
+        format!("{name}/{ver}")
+    }
+}
+
 /// Dispatch a `tools/call` for the given project. Never panics on user input.
 pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value>) -> Value {
+    let started = std::time::Instant::now();
+    let diag_action = diag_action_for(name, args.as_ref());
+    let mut outcome_label: Option<&'static str> = None;
     let result: std::result::Result<String, CortexError> = match name {
         "context_pack" => parse_args::<ContextPackArgs>(args)
             .map_err(CortexError::invalid)
@@ -798,6 +881,12 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     &a.focus_files,
                     &opts,
                 )?;
+                outcome_label = Some(match pack.abstain_reason.as_deref() {
+                    Some("nothing_known") => "abstain_nothing_known",
+                    Some("budget_exhausted") => "abstain_budget_exhausted",
+                    Some(_) => "abstain_other",
+                    None => "ok",
+                });
                 Ok(pack.text)
             }),
         "remember" => parse_args::<RememberArgs>(args)
@@ -907,6 +996,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     let limit = a.limit.map(|l| l as usize).unwrap_or(8);
                     let hits = store.hybrid_search(project_id, &a.query, kind, limit)?;
                     if hits.is_empty() {
+                        outcome_label = Some("empty");
                         return Ok("no matches".to_string());
                     }
                     return Ok(format_memory_hits(store, project_id, &hits));
@@ -916,6 +1006,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                 let limit = a.limit.map(|l| l as usize).unwrap_or(5);
                 let mut shown = std::collections::HashSet::new();
                 let mut out = String::new();
+                let mut any_hits = false;
                 for q in std::iter::once(a.query.as_str()).chain(a.queries.iter().map(String::as_str)) {
                     if q.trim().is_empty() {
                         continue;
@@ -931,6 +1022,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         out.push_str("no matches");
                         continue;
                     }
+                    any_hits = true;
                     if !fresh.is_empty() {
                         out.push_str(&format_memory_hits(store, project_id, &fresh));
                     }
@@ -941,6 +1033,9 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         }
                         out.push_str(&format!("also: {} (shown above)", ids.join(", ")));
                     }
+                }
+                if !any_hits {
+                    outcome_label = Some("empty");
                 }
                 Ok(out)
             }),
@@ -1700,6 +1795,36 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
             return tool_error(format!("unknown tool '{}'", truncate_chars(other, 60)));
         }
     };
+    let (outcome, error_kind) = match &result {
+        Ok(_) => (outcome_label.unwrap_or("ok"), ""),
+        Err(e) => ("error", crate::diag::error_kind(e)),
+    };
+    // Defense in depth: only the finite catalog names are ever recorded.
+    const DIAG_TOOLS: &[&str] = &[
+        "context_pack",
+        "remember",
+        "search",
+        "link",
+        "checkpoint",
+        "verify",
+        "hygiene",
+        "code",
+        "skill",
+        "settings",
+        "ext",
+        "roll",
+    ];
+    if DIAG_TOOLS.contains(&name) {
+        crate::diag::record(
+            store,
+            "mcp",
+            name,
+            &diag_action,
+            outcome,
+            error_kind,
+            started.elapsed().as_millis().min(i64::MAX as u128) as u64,
+        );
+    }
     match result {
         Ok(text) => tool_result(text, false),
         Err(CortexError::Conflict(conflict)) => tool_result_structured(
@@ -1870,6 +1995,16 @@ pub fn handle_rpc_with_session(
             };
             // Snapshot the visible catalog at initialize.
             session.ensure_snapshot(store);
+            let client_label = params
+                .get("clientInfo")
+                .and_then(Value::as_object)
+                .map(|ci| {
+                    let name = ci.get("name").and_then(Value::as_str).unwrap_or("");
+                    let version = ci.get("version").and_then(Value::as_str).unwrap_or("");
+                    diag_client_label(name, version)
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+            crate::diag::record(store, "mcp", "initialize", &client_label, "ok", "", 0);
             Some(rpc_ok(
                 id,
                 json!({

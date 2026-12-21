@@ -255,6 +255,12 @@
           "markdownDescription": "Enables the delete_node command without any pre-configured scope."
         },
         {
+          "description": "Enables the diagnostics_export command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-diagnostics-export",
+          "markdownDescription": "Enables the diagnostics_export command without any pre-configured scope."
+        },
+        {
           "description": "Enables the extension_add command without any pre-configured scope.",
           "type": "string",
           "const": "allow-extension-add",
@@ -631,6 +637,12 @@
           "type": "string",
           "const": "deny-delete-node",
           "markdownDescription": "Denies the delete_node command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the diagnostics_export command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-diagnostics-export",
+          "markdownDescription": "Denies the diagnostics_export command without any pre-configured scope."
         },
         {
           "description": "Denies the extension_add command without any pre-configured scope.",

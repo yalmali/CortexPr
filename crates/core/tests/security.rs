@@ -660,7 +660,7 @@ fn schema_v3_migration_adds_columns_and_backfills_skill_embeddings() {
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     let has_next_decision: i64 = store
         .conn()
         .query_row(
@@ -726,7 +726,7 @@ fn schema_v1_migration_requantizes_legacy_embeddings_inside_migration_tx() {
         .conn()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     let len: i64 = store
         .conn()
         .query_row(
@@ -1211,7 +1211,7 @@ fn parallel_first_open_migrates_v3_database_without_errors() {
                 .conn()
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(version, 11);
+            assert_eq!(version, 12);
             let (rows, min_len): (i64, i64) = store
                 .conn()
                 .query_row(

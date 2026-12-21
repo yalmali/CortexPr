@@ -91,10 +91,6 @@ fn canonical_clean(path: &Path) -> PathBuf {
     strip_verbatim(path.canonicalize().unwrap())
 }
 
-fn canonical_display(path: &Path) -> String {
-    canonical_clean(path).display().to_string()
-}
-
 fn parse_json(out: &Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
         panic!(
@@ -197,9 +193,13 @@ fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
         !args.contains(&"--evil-cli-arg"),
         "CORTEX_MCP_ARGS must not be honoured: {args:?}"
     );
+    let configured_home = entry["environment"]["CORTEX_HOME"]
+        .as_str()
+        .expect("CORTEX_HOME string");
     assert_eq!(
-        entry["environment"]["CORTEX_HOME"],
-        canonical_display(&iso.data)
+        canonical_clean(Path::new(configured_home)),
+        canonical_clean(&iso.data),
+        "CORTEX_HOME must point at the isolated data dir (Windows short vs long path forms are equivalent)"
     );
     assert!(
         iso.repo_a

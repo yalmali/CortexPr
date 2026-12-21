@@ -44,8 +44,13 @@ struct AppState {
     store: Arc<Mutex<Store>>,
 }
 
-/// Run a blocking store operation off the webview/main thread.
-async fn run_store<T, F>(state: State<'_, AppState>, f: F) -> Result<T, String>
+/// Run a blocking store operation off the webview/main thread and record a
+/// content-free diagnostics counter (surface=gui, name=command).
+async fn run_store_named<T, F>(
+    state: State<'_, AppState>,
+    name: &'static str,
+    f: F,
+) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce(&Store) -> Result<T, String> + Send + 'static,
@@ -55,7 +60,22 @@ where
         let guard = store
             .lock()
             .map_err(|_| "internal state lock was poisoned".to_string())?;
-        f(&guard)
+        let started = std::time::Instant::now();
+        let result = f(&guard);
+        let ms = started.elapsed().as_millis().min(i64::MAX as u128) as u64;
+        match &result {
+            Ok(_) => cortex_core::diag::record(&guard, "gui", name, "", "ok", "", ms),
+            Err(err) => cortex_core::diag::record(
+                &guard,
+                "gui",
+                name,
+                "",
+                "error",
+                cortex_core::diag::error_kind_text(err),
+                ms,
+            ),
+        }
+        result
     })
     .await
 }
@@ -71,9 +91,29 @@ where
         .map_err(|e| format!("background task failed: {e}"))?
 }
 
+/// Offloaded work without shared AppState: record a diagnostics counter using
+/// a short-lived connection after the task finishes.
+async fn offload_named<T, F>(name: &'static str, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let started = std::time::Instant::now();
+    let result = offload(f).await;
+    let ms = started.elapsed().as_millis().min(i64::MAX as u128) as u64;
+    let (outcome, kind) = match &result {
+        Ok(_) => ("ok", ""),
+        Err(err) => ("error", cortex_core::diag::error_kind_text(err)),
+    };
+    if let Ok(store) = Store::open(&CorePaths::from_env()) {
+        cortex_core::diag::record(&store, "gui", name, "", outcome, kind, ms);
+    }
+    result
+}
+
 #[tauri::command]
 async fn bootstrap(state: State<'_, AppState>) -> Result<Boot, String> {
-    run_store(state, |store| {
+    run_store_named(state, "bootstrap", |store| {
         core_boot(store, env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())
     })
     .await
@@ -88,7 +128,7 @@ async fn open_project(state: State<'_, AppState>, path: String) -> Result<Projec
     if trimmed.len() > 4096 {
         return Err("Folder path is too long.".into());
     }
-    run_store(state, move |store| {
+    run_store_named(state, "open_project", move |store| {
         let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
             cortex_core::config::home_dir().join(rest)
         } else {
@@ -109,7 +149,7 @@ async fn open_project(state: State<'_, AppState>, path: String) -> Result<Projec
 
 #[tauri::command]
 async fn seed_demo(state: State<'_, AppState>) -> Result<Project, String> {
-    run_store(state, |store| {
+    run_store_named(state, "seed_demo", |store| {
         core_seed_demo(store).map_err(|e| e.to_string())
     })
     .await
@@ -117,7 +157,7 @@ async fn seed_demo(state: State<'_, AppState>) -> Result<Project, String> {
 
 #[tauri::command]
 async fn overview(state: State<'_, AppState>, project: String) -> Result<Overview, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "overview", move |store| {
         core_overview(store, &project).map_err(|e| e.to_string())
     })
     .await
@@ -125,7 +165,7 @@ async fn overview(state: State<'_, AppState>, project: String) -> Result<Overvie
 
 #[tauri::command]
 async fn graph(state: State<'_, AppState>, project: String) -> Result<GraphData, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "graph", move |store| {
         graph_data(store, &project).map_err(|e| e.to_string())
     })
     .await
@@ -137,7 +177,7 @@ async fn node_detail(
     project: String,
     id: String,
 ) -> Result<NodeDetail, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "node_detail", move |store| {
         core_node_detail(store, &project, &id).map_err(|e| e.to_string())
     })
     .await
@@ -151,7 +191,7 @@ async fn search(
     kind: Option<String>,
     limit: Option<u32>,
 ) -> Result<Vec<SearchLite>, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "search", move |store| {
         let kind = match kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(k) => Some(NodeKind::parse(k).map_err(|e| e.to_string())?),
             None => None,
@@ -175,7 +215,7 @@ async fn search_hits(
     query: String,
     limit: Option<u32>,
 ) -> Result<Vec<SearchHit>, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "search_hits", move |store| {
         store
             .hybrid_search(
                 &project,
@@ -194,7 +234,7 @@ async fn remember(
     project: String,
     input: RememberInput,
 ) -> Result<RememberOutcome, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "remember", move |store| {
         store.remember(&project, input).map_err(|e| e.to_string())
     })
     .await
@@ -212,7 +252,7 @@ async fn update_node(
     confidence: Option<f64>,
     tags: Option<Vec<String>>,
 ) -> Result<Node, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "update_node", move |store| {
         store
             .update_node(
                 &project,
@@ -234,7 +274,7 @@ async fn delete_node(
     project: String,
     id: String,
 ) -> Result<bool, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "delete_node", move |store| {
         store
             .delete_node(&project, &id)
             .map_err(|e| e.to_string())?;
@@ -251,7 +291,7 @@ async fn context_preview(
     budget: u32,
     files: Option<Vec<String>>,
 ) -> Result<ContextPack, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "context_preview", move |store| {
         let files = files.unwrap_or_default();
         let opts = ContextPackOptions {
             record: false,
@@ -271,7 +311,7 @@ async fn context_history(
     project: String,
     limit: Option<u32>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "context_history", move |store| {
         store
             .list_context_packs(&project, limit.unwrap_or(8).clamp(1, 50) as usize)
             .map_err(|e| e.to_string())
@@ -285,7 +325,7 @@ async fn checkpoints(
     project: String,
     limit: Option<u32>,
 ) -> Result<Vec<CheckpointInfo>, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "checkpoints", move |store| {
         store
             .list_checkpoints(&project, limit.unwrap_or(20).clamp(1, 100) as usize)
             .map_err(|e| e.to_string())
@@ -299,7 +339,7 @@ async fn create_checkpoint(
     project: String,
     label: Option<String>,
 ) -> Result<CheckpointInfo, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "create_checkpoint", move |store| {
         store
             .create_checkpoint(&project, label.as_deref(), "manual")
             .map_err(|e| e.to_string())
@@ -314,7 +354,7 @@ async fn rollback_checkpoint(
     checkpoint_id: String,
     remove_created: Option<bool>,
 ) -> Result<RollbackOutcome, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "rollback_checkpoint", move |store| {
         store
             .rollback_checkpoint(&project, &checkpoint_id, remove_created.unwrap_or(true))
             .map_err(|e| e.to_string())
@@ -328,7 +368,7 @@ async fn verifications(
     project: String,
     limit: Option<u32>,
 ) -> Result<Vec<Verification>, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "verifications", move |store| {
         store
             .list_verifications(&project, limit.unwrap_or(20).clamp(1, 100) as usize)
             .map_err(|e| e.to_string())
@@ -341,7 +381,7 @@ async fn hygiene_scan(
     state: State<'_, AppState>,
     project: String,
 ) -> Result<HygieneReport, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "hygiene_scan", move |store| {
         store.hygiene_scan(&project).map_err(|e| e.to_string())
     })
     .await
@@ -352,7 +392,7 @@ async fn hygiene_clean(
     state: State<'_, AppState>,
     project: String,
 ) -> Result<CleanOutcome, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "hygiene_clean", move |store| {
         store
             .hygiene_clean_junk(&project)
             .map_err(|e| e.to_string())
@@ -362,7 +402,7 @@ async fn hygiene_clean(
 
 #[tauri::command]
 async fn integrations() -> Result<Vec<IntegrationInfo>, String> {
-    offload(|| {
+    offload_named("integrations", || {
         let paths = IntegrationPaths::from_env();
         Ok(integration_infos(&paths))
     })
@@ -371,7 +411,7 @@ async fn integrations() -> Result<Vec<IntegrationInfo>, String> {
 
 #[tauri::command]
 async fn integration_preview(target: String) -> Result<IntegrationPreview, String> {
-    offload(move || {
+    offload_named("integration_preview", move || {
         let paths = IntegrationPaths::from_env();
         core_integration_preview(&paths, &target).map_err(|e| e.to_string())
     })
@@ -380,7 +420,7 @@ async fn integration_preview(target: String) -> Result<IntegrationPreview, Strin
 
 #[tauri::command]
 async fn integration_apply(target: String) -> Result<ApplyOutcome, String> {
-    offload(move || {
+    offload_named("integration_apply", move || {
         let paths = IntegrationPaths::from_env();
         core_integration_apply(&paths, &target).map_err(|e| e.to_string())
     })
@@ -389,7 +429,7 @@ async fn integration_apply(target: String) -> Result<ApplyOutcome, String> {
 
 #[tauri::command]
 async fn integration_revoke(target: String) -> Result<ApplyOutcome, String> {
-    offload(move || {
+    offload_named("integration_revoke", move || {
         if target != "opencode" {
             return Err("Revoke currently supports only OpenCode.".into());
         }
@@ -405,7 +445,7 @@ async fn integration_revoke(target: String) -> Result<ApplyOutcome, String> {
 
 #[tauri::command]
 async fn settings_list(state: State<'_, AppState>) -> Result<Vec<SettingItem>, String> {
-    run_store(state, |store| {
+    run_store_named(state, "settings_list", |store| {
         store.list_settings().map_err(|e| e.to_string())
     })
     .await
@@ -417,7 +457,7 @@ async fn settings_set(
     key: String,
     value: serde_json::Value,
 ) -> Result<Vec<SettingItem>, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "settings_set", move |store| {
         store
             .set_setting_auto(&key, &value)
             .map_err(|e| e.to_string())?;
@@ -431,7 +471,7 @@ async fn settings_reset(
     state: State<'_, AppState>,
     key: String,
 ) -> Result<Vec<SettingItem>, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "settings_reset", move |store| {
         store.reset_setting(&key).map_err(|e| e.to_string())?;
         store.list_settings().map_err(|e| e.to_string())
     })
@@ -440,7 +480,7 @@ async fn settings_reset(
 
 #[tauri::command]
 async fn skills_stats(state: State<'_, AppState>) -> Result<SkillStats, String> {
-    run_store(state, |store| {
+    run_store_named(state, "skills_stats", |store| {
         store.skill_stats().map_err(|e| e.to_string())
     })
     .await
@@ -448,7 +488,10 @@ async fn skills_stats(state: State<'_, AppState>) -> Result<SkillStats, String> 
 
 #[tauri::command]
 async fn skills_tree(state: State<'_, AppState>) -> Result<Vec<SkillCategoryNode>, String> {
-    run_store(state, |store| store.skill_tree().map_err(|e| e.to_string())).await
+    run_store_named(state, "skills_tree", |store| {
+        store.skill_tree().map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -458,7 +501,7 @@ async fn skills_list(
     category: Option<String>,
     limit: Option<u32>,
 ) -> Result<Vec<SkillHit>, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "skills_list", move |store| {
         store
             .search_skills_all(
                 query.as_deref().unwrap_or(""),
@@ -475,7 +518,7 @@ async fn skills_sync(
     state: State<'_, AppState>,
     project: Option<String>,
 ) -> Result<SkillSyncReport, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "skills_sync", move |store| {
         let root = match project.filter(|p| !p.trim().is_empty()) {
             Some(pid) => store
                 .require_project(&pid)
@@ -497,7 +540,7 @@ async fn skills_set_enabled(
     id: String,
     enabled: bool,
 ) -> Result<SkillRecord, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "skills_set_enabled", move |store| {
         store
             .set_skill_enabled(&id, enabled)
             .map_err(|e| e.to_string())
@@ -511,7 +554,7 @@ async fn skills_set_category(
     id: String,
     category: String,
 ) -> Result<SkillRecord, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "skills_set_category", move |store| {
         store
             .set_skill_category(&id, &category)
             .map_err(|e| e.to_string())
@@ -524,7 +567,7 @@ async fn skills_adopt(
     state: State<'_, AppState>,
     scope: String,
 ) -> Result<SkillMutationReport, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "skills_adopt", move |store| {
         store.adopt_skills(&scope).map_err(|e| e.to_string())
     })
     .await
@@ -535,7 +578,7 @@ async fn skills_restore(
     state: State<'_, AppState>,
     ids: Option<Vec<String>>,
 ) -> Result<SkillMutationReport, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "skills_restore", move |store| {
         store
             .restore_skills(ids.as_deref())
             .map_err(|e| e.to_string())
@@ -545,7 +588,7 @@ async fn skills_restore(
 
 #[tauri::command]
 async fn skills_load(state: State<'_, AppState>, id: String) -> Result<serde_json::Value, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "skills_load", move |store| {
         let (skill, body) = store.load_skill_body(&id).map_err(|e| e.to_string())?;
         Ok(serde_json::json!({ "skill": skill, "body": body }))
     })
@@ -557,7 +600,7 @@ async fn code_index(
     state: State<'_, AppState>,
     project: String,
 ) -> Result<CodeIndexReport, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "code_index", move |store| {
         store.index_code(&project).map_err(|e| e.to_string())
     })
     .await
@@ -565,7 +608,7 @@ async fn code_index(
 
 #[tauri::command]
 async fn code_stats(state: State<'_, AppState>, project: String) -> Result<CodeIndexStats, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "code_stats", move |store| {
         store.code_stats(&project).map_err(|e| e.to_string())
     })
     .await
@@ -580,7 +623,7 @@ async fn code_search(
     path: Option<String>,
     limit: Option<u32>,
 ) -> Result<Vec<CodeHit>, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "code_search", move |store| {
         let _ = store.auto_refresh_code(&project);
         store
             .search_code(
@@ -602,7 +645,7 @@ async fn code_outline(
     path: Option<String>,
     limit: Option<u32>,
 ) -> Result<String, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "code_outline", move |store| {
         let _ = store.auto_refresh_code(&project);
         store
             .code_outline(
@@ -624,7 +667,7 @@ async fn code_read(
     start_line: Option<u32>,
     end_line: Option<u32>,
 ) -> Result<CodeBlock, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "code_read", move |store| {
         if let Some(id) = id.filter(|s| !s.trim().is_empty()) {
             store
                 .read_code_symbol(&project, &id)
@@ -647,7 +690,7 @@ async fn code_refs(
     ident: String,
     limit: Option<u32>,
 ) -> Result<String, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "code_refs", move |store| {
         let _ = store.auto_refresh_code(&project);
         store
             .code_references(&project, &ident, limit.unwrap_or(40).clamp(1, 120) as usize)
@@ -662,7 +705,7 @@ async fn code_edit(
     project: String,
     edits: Vec<CodeEditInput>,
 ) -> Result<CodeEditReport, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "code_edit", move |store| {
         store.edit_code(&project, &edits).map_err(|e| e.to_string())
     })
     .await
@@ -674,7 +717,7 @@ async fn savings_summary(
     project: String,
     limit: Option<u32>,
 ) -> Result<SavingsSummary, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "savings_summary", move |store| {
         store
             .savings_summary(&project, limit.unwrap_or(12).clamp(1, 50) as usize)
             .map_err(|e| e.to_string())
@@ -684,7 +727,7 @@ async fn savings_summary(
 
 #[tauri::command]
 async fn savings_reset(state: State<'_, AppState>, project: String) -> Result<usize, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "savings_reset", move |store| {
         store.reset_savings(&project).map_err(|e| e.to_string())
     })
     .await
@@ -692,7 +735,7 @@ async fn savings_reset(state: State<'_, AppState>, project: String) -> Result<us
 
 #[tauri::command]
 async fn extensions_list(state: State<'_, AppState>) -> Result<Vec<ExtensionInfo>, String> {
-    run_store(state, |store| {
+    run_store_named(state, "extensions_list", |store| {
         store.list_extensions().map_err(|e| e.to_string())
     })
     .await
@@ -700,7 +743,7 @@ async fn extensions_list(state: State<'_, AppState>) -> Result<Vec<ExtensionInfo
 
 #[tauri::command]
 async fn extension_install_plan(state: State<'_, AppState>, id: String) -> Result<String, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "extension_install_plan", move |store| {
         store.extension_install_plan(&id).map_err(|e| e.to_string())
     })
     .await
@@ -715,7 +758,7 @@ async fn extension_add(
     source_url: String,
     mcp_entry: serde_json::Value,
 ) -> Result<ExtensionInfo, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "extension_add", move |store| {
         store
             .add_custom_extension(&id, &name, &description, &source_url, &mcp_entry)
             .map_err(|e| e.to_string())
@@ -729,7 +772,7 @@ async fn extension_set_enabled(
     id: String,
     enabled: bool,
 ) -> Result<ExtensionInfo, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "extension_set_enabled", move |store| {
         store
             .set_extension_enabled(&id, enabled)
             .map_err(|e| e.to_string())
@@ -739,7 +782,7 @@ async fn extension_set_enabled(
 
 #[tauri::command]
 async fn extension_remove(state: State<'_, AppState>, id: String) -> Result<bool, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "extension_remove", move |store| {
         store
             .remove_custom_extension(&id)
             .map_err(|e| e.to_string())
@@ -763,7 +806,7 @@ async fn extension_install(
     _state: State<'_, AppState>,
     id: String,
 ) -> Result<ExtensionActionReport, String> {
-    offload(move || {
+    offload_named("extension_install", move || {
         with_isolated_store(|store| store.extension_install(&id).map_err(|e| e.to_string()))
     })
     .await
@@ -774,7 +817,7 @@ async fn extension_integrate(
     _state: State<'_, AppState>,
     id: String,
 ) -> Result<ExtensionActionReport, String> {
-    offload(move || {
+    offload_named("extension_integrate", move || {
         with_isolated_store(|store| {
             let paths = IntegrationPaths::from_env();
             store
@@ -790,7 +833,7 @@ async fn extension_unintegrate(
     _state: State<'_, AppState>,
     id: String,
 ) -> Result<ExtensionActionReport, String> {
-    offload(move || {
+    offload_named("extension_unintegrate", move || {
         with_isolated_store(|store| {
             let paths = IntegrationPaths::from_env();
             store
@@ -810,7 +853,7 @@ async fn roll_list(
     state: State<'_, AppState>,
     project: String,
 ) -> Result<Vec<RollStreamSummary>, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "roll_list", move |store| {
         store.roll_list(&project).map_err(|e| e.to_string())
     })
     .await
@@ -822,7 +865,7 @@ async fn roll_status(
     project: String,
     stream: String,
 ) -> Result<RollStreamSummary, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "roll_status", move |store| {
         store
             .roll_status(&project, &stream)
             .map_err(|e| e.to_string())
@@ -836,7 +879,7 @@ async fn roll_render(
     project: String,
     stream: String,
 ) -> Result<RollRenderReport, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "roll_render", move |store| {
         store
             .roll_render(&project, &stream)
             .map_err(|e| e.to_string())
@@ -852,7 +895,7 @@ async fn roll_append(
     text: String,
     kind: Option<String>,
 ) -> Result<RollAppendReport, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "roll_append", move |store| {
         store
             .roll_append(&project, &stream, &[RollChunkInput { kind, text }])
             .map_err(|e| e.to_string())
@@ -868,7 +911,7 @@ async fn roll_compact(
     summary: Option<String>,
     keep_recent_tokens: Option<u32>,
 ) -> Result<RollCompactReport, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "roll_compact", move |store| {
         store
             .roll_compact_with_attribution(
                 &project,
@@ -890,7 +933,7 @@ async fn roll_decide(
     stream: String,
     input: RollDecisionInput,
 ) -> Result<RollDecision, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "roll_decide", move |store| {
         store
             .roll_decide_with_attribution(
                 &project,
@@ -910,7 +953,7 @@ async fn roll_rebase(
     stream: String,
     summary: Option<String>,
 ) -> Result<RollRebaseReport, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "roll_rebase", move |store| {
         store
             .roll_rebase(
                 &project,
@@ -929,7 +972,7 @@ async fn roll_expand(
     stream: String,
     block_seq: Option<i64>,
 ) -> Result<RollExpandReport, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "roll_expand", move |store| {
         store
             .roll_expand(&project, &stream, block_seq)
             .map_err(|e| e.to_string())
@@ -943,7 +986,7 @@ async fn roll_reset(
     project: String,
     stream: String,
 ) -> Result<RollResetReport, String> {
-    run_store(state, move |store| {
+    run_store_named(state, "roll_reset", move |store| {
         store
             .roll_reset(&project, &stream)
             .map_err(|e| e.to_string())
@@ -953,15 +996,33 @@ async fn roll_reset(
 
 #[tauri::command]
 async fn optimize_storage(state: State<'_, AppState>) -> Result<StorageOptimizeReport, String> {
-    run_store(state, |store| {
+    run_store_named(state, "optimize_storage", |store| {
         store.optimize_storage().map_err(|e| e.to_string())
     })
     .await
 }
 
 #[tauri::command]
-fn skill_text() -> String {
-    SKILL_MD.to_string()
+async fn diagnostics_export() -> Result<cortex_core::diag::DiagExportOutcome, String> {
+    // Export can read the local host usage DB; use a short-lived connection so
+    // the shared AppState mutex is not held during that I/O.
+    offload_named("diagnostics_export", || {
+        with_isolated_store(|store| {
+            cortex_core::diag::write_export(
+                store,
+                env!("CARGO_PKG_VERSION"),
+                None,
+                cortex_core::diag::ExportOptions::default(),
+            )
+            .map_err(|e| e.to_string())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn skill_text(state: State<'_, AppState>) -> Result<String, String> {
+    run_store_named(state, "skill_text", |_store| Ok(SKILL_MD.to_string())).await
 }
 
 pub fn run() {
@@ -1043,7 +1104,8 @@ pub fn run() {
             extension_remove,
             extension_install,
             extension_integrate,
-            extension_unintegrate
+            extension_unintegrate,
+            diagnostics_export
         ])
         .run(tauri::generate_context!())
         .expect("error while running Cortex desktop");

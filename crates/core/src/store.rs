@@ -367,6 +367,29 @@ CREATE TABLE IF NOT EXISTS code_edges (
     PRIMARY KEY(project_id, file_path, from_symbol, to_name, relation)
 );
 CREATE INDEX IF NOT EXISTS idx_code_edges_target ON code_edges(project_id, to_name);
+-- v12: local, content-free product diagnostics (aggregated daily counters).
+CREATE TABLE IF NOT EXISTS diag_counters (
+    day TEXT NOT NULL,
+    surface TEXT NOT NULL,
+    name TEXT NOT NULL,
+    action TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL,
+    error_kind TEXT NOT NULL DEFAULT '',
+    count INTEGER NOT NULL DEFAULT 0,
+    total_ms INTEGER NOT NULL DEFAULT 0,
+    max_ms INTEGER NOT NULL DEFAULT 0,
+    lt10 INTEGER NOT NULL DEFAULT 0,
+    lt50 INTEGER NOT NULL DEFAULT 0,
+    lt250 INTEGER NOT NULL DEFAULT 0,
+    lt1000 INTEGER NOT NULL DEFAULT 0,
+    lt5000 INTEGER NOT NULL DEFAULT 0,
+    ge5000 INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, surface, name, action, outcome, error_kind)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS diag_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 "#;
 
 pub(crate) fn is_busy_db_error(e: &rusqlite::Error) -> bool {
@@ -484,7 +507,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 11;
+        const SCHEMA_VERSION: i64 = 12;
         let initial = self.read_user_version()?;
         if initial > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -547,7 +570,7 @@ impl Store {
 
     /// Runs inside an open IMMEDIATE transaction; returns the pre-migration version.
     fn migrate_locked(&self) -> Result<i64> {
-        const SCHEMA_VERSION: i64 = 11;
+        const SCHEMA_VERSION: i64 = 12;
         let version = self.read_user_version()?;
         if version > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -711,6 +734,7 @@ impl Store {
                     AND status IN ('superseded', 'refuted', 'rejected', 'missing');",
             )?;
         }
+        // v12: diag_counters/diag_meta are created by SCHEMA (CREATE IF NOT EXISTS).
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(version)
