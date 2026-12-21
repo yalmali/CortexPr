@@ -329,6 +329,44 @@ fn remember_validation_security_and_redaction() {
         )
         .unwrap();
     assert_eq!(ok.node.file_path.as_deref(), Some("src/main.rs"));
+    // Absolute path with an internal `..` that resolves inside the workspace
+    // is accepted after canonical resolution (same path as above).
+    let dotted = f.ws.join("src").join("..").join("src").join("main.rs");
+    let dotted_ok = f
+        .store
+        .remember(
+            pid,
+            RememberInput {
+                kind: Some("file".into()),
+                title: "main.rs via dotdot".into(),
+                content: "entry point".into(),
+                file_path: Some(dotted.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(dotted_ok.node.file_path.as_deref(), Some("src/main.rs"));
+    #[cfg(unix)]
+    {
+        // Filesystem aliases (symlinks) to the same inside file normalize too.
+        let alias = f.ws.parent().unwrap().join("ws-alias");
+        std::os::unix::fs::symlink(&f.ws, &alias).unwrap();
+        let via_alias = alias.join("src/main.rs");
+        let alias_ok = f
+            .store
+            .remember(
+                pid,
+                RememberInput {
+                    kind: Some("file".into()),
+                    title: "main.rs via alias".into(),
+                    content: "entry point".into(),
+                    file_path: Some(via_alias.to_string_lossy().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(alias_ok.node.file_path.as_deref(), Some("src/main.rs"));
+    }
     let outside = f.store.remember(
         pid,
         RememberInput {
