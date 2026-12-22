@@ -205,6 +205,9 @@ export const RELATION_COLOR: Record<string, string> = {
   imports: '#a78bfa',
 };
 
+/** Code link direction, seen from the focused file or folder. */
+export const FLOW_COLOR = { out: '#38bdf8', in: '#f472b6' } as const;
+
 export function relationColor(relation: string): string {
   return RELATION_COLOR[relation] ?? '#93c5fd';
 }

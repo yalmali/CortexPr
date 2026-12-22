@@ -538,33 +538,7 @@ pub fn code_graph_data(store: &Store, project_id: &str) -> Result<CodeGraphData>
         .collect();
 
     let mut agg: BTreeMap<(String, String), (u32, u32)> = BTreeMap::new();
-    // Cross-file calls: resolve the target symbol to its defining file.
-    {
-        let mut stmt = conn.prepare(
-            "SELECT e.file_path, s.file_path, COUNT(*)
-             FROM code_edges e
-             JOIN code_symbols s ON s.project_id = e.project_id AND s.id = e.to_symbol
-             WHERE e.project_id = ?1 AND e.relation = 'calls' AND e.file_path <> s.file_path
-             GROUP BY e.file_path, s.file_path",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![project_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (src, dst, count) = row?;
-            if !all_paths.contains(&src) || !all_paths.contains(&dst) {
-                continue;
-            }
-            let entry = agg.entry((src, dst)).or_insert((0, 0));
-            entry.0 = entry
-                .0
-                .saturating_add(count.clamp(0, u32::MAX as i64) as u32);
-        }
-    }
+    let mut imported: HashMap<String, HashSet<String>> = HashMap::new();
     // Imports: only deterministic, resolvable module specifiers become edges.
     {
         let mut stmt = conn.prepare(
@@ -585,8 +559,55 @@ pub fn code_graph_data(store: &Store, project_id: &str) -> Result<CodeGraphData>
             if dst == src || !all_paths.contains(&dst) {
                 continue;
             }
+            imported.entry(src.clone()).or_default().insert(dst.clone());
             let entry = agg.entry((src, dst)).or_insert((0, 0));
             entry.1 = entry.1.saturating_add(1);
+        }
+    }
+    // Cross-file calls: resolved by name on every read. Stored symbol ids embed
+    // line numbers, so an edit to one file would drop every link pointing at it.
+    {
+        let mut definitions: HashMap<String, Vec<String>> = HashMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT name, file_path FROM code_symbols
+             WHERE project_id = ?1 ORDER BY name, file_path",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![project_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (name, path) = row?;
+            definitions.entry(name).or_default().push(path);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT file_path, to_name, COUNT(*) FROM code_edges
+             WHERE project_id = ?1 AND relation = 'calls'
+             GROUP BY file_path, to_name",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![project_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let no_imports = HashSet::new();
+        for row in rows {
+            let (src, name, count) = row?;
+            let Some(defined_in) = definitions.get(&name) else {
+                continue;
+            };
+            let seen = imported.get(&src).unwrap_or(&no_imports);
+            let Some(dst) = resolve_call_target(&src, &name, defined_in, seen) else {
+                continue;
+            };
+            if !all_paths.contains(&src) || !all_paths.contains(dst) {
+                continue;
+            }
+            let entry = agg.entry((src, dst.to_string())).or_insert((0, 0));
+            entry.0 = entry
+                .0
+                .saturating_add(count.clamp(0, u32::MAX as i64) as u32);
         }
     }
 
@@ -640,6 +661,177 @@ pub fn code_graph_data(store: &Store, project_id: &str) -> Result<CodeGraphData>
         raw_edges: raw_edges.max(0) as usize,
         edges,
     })
+}
+
+/// Method names most standard libraries also define. A call to one of these says
+/// nothing about a project file unless the caller imports that file.
+const COMMON_CALL_NAMES: &[&str] = &[
+    "add",
+    "all",
+    "any",
+    "append",
+    "apply",
+    "as_ref",
+    "as_str",
+    "build",
+    "call",
+    "clear",
+    "clone",
+    "close",
+    "collect",
+    "contains",
+    "count",
+    "create",
+    "default",
+    "delete",
+    "display",
+    "drop",
+    "each",
+    "end",
+    "entry",
+    "eq",
+    "err",
+    "error",
+    "exists",
+    "extend",
+    "filter",
+    "find",
+    "finish",
+    "first",
+    "flush",
+    "fmt",
+    "format",
+    "from",
+    "from_str",
+    "get",
+    "has",
+    "hash",
+    "index",
+    "init",
+    "insert",
+    "into",
+    "is_empty",
+    "is_some",
+    "items",
+    "iter",
+    "join",
+    "keys",
+    "kill",
+    "last",
+    "len",
+    "list",
+    "load",
+    "lock",
+    "log",
+    "main",
+    "map",
+    "match",
+    "max",
+    "min",
+    "new",
+    "next",
+    "ok",
+    "open",
+    "parse",
+    "path",
+    "pop",
+    "push",
+    "read",
+    "remove",
+    "render",
+    "replace",
+    "reset",
+    "resolve",
+    "run",
+    "send",
+    "set",
+    "slice",
+    "some",
+    "sort",
+    "spawn",
+    "split",
+    "start",
+    "stop",
+    "take",
+    "test",
+    "then",
+    "to_string",
+    "trim",
+    "update",
+    "value",
+    "values",
+    "with",
+    "write",
+];
+
+fn is_test_path(path: &str) -> bool {
+    crate::code_index::is_test_path(path)
+}
+
+/// Languages that can call each other directly share a family.
+fn language_family(path: &str) -> &'static str {
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => "js",
+        "rs" => "rs",
+        "py" | "pyi" => "py",
+        _ => "other",
+    }
+}
+
+/// Package folder of a source file: `crates/core` for `crates/core/src/a.rs`.
+fn package_root(path: &str) -> &str {
+    ["/src/", "/tests/", "/test/", "/scripts/"]
+        .iter()
+        .filter_map(|marker| path.find(marker))
+        .min()
+        .map_or("", |end| &path[..end])
+}
+
+/// Pick the file a call by bare name refers to, or `None` when it is the
+/// caller's own function or when several files are equally likely. A missing
+/// link is less harmful on a map than an invented one.
+fn resolve_call_target<'a>(
+    source: &str,
+    name: &str,
+    defined_in: &'a [String],
+    imported: &HashSet<String>,
+) -> Option<&'a str> {
+    if defined_in.iter().any(|path| path == source) {
+        return None;
+    }
+    let family = language_family(source);
+    let from_test = is_test_path(source);
+    let candidates: Vec<&str> = defined_in
+        .iter()
+        .map(String::as_str)
+        .filter(|path| language_family(path) == family && (from_test || !is_test_path(path)))
+        .collect();
+    let only = |mut hits: Vec<&'a str>| (hits.len() == 1).then(|| hits.remove(0));
+    let via_import: Vec<&str> = candidates
+        .iter()
+        .copied()
+        .filter(|path| imported.contains(*path))
+        .collect();
+    if !via_import.is_empty() {
+        return only(via_import);
+    }
+    if COMMON_CALL_NAMES.contains(&name) {
+        return None;
+    }
+    if candidates.len() > 1 {
+        let root = package_root(source);
+        return only(
+            candidates
+                .into_iter()
+                .filter(|path| package_root(path) == root && !is_test_path(path))
+                .collect(),
+        );
+    }
+    only(candidates)
 }
 
 fn lexical_join(base_dir: &str, spec: &str) -> Option<String> {

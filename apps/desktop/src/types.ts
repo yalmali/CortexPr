@@ -108,11 +108,19 @@ export interface GraphNode {
   updatedAt: number;
   accessCount: number;
   /** Frontend scene hints for the indexed-file layer (absent on memory nodes). */
-  layer?: 'memory' | 'code';
+  layer?: 'memory' | 'code' | 'module';
   color?: string | null;
   lang?: string;
   lines?: number;
   symbols?: number;
+  /** Short label shown beside indexed code/module nodes. */
+  shortName?: string;
+  /** Directory module key (`module:` nodes) or owning module of a file node. */
+  moduleKey?: string;
+  /** Number of indexed files in a `module:` node. */
+  fileCount?: number;
+  /** Memories whose `file_path` points at this file or into this module. */
+  memoryCount?: number;
 }
 
 export interface GraphEdge {
@@ -124,6 +132,8 @@ export interface GraphEdge {
   semantic: boolean;
   note: string | null;
   layer?: 'memory' | 'code';
+  /** Direction seen from the focused file or folder (code layer only). */
+  flow?: 'out' | 'in';
 }
 
 export interface CodeGraphFile {

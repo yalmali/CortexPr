@@ -288,3 +288,130 @@ fn code_graph_plus_memory_graph_fits_payload_budget() {
         );
     }
 }
+
+fn call_links(store: &Store, pid: &str) -> Vec<(String, String)> {
+    code_graph_data(store, pid)
+        .unwrap()
+        .edges
+        .iter()
+        .filter(|e| e.calls > 0)
+        .map(|e| {
+            (
+                e.source.trim_start_matches("code:").to_string(),
+                e.target.trim_start_matches("code:").to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn calls_never_link_files_of_different_languages() {
+    let (_dir, store, pid, ws) = store_with_project();
+    std::fs::write(
+        ws.join("src/helpers.ts"),
+        "export function clampValue(n) { return n; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn go() -> i32 { clampValue(1) }\n",
+    )
+    .unwrap();
+    store.index_code(&pid).unwrap();
+    assert_eq!(call_links(&store, &pid), vec![]);
+}
+
+#[test]
+fn ambiguous_and_common_names_do_not_invent_links() {
+    let (_dir, store, pid, ws) = store_with_project();
+    // `setup` exists in both files and `get` is also a standard method name.
+    std::fs::write(
+        ws.join("src/a.rs"),
+        "pub fn setup() {}\npub fn get() {}\npub fn only_in_a() {}\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("src/b.rs"), "pub fn setup() {}\n").unwrap();
+    std::fs::write(
+        ws.join("src/caller.rs"),
+        "pub fn run_it(map: M) { setup(); map.get(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("src/clear.rs"),
+        "pub fn use_it() { only_in_a(); }\n",
+    )
+    .unwrap();
+    // An import settles which `setup` is meant.
+    std::fs::write(
+        ws.join("src/imports.rs"),
+        "use crate::b::setup;\npub fn boot() { setup(); }\n",
+    )
+    .unwrap();
+    store.index_code(&pid).unwrap();
+    assert_eq!(
+        call_links(&store, &pid),
+        vec![
+            ("src/imports.rs".to_string(), "src/b.rs".to_string()),
+            ("src/clear.rs".to_string(), "src/a.rs".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn a_files_own_function_wins_over_the_same_name_elsewhere() {
+    let (_dir, store, pid, ws) = store_with_project();
+    std::fs::create_dir_all(ws.join("tests")).unwrap();
+    std::fs::write(ws.join("tests/one.rs"), "fn fixture() {}\n").unwrap();
+    std::fs::write(
+        ws.join("tests/two.rs"),
+        "fn fixture() {}\nfn case() { fixture(); }\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("src/lib.rs"), "pub fn live() { fixture(); }\n").unwrap();
+    store.index_code(&pid).unwrap();
+    assert_eq!(call_links(&store, &pid), vec![]);
+}
+
+#[test]
+fn python_stubs_and_test_paths_follow_the_same_resolution_rules() {
+    let (_dir, store, pid, ws) = store_with_project();
+    std::fs::write(ws.join("src/stub.pyi"), "def pick_name() -> str: ...\n").unwrap();
+    std::fs::write(
+        ws.join("src/main.py"),
+        "def run():\n    return pick_name()\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("src/foo_test.rs"), "pub fn only_in_test_fn() {}\n").unwrap();
+    std::fs::write(
+        ws.join("src/caller.rs"),
+        "pub fn go() { only_in_test_fn(); }\n",
+    )
+    .unwrap();
+    store.index_code(&pid).unwrap();
+    assert_eq!(
+        call_links(&store, &pid),
+        vec![("src/main.py".to_string(), "src/stub.pyi".to_string())]
+    );
+}
+
+#[test]
+fn links_survive_an_edit_that_moves_the_target_symbol() {
+    let (_dir, store, pid, ws) = store_with_project();
+    std::fs::write(ws.join("src/target.rs"), "pub fn rare_name() {}\n").unwrap();
+    std::fs::write(
+        ws.join("src/caller.rs"),
+        "pub fn caller() { rare_name(); }\n",
+    )
+    .unwrap();
+    store.index_code(&pid).unwrap();
+    let before = call_links(&store, &pid);
+    assert_eq!(before.len(), 1);
+    std::fs::write(
+        ws.join("src/target.rs"),
+        "// a new first line moves the symbol\npub fn rare_name() {}\n",
+    )
+    .unwrap();
+    let report = store.index_code(&pid).unwrap();
+    assert_eq!(report.indexed_files, 1);
+    assert_eq!(call_links(&store, &pid), before);
+}
