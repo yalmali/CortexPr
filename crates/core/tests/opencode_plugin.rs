@@ -20,7 +20,7 @@ fn repo_plugin_path() -> PathBuf {
 #[test]
 fn embedded_plugin_is_hash_pinned_and_installs_privately() {
     verify_embedded_plugin().unwrap();
-    assert_eq!(OPENCODE_PLUGIN_VERSION, "0.3.2");
+    assert_eq!(OPENCODE_PLUGIN_VERSION, "0.3.4");
     assert_eq!(
         sha256_hex(OPENCODE_PLUGIN_SOURCE.as_bytes()),
         OPENCODE_PLUGIN_SHA256

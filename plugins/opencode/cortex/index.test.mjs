@@ -4,8 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import {
+  buildCard,
   cortexDbPath,
   normalizeProjectPath,
+  MAX_CARD_CHARS,
   PLUGIN_VERSION,
   readCortexState,
   setupCortexPlugin,
@@ -70,7 +72,21 @@ test("registers no execute.before hook (dead branch removed)", async () => {
 });
 
 test("plugin version bumped", () => {
-  assert.equal(PLUGIN_VERSION, "0.3.2");
+  assert.equal(PLUGIN_VERSION, "0.3.4");
+});
+
+test("card budget keeps reminder and checkpoint while truncating decisions", () => {
+  const decisions = Array.from({ length: 6 }, (_, i) => ({
+    stream: "decisions",
+    seq: i + 1,
+    key: `k${i}`,
+    text: `Long decision text ${i} `.repeat(8),
+  }));
+  const { card, checkpointId } = buildCard({ decisions, checkpointId: "cp_1234567890abcdef" });
+  assert.equal(checkpointId, "cp_1234567890abcdef");
+  assert.ok(card.length <= MAX_CARD_CHARS, `card too long: ${card.length}`);
+  assert.match(card, /Record findings with Cortex remember/);
+  assert.match(card, /Latest checkpoint: cp_1234567890abcdef/);
 });
 
 test("Windows project paths normalize case, slashes and verbatim prefixes", () => {
@@ -184,6 +200,7 @@ test("reads the project despite path style and retries a failed instruction writ
     }
     assert.equal(attempts, 4);
     assert.match(latest, /Keep the newer decision/);
+    assert.match(latest, /Record findings with Cortex remember as you work/);
     dispose();
   } finally {
     if (previousHome === undefined) delete process.env.CORTEX_HOME;

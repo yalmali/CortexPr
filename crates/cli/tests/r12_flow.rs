@@ -112,6 +112,13 @@ fn cli_integrate_apply_preview_revoke_supports_all_hosts() {
         assert_eq!(applied["applied"], true, "{applied}");
         assert_eq!(applied["target"], target, "{applied}");
         assert_eq!(applied["changed"], true, "{applied}");
+        let agents_md = iso.repo.join("AGENTS.md");
+        let claude_md = iso.repo.join("CLAUDE.md");
+        for f in [&agents_md, &claude_md] {
+            let text = fs::read_to_string(f).unwrap_or_else(|e| panic!("{f:?}: {e}"));
+            assert!(text.contains("cortex:instructions:start"), "{text}");
+            assert!(text.contains("do not wait to be asked"), "{text}");
+        }
         let config_path = PathBuf::from(applied["configPath"].as_str().unwrap());
         assert!(config_path.is_file(), "{config_path:?} missing");
         let merged = fs::read_to_string(&config_path).unwrap();
@@ -144,6 +151,8 @@ fn cli_integrate_apply_preview_revoke_supports_all_hosts() {
         );
         assert_eq!(revoked["target"], target, "{revoked}");
         assert_eq!(revoked["changed"], true, "{revoked}");
+        assert!(!agents_md.exists(), "block-only AGENTS.md removed");
+        assert!(!claude_md.exists(), "block-only CLAUDE.md removed");
         let after = fs::read_to_string(&config_path).unwrap();
         match target {
             "claude-code" => {

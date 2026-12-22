@@ -77,7 +77,8 @@ export const api = {
   seedDemo: () => call<Project>('seed_demo'),
 
   overview: (project: string) => call<Overview>('overview', { project }),
-  graph: (project: string) => call<GraphData>('graph', { project }),
+  graph: (project: string, includeCode = true) =>
+    call<GraphData>('graph', { project, includeCode }),
   nodeDetail: (project: string, id: string) =>
     call<NodeDetail>('node_detail', { project, id }),
 
@@ -118,13 +119,13 @@ export const api = {
   hygieneScan: (project: string) => call<HygieneReport>('hygiene_scan', { project }),
   hygieneClean: (project: string) => call<CleanOutcome>('hygiene_clean', { project }),
 
-  integrations: () => call<IntegrationInfo[]>('integrations'),
-  integrationPreview: (target: string) =>
-    call<IntegrationPreview>('integration_preview', { target }),
-  integrationApply: (target: string) =>
-    call<ApplyOutcome>('integration_apply', { target }),
-  integrationRevoke: (target: string) =>
-    call<ApplyOutcome>('integration_revoke', { target }),
+  integrations: (project?: string) => call<IntegrationInfo[]>('integrations', { project }),
+  integrationPreview: (target: string, project?: string) =>
+    call<IntegrationPreview>('integration_preview', { target, project }),
+  integrationApply: (target: string, project?: string) =>
+    call<ApplyOutcome>('integration_apply', { target, project }),
+  integrationRevoke: (target: string, project?: string) =>
+    call<ApplyOutcome>('integration_revoke', { target, project }),
   skillText: () => call<string>('skill_text'),
 
   // Phase 3: settings, skills, code brain, savings, extensions

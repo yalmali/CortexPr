@@ -2,7 +2,7 @@
 //! local daemon / web client). Keeping them in core makes the graph layout,
 //! detail view and search behavior unit-testable without a webview.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -84,7 +84,66 @@ pub struct GraphData {
     pub total: usize,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    /// Indexed source-file layer (file-level nodes and aggregated file edges).
+    #[serde(default)]
+    pub code: CodeGraphData,
 }
+
+/// One indexed source file in the Brain Map code layer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeGraphFile {
+    /// Synthetic node id (`code:<path>`), never colliding with memory node ids.
+    pub id: String,
+    pub path: String,
+    pub lang: String,
+    pub lines: i64,
+    pub tokens: i64,
+    pub symbols: i64,
+    pub degree: u32,
+    pub pos: [f32; 3],
+}
+
+/// File-to-file edge aggregated from symbol calls and relative imports.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeGraphEdge {
+    pub source: String,
+    pub target: String,
+    /// Number of cross-file call references.
+    pub calls: u32,
+    /// Number of resolved relative/module imports.
+    pub imports: u32,
+    /// Normalised 0.2..=1.0 strength used by the renderer.
+    pub weight: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeGraphData {
+    pub files: Vec<CodeGraphFile>,
+    pub edges: Vec<CodeGraphEdge>,
+    pub total_files: usize,
+    pub shown_files: usize,
+    pub total_symbols: usize,
+    /// Aggregated file-to-file edges before the display cap.
+    pub total_edges: usize,
+    pub shown_edges: usize,
+    /// Raw symbol-level edges stored by the code index (calls + imports).
+    pub raw_edges: usize,
+}
+
+/// Upper bounds for the Brain Map code layer. Memory nodes and code nodes have
+/// independent caps so a huge indexed repository cannot hide the memory graph.
+pub const CODE_GRAPH_MAX_FILES: usize = 2_000;
+pub const CODE_GRAPH_MAX_EDGES: usize = 4_000;
+
+/// Hard ceiling for the serialized `graph_data` payload (memory graph + code
+/// layer). When both layers are near their caps, the code layer is trimmed
+/// deterministically (edges first, then files) and reports `shownFiles` /
+/// `shownEdges` against the true totals; the memory graph is never trimmed
+/// below its own existing cap.
+pub const GRAPH_PAYLOAD_BUDGET_BYTES: usize = 1_500_000;
 
 /// Upper bound for nodes in one brain-map payload. The renderer draws an
 /// instanced scene, so a bounded, explicitly reported view keeps the JSON
@@ -127,6 +186,16 @@ pub fn brain_position(id: &str, kind: NodeKind) -> [f32; 3] {
 }
 
 pub fn graph_data(store: &Store, project_id: &str) -> Result<GraphData> {
+    graph_data_with_code(store, project_id, true)
+}
+
+/// Like [`graph_data`], with an opt-out for the code layer so hosts showing
+/// only the memory graph do not pay for the code queries/serialization.
+pub fn graph_data_with_code(
+    store: &Store,
+    project_id: &str,
+    include_code: bool,
+) -> Result<GraphData> {
     store.require_project(project_id)?;
     // Light rows only: the old path loaded every node's full `content` and
     // `meta` (a 25k-node project serialized megabytes of memory text into the
@@ -275,12 +344,433 @@ pub fn graph_data(store: &Store, project_id: &str) -> Result<GraphData> {
         });
         graph_edges.truncate(max_edges);
     }
-    Ok(GraphData {
+    let code = if include_code {
+        code_graph_data(store, project_id)?
+    } else {
+        CodeGraphData::default()
+    };
+    let mut graph = GraphData {
         shown: graph_nodes.len(),
         total,
         nodes: graph_nodes,
         edges: graph_edges,
+        code,
+    };
+    trim_graph_to_budget(&mut graph);
+    Ok(graph)
+}
+
+fn recompute_code_degrees(code: &mut CodeGraphData) {
+    let mut degrees: HashMap<String, u32> = HashMap::new();
+    for edge in &code.edges {
+        for id in [&edge.source, &edge.target] {
+            *degrees.entry(id.clone()).or_insert(0) += 1;
+        }
+    }
+    for file in &mut code.files {
+        file.degree = degrees.get(&file.id).copied().unwrap_or(0);
+    }
+}
+
+fn recompute_memory_degrees(graph: &mut GraphData) {
+    let mut degrees: HashMap<String, u32> = HashMap::new();
+    for edge in &graph.edges {
+        for id in [&edge.source, &edge.target] {
+            *degrees.entry(id.clone()).or_insert(0) += 1;
+        }
+    }
+    for node in &mut graph.nodes {
+        node.degree = degrees.get(&node.id).copied().unwrap_or(0);
+    }
+}
+
+/// Hard serialized-payload ceiling: trim the code layer first (edges, then
+/// files), then memory edges (strongest explicit/weighted first), then lowest
+/// priority memory nodes. `total` counts always stay truthful; `shown`/degree
+/// reflect what is actually in the payload.
+fn trim_graph_to_budget(graph: &mut GraphData) {
+    let mut memory_edges_sorted = false;
+    while serde_json::to_vec(graph)
+        .map(|bytes| bytes.len() > GRAPH_PAYLOAD_BUDGET_BYTES)
+        .unwrap_or(false)
+    {
+        if !graph.code.edges.is_empty() {
+            let keep = graph.code.edges.len() * 3 / 4;
+            graph.code.edges.truncate(keep);
+            graph.code.shown_edges = graph.code.edges.len();
+            recompute_code_degrees(&mut graph.code);
+            continue;
+        }
+        if !graph.code.files.is_empty() {
+            let keep = graph.code.files.len() * 3 / 4;
+            graph.code.files.truncate(keep);
+            graph.code.shown_files = graph.code.files.len();
+            let shown: HashSet<String> = graph
+                .code
+                .files
+                .iter()
+                .map(|file| file.id.clone())
+                .collect();
+            graph
+                .code
+                .edges
+                .retain(|edge| shown.contains(&edge.source) && shown.contains(&edge.target));
+            graph.code.shown_edges = graph.code.edges.len();
+            recompute_code_degrees(&mut graph.code);
+            continue;
+        }
+        if !graph.edges.is_empty() {
+            if !memory_edges_sorted {
+                graph.edges.sort_by(|a, b| {
+                    a.semantic
+                        .cmp(&b.semantic)
+                        .then_with(|| {
+                            b.weight
+                                .partial_cmp(&a.weight)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                memory_edges_sorted = true;
+            }
+            let keep = graph.edges.len() * 3 / 4;
+            graph.edges.truncate(keep);
+            recompute_memory_degrees(graph);
+            continue;
+        }
+        if !graph.nodes.is_empty() {
+            let keep = graph.nodes.len() * 3 / 4;
+            graph.nodes.truncate(keep);
+            graph.shown = graph.nodes.len();
+            let shown: HashSet<String> = graph.nodes.iter().map(|node| node.id.clone()).collect();
+            graph
+                .edges
+                .retain(|edge| shown.contains(&edge.source) && shown.contains(&edge.target));
+            recompute_memory_degrees(graph);
+            continue;
+        }
+        break;
+    }
+}
+
+/// File-level code graph for the Brain Map. Reads only indexed rows (no file
+/// system walk): every indexed file becomes a node, symbol calls are rolled up
+/// to their defining files, and relative JS/TS plus Rust module imports are
+/// resolved to target files. Raw symbol-level edges remain in SQLite; this
+/// presentation layer is bounded and reports shown/total counts explicitly.
+pub fn code_graph_data(store: &Store, project_id: &str) -> Result<CodeGraphData> {
+    store.require_project(project_id)?;
+    let conn = store.conn();
+    let total_files: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM code_files WHERE project_id = ?1",
+        rusqlite::params![project_id],
+        |r| r.get(0),
+    )?;
+    let total_symbols: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM code_symbols WHERE project_id = ?1",
+        rusqlite::params![project_id],
+        |r| r.get(0),
+    )?;
+    let raw_edges: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM code_edges WHERE project_id = ?1",
+        rusqlite::params![project_id],
+        |r| r.get(0),
+    )?;
+
+    // All indexed paths are used to resolve edges so `totalEdges` reflects the
+    // whole project even when only the top files fit the display cap.
+    let all_paths: HashSet<String> = {
+        let mut stmt = conn.prepare("SELECT path FROM code_files WHERE project_id = ?1")?;
+        let rows = stmt.query_map(rusqlite::params![project_id], |r| r.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        out
+    };
+
+    let mut file_rows: Vec<(String, String, i64, i64, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT path, lang, lines, tokens, symbols_count
+             FROM code_files WHERE project_id = ?1
+             ORDER BY lines DESC, symbols_count DESC, path LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![project_id, CODE_GRAPH_MAX_FILES as i64],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+
+    let mut files: Vec<CodeGraphFile> = file_rows
+        .drain(..)
+        .map(|(path, lang, lines, tokens, symbols)| {
+            let id = format!("code:{path}");
+            let pos = brain_position(&id, crate::model::NodeKind::File);
+            CodeGraphFile {
+                id,
+                path,
+                lang,
+                lines,
+                tokens,
+                symbols,
+                degree: 0,
+                pos,
+            }
+        })
+        .collect();
+    let index: HashMap<String, usize> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.path.clone(), i))
+        .collect();
+
+    let mut agg: BTreeMap<(String, String), (u32, u32)> = BTreeMap::new();
+    // Cross-file calls: resolve the target symbol to its defining file.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT e.file_path, s.file_path, COUNT(*)
+             FROM code_edges e
+             JOIN code_symbols s ON s.project_id = e.project_id AND s.id = e.to_symbol
+             WHERE e.project_id = ?1 AND e.relation = 'calls' AND e.file_path <> s.file_path
+             GROUP BY e.file_path, s.file_path",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![project_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (src, dst, count) = row?;
+            if !all_paths.contains(&src) || !all_paths.contains(&dst) {
+                continue;
+            }
+            let entry = agg.entry((src, dst)).or_insert((0, 0));
+            entry.0 = entry
+                .0
+                .saturating_add(count.clamp(0, u32::MAX as i64) as u32);
+        }
+    }
+    // Imports: only deterministic, resolvable module specifiers become edges.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT file_path, to_name FROM code_edges
+             WHERE project_id = ?1 AND relation = 'imports'",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![project_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (src, spec) = row?;
+            if !all_paths.contains(&src) {
+                continue;
+            }
+            let Some(dst) = resolve_code_import(&all_paths, &src, &spec) else {
+                continue;
+            };
+            if dst == src || !all_paths.contains(&dst) {
+                continue;
+            }
+            let entry = agg.entry((src, dst)).or_insert((0, 0));
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+
+    let total_edges = agg.len();
+    // Degree reflects every aggregated file edge touching a visible file
+    // across the whole indexed project (before file/edge display caps).
+    for (source, target) in agg.keys() {
+        if let Some(&i) = index.get(source) {
+            files[i].degree = files[i].degree.saturating_add(1);
+        }
+        if let Some(&i) = index.get(target) {
+            files[i].degree = files[i].degree.saturating_add(1);
+        }
+    }
+    let mut pairs: Vec<(String, String, u32, u32)> = agg
+        .into_iter()
+        .filter(|((source, target), _)| index.contains_key(source) && index.contains_key(target))
+        .map(|((source, target), (calls, imports))| (source, target, calls, imports))
+        .collect();
+    pairs.sort_by(|a, b| {
+        (b.2 + b.3)
+            .cmp(&(a.2 + a.3))
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let max_count = pairs
+        .first()
+        .map(|(_, _, calls, imports)| (*calls + *imports).max(1) as f64)
+        .unwrap_or(1.0);
+    pairs.truncate(CODE_GRAPH_MAX_EDGES);
+    let mut edges = Vec::with_capacity(pairs.len());
+    for (source, target, calls, imports) in pairs {
+        let count = (calls + imports).max(1) as f64;
+        let weight = ((1.0 + count.ln()) / (1.0 + max_count.ln())).clamp(0.2, 1.0);
+        edges.push(CodeGraphEdge {
+            source: format!("code:{source}"),
+            target: format!("code:{target}"),
+            calls,
+            imports,
+            weight,
+        });
+    }
+
+    Ok(CodeGraphData {
+        shown_files: files.len(),
+        files,
+        total_files: total_files.max(0) as usize,
+        total_symbols: total_symbols.max(0) as usize,
+        total_edges,
+        shown_edges: edges.len(),
+        raw_edges: raw_edges.max(0) as usize,
+        edges,
     })
+}
+
+fn lexical_join(base_dir: &str, spec: &str) -> Option<String> {
+    let mut parts: Vec<&str> = if base_dir.is_empty() {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for seg in spec.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Find the crate `src` root of a Rust source path and its path inside `src`.
+fn rust_src_root(source_path: &str) -> Option<(&str, &str)> {
+    if let Some(pos) = source_path.find("/src/") {
+        Some((&source_path[..pos + 4], &source_path[pos + 5..]))
+    } else if let Some(rest) = source_path.strip_prefix("src/") {
+        Some(("src", rest))
+    } else {
+        None
+    }
+}
+
+/// Module path represented by a file relative to `src` (e.g. `foo/bar.rs` ->
+/// `["foo", "bar"]`, `foo/mod.rs` -> `["foo"]`, `lib.rs` -> `[]`).
+fn rust_module_path(rel_in_src: &str) -> Vec<String> {
+    let mut parts: Vec<String> = rel_in_src
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let Some(file) = parts.pop() else {
+        return Vec::new();
+    };
+    let stem = file.strip_suffix(".rs").unwrap_or(&file);
+    if stem != "mod" && stem != "lib" && stem != "main" {
+        parts.push(stem.to_string());
+    }
+    parts
+}
+
+fn rust_module_file(
+    files: &HashSet<String>,
+    src_root: &str,
+    module_parts: &[String],
+) -> Option<String> {
+    if module_parts.is_empty() {
+        return None;
+    }
+    let joined = module_parts.join("/");
+    let direct = format!("{src_root}/{joined}.rs");
+    if files.contains(&direct) {
+        return Some(direct);
+    }
+    let mod_rs = format!("{src_root}/{joined}/mod.rs");
+    if files.contains(&mod_rs) {
+        return Some(mod_rs);
+    }
+    None
+}
+
+fn resolve_rust_import(files: &HashSet<String>, source_path: &str, spec: &str) -> Option<String> {
+    let (src_root, rel) = rust_src_root(source_path)?;
+    let source_mod = rust_module_path(rel);
+    let (base, rest): (Vec<String>, &str) = if let Some(r) = spec.strip_prefix("crate::") {
+        (Vec::new(), r)
+    } else if let Some(r) = spec.strip_prefix("self::") {
+        (source_mod, r)
+    } else {
+        let mut r = spec;
+        let mut base = source_mod;
+        let mut matched = false;
+        while let Some(next) = r.strip_prefix("super::") {
+            matched = true;
+            base.pop()?;
+            r = next;
+        }
+        if !matched {
+            return None;
+        }
+        (base, r)
+    };
+    let segs: Vec<&str> = rest
+        .split("::")
+        .filter(|s| !s.is_empty() && !s.contains('<'))
+        .collect();
+    if segs.is_empty() {
+        return None;
+    }
+    // Try the full path first, then progressively shorter module prefixes:
+    // `crate::error::Result` resolves through `src/error.rs`, while
+    // `crate::foo::bar::Thing` resolves through `src/foo/bar.rs`.
+    for take in (1..=segs.len()).rev() {
+        let mut candidate = base.clone();
+        candidate.extend(segs[..take].iter().map(|s| s.to_string()));
+        if let Some(hit) = rust_module_file(files, src_root, &candidate) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn resolve_code_import(files: &HashSet<String>, source_path: &str, spec: &str) -> Option<String> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.len() > 200 {
+        return None;
+    }
+    if spec.starts_with('.') {
+        let base_dir = source_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let joined = lexical_join(base_dir, spec)?;
+        let mut candidates = vec![joined.clone()];
+        for ext in ["ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "css"] {
+            candidates.push(format!("{joined}.{ext}"));
+        }
+        for idx in ["index.ts", "index.tsx", "index.js", "index.jsx"] {
+            candidates.push(format!("{joined}/{idx}"));
+        }
+        return candidates.into_iter().find(|c| files.contains(c));
+    }
+    if spec.starts_with("crate::") || spec.starts_with("self::") || spec.starts_with("super::") {
+        return resolve_rust_import(files, source_path, spec);
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

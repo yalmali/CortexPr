@@ -132,6 +132,7 @@ const STATUS_TONE: Record<string, Tone> = {
   done: 'success',
   retrieved: 'cyan',
   derived: 'cyan',
+  indexed: 'cyan',
   current: 'info',
   accepted: 'violet',
   in_progress: 'violet',
@@ -169,6 +170,23 @@ export function regionColor(region: string): string {
   return REGION_COLOR[region as Region] ?? '#8b94b0';
 }
 
+/** File-node colours by indexed language (matches Code Graph conventions). */
+export const LANG_COLOR: Record<string, string> = {
+  rust: '#fb923c',
+  typescript: '#38bdf8',
+  tsx: '#22d3ee',
+  'javascript': '#facc15',
+  python: '#4ade80',
+  markdown: '#f472b6',
+  json: '#94a3b8',
+  toml: '#a78bfa',
+  css: '#f472b6',
+};
+
+export function langColor(lang: string): string {
+  return LANG_COLOR[lang.toLowerCase()] ?? '#a78bfa';
+}
+
 /** Edge colours by explicit relation; semantic edges use a faint indigo. */
 export const RELATION_COLOR: Record<string, string> = {
   supports: '#34d399',
@@ -183,6 +201,8 @@ export const RELATION_COLOR: Record<string, string> = {
   dead_end_for: '#f43f5e',
   touches: '#38bdf8',
   similar_to: '#4f7cff',
+  calls: '#38bdf8',
+  imports: '#a78bfa',
 };
 
 export function relationColor(relation: string): string {

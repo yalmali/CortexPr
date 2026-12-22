@@ -299,7 +299,9 @@ pub fn project_for_dir(store: &Store, cwd: &Path) -> Result<Option<crate::model:
     Ok(best.map(|(_, p)| p))
 }
 
-/// Short project brief for session start. `None` when there is nothing useful.
+/// Short project brief for session start. Returns `None` when the directory
+/// has no git repo, registered project or indexed skills; a registered project
+/// always gets the capture-reminder brief even before its first memory exists.
 pub fn session_start_context(store: &Store, cwd: &Path) -> Result<Option<String>> {
     Ok(session_start_context_labeled(store, cwd)?.0)
 }
@@ -348,10 +350,12 @@ fn session_start_context_labeled(
             }
             true
         };
-        useful |= section(NodeKind::Decision, "decisions", 5, &mut out);
-        useful |= section(NodeKind::DeadEnd, "dead ends (do not retry)", 3, &mut out);
-        useful |= section(NodeKind::Task, "open tasks", 3, &mut out);
+        out.push_str("- Record durable findings with Cortex MCP `remember` as you work (capture != belief; secrets redacted); finish with `task` action=finish.\n");
+        let _ = section(NodeKind::Decision, "decisions", 5, &mut out);
+        let _ = section(NodeKind::DeadEnd, "dead ends (do not retry)", 3, &mut out);
+        let _ = section(NodeKind::Task, "open tasks", 3, &mut out);
         out.push_str("- Search more with Cortex MCP `search` / `context_pack` instead of re-reading files.\n");
+        useful = true;
     }
     let skills = store.list_skills(true).map(|s| s.len()).unwrap_or(0);
     if skills > 0 {

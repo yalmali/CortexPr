@@ -1,4 +1,4 @@
-# Cortex OpenCode plugin v0.3.2
+# Cortex OpenCode plugin v0.3.4
 
 A context card is deduplicated after a successful host write. If the host write fails, the next context hook can retry the same card.
 
@@ -29,8 +29,9 @@ Removing it: `cortex integrate opencode --revoke --plugin` (also removes config/
   `~/Library/Application Support/cortex` → `~/.local/share/cortex`; with no home
   directory the plugin fails open.
 - On `session.hook("context")` puts a keyed persistent instruction entry
-  `cortex.state` only when it changed: active rolling decisions + latest checkpoint
-  id, ≤380 chars (≤100 chars/4 tokens).
+  `cortex.state` only when it changed: a one-line reminder to record findings with
+  `remember` (capture != belief), active rolling decisions + latest checkpoint id,
+  ≤380 chars (≤100 chars/4 tokens).
 - On `session.hook("compaction")` re-asserts the same keyed entry (updates rarely)
   and never overrides `event.result` or the summary.
 - On `tool.hook("execute.after")` appends one factual hint with the latest valid

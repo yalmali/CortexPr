@@ -21,6 +21,91 @@ pub const SKILL_MD: &str = include_str!("../../../skills/cortex/SKILL.md");
 pub const CORTEX_SKILL_NAME: &str = "cortex";
 pub const MCP_SERVER_NAME: &str = "cortex";
 
+/// Managed project instruction block written to `AGENTS.md` and `CLAUDE.md`
+/// by `cortex integrate <host> --apply`. Everything outside the markers stays
+/// untouched; re-applying replaces only the block (idempotent).
+pub const INSTRUCTIONS_START: &str = "<!-- cortex:instructions:start -->";
+pub const INSTRUCTIONS_END: &str = "<!-- cortex:instructions:end -->";
+pub const PROJECT_INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+pub const INSTRUCTION_BLOCK_BODY: &str = "## Cortex project memory\n\nStart with Cortex `task` action=start or `context_pack`. Record durable findings as you work with `remember` (decisions, facts, dead ends, tasks; include `file_path` and evidence) - do not wait to be asked. Capture is not belief: unverified candidates use `capture:true`; verified needs evidence; never store secrets. Checkpoint before risky edits and verify after checks; finish with `task` action=finish.";
+
+pub fn managed_instruction_block() -> String {
+    format!("{INSTRUCTIONS_START}\n{INSTRUCTION_BLOCK_BODY}\n{INSTRUCTIONS_END}")
+}
+
+/// Locate the single managed Cortex block. Refuses dangling, reversed and
+/// duplicate markers instead of guessing where the user's text ends.
+fn instruction_block_bounds(existing: &str) -> Result<Option<(usize, usize)>> {
+    let starts: Vec<usize> = existing
+        .match_indices(INSTRUCTIONS_START)
+        .map(|(i, _)| i)
+        .collect();
+    let ends: Vec<usize> = existing
+        .match_indices(INSTRUCTIONS_END)
+        .map(|(i, _)| i)
+        .collect();
+    match (starts.len(), ends.len()) {
+        (0, 0) => Ok(None),
+        (0, _) => Err(CortexError::Config(
+            "instruction file has a Cortex end marker without a start marker; fix it manually"
+                .into(),
+        )),
+        (_, 0) => Err(CortexError::Config(
+            "instruction file has a Cortex start marker without an end marker; fix it manually"
+                .into(),
+        )),
+        (1, 1) => {
+            let start = starts[0];
+            let end = ends[0];
+            if end < start {
+                return Err(CortexError::Config(
+                    "instruction file has a Cortex end marker before its start marker; fix it manually"
+                        .into(),
+                ));
+            }
+            Ok(Some((start, end + INSTRUCTIONS_END.len())))
+        }
+        _ => Err(CortexError::Config(
+            "instruction file has duplicate Cortex instruction markers; keep exactly one managed block and fix it manually"
+                .into(),
+        )),
+    }
+}
+
+/// Insert or refresh the managed Cortex block in a Markdown instruction file.
+/// Refuses dangling/duplicate markers instead of guessing where the user's text ends.
+pub fn merge_instruction_text(existing: &str, block: &str) -> Result<(bool, String)> {
+    if let Some((start, end)) = instruction_block_bounds(existing)? {
+        let out = format!("{}{}{}", &existing[..start], block, &existing[end..]);
+        return Ok((out != existing, out));
+    }
+    let trimmed = existing.trim_end();
+    let out = if trimmed.is_empty() {
+        format!("{block}\n")
+    } else {
+        format!("{trimmed}\n\n{block}\n")
+    };
+    Ok((true, out))
+}
+
+/// Remove the managed Cortex block, preserving user content. Returns
+/// `(changed, text)`; an empty result means the caller may delete the file.
+pub fn remove_instruction_text(existing: &str) -> Result<(bool, String)> {
+    let Some((start, end)) = instruction_block_bounds(existing)? else {
+        return Ok((false, existing.to_string()));
+    };
+    let before = existing[..start].trim_end_matches(['\n', '\r']);
+    let after = existing[end..].trim_start_matches(['\n', '\r']);
+    let after_trimmed = after.trim_end_matches(['\n', '\r']);
+    let out = match (before.is_empty(), after_trimmed.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => format!("{after_trimmed}\n"),
+        (false, true) => format!("{before}\n"),
+        (false, false) => format!("{before}\n\n{after_trimmed}\n"),
+    };
+    Ok((true, out))
+}
+
 #[derive(Debug, Clone)]
 pub struct IntegrationPaths {
     pub config_root: PathBuf,
@@ -2133,10 +2218,10 @@ fn opencode_status(paths: &IntegrationPaths) -> (IntegrationInfo, Option<String>
         skill_path: Some(skill_path.display().to_string()),
         skill_installed,
         can_apply: true,
-        instructions: "Adds the local `cortex` MCP server (Code Mode friendly) and the compact `cortex` skill to your OpenCode config. Creates a backup before editing; comments and other settings are preserved.".into(),
+        instructions: "Adds the local `cortex` MCP server (Code Mode friendly), the compact `cortex` skill, and managed capture-reminder blocks in the project's AGENTS.md/CLAUDE.md (when a project is bound). Creates backups before editing; comments and other settings are preserved.".into(),
         snippet,
         preview: None,
-        apply_hint: Some("One-click apply writes the entry and skill (with backup).".into()),
+        apply_hint: Some("One-click apply writes the entry, skill and project instruction blocks (with backups).".into()),
     };
     (info, Some(existing))
 }
@@ -2341,7 +2426,7 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
             skill_installed: claude_skill.exists(),
             can_apply: true,
             instructions: format!(
-                "One-click apply writes mcpServers.cortex to {} and installs the bundled skill at {}. Manual alternative: run the command below, then create the skill directory if desired: {claude_skill_cmd}",
+                "One-click apply writes mcpServers.cortex to {}, installs the bundled skill at {}, and updates managed capture-reminder blocks in the project's AGENTS.md/CLAUDE.md (when a project is bound). Manual alternative: run the command below, then create the skill directory if desired: {claude_skill_cmd}",
                 claude_cfg.display(),
                 claude_skill.display()
             ),
@@ -2363,13 +2448,13 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
             skill_installed: false,
             can_apply: true,
             instructions: format!(
-                "One-click apply merges the `cortex` entry under mcpServers in {}. Cursor will start `cortex mcp` in the project workspace.",
+                "One-click apply merges the `cortex` entry under mcpServers in {}, and updates managed capture-reminder blocks in the project's AGENTS.md/CLAUDE.md (when a project is bound). Cursor will start `cortex mcp` in the project workspace.",
                 cursor_cfg.display()
             ),
             snippet: cursor_snippet,
             preview: Some("MCP config:".into()),
             apply_hint: Some(format!(
-                "One-click apply writes mcpServers.cortex to {} with a backup.",
+                "One-click apply writes mcpServers.cortex to {} with a backup and updates project AGENTS.md/CLAUDE.md reminder blocks.",
                 cursor_cfg.display()
             )),
         },
@@ -2384,13 +2469,13 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
             skill_installed: false,
             can_apply: true,
             instructions: format!(
-                "One-click apply merges [mcp_servers.cortex] into {} (Codex supports stdio MCP servers).",
+                "One-click apply merges [mcp_servers.cortex] into {} (Codex supports stdio MCP servers) and updates managed capture-reminder blocks in the project's AGENTS.md/CLAUDE.md (when a project is bound).",
                 codex_cfg.display()
             ),
             snippet: codex_snippet,
             preview: Some("TOML config:".into()),
             apply_hint: Some(format!(
-                "One-click apply writes [mcp_servers.cortex] to {} with a backup.",
+                "One-click apply writes [mcp_servers.cortex] to {} with a backup and updates project AGENTS.md/CLAUDE.md reminder blocks.",
                 codex_cfg.display()
             )),
         },
@@ -2402,6 +2487,329 @@ pub fn integration_infos(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
     let mut out = vec![open];
     out.extend(other_targets(paths));
     out
+}
+
+/// Snapshot files before a multi-file integration write so an error anywhere
+/// in the operation restores every previously touched file (best effort on
+/// disk-full rollback, atomic replace for restores). Backups created along the
+/// way are harmless and intentionally kept.
+struct RollbackFiles {
+    entries: Vec<(PathBuf, Option<Vec<u8>>, Option<i64>)>,
+    committed: bool,
+}
+
+impl RollbackFiles {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn track(&mut self, path: &Path) -> Result<()> {
+        if self.entries.iter().any(|(p, _, _)| p == path) {
+            return Ok(());
+        }
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                let bytes = fs::read(path)?;
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    Some((meta.permissions().mode() & 0o777) as i64)
+                };
+                #[cfg(not(unix))]
+                let mode = {
+                    let _ = &meta;
+                    None
+                };
+                self.entries.push((path.to_path_buf(), Some(bytes), mode));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(CortexError::security(format!(
+                    "refusing to modify symlink {}",
+                    path.display()
+                )));
+            }
+            Ok(_) => {
+                return Err(CortexError::Config(format!(
+                    "{} exists but is not a regular file",
+                    path.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.entries.push((path.to_path_buf(), None, None));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    fn track_instruction_files(&mut self, paths: &IntegrationPaths) -> Result<()> {
+        if let Some(root) = &paths.project_root {
+            for name in PROJECT_INSTRUCTION_FILES {
+                self.track(&root.join(name))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RollbackFiles {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for (path, before, mode) in self.entries.iter().rev() {
+            match before {
+                Some(bytes) => {
+                    let _ = crate::config::atomic_replace(path, bytes, *mode);
+                }
+                None => {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct InstructionPreview {
+    notes: Vec<String>,
+    changed: bool,
+    backup_will_be_created: bool,
+}
+
+fn preview_instruction_files(paths: &IntegrationPaths) -> Result<InstructionPreview> {
+    let Some(root) = &paths.project_root else {
+        return Ok(InstructionPreview::default());
+    };
+    let block = managed_instruction_block();
+    let mut preview = InstructionPreview::default();
+    for name in PROJECT_INSTRUCTION_FILES {
+        let path = root.join(name);
+        refuse_symlink_path(&path, "read")?;
+        let current = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(CortexError::Config(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        let (changed, _) = merge_instruction_text(&current, &block)?;
+        if !changed {
+            preview.notes.push(format!(
+                "Cortex instructions already up to date in {}",
+                path.display()
+            ));
+            continue;
+        }
+        preview.changed = true;
+        if !current.trim().is_empty() {
+            preview.backup_will_be_created = true;
+            preview.notes.push(format!(
+                "Update Cortex instructions block in {}",
+                path.display()
+            ));
+        } else {
+            preview
+                .notes
+                .push(format!("Install Cortex instructions in {}", path.display()));
+        }
+    }
+    Ok(preview)
+}
+
+/// Validate project instruction targets before any host config is touched so a
+/// symlinked file or dangling marker cannot leave a half-applied integration.
+fn preflight_instruction_files(paths: &IntegrationPaths, removing: bool) -> Result<()> {
+    let Some(root) = &paths.project_root else {
+        return Ok(());
+    };
+    let block = managed_instruction_block();
+    for name in PROJECT_INSTRUCTION_FILES {
+        let path = root.join(name);
+        refuse_symlink_path(&path, if removing { "remove" } else { "write" })?;
+        match fs::read_to_string(&path) {
+            Ok(current) => {
+                if removing {
+                    remove_instruction_text(&current)?;
+                } else {
+                    merge_instruction_text(&current, &block)?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(CortexError::Config(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write (or refresh) the managed block in the project's `AGENTS.md` and
+/// `CLAUDE.md` so every coding agent sees the capture reminder, even when its
+/// host does not surface MCP server instructions.
+fn apply_instruction_files(paths: &IntegrationPaths) -> Result<(bool, Vec<String>)> {
+    let Some(root) = &paths.project_root else {
+        return Ok((false, Vec::new()));
+    };
+    let _lock = acquire_lock_file(root, ".cortex-instructions.lock")?;
+    // Revalidate every target under the lock before writing anything.
+    preflight_instruction_files(paths, false)?;
+    let block = managed_instruction_block();
+    struct Planned {
+        path: PathBuf,
+        before: Option<String>,
+        after: String,
+        had_user_content: bool,
+        changed: bool,
+        note: String,
+    }
+    let mut plans = Vec::new();
+    for name in PROJECT_INSTRUCTION_FILES {
+        let path = root.join(name);
+        let before = match fs::read_to_string(&path) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(CortexError::Config(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        let existing_text = before.as_deref().unwrap_or("");
+        let had_user_content = before.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let (changed, after) = merge_instruction_text(existing_text, &block)?;
+        let note = if changed {
+            String::new()
+        } else {
+            format!(
+                "Cortex instructions already up to date in {}",
+                path.display()
+            )
+        };
+        plans.push(Planned {
+            path,
+            before,
+            after,
+            had_user_content,
+            changed,
+            note,
+        });
+    }
+    let mut rollback = RollbackFiles::new();
+    for plan in &plans {
+        if plan.changed {
+            rollback.track(&plan.path)?;
+        }
+    }
+    let mut changed_any = false;
+    let mut notes = Vec::with_capacity(plans.len());
+    for plan in plans {
+        if !plan.changed {
+            notes.push(plan.note);
+            continue;
+        }
+        let existing_text = plan.before.as_deref().unwrap_or("");
+        let mut backup_note = String::new();
+        if plan.had_user_content {
+            let bak = unique_backup_path(&plan.path);
+            write_private_atomic(&bak, existing_text.as_bytes())?;
+            backup_note = format!(" (backup: {})", bak.display());
+        }
+        crate::config::atomic_replace(&plan.path, plan.after.as_bytes(), Some(0o644))?;
+        changed_any = true;
+        notes.push(if plan.had_user_content {
+            format!(
+                "Updated Cortex instructions block in {}{}",
+                plan.path.display(),
+                backup_note
+            )
+        } else {
+            format!("Installed Cortex instructions in {}", plan.path.display())
+        });
+    }
+    rollback.commit();
+    Ok((changed_any, notes))
+}
+
+fn revoke_instruction_files(paths: &IntegrationPaths) -> Result<(bool, Vec<String>)> {
+    let Some(root) = &paths.project_root else {
+        return Ok((false, Vec::new()));
+    };
+    let _lock = acquire_lock_file(root, ".cortex-instructions.lock")?;
+    preflight_instruction_files(paths, true)?;
+    struct Planned {
+        path: PathBuf,
+        before: String,
+        after: String,
+        changed: bool,
+    }
+    let mut plans = Vec::new();
+    for name in PROJECT_INSTRUCTION_FILES {
+        let path = root.join(name);
+        let before = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(CortexError::Config(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        let (changed, after) = remove_instruction_text(&before)?;
+        plans.push(Planned {
+            path,
+            before,
+            after,
+            changed,
+        });
+    }
+    let mut rollback = RollbackFiles::new();
+    for plan in &plans {
+        if plan.changed {
+            rollback.track(&plan.path)?;
+        }
+    }
+    let mut changed_any = false;
+    let mut notes = Vec::new();
+    for plan in plans {
+        if !plan.changed {
+            continue;
+        }
+        if plan.after.trim().is_empty() {
+            fs::remove_file(&plan.path)?;
+            notes.push(format!(
+                "Removed Cortex instructions file {}",
+                plan.path.display()
+            ));
+        } else {
+            let bak = unique_backup_path(&plan.path);
+            write_private_atomic(&bak, plan.before.as_bytes())?;
+            crate::config::atomic_replace(&plan.path, plan.after.as_bytes(), Some(0o644))?;
+            notes.push(format!(
+                "Removed Cortex instructions block from {} (backup: {})",
+                plan.path.display(),
+                bak.display()
+            ));
+        }
+        changed_any = true;
+    }
+    rollback.commit();
+    Ok((changed_any, notes))
 }
 
 pub fn integration_preview(paths: &IntegrationPaths, target: &str) -> Result<IntegrationPreview> {
@@ -2453,6 +2861,8 @@ pub fn integration_preview(paths: &IntegrationPaths, target: &str) -> Result<Int
             } else {
                 diff_summary.push("Install cortex skill".into());
             }
+            let instructions = preview_instruction_files(paths)?;
+            diff_summary.extend(instructions.notes);
             let preview = if exists {
                 Some(make_diff_preview(&before, &after, 60))
             } else {
@@ -2462,7 +2872,7 @@ pub fn integration_preview(paths: &IntegrationPaths, target: &str) -> Result<Int
                 target: "opencode".into(),
                 config_path: config_path.display().to_string(),
                 config_exists: exists,
-                already_configured: configured && !changed,
+                already_configured: configured && !changed && !instructions.changed,
                 skill_path: Some(skill_path.display().to_string()),
                 skill_installed,
                 snippet: serde_json::to_string_pretty(&json!({
@@ -2471,7 +2881,7 @@ pub fn integration_preview(paths: &IntegrationPaths, target: &str) -> Result<Int
                 diff_summary,
                 resulting_config: None,
                 diff_preview: preview,
-                backup_will_be_created: exists && changed,
+                backup_will_be_created: (exists && changed) || instructions.backup_will_be_created,
             })
         }
         "claude-code" => preview_json_host_target(paths, "claude-code", "Claude Code"),
@@ -2504,8 +2914,12 @@ impl Drop for DirLock {
 }
 
 pub fn acquire_lock(dir: &Path) -> Result<DirLock> {
+    acquire_lock_file(dir, ".cortex-integrate.lock")
+}
+
+fn acquire_lock_file(dir: &Path, name: &str) -> Result<DirLock> {
     fs::create_dir_all(dir)?;
-    let path = dir.join(".cortex-integrate.lock");
+    let path = dir.join(name);
     for attempt in 0..2 {
         match fs::OpenOptions::new()
             .write(true)
@@ -2833,7 +3247,6 @@ fn preview_json_host_target(
         false
     };
     let (after, changed) = host_json_merge(&before, label, &entry)?;
-    let already_configured = exists && !changed;
     let skill_path = match target {
         "claude-code" => Some(paths.claude_skill_path()),
         _ => None,
@@ -2886,6 +3299,8 @@ fn preview_json_host_target(
             diff_summary.push(format!("Install cortex skill at {}", sp.display()));
         }
     }
+    let instructions = preview_instruction_files(paths)?;
+    diff_summary.extend(instructions.notes);
     let diff_preview = if exists {
         Some(make_diff_preview(&before, &after, 60))
     } else {
@@ -2899,14 +3314,14 @@ fn preview_json_host_target(
         target: target.into(),
         config_path: config_path.display().to_string(),
         config_exists: exists,
-        already_configured,
+        already_configured: exists && !changed && !instructions.changed,
         skill_path: skill_path.as_ref().map(|p| p.display().to_string()),
         skill_installed,
         snippet,
         diff_summary,
         resulting_config: None,
         diff_preview,
-        backup_will_be_created: exists && changed,
+        backup_will_be_created: (exists && changed) || instructions.backup_will_be_created,
     })
 }
 
@@ -2929,7 +3344,6 @@ fn preview_codex_target(paths: &IntegrationPaths) -> Result<IntegrationPreview> 
         false
     };
     let (after, changed) = merge_codex_config(&before, paths)?;
-    let already_configured = exists && !changed;
     let mut diff_summary = Vec::new();
     if let Some(root) = &paths.project_root {
         diff_summary.push(format!(
@@ -2960,6 +3374,8 @@ fn preview_codex_target(paths: &IntegrationPaths) -> Result<IntegrationPreview> 
             config_path.display()
         ));
     }
+    let instructions = preview_instruction_files(paths)?;
+    diff_summary.extend(instructions.notes);
     let diff_preview = if exists {
         Some(make_diff_preview(&before, &after, 60))
     } else {
@@ -2969,14 +3385,14 @@ fn preview_codex_target(paths: &IntegrationPaths) -> Result<IntegrationPreview> 
         target: "codex".into(),
         config_path: config_path.display().to_string(),
         config_exists: exists,
-        already_configured,
+        already_configured: exists && !changed && !instructions.changed,
         skill_path: None,
         skill_installed: false,
         snippet: render_codex_cortex_block(paths),
         diff_summary,
         resulting_config: None,
         diff_preview,
-        backup_will_be_created: exists && changed,
+        backup_will_be_created: (exists && changed) || instructions.backup_will_be_created,
     })
 }
 
@@ -3024,6 +3440,12 @@ fn apply_json_host_target(
     };
     let (after, merge_changed) = host_json_merge(&before, label, &entry)?;
     let config_changed = merge_changed || !exists;
+    let mut rollback = RollbackFiles::new();
+    rollback.track(&config_path)?;
+    if let Some(sp) = &skill_path {
+        rollback.track(sp)?;
+    }
+    rollback.track_instruction_files(paths)?;
     let backup_path =
         write_host_config_update(&config_path, &before, &after, exists, config_changed)?;
 
@@ -3031,6 +3453,7 @@ fn apply_json_host_target(
     if let Some(sp) = &skill_path {
         skill_written = apply_bundled_skill_if_needed(sp)?;
     }
+    let (instructions_changed, instruction_notes) = apply_instruction_files(paths)?;
 
     let mut diff_summary = Vec::new();
     if let Some(root) = &paths.project_root {
@@ -3061,6 +3484,7 @@ fn apply_json_host_target(
             format!("Skill already up to date at {}", sp.display())
         });
     }
+    diff_summary.extend(instruction_notes);
     let self_test = run_mcp_self_test(paths);
     diff_summary.push(if self_test.ok {
         format!(
@@ -3074,12 +3498,13 @@ fn apply_json_host_target(
             self_test.error.as_deref().unwrap_or("unknown error")
         )
     });
-    let any_change = config_changed || skill_written;
+    let any_change = config_changed || skill_written || instructions_changed;
     let restart_hint = if target == "claude-code" {
         "Restart Claude Code or start a new session to load the MCP server and skill."
     } else {
         "Restart Cursor or reload the MCP server to pick up the change."
     };
+    rollback.commit();
     Ok(ApplyOutcome {
         target: target.into(),
         applied: true,
@@ -3124,8 +3549,12 @@ fn apply_codex_host_target(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
     };
     let (after, merge_changed) = merge_codex_config(&before, paths)?;
     let config_changed = merge_changed || !exists;
+    let mut rollback = RollbackFiles::new();
+    rollback.track(&config_path)?;
+    rollback.track_instruction_files(paths)?;
     let backup_path =
         write_host_config_update(&config_path, &before, &after, exists, config_changed)?;
+    let (instructions_changed, instruction_notes) = apply_instruction_files(paths)?;
 
     let mut diff_summary = Vec::new();
     if let Some(root) = &paths.project_root {
@@ -3149,6 +3578,7 @@ fn apply_codex_host_target(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
             config_path.display()
         )
     });
+    diff_summary.extend(instruction_notes);
     let self_test = run_mcp_self_test(paths);
     diff_summary.push(if self_test.ok {
         format!(
@@ -3162,18 +3592,20 @@ fn apply_codex_host_target(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
             self_test.error.as_deref().unwrap_or("unknown error")
         )
     });
+    let any_change = config_changed || instructions_changed;
+    rollback.commit();
     Ok(ApplyOutcome {
         target: "codex".into(),
         applied: true,
         config_path: config_path.display().to_string(),
         backup_path: backup_path.map(|p| p.display().to_string()),
         skill_path: None,
-        message: if config_changed {
+        message: if any_change {
             "Codex connected to Cortex. Restart Codex or start a new session to load the MCP server.".into()
         } else {
             "Codex is already connected to Cortex; no changes were needed.".into()
         },
-        changed: config_changed,
+        changed: any_change,
         diff_summary,
         self_test: Some(self_test),
         plugin: None,
@@ -3191,6 +3623,7 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
         return Err(CortexError::security(err.clone()));
     }
     let target_norm = normalize_target(target)?;
+    preflight_instruction_files(paths, false)?;
     match target_norm.as_str() {
         "claude-code" => return apply_json_host_target(paths, "claude-code", "Claude Code"),
         "cursor" => return apply_json_host_target(paths, "cursor", "Cursor"),
@@ -3223,6 +3656,10 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
         paths.project_root.as_deref(),
     )?;
     let config_changed = changed || !exists;
+    let mut rollback = RollbackFiles::new();
+    rollback.track(&config_path)?;
+    rollback.track(&skill_path)?;
+    rollback.track_instruction_files(paths)?;
     let mut backup_path: Option<PathBuf> = None;
     if exists && config_changed {
         let bak = unique_backup_path(&config_path);
@@ -3243,6 +3680,7 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
     if skill_written {
         write_private_atomic(&skill_path, SKILL_MD.as_bytes())?;
     }
+    let (instructions_changed, instruction_notes) = apply_instruction_files(paths)?;
 
     let mut diff_summary = Vec::new();
     if let Some(root) = &paths.project_root {
@@ -3267,6 +3705,7 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
     } else {
         format!("Skill already up to date at {}", skill_path.display())
     });
+    diff_summary.extend(instruction_notes);
     let self_test = run_mcp_self_test(paths);
     diff_summary.push(if self_test.ok {
         format!(
@@ -3280,7 +3719,8 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
             self_test.error.as_deref().unwrap_or("unknown error")
         )
     });
-    let any_change = config_changed || skill_written;
+    let any_change = config_changed || skill_written || instructions_changed;
+    rollback.commit();
     Ok(ApplyOutcome {
         target: "opencode".into(),
         applied: true,
@@ -3301,17 +3741,26 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
 
 /// Remove the Cortex MCP entry + skill from OpenCode config (used by uninstall / tests).
 pub fn integration_revoke_opencode(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
+    preflight_instruction_files(paths, true)?;
     let config_path = paths.opencode_config();
     refuse_symlink_path(&config_path, "edit")?;
     let skill_path = paths.opencode_skill_path();
     refuse_symlink_path(&skill_path, "remove")?;
+    // Hold the host-config lock across config, skill and instruction changes,
+    // and only snapshot after acquiring it so a failed lock acquisition can
+    // never roll back over a concurrent writer's result.
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
+    fs::create_dir_all(parent)?;
+    let _lock = acquire_lock(parent)?;
+    let mut rollback = RollbackFiles::new();
+    rollback.track(&config_path)?;
+    rollback.track(&skill_path)?;
+    rollback.track_instruction_files(paths)?;
     let mut changed = false;
     let mut backup: Option<PathBuf> = None;
     if config_path.exists() {
-        let parent = config_path
-            .parent()
-            .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
-        let _lock = acquire_lock(parent)?;
         let before = fs::read_to_string(&config_path)?;
         let root = CstRootNode::parse(&before, &ParseOptions::default())
             .map_err(|e| CortexError::Config(format!("cannot parse config: {e}")))?;
@@ -3338,6 +3787,7 @@ pub fn integration_revoke_opencode(paths: &IntegrationPaths) -> Result<ApplyOutc
         }
     }
     let (skill_removed, skill_left) = revoke_bundled_skill(&skill_path)?;
+    let (instructions_removed, instruction_notes) = revoke_instruction_files(paths)?;
     let mut diff_summary = vec![format!(
         "config changed: {changed}, skill removed: {skill_removed}"
     )];
@@ -3347,8 +3797,9 @@ pub fn integration_revoke_opencode(paths: &IntegrationPaths) -> Result<ApplyOutc
             skill_path.display()
         ));
     }
-    let any_change = changed || skill_removed;
-    let message = if any_change {
+    diff_summary.extend(instruction_notes);
+    let any_change = changed || skill_removed || instructions_removed;
+    let message = if changed || skill_removed {
         if skill_left {
             format!(
                 "Removed Cortex MCP entry from OpenCode (kept user-modified skill at {}).",
@@ -3357,6 +3808,8 @@ pub fn integration_revoke_opencode(paths: &IntegrationPaths) -> Result<ApplyOutc
         } else {
             "Removed Cortex MCP entry and skill from OpenCode.".into()
         }
+    } else if instructions_removed {
+        "Removed Cortex project instructions from OpenCode.".into()
     } else if skill_left {
         format!(
             "Cortex is not configured in OpenCode (kept user-modified skill at {}).",
@@ -3365,6 +3818,7 @@ pub fn integration_revoke_opencode(paths: &IntegrationPaths) -> Result<ApplyOutc
     } else {
         "Cortex is not configured in OpenCode; nothing was removed.".into()
     };
+    rollback.commit();
     Ok(ApplyOutcome {
         target: "opencode".into(),
         applied: true,
@@ -3401,13 +3855,20 @@ fn revoke_json_host_target(
     if let Some(sp) = &skill_path {
         refuse_symlink_path(sp, "remove")?;
     }
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
+    fs::create_dir_all(parent)?;
+    let _lock = acquire_lock(parent)?;
+    let mut rollback = RollbackFiles::new();
+    rollback.track(&config_path)?;
+    if let Some(sp) = &skill_path {
+        rollback.track(sp)?;
+    }
+    rollback.track_instruction_files(paths)?;
     let mut changed = false;
     let mut backup: Option<PathBuf> = None;
     if config_path.exists() {
-        let parent = config_path
-            .parent()
-            .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
-        let _lock = acquire_lock(parent)?;
         let before = fs::read_to_string(&config_path).map_err(|e| {
             CortexError::Config(format!("cannot read {}: {e}", config_path.display()))
         })?;
@@ -3428,14 +3889,16 @@ fn revoke_json_host_target(
         skill_removed = removed;
         skill_left = left;
     }
+    let (instructions_removed, instruction_notes) = revoke_instruction_files(paths)?;
     let mut diff_summary = vec![format!(
         "config changed: {changed}, skill removed: {skill_removed}"
     )];
     if skill_left && let Some(sp) = &skill_path {
         diff_summary.push(format!("kept user-modified skill at {}", sp.display()));
     }
-    let any_change = changed || skill_removed;
-    let message = if any_change {
+    diff_summary.extend(instruction_notes);
+    let any_change = changed || skill_removed || instructions_removed;
+    let message = if changed || skill_removed {
         if skill_left && let Some(sp) = &skill_path {
             format!(
                 "Removed Cortex MCP entry from {label} (kept user-modified skill at {}).",
@@ -3444,6 +3907,8 @@ fn revoke_json_host_target(
         } else {
             format!("Removed Cortex MCP entry from {label}.")
         }
+    } else if instructions_removed {
+        format!("Removed Cortex project instructions from {label}.")
     } else if skill_left && let Some(sp) = &skill_path {
         format!(
             "Cortex is not configured in {label} (kept user-modified skill at {}).",
@@ -3452,6 +3917,7 @@ fn revoke_json_host_target(
     } else {
         format!("Cortex is not configured in {label}; nothing was removed.")
     };
+    rollback.commit();
     Ok(ApplyOutcome {
         target: target.into(),
         applied: true,
@@ -3469,13 +3935,17 @@ fn revoke_json_host_target(
 fn revoke_codex_host_target(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
     let config_path = paths.codex_config();
     refuse_symlink_path(&config_path, "edit")?;
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
+    fs::create_dir_all(parent)?;
+    let _lock = acquire_lock(parent)?;
+    let mut rollback = RollbackFiles::new();
+    rollback.track(&config_path)?;
+    rollback.track_instruction_files(paths)?;
     let mut changed = false;
     let mut backup: Option<PathBuf> = None;
     if config_path.exists() {
-        let parent = config_path
-            .parent()
-            .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
-        let _lock = acquire_lock(parent)?;
         let before = fs::read_to_string(&config_path).map_err(|e| {
             CortexError::Config(format!("cannot read {}: {e}", config_path.display()))
         })?;
@@ -3488,6 +3958,11 @@ fn revoke_codex_host_target(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
             changed = true;
         }
     }
+    let (instructions_removed, instruction_notes) = revoke_instruction_files(paths)?;
+    let any_change = changed || instructions_removed;
+    let mut diff_summary = vec![format!("config changed: {changed}")];
+    diff_summary.extend(instruction_notes);
+    rollback.commit();
     Ok(ApplyOutcome {
         target: "codex".into(),
         applied: true,
@@ -3496,11 +3971,13 @@ fn revoke_codex_host_target(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
         skill_path: None,
         message: if changed {
             "Removed Cortex MCP server from Codex CLI.".into()
+        } else if instructions_removed {
+            "Removed Cortex project instructions from Codex CLI.".into()
         } else {
             "Cortex is not configured in Codex CLI; nothing was removed.".into()
         },
-        changed,
-        diff_summary: vec![format!("config changed: {changed}")],
+        changed: any_change,
+        diff_summary,
         self_test: None,
         plugin: None,
     })
@@ -3509,7 +3986,9 @@ fn revoke_codex_host_target(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
 /// Revoke Cortex from a host integration, preserving unrelated config and
 /// comments. Removes the bundled skill only when it is still unmodified.
 pub fn integration_revoke(paths: &IntegrationPaths, target: &str) -> Result<ApplyOutcome> {
-    match normalize_target(target)?.as_str() {
+    let target_norm = normalize_target(target)?;
+    preflight_instruction_files(paths, true)?;
+    match target_norm.as_str() {
         "opencode" => integration_revoke_opencode(paths),
         "claude-code" => revoke_json_host_target(paths, "claude-code", "Claude Code"),
         "cursor" => revoke_json_host_target(paths, "cursor", "Cursor"),

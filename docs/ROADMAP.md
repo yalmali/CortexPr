@@ -2,7 +2,9 @@
 
 This roadmap combines the v0.1 prototype and Phases 3–9 with the research findings (R01–R35, 42 Phase 6 reports, ecosystem review, independent audits). Everything in v0.1 and the Phase 3–8 sections below is implemented and tested; later items are plans, not promises.
 
-## Shipped — R7–R13 (Phases 8–10 + local agent workbench, schema v16; 22 Dec 2026)
+## Shipped — R7–R15 (Phases 8–10 + local agent workbench + Brain Map code layer, schema v16; 22 Dec 2026)
+
+**Shipped in R15 (working tree, no schema/tool/command change):** Brain Map renders every indexed source file as a first-class graph layer — persisted **Memory / Code / Both** switch (default Both), file nodes with language colours and deterministic parietal positions, aggregated file→file call/import edges (resolved symbol calls + relative JS/TS and Rust `crate/self/super` imports), language and path filters, code list rows, `CodeInspector` (symbol outline, outgoing/incoming dependencies, memories linked by `file_path`, jump to Settings→Code), and memory↔file `touches` bridge edges. Agent capture reminders are layered across MCP `initialize` instructions, `SKILL.md` ("write as you go"), Claude Code `SessionStart`, OpenCode plugin v0.3.4's persistent card (reminder + checkpoint fixed, long decisions truncated), and idempotent managed `AGENTS.md`/`CLAUDE.md` blocks installed/removed by `cortex integrate <host> --apply|--revoke` (validated project root, backups, symlink/duplicate/dangling-marker preflight, rollback on failure, GUI passes active project). Research inputs: Sourcetrail / obsidian-code-graph / code-context-graph / GitNexus file-level + drill-down UI patterns; AGENTS.md standard, MCP server instructions guidance, Claude Code hooks `additionalContext`, OpenCode plugin/instructions docs, Basic Memory assistant guide. New tests: `code_graph` (files, calls/imports aggregation, project scoping, caps/shown/total, repeated `super::`, combined payload budget, `includeCode=false`), managed-instruction idempotency/backup/symlink/marker/rollback/preview metadata, CLI integrate files, plugin v0.3.4 tests (12).
 
 **Shipped in R7 (`r7-windows`, schema v11, on top of R6):** multilingual token estimator (`chars/4-tr-script@v3`), embedding v2 (`cortex-hash-v2` + maintenance re-embed), skill router (`skill_route.rs`, BM25F, Turkish→English glossary, shortlist + usage learning schema v11, `evals/skill_routing.jsonl`), Claude Code hooks (`hook install/user-prompt-submit/session-start/post-tool-use`), Windows hardening (Job Object process-tree timeout, hidden consoles, handle identity checks, verbatim paths, `windows-latest` CI), rollback safety (dry-run default, only files created after the checkpoint removed, root/home refusal), same-tick code re-hash, Turkish contraction fix, batched MCP `search`/`code` calls, `skills.suggest` on by default. Clean-room/philosophy constraints unchanged: local-first, zero telemetry/egress, no LLM in core, SQLite single source, no new network/analytics dependency.
 
@@ -49,9 +51,9 @@ In the synthetic `budgeted_archives_are_paged_and_bound_to_the_stream_generation
 
 ## Now — R10 rolling recovery, Phase 10 (22 Dec 2026)
 
-**Current shipped state:** R10 (`b4876ed`, schema v14) is on `main`; R11–R13 are implemented in this working tree (schema v16). The Phase 8–10 sections above and R11–R13 below are shipped. R14 items remain trigger-gated until a real host/user signal exists.
+**Current shipped state:** R10 (`b4876ed`, schema v14) is on `main`; R11–R13 and R15 are implemented in this working tree (schema v16). The Phase 8–10 sections above and R11–R13/R15 below are shipped. R14 items remain trigger-gated until a real host/user signal exists.
 
-## R11–R14 — Local agent workbench (R11–R13 shipped, R14 trigger-gated)
+## R11–R15 — Local agent workbench (R11–R13 + R15 shipped, R14 trigger-gated)
 
 **Goal:** make Cortex a local agent tool that helps an AI finish more work in fewer calls, without giving up zero egress, model-free core, human review, or rollback safety. Status labels: `now` (safe, schema-free), `measured` (needs an evaluation gate), `trigger-gated` (only after a real user/host signal).
 
@@ -78,6 +80,13 @@ In the synthetic `budgeted_archives_are_paged_and_bound_to_the_stream_generation
 - Eval coverage ledger and paired cluster bootstrap for the agent/retrieval suites; preserve frozen 14/14 and heldout 0.824/0.970 gates.
 - Optional snippet/trigram retrieval experiment behind flags and a new typo/Turkish-suffix/identifier set; `kept=false` if it does not win on pre-registered measures while controlling p95 and DB growth. **Result:** trigram fixture (54 nodes, 38 queries: 32 positives + 6 negatives) Recall@5 0.906→1.000 (+0.094) and MRR 0.760→0.839 (+0.078), frozen 14/14, heldout 0.828/0.970 preserved, negatives 6/6; p95 regressed on the micro fixture (1.54→6.47 ms) and the 10k synthetic release check (18.4→26.2 ms, +43%) with +74% DB growth, so `kept=false`; `retrieval.trigram` stays default-off opt-in and `retrieval.rrf` stays off.
 
+### R15 — Brain Map code layer + agent capture reminders (`shipped`, no schema change)
+
+- **Backend:** `GraphData.code` (`CodeGraphData` + `CodeGraphFile` + `CodeGraphEdge`) in `crates/core/src/api.rs`; `CODE_GRAPH_MAX_FILES = 2,000`, `CODE_GRAPH_MAX_EDGES = 4,000`, hard 1.5 MB `GRAPH_PAYLOAD_BUDGET_BYTES` with deterministic trimming (code edges/files first, then memory edges/nodes if needed; `shown*`/degrees refreshed); `graph_data_with_code`/`graph` optional `includeCode=false`; read-only over `code_files`/`code_symbols`/`code_edges`, explicit `total*`/`shown*` counts and degree across all indexed files; repeated `crate/self/super` imports resolved; unresolved package imports ignored; self-edges dropped; unknown project rejected.
+- **Frontend:** persisted Memory/Code/Both layer; debounced language/path filters; code nodes styled by `LANG_COLOR` and dimmer code edges; filter-aware accessible list (first 400 rendered with note) merging visible memory and code rows; `CodeInspector` calls existing `code_outline` with localized empty state and expandable neighbor lists; linked memories and `touches` bridges when Both; memory search highlights linked files and does not dim the code layer when no file is highlighted; `BrainScene` accepts per-node colour, code-edge layer, throttled hover raycast and optional panel IDs; selection closes when hidden by layer/filter/region; empty/refresh/error states; mock graph/stats parity; EN/TR i18n.
+- **Capture reminders:** MCP `initialize` `instructions` (458 chars), `SKILL.md` write-as-you-go wording, `SessionStart` hook reminder, OpenCode plugin v0.3.4 card reminder (fixed reminder/checkpoint lines, truncated decisions), and `AGENTS.md`/`CLAUDE.md` managed blocks written/revoked by `cortex integrate <host> --apply|--revoke` (CLI + validated GUI `project` arg; preview metadata/errors; backups; symlink/duplicate/dangling-marker preflight; 0644 atomic; rollback on failure; revoke works for all four hosts). Capture ≠ belief stays intact; no schema or tool-catalog change (14 tools, 67 Tauri commands).
+- **Verification:** `cargo test --locked --workspace`, fmt/clippy/cargo-deny, `npm run build`, Playwright mock specs, release GUI with `tauri/custom-protocol` + live-DB eye check.
+
 ### R14 — Trigger-gated expansion (`trigger-gated`, not started)
 
 - `verify action=run`: human-defined allowlisted checks only, no shell, `checks.enabled=false` by default, bounded/redacted output, timeout/process-tree handling, existing rollback semantics; clearly not a sandbox.
@@ -85,7 +94,7 @@ In the synthetic `budgeted_archives_are_paged_and_bound_to_the_stream_generation
 - Optional loopback HTTP daemon and `resource_link`/recall handles only if external clients or large outputs require them; MCP 2026-07-28 dual-stack only when a host actually negotiates it (no partial migration). Tool search is not added while the catalog stays compact (currently 14 tools).
 - Raw tool-output capture/PostToolUse replacement remains trigger-gated: it conflicts with the dropped-v3 Squeeze/artifact-spill boundary and needs real host token/accuracy evidence. Do not reopen it without a new decision record.
 
-**Explicit non-goals for R11–R14:** arbitrary shell/exec, auto-approve hooks, LLM/network calls in core, raw logs into the memory graph, BUSL/RTK engine code, Open Recursion governance machinery, and savings claims without host-reported or billed evidence.
+**Explicit non-goals for R11–R15:** arbitrary shell/exec, auto-approve hooks, LLM/network calls in core, raw logs into the memory graph, BUSL/RTK engine code, Open Recursion governance machinery, and savings claims without host-reported or billed evidence.
 
 **Next:** edge-text FTS, code health/named undo, decision timeline using the accessible list, TTL task KV, hash-chained ledger mirror, one-way Markdown/JSON export and prediction calibration. Phase 6 P2 remains trigger-gated. Pilot and release evidence remains separate: real host sessions, cross-platform native smoke, user testing, packaging/signing and brand.
 

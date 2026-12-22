@@ -155,10 +155,44 @@ fn session_start_brief_lists_decisions_and_skill_count() {
     let text = context(&out);
     assert!(text.contains("Use SQLite WAL"), "{text}");
     assert!(text.contains("4 skills indexed"), "{text}");
+    assert!(
+        text.contains("Record durable findings with Cortex MCP `remember`"),
+        "session brief must remind the agent to capture findings: {text}"
+    );
     assert!(text.len() <= cortex_core::hooks::HOOK_MAX_CHARS + 4);
     assert_eq!(
         out.unwrap()["hookSpecificOutput"]["hookEventName"],
         "SessionStart"
+    );
+}
+
+#[test]
+fn session_start_brief_reminds_capture_in_empty_registered_project() {
+    let (d, store) = setup();
+    let project_dir = d.path().join("fresh");
+    fs::create_dir_all(&project_dir).unwrap();
+    store.ensure_project_at(&project_dir).unwrap();
+    let out = run_claude_hook(
+        &store,
+        "session-start",
+        &json!({"session_id": "fresh", "cwd": project_dir.display().to_string(), "source": "startup"}),
+    )
+    .unwrap();
+    let text = context(&out);
+    assert!(
+        text.contains("Record durable findings with Cortex MCP `remember`"),
+        "{text}"
+    );
+    assert!(text.len() <= cortex_core::hooks::HOOK_MAX_CHARS + 4);
+    assert!(
+        run_claude_hook(
+            &store,
+            "session-start",
+            &json!({"session_id": "elsewhere", "cwd": d.path().join("unregistered").display().to_string(), "source": "startup"}),
+        )
+        .unwrap()
+        .is_none(),
+        "unregistered directory with no git/skills stays silent"
     );
 }
 
