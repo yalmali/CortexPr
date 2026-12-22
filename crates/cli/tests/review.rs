@@ -211,3 +211,121 @@ fn cli_capture_review_approve_reject_flow() {
     assert_eq!(pending[0]["node"]["id"], id3);
     assert!(!Path::new(&iso.data).join("missing").exists());
 }
+
+#[test]
+fn cli_evidence_reports_mixed_outcomes_and_gaps() {
+    let iso = isolated();
+    assert!(run(&iso, &["init"]).status.success());
+    let claim = run(
+        &iso,
+        &[
+            "remember",
+            "--kind",
+            "claim",
+            "--title",
+            "CLI evidence claim",
+            "--content",
+            "CLI_EVIDENCE_CLAIM content",
+            "--json",
+        ],
+    );
+    assert!(claim.status.success());
+    let id = parse_json(&claim)["node"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let source = run(
+        &iso,
+        &[
+            "remember",
+            "--kind",
+            "source",
+            "--title",
+            "CLI counter source",
+            "--content",
+            "CLI_EVIDENCE_COUNTER content",
+            "--source-url",
+            "https://example.invalid/source",
+            "--json",
+        ],
+    );
+    assert!(source.status.success());
+    let source_id = parse_json(&source)["node"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f_store_link(&iso, &source_id, &id, "supports");
+    f_store_link(&iso, &source_id, &id, "contradicts");
+
+    let trail = run(&iso, &["evidence", &id, "--json"]);
+    assert!(
+        trail.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trail.stderr)
+    );
+    let json = parse_json(&trail);
+    assert_eq!(json["approvedTrustedSupports"].as_array().unwrap().len(), 1);
+    assert_eq!(json["approvedContradictions"].as_array().unwrap().len(), 1);
+    assert_eq!(json["mixedRecordedOutcomes"], true);
+    let text = run(&iso, &["evidence", &id]);
+    let out = String::from_utf8_lossy(&text.stdout);
+    assert!(out.contains("DISPUTED (approved contradiction)"), "{out}");
+
+    // A bare URL-only node reports its gap.
+    let url_only = run(
+        &iso,
+        &[
+            "remember",
+            "--kind",
+            "fact",
+            "--title",
+            "CLI url only",
+            "--content",
+            "URL only content",
+            "--source-url",
+            "https://example.invalid/only",
+            "--json",
+        ],
+    );
+    assert!(url_only.status.success());
+    let url_id = parse_json(&url_only)["node"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gap = run(&iso, &["evidence", &url_id, "--json"]);
+    assert!(gap.status.success());
+    let gap_json = parse_json(&gap);
+    assert!(
+        gap_json["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g == "url_only"),
+        "{gap_json}"
+    );
+}
+
+fn f_store_link(iso: &Isolated, from: &str, to: &str, relation: &str) {
+    // The CLI has no link subcommand; use the same SQLite database directly to
+    // seed an edge for the read-only evidence command test.
+    let conn = rusqlite::Connection::open(iso.data.join("cortex.db")).unwrap();
+    let project_id: String = conn
+        .query_row("SELECT id FROM projects LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let pin: Option<String> = if matches!(relation, "supports" | "contradicts") {
+        conn.query_row(
+            "SELECT content_hash FROM nodes WHERE id = ?1",
+            [from],
+            |r| r.get(0),
+        )
+        .unwrap()
+    } else {
+        None
+    };
+    conn.execute(
+        "INSERT INTO edges(project_id, from_id, to_id, relation, weight, note, created_at, pinned_hash)
+         VALUES (?1, ?2, ?3, ?4, 1.0, NULL, 1, ?5)",
+        rusqlite::params![project_id, from, to, relation, pin],
+    )
+    .unwrap();
+}

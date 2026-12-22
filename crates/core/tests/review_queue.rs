@@ -465,12 +465,18 @@ fn pending_capture_cannot_support_and_does_not_leak_through_links_or_edges() {
         .unwrap();
     assert_eq!(f.store.stats(&f.project_id).unwrap().total_edges, 1);
     // With the capture approved, a supports edge from it is trusted again.
+    // Pin the approved supporting node's content digest to match R13 trust.
     f.store
         .conn()
         .execute(
-            "INSERT INTO edges(project_id, from_id, to_id, relation, weight, note, created_at)
-             VALUES (?1, ?2, ?3, 'supports', 1.0, NULL, 2)",
-            rusqlite::params![f.project_id, pending.node.id, target.node.id],
+            "INSERT INTO edges(project_id, from_id, to_id, relation, weight, note, created_at, pinned_hash)
+             VALUES (?1, ?2, ?3, 'supports', 1.0, NULL, 2, ?4)",
+            rusqlite::params![
+                f.project_id,
+                pending.node.id,
+                target.node.id,
+                pending.node.content_hash
+            ],
         )
         .unwrap();
     assert!(

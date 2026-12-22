@@ -52,7 +52,7 @@ Cortex stores project knowledge in a local SQLite graph with offline embeddings,
 
 ## Why Cortex?
 
-AI coding agents forget what they learned yesterday, re-read the same files, confidently assert unverified things, pile fixes on top of broken attempts and leave junk behind. Existing skills often try to fix one symptom with a long prompt that costs tokens on every request. Cortex takes the opposite approach: **a small local engine + up to twelve terse tools (disabled modules are hidden) + one lazily-loaded skill**.
+AI coding agents forget what they learned yesterday, re-read the same files, confidently assert unverified things, pile fixes on top of broken attempts and leave junk behind. Existing skills often try to fix one symptom with a long prompt that costs tokens on every request. Cortex takes the opposite approach: **a small local engine + up to fourteen terse tools (disabled modules are hidden) + one lazily-loaded skill**.
 
 | Problem | What Cortex does |
 |---|---|
@@ -62,7 +62,7 @@ AI coding agents forget what they learned yesterday, re-read the same files, con
 | Hallucinations presented as facts | Truth by construction: `verified` / `derived` nodes require a `source_url` or `evidence_ids`; the write is rejected otherwise. Claims default to `hypothesis`; unverified items are labelled in packs; contradictions are explicit edges. |
 | Failed attempts compound | `checkpoint` snapshots the workspace into zstd-compressed, content-addressed blobs under the app data dir (nothing is written into your repo). `verify` records checks and, on `fail`/`error` with a `checkpoint_id`, **auto-restores** the checkpoint and removes files created after it. Rollback itself creates a recovery snapshot first, so it is reversible. |
 | Junk files & leaked secrets | `hygiene` scans for swap/temp/OS-metadata files, suspected secrets (dedicated entropy/context reporter grouped per file, test/fixture allowlist + `cortex:allow` inline suppression counted in `suppressedCount`, compact output capped), sensitive files that are not git-ignored and untracked files. MCP hygiene is scan-only; CLI `clean --yes` / GUI confirm deletes only high-confidence junk files and fails closed if `.git` is untrusted or git fails. Secrets are redacted before anything is stored. |
-| Token-heavy skills and tool catalogs | Up to 12 compact MCP tools: 7 core + optional `code`, `skill`, `ext`, `roll` + always-available read-only `settings`; disabled modules are hidden from `tools/list` (default 12-tool payload = 6953 bytes JSON ≈1739 chars/4 tokens; `roll` off = 11 tools / 5715 bytes; disabling code/skills/extensions/rolling gives 8 tools = 3809 bytes ≈953 tokens). In OpenCode Code Mode the marginal per-request cost is a tiny namespace row (~2–9 tokens for the 7-tool v0.1 catalog per independent R17). |
+| Token-heavy skills and tool catalogs | Up to 14 compact MCP tools: 7 core + `task` loop + guarded `workspace` + optional `code`, `skill`, `ext`, `roll` + always-available read-only `settings`; disabled modules are hidden from `tools/list` (default 14-tool payload = 12911 bytes JSON ≈3228 chars/4 tokens; `roll` off = 13 tools / 11258 bytes; disabling code/skills/extensions/rolling gives 10 tools = 8488 bytes ≈2122 tokens). In OpenCode Code Mode the marginal per-request cost is a tiny namespace row (~2–9 tokens for the 7-tool v0.1 catalog per independent R17). |
 | Hundreds of skills crowding the host prefix | **Skill router & vault:** scans OpenCode / Claude Code / Agent Skills folders read-only, classifies skills into nested categories (`coding/backend`, `coding/security`, `research/web`, …), suggests compact cards inside `context_pack` by default (max 2 cards with an absolute + top1−top2 margin gate; set `skills.suggest=false` to disable), and loads bodies only when useful via the `skill` tool. Optional **Adopt to vault** moves skills out of the host prefix into `CORTEX_HOME/skills/` with reversible restore. |
 | Agents reading whole files | **Code brain:** tree-sitter index for Rust, TypeScript/TSX, JavaScript and Python; `code search` returns symbol cards `[id] file:range (sha …)`, `code read` loads one block, `code edit` is hash-guarded with an automatic checkpoint. `context_pack` includes budgeted code snippets for focus files/task terms. On this repo: 61 files → 1,000 symbols / 6,712 edges in 242 ms. |
 | Unclear token savings | **Savings ledger (P0-4):** three buckets never summed — `measured-in-process` (pack/code search/read: selected-items baseline, returned content + scaffolding overhead, same `chars/4-tr-script@v3` estimator both sides (chars/4 English/ASCII, chars/3 detected Turkish, script-aware weights for CJK/Indic/Arabic/Cyrillic)), `potential` (roll, skill cards, hidden tools), `observed-billed` (only from host hooks/exports; absent = unknown). Signed net keeps negatives visible; pack row `naive_tokens_est` equals ledger baseline; no-op = 0; `cortex savings` and GUI Overview show buckets/labels + disclaimer. `context_pack(preview=true)` never logs. |
@@ -196,7 +196,7 @@ Set `CORTEX_HOME` before launching the GUI if you use a custom data directory, s
 
 ---
 
-## MCP tools (up to 12, terse on purpose; optional tools hidden when disabled)
+## MCP tools (up to 13, terse on purpose; optional tools hidden when disabled)
 
 | Tool | Purpose |
 |---|---|
@@ -204,12 +204,13 @@ Set `CORTEX_HOME` before launching the GUI if you use a custom data directory, s
 | `remember` | Save durable knowledge (`fact`, `decision`, `dead_end`, `file`, `symbol`, `source`, `claim`, `idea`, `task`, `note`). Accepts a single item or `items[]` (up to 50) for one-call batch saves. Deduplicates; redacts secrets; links evidence/contradictions; adds semantic similarity edges. `verified`/`derived` requires a `source_url` or `evidence_ids`. |
 | `search` | Hybrid FTS5 BM25 + offline 384-d signed feature-hash vector search; compact hits with ids, file paths and sources. |
 | `link` | Explicit edges: `supports`, `contradicts`, `derived_from`, `supersedes`, `references`, `relates_to`, `part_of`, `blocks`, `fixes`, `dead_end_for`, `touches`, `similar_to`. |
-| `checkpoint` | `create` / `list` / `rollback` workspace snapshots (respects `.gitignore`; skips symlinks, VCS/build dirs and files > 2 MiB; stores zstd blobs in the data dir). Rollback restores modified/deleted files, removes files created after the checkpoint, and first creates a recovery snapshot so it is reversible. |
+| `checkpoint` | `create` / `list` / `rollback` workspace snapshots (respects `.gitignore`; skips symlinks, VCS/build dirs and files > 2 MiB; stores zstd blobs in the data dir). Rollback restores modified/deleted files, removes files created after the checkpoint, and first creates a recovery snapshot so it is reversible. Rollback previews by default (`policy.rollback_dry_run`) and applies only with `confirm:true` (or when the policy is off); explicit `dry_run:true`/`confirm:false` preview without changing anything. |
 | `verify` | Record `pass` / `fail` / `error` for a check (`name`, optional `command`, `notes`, `checkpoint_id`). On fail/error with a checkpoint id, auto-rolls back the checkpoint. |
+| `task` | Composite task loop: `start` builds a briefing (git status, budgeted context pack, latest checkpoint/verification, pending review count, optional code stats); `finish` records verification (auto-rollback on fail/error), saves `items[]` (max 20; capture/pending-review aware) and runs read-only hygiene. |
 | `hygiene` | `scan` for junk, suspected secrets, sensitive un-ignored files and untracked files; `clean` deletes only high-confidence junk (swap/temp/OS metadata/patch rejects). |
-| `code` | Unified code brain: `index`, `stats`, `search`, `read` (symbol block `id` or validated line range), `outline`, `refs` (lexical callers/importers), `edit` (batched, hash-guarded, auto-checkpoint, reindex). Hidden when `code.enabled=false`. |
+| `code` | Unified code brain: `index`, `stats`, `search`, `read` (symbol block `id` or validated line range), `outline`, `refs` (lexical callers/importers), `edit` (batched, hash-guarded, auto-checkpoint, reindex). `edit` supports `preview:true` returning a `preview_token` (required when `policy.require_preview=true`) and respects `policy.write_globs`. Hidden when `code.enabled=false`. |
 | `skill` | Hierarchical skill router: `search`, `tree`, `list`, `load` (body on demand), `stats`, `sync`. Adopt/restore/category/enable/disable are CLI/GUI only. Hidden when `skills.enabled=false`. |
-| `settings` | Read-only flags/settings: `list`, `get`. Changes happen in GUI/CLI. |
+| `settings` | Read-only flags/settings and local health: `list`, `get`, `status`, `doctor`. Changes happen in GUI/CLI. |
 | `ext` | Read-only extension hub: `list`, `describe`. Install/integrate/remove happen only in GUI/CLI after explicit user confirmation. Hidden when `extensions.enabled=false`. |
 | `roll` | Append-only rolling context: `append` raw chunks, `compact` only the uncompacted tail (caller summary of that tail, or deterministic extractive), `render` stable prefix + tail, `status`, `rebase` (explicit cache-invalidating block merge), `list`. Hidden when `rolling.enabled=false`; reset is CLI/GUI-only. |
 
@@ -228,8 +229,8 @@ The full agent protocol ships as a lazily-loaded skill (`skills/cortex/SKILL.md`
 
 ```bash
 cortex init                              # init DB + register current dir as project
-cortex integrate opencode [--apply]      # preview / apply OpenCode MCP + skill
-cortex integrate list                    # status + snippets for Claude Code, Cursor, Codex
+cortex integrate opencode [--apply|--revoke]  # preview / apply / revoke any supported host (opencode, claude-code, cursor, codex)
+cortex integrate list                    # status + per-target apply hints for all four hosts
 cortex hook install [--scope project] [--yes]  # Claude Code skill-routing + session-brief hooks
 cortex skills route "prompt" [--explain] # which skill would the hook name?
 cortex status                            # project, graph, truth, context savings, safety, DB size
@@ -248,10 +249,18 @@ cortex verify "unit tests" --result fail --checkpoint c_... --command "cargo tes
 cortex hygiene scan                      # exits 2 when suspected secrets are found
 cortex hygiene clean --yes               # only high-confidence junk files (skips git-tracked files)
 cortex mcp                               # MCP stdio server (auto-detects project from cwd)
-cortex doctor                            # sqlite integrity, writable data dir, workspace, link status
+cortex task start "fix WAL busy timeout" [--budget 1200] [--file src/db.rs] [--preview] [--json]
+cortex task finish --result pass --name "cargo test" --memory '{"kind":"fact","title":"...","content":"..."}' --capture --json
+cortex workspace tree | grep "<pattern>" # ignore-aware bounded workspace inspection
+cortex workspace apply --op '{"action":"create","path":"notes.md","content":"..."}' --json  # preview + previewToken
+cortex workspace apply --op '{"action":"create","path":"notes.md","content":"..."}' --yes --token <token>
+cortex evidence <node-id> [--json]        # approved support/contradiction/pin trail (no status change)
+cortex integrate claude-code|cursor|codex [--apply|--revoke]  # preview default; comment-preserving merge, backup
+cortex doctor                            # sqlite integrity, writable data dir, workspace, links, hooks and health issues
 cortex backup ~/cortex-backup.db         # verified, private SQLite copy; excludes blobs/ and managed skill files
 cortex skill show                        # print the bundled protocol skill
 cortex eval                              # deterministic v1 frozen fixtures (exact rank/pack/negative assertions + Recall@5/MRR)
+cortex eval --agent-loop [--trials 3] [--bootstrap-resamples 10000] [--json]  # local agent-loop tool-call eval
 cortex demo                              # create/reuse the safe demo project for the GUI
 cortex diagnostics export [--out DIR]    # content-free local JSON bundle for development feedback
 cortex diagnostics show                  # all Cortex projects; host usage excluded unless --include-host-usage
@@ -263,6 +272,7 @@ cortex review reject <id> --reason "not useful"   # tombstone: kept in history, 
 
 # Phase 3
 cortex settings list [--category code]    # inspect flags; set <key> <value>, reset <key>, get <key>
+cortex settings status | doctor [--json]  # compact health status / coded diagnostic issues + hints
 cortex skills scan                        # read-only index of installed SKILL.md files
 cortex skills stats | tree | search "<task>" | list --category coding/backend | load <id>
 cortex skills adopt --scope global --yes  # move host skills into Cortex's hidden vault (restore reverses)
@@ -318,7 +328,7 @@ See [`docs/SECURITY.md`](docs/SECURITY.md) for the full threat model and hardeni
 
 | Metric | Result |
 |---|---|
-| MCP `tools/list` payload | Default 12-tool, `rolling.enabled=false` 11-tool and 8-tool payloads: the gated figures in the "Token-heavy skills" row above (`docs_truth.rs`). v0.1's 7 tools were 4,170 bytes (~952 o200k). |
+| MCP `tools/list` payload | Default 14-tool, `rolling.enabled=false` 13-tool and 10-tool payloads: the gated figures in the "Token-heavy skills" row above (`docs_truth.rs`). v0.1's 7 tools were 4,170 bytes (~952 o200k). |
 | Phase 2 v0.1 smoke checks | `initialize` ~3.4 ms; warm `remember` ~1 ms; `context_pack` ~1.3 ms on small DB; checkpoint create <1 ms for demo files; failed `verify` auto-rolled back and removed new files |
 | Skill scan (this machine, temp DB) | 54 `SKILL.md` files, 16 categories, ~4,366 catalog tokens, ~105,705 body tokens, 14–103 ms; 0 files modified |
 | Code index (this repo) | 61 files, 36,553 lines, ~336,350 full-file baseline tokens, 1,000 symbols, 6,712 edges, 242 ms |
@@ -362,6 +372,7 @@ Research notes, audits and design studies are maintained separately from the app
 - **Phase 4 (commit `6b9c02a`, 19 Dec 2026)**: rolling context (append-only incremental compaction, sanitized nonce envelope, hash verification, raw archive + expand, per-project quotas), schema v5, skill sync with ctime/inode + BLAKE3 load verification + `--verify`, raw-blob vector scoring, auto-refresh throttling, rolling aggregates, cheap prewarm, lazy BrainMap, reconciled savings ledger, adversarial security suite + `scripts/security-check.sh`. Independent P4-A/B/C audits completed; remaining roadmap items (host hook/A-B cache measurement, MCP 2026-07-28 dual-stack, ANN search) are listed in `STATUS.md`/`docs/ROADMAP.md`. See [`STATUS.md`](STATUS.md).
 - **Phase 5 (working tree, 19 Dec 2026)**: rolling Active Decisions register (key/explicit supersession, schema v6, MCP/CLI/GUI, atomic transactions, quotas) and persistent multi-project graph tabs in the Brain Map + project isolation test. See `docs/superpowers/specs/2026-12-19-phase5-decision-register-multigraph-design.md`.
 - **Phase 10 (working tree)**: generation-bound rolling archive references, context selection explanations, local exact quote checks and safer backup, rollback and diagnostics. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
+- **R11–R13 local agent workbench (22 Dec 2026, working tree, schema v16)**: query-aware fence-aware snippets, evidence trail/contradiction visibility, MCP `outputSchema`/`structuredContent` + structured errors, `code action=plan`, hardened hook writes; `task start|finish`, action policy flags with preview tokens, `settings action=status|doctor`, Claude Code/Cursor/Codex `integrate --apply|--revoke` and a 24-task agent-loop eval harness; guarded `workspace` (`tree|grep|apply`, preview default, one atomic checkpoint, content-free `workspace_ops` journal), digest pins for review/evidence (`unpinned`/`stale`), eval coverage ledger + paired cluster bootstrap, and the trigram side-index experiment (`retrieval.trigram` default-off; fixture Recall@5 0.906→1.000, MRR 0.760→0.839, frozen 14/14, but p95/DB growth gates failed so `kept=false`). 14 compact MCP tools: default payload **12,911 B ≈3,228 tokens**, `roll` off 13 tools **11,258 B**, modules off 10 tools **8,488 B ≈2,122 tokens**. See [`STATUS.md`](STATUS.md) and [`docs/ROADMAP.md`](docs/ROADMAP.md).
 - **v0.2**: optional OpenCode plugin v0.3.2 (real two-host model-session automation still open), export/import, GUI cost/token receipt dashboard on top of the read-only `cortex usage` importer, richer ideation/research flows and accessibility improvements.
 - **v0.5**: team/audit mode (independent review boards, handoff packs), CI truth bot, plugin/MCP packaging, cross-platform installers, signed auto-updates.
 - **v1.0**: stable MCP tool contract + DB migrations, community skill/plugin registry with signing, optional team sync via git (no mandatory cloud).

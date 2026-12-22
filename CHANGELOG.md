@@ -2,6 +2,21 @@
 
 All notable changes to Cortex (working title) are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows SemVer once v1.0 is reached.
 
+## [Unreleased] — R11–R13 local agent workbench (22 Dec 2026, schema v16)
+
+- **Schema v16 trigram experiment:** contentless `node_fts_tri` FTS5 table (`tokenize='trigram'`, same `nodes.seq` rowid), synced in the `remember`/`update_node`/`delete_node` transactions, rebuilt by maintenance, backfilled by v15→v16 migration. `retrieval.trigram` is default-off opt-in; when on, sparse BM25 results (<=1 hit) are RRF-fused with the trigram candidate list (top-100 each), with project/bitemporal/review filters preserved. New frozen `fixtures/trigram-v1.json` (54 nodes, 38 queries: 32 positives incl. typo/Turkish suffix/identifier/long-tail/short-token + 6 negatives) and `run_trigram_eval`/`TrigramEvalReport` gates: Recall@5 +0.094 (0.906→1.000), MRR +0.078 (0.760→0.839), frozen 14/14, heldout 0.828/0.970 preserved, negatives 6/6, but p95 (+320% micro; 18.4→26.2 ms +43% at 10k release) and 10k DB growth (+74%) failed, so `kept=false`; `retrieval.trigram` and `retrieval.rrf` stay off.
+- **Guarded workspace (R13):** `workspace` MCP tool/CLI (`tree|grep|apply`, max 20 ops, preview default with `preview_token`, one atomic checkpoint, ignore/symlink/data-root/path checks, code-index refresh, content-free `workspace_ops` journal); policy gates (`policy.write_globs`, `policy.rollback_dry_run`, `policy.require_preview`) enforced before mutation.
+- **Digest pins (R13):** `review_items.content_hash` and `edges.pinned_hash` (schema v15); stale approvals rejected, legacy rows `unpinned`, stale support not trusted; no automatic status promotion.
+- **Eval coverage (R13):** coverage ledger, paired coverage split, seeded cluster bootstrap, pinned `eval_roster_hash`/`agent_loop_roster_hash`.
+- **Task loop and policy (R12):** `task start|finish`, `settings action=status|doctor`, Claude Code/Cursor/Codex `integrate --apply|--revoke` with comment-preserving merge/0600 backups/locks/symlink refusal/MCP self-test, `edit_code_checked` + `preview_token`, 24-task `evals/agent_loop.jsonl` harness; 14th MCP tool `task`.
+- **Agent contract (R11):** query-aware block/fence-aware snippets (`snippet.rs`), evidence trail/contradiction warnings (`evidence.rs`, CLI `cortex evidence`), MCP `title`/`openWorldHint`/safe `idempotentHint`, `outputSchema`+`structuredContent`, `code action=plan`; hook admin private atomic writes/0600 unique backups/locking/symlink refusal.
+- **Tests:** `workspace_tool`, `r13_workspace_mcp`, `r13_flow`, `evidence_pins`, `policy`, `task_flow`, `change_plan`, `integrations_apply`, `agent_loop_eval`, `eval_coverage`, `r12_mcp_flow`, `r12_flow`, `hook_safety`, `evidence_snippets`, `trigram_retrieval`; migrations golden v16; `docs_truth` catalog count 14 tools (12,911 B / 3,228 tokens default; 13 tools/11,258 B with roll off; 10 tools/8,488 B / 2,122 tokens modules off).
+
+## [Unreleased] — R10 rolling recovery, explainable context & safer diagnostics (22 Dec 2026, schema v14)
+
+- **Rolling recovery:** generation-bound archive references for rendered blocks (`roll render --budget` prioritizes active decisions + tail), `after_chunk`/limit paging, references survive `rebase` and refuse recreated streams; explicit retired ranges (schema v14).
+- **Explainable context and diagnostics:** `pack --json --explain` selection reasons, `check-quote` local exact quote checks, private no-clobber SQLite backup/rollback reports, content-free diagnostics export refinements.
+
 ## [Unreleased] — Capture ≠ belief review queue (21 Dec 2026, schema v13)
 
 - **Schema v13 (`review_items`, `review_events`):** nodes without a review row remain approved; `capture` writes insert a `pending` row + `captured` event in the remember transaction. Pending/rejected captures are filtered from `hybrid_search`, `fts_candidates`, context-pack candidates, semantic similarity (`load_embeddings`), `recent_nodes` (Overview/session brief), `graph_data`, `Store::stats` and evidence checks; `get_node`/review methods still read them. Rejection is a tombstone (row and append-only events kept, hidden from recall); rejected captures can be re-approved; approving an approved item / rejecting a rejected item errors.

@@ -84,6 +84,9 @@ CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(project_id, file_path);
 CREATE VIRTUAL TABLE IF NOT EXISTS node_fts USING fts5(
     title, content, summary, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2'
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS node_fts_tri USING fts5(
+    title, content, summary, content='', contentless_delete=1, tokenize='trigram'
+);
 CREATE TABLE IF NOT EXISTS checkpoint_skipped_files (
     checkpoint_id TEXT NOT NULL REFERENCES checkpoints(id) ON DELETE CASCADE,
     rel_path TEXT NOT NULL,
@@ -105,6 +108,7 @@ CREATE TABLE IF NOT EXISTS edges (
     weight REAL NOT NULL DEFAULT 1.0,
     note TEXT,
     created_at INTEGER NOT NULL,
+    pinned_hash TEXT,
     UNIQUE(from_id, to_id, relation)
 );
 CREATE INDEX IF NOT EXISTS idx_edges_from ON edges(from_id);
@@ -408,9 +412,24 @@ CREATE TABLE IF NOT EXISTS review_items (
     evidence_kind TEXT NOT NULL DEFAULT '',
     evidence_ref TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
-    reviewed_at INTEGER
+    reviewed_at INTEGER,
+    content_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_review_items_project_state ON review_items(project_id, state);
+-- v15: content digest pins (review_items.content_hash, edges.pinned_hash) and
+-- planned workspace operation audit log (no content columns).
+CREATE TABLE IF NOT EXISTS workspace_ops (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    checkpoint_id TEXT,
+    path TEXT NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('create','replace','rename','delete')),
+    old_path TEXT,
+    sha_before TEXT,
+    sha_after TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_ops_project ON workspace_ops(project_id, created_at);
 CREATE TABLE IF NOT EXISTS review_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
@@ -539,7 +558,7 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        const SCHEMA_VERSION: i64 = 14;
+        const SCHEMA_VERSION: i64 = 16;
         let initial = self.read_user_version()?;
         if initial > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -609,7 +628,7 @@ impl Store {
 
     /// Runs inside an open IMMEDIATE transaction; returns the pre-migration version.
     fn migrate_locked(&self) -> Result<i64> {
-        const SCHEMA_VERSION: i64 = 14;
+        const SCHEMA_VERSION: i64 = 16;
         let version = self.read_user_version()?;
         if version > SCHEMA_VERSION {
             return Err(CortexError::Config(format!(
@@ -745,6 +764,16 @@ impl Store {
             )?;
             self.rebuild_node_fts_folded()?;
         }
+        // v16: contentless trigram index; backfill from existing nodes after
+        // the v8 seq/FTS rebuild so legacy rows have stable rowids.
+        if version < 16 {
+            let node_count: i64 = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
+            if node_count > 0 {
+                self.rebuild_node_fts_folded()?;
+            }
+        }
         // v9: provenance/freshness and bitemporal validity windows.
         for (col, ddl) in [
             (
@@ -773,8 +802,17 @@ impl Store {
                     AND status IN ('superseded', 'refuted', 'rejected', 'missing');",
             )?;
         }
-        // v12 diagnostics, v13 review queue, and v14 retired rolling ranges
-        // are created by SCHEMA (CREATE TABLE IF NOT EXISTS).
+        // v15: content digest pins for captured review items and evidence edges.
+        if !table_has_column(&self.conn, "review_items", "content_hash")? {
+            self.conn
+                .execute_batch("ALTER TABLE review_items ADD COLUMN content_hash TEXT;")?;
+        }
+        if !table_has_column(&self.conn, "edges", "pinned_hash")? {
+            self.conn
+                .execute_batch("ALTER TABLE edges ADD COLUMN pinned_hash TEXT;")?;
+        }
+        // v12 diagnostics, v13 review queue, v14 retired rolling ranges, and
+        // v15 workspace_ops are created by SCHEMA (CREATE TABLE IF NOT EXISTS).
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(version)
@@ -945,16 +983,19 @@ impl Store {
             }
         }
         self.conn.execute("DELETE FROM node_fts", [])?;
+        let _ = self.conn.execute("DELETE FROM node_fts_tri", []);
         let mut ins = self.conn.prepare(
             "INSERT INTO node_fts(rowid, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
         )?;
+        let mut ins_tri = self.conn.prepare(
+            "INSERT INTO node_fts_tri(rowid, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
+        )?;
         for (seq, title, content, summary) in rows {
-            ins.execute(params![
-                seq,
-                fold_turkish(&title),
-                fold_turkish(&content),
-                fold_turkish(&summary)
-            ])?;
+            let title = fold_turkish(&title);
+            let content = fold_turkish(&content);
+            let summary = fold_turkish(&summary);
+            ins.execute(params![seq, &title, &content, &summary])?;
+            ins_tri.execute(params![seq, &title, &content, &summary])?;
         }
         Ok(())
     }
@@ -1716,14 +1757,16 @@ impl Store {
             ],
             |r| r.get(0),
         )?;
+        let fts_title = fold_turkish(&title);
+        let fts_content = fold_turkish(&content);
+        let fts_summary = fold_turkish(summary.as_deref().unwrap_or(""));
         tx.execute(
             "INSERT INTO node_fts(rowid, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                seq,
-                fold_turkish(&title),
-                fold_turkish(&content),
-                fold_turkish(summary.as_deref().unwrap_or(""))
-            ],
+            params![seq, &fts_title, &fts_content, &fts_summary],
+        )?;
+        tx.execute(
+            "INSERT INTO node_fts_tri(rowid, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
+            params![seq, &fts_title, &fts_content, &fts_summary],
         )?;
         tx.execute(
             "INSERT INTO embeddings(node_id, model, dim, vector, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1731,11 +1774,18 @@ impl Store {
         )?;
         // Node, FTS row, embedding and all evidence/contradiction/similarity edges
         // commit atomically: a verified node can never exist without its support edges.
-        let edge_sql = "INSERT INTO edges(project_id, from_id, to_id, relation, weight, note, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(from_id, to_id, relation) DO UPDATE SET weight = excluded.weight, note = COALESCE(excluded.note, edges.note)";
+        let edge_sql = "INSERT INTO edges(project_id, from_id, to_id, relation, weight, note, created_at, pinned_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(from_id, to_id, relation) DO UPDATE SET weight = excluded.weight, note = COALESCE(excluded.note, edges.note), pinned_hash = excluded.pinned_hash";
         let mut edges_added = 0usize;
         for eid in &evidence_ids {
+            let pinned_hash: Option<String> = tx
+                .query_row(
+                    "SELECT content_hash FROM nodes WHERE id = ?1 AND project_id = ?2",
+                    params![eid, project_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
             edges_added += tx.execute(
                 edge_sql,
                 params![
@@ -1745,11 +1795,13 @@ impl Store {
                     "supports",
                     1.0,
                     Option::<String>::None,
-                    now
+                    now,
+                    pinned_hash
                 ],
             )?;
         }
         for cid in &contradicts_ids {
+            let pinned_hash = Some(content_hash.clone());
             edges_added += tx.execute(
                 edge_sql,
                 params![
@@ -1759,7 +1811,8 @@ impl Store {
                     "contradicts",
                     1.0,
                     Some("marked by remember"),
-                    now
+                    now,
+                    pinned_hash
                 ],
             )?;
         }
@@ -1778,7 +1831,8 @@ impl Store {
                     "similar_to",
                     *score as f64,
                     Option::<String>::None,
-                    now
+                    now,
+                    Option::<String>::None
                 ],
             )?;
         }
@@ -1828,7 +1882,7 @@ impl Store {
         if from_id == to_id {
             return Err(CortexError::invalid("cannot link a node to itself"));
         }
-        self.get_node_scoped(project_id, from_id)?;
+        let from_node = self.get_node_scoped(project_id, from_id)?;
         self.get_node_scoped(project_id, to_id)?;
         if relation == "supports" {
             let state = crate::review::review_state_for(&self.conn, from_id)?;
@@ -1838,16 +1892,19 @@ impl Store {
                 )));
             }
         }
+        // Pin evidence/counter node content so changed evidence is detected.
+        let pinned_hash = matches!(relation.as_str(), "supports" | "contradicts")
+            .then(|| from_node.content_hash.clone());
         let note_clean = note.map(|n| {
             let (s, _) = redact_secrets(n.trim());
             truncate_chars(&s, 500)
         });
         let now = now_ms();
         let changed = self.conn.execute(
-            "INSERT INTO edges(project_id, from_id, to_id, relation, weight, note, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(from_id, to_id, relation) DO UPDATE SET weight = excluded.weight, note = COALESCE(excluded.note, edges.note)",
-            params![project_id, from_id, to_id, relation, weight.clamp(0.0, 1.0), note_clean, now],
+            "INSERT INTO edges(project_id, from_id, to_id, relation, weight, note, created_at, pinned_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(from_id, to_id, relation) DO UPDATE SET weight = excluded.weight, note = COALESCE(excluded.note, edges.note), pinned_hash = excluded.pinned_hash",
+            params![project_id, from_id, to_id, relation, weight.clamp(0.0, 1.0), note_clean, now, pinned_hash],
         )?;
         Ok(changed > 0)
     }
@@ -1864,7 +1921,7 @@ impl Store {
         let relation = relation.trim().to_ascii_lowercase();
         self.insert_edge(project_id, from_id, to_id, &relation, 1.0, note)?;
         let edge = self.conn.query_row(
-            "SELECT id, project_id, from_id, to_id, relation, weight, note, created_at FROM edges
+            "SELECT id, project_id, from_id, to_id, relation, weight, note, created_at, pinned_hash FROM edges
              WHERE from_id = ?1 AND to_id = ?2 AND relation = ?3",
             params![from_id, to_id, relation],
             row_to_edge,
@@ -1875,7 +1932,7 @@ impl Store {
 
     pub fn all_edges(&self, project_id: &str) -> Result<Vec<Edge>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, from_id, to_id, relation, weight, note, created_at
+            "SELECT id, project_id, from_id, to_id, relation, weight, note, created_at, pinned_hash
              FROM edges WHERE project_id = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map(params![project_id], row_to_edge)?;
@@ -1888,7 +1945,7 @@ impl Store {
 
     pub fn node_edges(&self, project_id: &str, node_id: &str) -> Result<Vec<Edge>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, from_id, to_id, relation, weight, note, created_at
+            "SELECT id, project_id, from_id, to_id, relation, weight, note, created_at, pinned_hash
              FROM edges WHERE project_id = ?1 AND (from_id = ?2 OR to_id = ?2) ORDER BY id",
         )?;
         let rows = stmt.query_map(params![project_id, node_id], row_to_edge)?;
@@ -1905,6 +1962,7 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT n.status FROM edges e JOIN nodes n ON n.id = e.from_id
              WHERE e.project_id = ?1 AND e.to_id = ?2 AND e.relation = 'supports'
+               AND e.pinned_hash = n.content_hash
                AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = n.id AND ri.state <> 'approved')",
         )?;
         let rows = stmt.query_map(params![project_id, node_id], |r| r.get::<_, String>(0))?;
@@ -1927,6 +1985,7 @@ impl Store {
             |r| r.get(0),
         )?;
         tx.execute("DELETE FROM node_fts WHERE rowid = ?1", params![seq])?;
+        tx.execute("DELETE FROM node_fts_tri WHERE rowid = ?1", params![seq])?;
         tx.execute(
             "DELETE FROM pack_items WHERE node_id = ?1",
             params![node_id],
@@ -1967,7 +2026,8 @@ impl Store {
         for edge in self.node_edges(project_id, node_id)? {
             if edge.to_id == node_id && edge.relation == "supports" {
                 let from = self.get_node_scoped(project_id, &edge.from_id)?;
-                if status_is_trusted_evidence(&from.status)
+                if edge.pinned_hash.as_deref() == Some(from.content_hash.as_str())
+                    && status_is_trusted_evidence(&from.status)
                     && crate::review::is_approved(&self.conn, &from.id)?
                 {
                     has_trusted_support = true;
@@ -2066,14 +2126,17 @@ impl Store {
             ],
         )?;
         tx.execute("DELETE FROM node_fts WHERE rowid = ?1", params![seq])?;
+        tx.execute("DELETE FROM node_fts_tri WHERE rowid = ?1", params![seq])?;
+        let fts_title = fold_turkish(&title_final);
+        let fts_content = fold_turkish(&content_final);
+        let fts_summary = fold_turkish(&summary_text);
         tx.execute(
             "INSERT INTO node_fts(rowid, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                seq,
-                fold_turkish(&title_final),
-                fold_turkish(&content_final),
-                fold_turkish(&summary_text)
-            ],
+            params![seq, &fts_title, &fts_content, &fts_summary],
+        )?;
+        tx.execute(
+            "INSERT INTO node_fts_tri(rowid, title, content, summary) VALUES (?1, ?2, ?3, ?4)",
+            params![seq, &fts_title, &fts_content, &fts_summary],
         )?;
         // Re-embed updated text.
         let embed_input: String = format!(
@@ -2175,6 +2238,202 @@ impl Store {
         scored.into_iter().map(|(id, _)| id).collect()
     }
 
+    /// FTS5 trigram search over folded text. Phase 1 matches query tokens as
+    /// substrings (Turkish suffixes, identifiers, fragments) directly from the
+    /// trigram index. Longer tokens not found in the phase-1 candidates trigger
+    /// a typo fallback: spread trigrams per uncovered token, then keep only
+    /// candidates with a word within one edit. Normal searches pay one index
+    /// lookup; typo tolerance stays a narrow retry.
+    pub fn trigram_candidates(&self, project_id: &str, query: &str, limit: usize) -> Vec<String> {
+        let tokens: Vec<String> = query_tokens(query)
+            .into_iter()
+            .filter(|t| t.chars().count() >= 3)
+            .collect();
+        if tokens.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let exact_expr = tokens
+            .iter()
+            .map(|t| format!("\"{}\"", t.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let mut exact = self.trigram_fts_ids(project_id, &exact_expr, limit);
+        let exact_empty = exact.is_empty();
+        retain_bm25_floor(&mut exact);
+        let mut out: Vec<String> = exact.into_iter().map(|(id, _)| id).collect();
+        let mut seen: std::collections::HashSet<String> = out.iter().cloned().collect();
+
+        let mut covered = vec![false; tokens.len()];
+        if !exact_empty {
+            let mut text_stmt = match self.conn.prepare_cached(
+                "SELECT title, content, COALESCE(summary, '') FROM nodes WHERE id = ?1",
+            ) {
+                Ok(s) => s,
+                Err(_) => return out,
+            };
+            for id in out.iter().take(25) {
+                let hay = self.trigram_node_text(&mut text_stmt, id);
+                for (i, token) in tokens.iter().enumerate() {
+                    if !covered[i] && hay.contains(token.as_str()) {
+                        covered[i] = true;
+                    }
+                }
+                if covered.iter().all(|c| *c) {
+                    break;
+                }
+            }
+        }
+        let uncovered_chars: Vec<Vec<char>> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| !covered[*i] && t.chars().count() >= 5)
+            .map(|(_, t)| t.chars().collect())
+            .collect();
+        if uncovered_chars.is_empty() || out.len() >= limit {
+            return out;
+        }
+        // Typo fallback: up to four spread trigrams per uncovered token.
+        let mut tri_terms: Vec<String> = Vec::new();
+        for chars in &uncovered_chars {
+            let tris: Vec<String> = chars
+                .windows(3)
+                .map(|w| w.iter().collect::<String>())
+                .collect();
+            let take = tris.len().min(4);
+            for k in 0..take {
+                let idx = if take == 1 {
+                    0
+                } else {
+                    k * (tris.len() - 1) / (take - 1)
+                };
+                if tri_terms.len() >= 128 {
+                    break;
+                }
+                if !tri_terms.contains(&tris[idx]) {
+                    tri_terms.push(tris[idx].clone());
+                }
+            }
+        }
+        if tri_terms.is_empty() {
+            return out;
+        }
+        let tri_expr = tri_terms
+            .iter()
+            .map(|t| format!("\"{}\"", t.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let raw = self.trigram_fts_ids(project_id, &tri_expr, limit);
+        let mut text_stmt = match self
+            .conn
+            .prepare_cached("SELECT title, content, COALESCE(summary, '') FROM nodes WHERE id = ?1")
+        {
+            Ok(s) => s,
+            Err(_) => return out,
+        };
+        let mut typo: Vec<(String, f64)> = Vec::new();
+        for (id, score) in raw {
+            if out.len() + typo.len() >= limit {
+                break;
+            }
+            if seen.contains(&id) {
+                continue;
+            }
+            let hay = self.trigram_node_text(&mut text_stmt, &id);
+            if hay_has_one_edit_word(&hay, &uncovered_chars) {
+                typo.push((id, score));
+            }
+        }
+        retain_bm25_floor(&mut typo);
+        for (id, _) in typo {
+            if seen.insert(id.clone()) {
+                out.push(id);
+            }
+        }
+        out.truncate(limit);
+        out
+    }
+
+    fn trigram_fts_ids(
+        &self,
+        project_id: &str,
+        match_expr: &str,
+        limit: usize,
+    ) -> Vec<(String, f64)> {
+        let mut stmt = match self.conn.prepare_cached(
+            "SELECT nodes.id, bm25(node_fts_tri) FROM node_fts_tri JOIN nodes ON nodes.seq = node_fts_tri.rowid
+             WHERE node_fts_tri MATCH ?1 AND nodes.project_id = ?2
+               AND nodes.valid_from <= ?4 AND (nodes.valid_to IS NULL OR nodes.valid_to > ?4)
+               AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
+             ORDER BY bm25(node_fts_tri) LIMIT ?3",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map(
+            params![match_expr, project_id, limit as i64, now_ms()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+        );
+        match rows {
+            Ok(iter) => iter
+                .filter_map(|r| r.ok())
+                .filter(|(_, score)| score.is_finite())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn trigram_node_text(&self, stmt: &mut rusqlite::CachedStatement<'_>, id: &str) -> String {
+        stmt.query_row([id], |r| {
+            Ok(format!(
+                "{}\n{}\n{}",
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?
+            ))
+        })
+        .map(|text| fold_turkish(&text))
+        .unwrap_or_default()
+    }
+
+    /// Reciprocal-rank fusion of candidate lists without score calibration.
+    /// Deterministic tie-break by node id keeps ordering stable.
+    pub fn rrf_fuse_lists(k: f32, lists: &[&[String]]) -> Vec<String> {
+        let k = if k.is_finite() { k.max(1.0) } else { 1.0 };
+        let mut totals: HashMap<String, f32> = HashMap::new();
+        for list in lists {
+            for (idx, id) in list.iter().enumerate() {
+                *totals.entry(id.clone()).or_insert(0.0) += 1.0 / (k + (idx + 1) as f32);
+            }
+        }
+        let mut out: Vec<(String, f32)> = totals.into_iter().collect();
+        out.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        out.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Lexical candidates for search/pack. With `retrieval.trigram` off this is
+    /// exactly FTS5 BM25. When on, sparse base results (<=1 hit: typo/substring
+    /// or no-hit queries) are RRF-fused with the trigram list (top-100 each).
+    /// Confident multi-hit BM25 queries keep their existing order, so the
+    /// experiment cannot reshuffle the held-out/frozen exact-match baseline.
+    pub fn lexical_candidates(&self, project_id: &str, query: &str) -> Vec<String> {
+        let fts = self.fts_candidates(project_id, query, 250);
+        if !self.setting_bool("retrieval.trigram") || fts.len() > 1 {
+            return fts;
+        }
+        let tri = self
+            .trigram_candidates(project_id, query, 100)
+            .into_iter()
+            .take(100)
+            .collect::<Vec<_>>();
+        let fts_top = fts.into_iter().take(100).collect::<Vec<_>>();
+        let k = self.setting_int("retrieval.rrf_k").clamp(1, 1000) as f32;
+        Self::rrf_fuse_lists(k, &[&fts_top, &tri])
+    }
+
     /// Reciprocal Rank Fusion normalized to [0, 1] (both rank-1 gives 1.0).
     pub fn rrf_normalized(k: f32, lex_rank: Option<usize>, sem_rank: Option<usize>) -> f32 {
         let k = if k.is_finite() { k.max(1.0) } else { 1.0 };
@@ -2211,7 +2470,7 @@ impl Store {
         let rrf_enabled = self.setting_bool("retrieval.rrf");
         let rrf_k = self.setting_int("retrieval.rrf_k").clamp(1, 1000) as f32;
         let qvec = embed_text(query);
-        let fts_ids = self.fts_candidates(project_id, query, 200);
+        let fts_ids = self.lexical_candidates(project_id, query);
         let fts_len = fts_ids.len();
         let mut lexical: HashMap<&str, f32> = HashMap::new();
         let mut lex_ranks: HashMap<&str, usize> = HashMap::new();
@@ -2540,6 +2799,7 @@ fn row_to_edge(row: &Row<'_>) -> rusqlite::Result<Edge> {
         weight: row.get(5)?,
         note: row.get(6)?,
         created_at: row.get(7)?,
+        pinned_hash: row.get(8)?,
     })
 }
 
@@ -2766,6 +3026,76 @@ fn redact_json(value: &mut Value, changed: &mut bool) {
             }
         }
         _ => {}
+    }
+}
+
+/// True when any word in folded text is within one edit (insert/delete/
+/// substitute/adjacent transpose) of a longer query token. This is the typo
+/// fallback precision guard for trigram candidates.
+fn hay_has_one_edit_word(folded_hay: &str, long_token_chars: &[Vec<char>]) -> bool {
+    if long_token_chars.is_empty() {
+        return false;
+    }
+    for word in folded_hay.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if word.len() < 3 {
+            continue;
+        }
+        let wlen = if word.is_ascii() {
+            word.len()
+        } else {
+            word.chars().count()
+        };
+        if !long_token_chars
+            .iter()
+            .any(|tc| wlen.abs_diff(tc.len()) <= 1)
+        {
+            continue;
+        }
+        let wchars: Vec<char> = word.chars().collect();
+        for tc in long_token_chars {
+            if wchars == *tc {
+                return true;
+            }
+            if wchars.len().abs_diff(tc.len()) <= 1 && within_one_edit_chars(&wchars, tc) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn within_one_edit_chars(x: &[char], y: &[char]) -> bool {
+    if x == y {
+        return true;
+    }
+    let (n, m) = (x.len(), y.len());
+    if n.abs_diff(m) > 1 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < n && i < m && x[i] == y[i] {
+        i += 1;
+    }
+    if n == m {
+        if x[i + 1..] == y[i + 1..] {
+            return true;
+        }
+        i + 1 < n && x[i] == y[i + 1] && x[i + 1] == y[i] && x[i + 2..] == y[i + 2..]
+    } else if n > m {
+        x[i + 1..] == y[i..]
+    } else {
+        y[i + 1..] == x[i..]
+    }
+}
+
+fn retain_bm25_floor(scored: &mut Vec<(String, f64)>) {
+    let mut magnitudes: Vec<f64> = scored.iter().map(|(_, s)| s.abs()).collect();
+    magnitudes.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let best = magnitudes.first().copied().unwrap_or(0.0);
+    let second = magnitudes.get(1).copied().unwrap_or(best);
+    if best > 0.0 && second >= LEXICAL_BM25_DEGENERATE_BELOW {
+        let floor = best * LEXICAL_BM25_RELATIVE_FLOOR;
+        scored.retain(|(_, score)| score.abs() >= floor);
     }
 }
 

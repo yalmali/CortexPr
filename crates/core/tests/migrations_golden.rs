@@ -63,6 +63,162 @@ fn v13_rolling_archive_survives_migration_and_rebase() {
     assert_eq!(after.chunks.len(), 1);
 }
 
+#[test]
+fn v14_database_upgrades_to_v15_with_content_pins_and_workspace_ops() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = CorePaths::new(dir.path().join("data"));
+    let workspace = dir.path().join("work");
+    fs::create_dir(&workspace).unwrap();
+    let store = Store::open(&paths).unwrap();
+    let project = store.ensure_project_at(&workspace).unwrap().id;
+    // Simulate a schema v14 database: no workspace_ops table, and review_items
+    // / edges missing the v15 pin columns.
+    store
+        .conn()
+        .execute_batch(
+            "DROP TABLE workspace_ops;
+             DROP TABLE review_items;
+             CREATE TABLE review_items (
+                 node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+                 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 state TEXT NOT NULL CHECK(state IN ('pending', 'approved', 'rejected')),
+                 reason TEXT NOT NULL DEFAULT '',
+                 evidence_kind TEXT NOT NULL DEFAULT '',
+                 evidence_ref TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL,
+                 reviewed_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_review_items_project_state
+                 ON review_items(project_id, state);
+             DROP TABLE edges;
+             CREATE TABLE edges (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 from_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                 to_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                 relation TEXT NOT NULL,
+                 weight REAL NOT NULL DEFAULT 1.0,
+                 note TEXT,
+                 created_at INTEGER NOT NULL,
+                 UNIQUE(from_id, to_id, relation)
+             );
+             PRAGMA user_version = 14;",
+        )
+        .unwrap();
+    assert!(!table_has_column(
+        store.conn(),
+        "review_items",
+        "content_hash"
+    ));
+    assert!(!table_has_column(store.conn(), "edges", "pinned_hash"));
+    drop(store);
+
+    let store = Store::open(&paths).expect("v14 database must migrate cleanly");
+    let user_version: i64 = store
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(user_version, 16);
+    assert!(table_has_column(
+        store.conn(),
+        "review_items",
+        "content_hash"
+    ));
+    assert!(table_has_column(store.conn(), "edges", "pinned_hash"));
+    let workspace_ops_table: i64 = store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'workspace_ops'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(workspace_ops_table, 1);
+    let workspace_ops_index: i64 = store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_workspace_ops_project'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(workspace_ops_index, 1);
+    store
+        .conn()
+        .execute(
+            "INSERT INTO workspace_ops(id, project_id, path, action, created_at)
+             VALUES ('wop_1', ?1, 'src/lib.rs', 'create', 1)",
+            [&project],
+        )
+        .unwrap();
+
+    // A brand-new database starts directly at schema v16.
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let fresh = Store::open(&CorePaths::new(fresh_dir.path().join("data"))).unwrap();
+    let fresh_version: i64 = fresh
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(fresh_version, 16);
+    assert!(table_has_column(
+        fresh.conn(),
+        "review_items",
+        "content_hash"
+    ));
+    assert!(table_has_column(fresh.conn(), "edges", "pinned_hash"));
+    let fresh_ops: i64 = fresh
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'workspace_ops'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fresh_ops, 1);
+}
+
+#[test]
+fn v15_database_upgrades_to_v16_with_trigram_backfill() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = CorePaths::new(dir.path().join("data"));
+    let workspace = dir.path().join("work");
+    fs::create_dir(&workspace).unwrap();
+    {
+        let store = Store::open(&paths).unwrap();
+        let project = store.ensure_project_at(&workspace).unwrap().id;
+        store
+            .remember(
+                &project,
+                RememberInput {
+                    kind: Some("fact".into()),
+                    title: "WAL busy_timeout".into(),
+                    content: "SQLite WAL never busy_timout the checkpoint".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Simulate a schema v15 database: no trigram table, old user_version.
+        store
+            .conn()
+            .execute_batch("DROP TABLE node_fts_tri; PRAGMA user_version = 15;")
+            .unwrap();
+    }
+    let store = Store::open(&paths).expect("v15 database must migrate cleanly");
+    let user_version: i64 = store
+        .conn()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(user_version, 16);
+    let tri_rows: i64 = store
+        .conn()
+        .query_row("SELECT COUNT(*) FROM node_fts_tri", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tri_rows, 1, "trigram index must be backfilled on migration");
+    let pid = store.list_projects().unwrap()[0].id.clone();
+    let hits = store.trigram_candidates(&pid, "busy_timout", 5);
+    assert_eq!(hits.len(), 1, "backfilled trigram must match typo");
+}
+
 fn fixture_sql(version: &str) -> String {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/db/{version}.sql"));
@@ -104,7 +260,7 @@ fn golden_v1_v3_v5_v6_v7_databases_migrate_with_backup() {
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(user_version, 14, "{version}");
+        assert_eq!(user_version, 16, "{version}");
         let integrity: String = store
             .conn()
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))

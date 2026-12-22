@@ -300,3 +300,9 @@ Reproduce: `bash scripts/perf.sh --sizes 1000,5000,25000 --runs 9 --code-files 2
 - `code index`: 30.1 ms first pass (200 files), 3.1 ms unchanged. Usage importer on a read-only copy of the 339 MB OpenCode DB: 185 ms wall, 34.7 MB peak RSS.
 - **Not comparable** to the older "search p95 14.9 ms @ 10k" line above, which used a different fixture without a published match ratio.
 - These are harness baselines for PERF-2/PERF-3 decisions; no product change is based on them in R5.
+
+## R11–R13 catalog and trigram experiment (22 Dec 2026)
+
+- **MCP catalog (14 tools):** default 12,911 B / 3,228 chars/4 tokens; `roll` off 13 tools 11,258 B; `code`+`skills`+`extensions`+`roll` off 10 tools 8,488 B / 2,122 tokens (measured from `tools/list`).
+- **Trigram experiment (`crates/core/fixtures/trigram-v1.json`, 54 nodes / 38 queries, 32 positives + 6 negatives):** frozen eval 14/14 (BLAKE3 `434282fd…`), heldout 300/50 unchanged 0.828 Recall@5 / 0.970 MRR. Baseline Recall@5 0.906 / MRR 0.760 vs trigram 1.000 / 0.839 (+0.094 / +0.078), negatives 6/6. Latency p95 on micro fixture 1.54→6.47 ms (debug test harness); release 10,001-node synthetic check 18.4→26.2 ms (+43%); DB growth at 10k +74.1%; fixture-only VACUUM delta +19.7% is misleading because fixed schema overhead dominates. `kept=false`; `retrieval.trigram` stays off by default.
+- **Trigram release benchmark method:** bulk-inserted 10,000 synthetic nodes copied from the frozen fixture (same embeddings blob, 38 fixture queries × 5 rounds) on release build; measured p95 baseline vs trigram and `VACUUM` DB size before/after `DELETE FROM node_fts_tri`. Results are local synthetic measurements, not provider billing.

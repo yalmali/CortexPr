@@ -22,7 +22,16 @@ pub const EVIDENCE_KINDS: [&str; 4] = ["test", "commit", "file", "user"];
 pub const MAX_REVIEW_REASON: usize = 500;
 pub const MAX_EVIDENCE_REF: usize = 300;
 
-type ReviewRow = (String, String, String, String, String, i64, Option<i64>);
+type ReviewRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Option<i64>,
+    Option<String>,
+);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +43,10 @@ pub struct ReviewItem {
     pub evidence_ref: String,
     pub captured_at: i64,
     pub reviewed_at: Option<i64>,
+    /// Content digest pin state without exposing the raw digest:
+    /// "pinned" (matches current node content), "stale" (captured content
+    /// changed since capture) or "unpinned" (legacy capture with no digest).
+    pub pin_state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +85,14 @@ pub(crate) fn is_approved(conn: &Connection, node_id: &str) -> Result<bool> {
     Ok(review_state_for(conn, node_id)? == "approved")
 }
 
+fn pin_state_for(stored: Option<&str>, current: &str) -> &'static str {
+    match stored {
+        Some(pin) if pin == current => "pinned",
+        Some(_) => "stale",
+        None => "unpinned",
+    }
+}
+
 /// Record a new pending capture inside the caller's remember transaction.
 pub(crate) fn record_capture(
     conn: &Connection,
@@ -79,10 +100,17 @@ pub(crate) fn record_capture(
     node_id: &str,
     now: i64,
 ) -> Result<()> {
+    // Pin the captured node's content digest at capture time. Existing rows
+    // migrated from schema v14 stay NULL and are treated as unpinned.
+    let content_hash: String = conn.query_row(
+        "SELECT content_hash FROM nodes WHERE id = ?1 AND project_id = ?2",
+        params![node_id, project_id],
+        |r| r.get(0),
+    )?;
     conn.execute(
-        "INSERT INTO review_items(node_id, project_id, state, created_at)
-         VALUES (?1, ?2, 'pending', ?3)",
-        params![node_id, project_id, now],
+        "INSERT INTO review_items(node_id, project_id, state, created_at, content_hash)
+         VALUES (?1, ?2, 'pending', ?3, ?4)",
+        params![node_id, project_id, now, content_hash],
     )?;
     conn.execute(
         "INSERT INTO review_events(node_id, project_id, decision, reason, created_at)
@@ -180,7 +208,7 @@ impl Store {
         let rows: Vec<ReviewRow> = {
             let mut stmt = self.conn.prepare(
                 "SELECT ri.node_id, ri.state, ri.reason, ri.evidence_kind, ri.evidence_ref,
-                        ri.created_at, ri.reviewed_at
+                        ri.created_at, ri.reviewed_at, ri.content_hash
                  FROM review_items ri
                  JOIN nodes n ON n.id = ri.node_id
                  WHERE ri.project_id = ?1
@@ -200,6 +228,7 @@ impl Store {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )?;
@@ -210,9 +239,19 @@ impl Store {
             out
         };
         let mut items = Vec::with_capacity(rows.len());
-        for (node_id, state, reason, evidence_kind, evidence_ref, captured_at, reviewed_at) in rows
+        for (
+            node_id,
+            state,
+            reason,
+            evidence_kind,
+            evidence_ref,
+            captured_at,
+            reviewed_at,
+            content_hash,
+        ) in rows
         {
             let node = self.get_node_scoped(project_id, &node_id)?;
+            let pin_state = pin_state_for(content_hash.as_deref(), &node.content_hash).to_string();
             items.push(ReviewItem {
                 node,
                 state,
@@ -221,6 +260,7 @@ impl Store {
                 evidence_ref,
                 captured_at,
                 reviewed_at,
+                pin_state,
             });
         }
         Ok(items)
@@ -228,10 +268,19 @@ impl Store {
 
     pub fn review_item(&self, project_id: &str, node_id: &str) -> Result<ReviewItem> {
         let node = self.get_node_scoped(project_id, node_id)?;
-        let row: Option<(String, String, String, String, i64, Option<i64>)> = self
+        type ReviewRow = (
+            String,
+            String,
+            String,
+            String,
+            i64,
+            Option<i64>,
+            Option<String>,
+        );
+        let row: Option<ReviewRow> = self
             .conn
             .query_row(
-                "SELECT state, reason, evidence_kind, evidence_ref, created_at, reviewed_at
+                "SELECT state, reason, evidence_kind, evidence_ref, created_at, reviewed_at, content_hash
                  FROM review_items WHERE node_id = ?1 AND project_id = ?2",
                 params![node_id, project_id],
                 |r| {
@@ -242,16 +291,26 @@ impl Store {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((state, reason, evidence_kind, evidence_ref, captured_at, reviewed_at)) = row
+        let Some((
+            state,
+            reason,
+            evidence_kind,
+            evidence_ref,
+            captured_at,
+            reviewed_at,
+            content_hash,
+        )) = row
         else {
             return Err(CortexError::validation(format!(
                 "node '{node_id}' is not in the review queue (already approved or never captured)"
             )));
         };
+        let pin_state = pin_state_for(content_hash.as_deref(), &node.content_hash).to_string();
         Ok(ReviewItem {
             node,
             state,
@@ -260,6 +319,7 @@ impl Store {
             evidence_ref,
             captured_at,
             reviewed_at,
+            pin_state,
         })
     }
 
@@ -319,15 +379,15 @@ impl Store {
         evidence_ref: &str,
     ) -> Result<ReviewItem> {
         let current = review_state_for(&self.conn, node_id)?;
-        let queued: Option<String> = self
+        let queued_row: Option<(String, Option<String>)> = self
             .conn
             .query_row(
-                "SELECT state FROM review_items WHERE node_id = ?1 AND project_id = ?2",
+                "SELECT state, content_hash FROM review_items WHERE node_id = ?1 AND project_id = ?2",
                 params![node_id, project_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(queued) = queued else {
+        let Some((queued, stored_hash)) = queued_row else {
             return Err(CortexError::validation(format!(
                 "node '{node_id}' is not a captured candidate in this project's review queue"
             )));
@@ -341,6 +401,19 @@ impl Store {
             return Err(CortexError::validation(format!(
                 "capture '{node_id}' is already rejected"
             )));
+        }
+        // Reject always allowed; approval of a pinned capture requires the
+        // node content to still match its capture-time digest. Legacy rows
+        // with NULL content_hash are explicitly unpinned and remain approvable.
+        if decision == "approved"
+            && let Some(pin) = stored_hash.as_deref()
+        {
+            let node = self.get_node_scoped(project_id, node_id)?;
+            if pin != node.content_hash {
+                return Err(CortexError::validation(format!(
+                    "capture '{node_id}' content changed since capture: its content digest pin is stale; re-capture the updated content or reject it"
+                )));
+            }
         }
         let now = now_ms();
         let tx = self.conn.unchecked_transaction()?;

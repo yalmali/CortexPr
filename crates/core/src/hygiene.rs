@@ -463,7 +463,7 @@ fn git_dir_state(root: &Path) -> GitDirState {
     }
 }
 
-fn git_command(root: &Path, hooks_path: &Path) -> Command {
+pub(crate) fn git_command(root: &Path, hooks_path: &Path) -> Command {
     let mut cmd = Command::new("git");
     crate::config::hide_console_window(&mut cmd);
     cmd.current_dir(root);

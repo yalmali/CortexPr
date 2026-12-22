@@ -82,6 +82,22 @@ macro_rules! int_setting {
     };
 }
 
+macro_rules! string_setting {
+    ($key:literal, $cat:literal, $label:literal, $desc:literal) => {
+        SettingDef {
+            key: $key,
+            kind: SettingKind::String,
+            category: $cat,
+            label: $label,
+            description: $desc,
+            default_bool: false,
+            default_int: 0,
+            min_int: 0,
+            max_int: 0,
+        }
+    };
+}
+
 /// Canonical list of settings. Defaults are chosen to be safe and useful out
 /// of the box; expensive or risky actions remain explicit.
 pub const SETTINGS: &[SettingDef] = &[
@@ -114,6 +130,13 @@ pub const SETTINGS: &[SettingDef] = &[
         60,
         1,
         1000
+    ),
+    bool_setting!(
+        "retrieval.trigram",
+        "context",
+        "Trigram lexical index (A/B experiment)",
+        "Add the contentless FTS5 trigram index to lexical candidates (substring, typo and Turkish suffix recall) via RRF fusion. Off by default: keep only if frozen + trigram A/B passes all pre-registered gates.",
+        false
     ),
     bool_setting!(
         "code.enabled",
@@ -251,10 +274,150 @@ pub const SETTINGS: &[SettingDef] = &[
         "When on, MCP remember calls are stored as pending captures (hidden from search, context packs and evidence checks) until a human approves them via cortex review or the GUI review queue.",
         false
     ),
+    string_setting!(
+        "policy.write_globs",
+        "policy",
+        "Allowed code edit paths",
+        "Comma/newline-separated workspace-relative globs that code edits may change (empty = unrestricted; * and ? stay within one segment, ** crosses segments)."
+    ),
+    bool_setting!(
+        "policy.rollback_dry_run",
+        "policy",
+        "Dry-run rollback by default",
+        "Default-safe rollback policy: preview rollback effects and require explicit confirmation before restoring or deleting workspace files.",
+        true
+    ),
+    bool_setting!(
+        "policy.require_preview",
+        "policy",
+        "Require code edit preview",
+        "Require a matching preview token from code action=edit preview=true before applying code edits.",
+        false
+    ),
 ];
 
 pub fn setting_def(key: &str) -> Option<&'static SettingDef> {
     SETTINGS.iter().find(|s| s.key == key)
+}
+
+/// Normalize a workspace-relative path (not a glob) for policy matching:
+/// trim, backslashes to `/`, drop leading `./` and empty segments. Absolute
+/// paths (POSIX or drive-prefixed), NUL bytes and `..` components return None.
+fn normalize_policy_path(raw: &str) -> Option<String> {
+    if raw.contains('\0') {
+        return None;
+    }
+    let s = raw.trim().replace('\\', "/");
+    if s.is_empty() || s.starts_with('/') {
+        return None;
+    }
+    if s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for comp in s.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            return None;
+        }
+        parts.push(comp);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Normalize a workspace-relative glob pattern the same way paths are
+/// normalized. Absolute patterns and `..` components are rejected.
+fn normalize_glob_opt(raw: &str) -> Option<String> {
+    normalize_policy_path(raw)
+}
+
+/// Validate and normalize one glob pattern.
+pub fn normalize_glob_pattern(raw: &str) -> Result<String> {
+    normalize_glob_opt(raw).ok_or_else(|| {
+        CortexError::invalid(format!(
+            "invalid policy.write_globs pattern '{}': must be workspace-relative without '..' or an absolute prefix",
+            raw.trim()
+        ))
+    })
+}
+
+/// Parse the comma/newline-separated `policy.write_globs` setting into
+/// normalized patterns. Empty input yields an empty list (unrestricted).
+pub fn parse_write_globs(raw: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for part in raw.split([',', '\n']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(normalize_glob_pattern(trimmed)?);
+    }
+    Ok(out)
+}
+
+fn glob_match_normalized(pattern: &str, path: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = path.chars().collect();
+    fn go(p: &[char], s: &[char], pi: usize, si: usize, memo: &mut [Vec<Option<bool>>]) -> bool {
+        if let Some(hit) = memo[pi][si] {
+            return hit;
+        }
+        let result = if pi == p.len() {
+            si == s.len()
+        } else if p[pi] == '*' {
+            if pi + 1 < p.len() && p[pi + 1] == '*' {
+                let mut next = pi + 2;
+                while next < p.len() && p[next] == '*' {
+                    next += 1;
+                }
+                if next < p.len() && p[next] == '/' {
+                    // `**/` matches zero segments, or one or more complete
+                    // segments ending in '/', so `a/**/b` matches `a/b` and
+                    // `a/x/y/b` but not `a/xb`.
+                    go(p, s, next + 1, si, memo)
+                        || s[si..]
+                            .iter()
+                            .position(|&c| c == '/')
+                            .is_some_and(|rel| go(p, s, pi, si + rel + 1, memo))
+                } else {
+                    // `**` matches any characters, including '/'.
+                    go(p, s, next, si, memo) || (si < s.len() && go(p, s, pi, si + 1, memo))
+                }
+            } else {
+                // `*` matches zero or more non-'/' characters.
+                go(p, s, pi + 1, si, memo)
+                    || (si < s.len() && s[si] != '/' && go(p, s, pi, si + 1, memo))
+            }
+        } else if p[pi] == '?' {
+            si < s.len() && s[si] != '/' && go(p, s, pi + 1, si + 1, memo)
+        } else {
+            si < s.len() && s[si] == p[pi] && go(p, s, pi + 1, si + 1, memo)
+        };
+        memo[pi][si] = Some(result);
+        result
+    }
+    let mut memo = vec![vec![None; s.len() + 1]; p.len() + 1];
+    go(&p, &s, 0, 0, &mut memo)
+}
+
+/// Deterministic workspace-relative glob matcher. `*` matches within one path
+/// segment, `?` matches one non-separator character, and `**` matches across
+/// segments. Backslashes and leading `./` are normalized; absolute paths,
+/// paths containing `..`, and invalid patterns never match.
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let Some(norm_pattern) = normalize_glob_opt(pattern) else {
+        return false;
+    };
+    let Some(norm_path) = normalize_policy_path(path) else {
+        return false;
+    };
+    glob_match_normalized(&norm_pattern, &norm_path)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,9 +479,69 @@ impl Store {
             .unwrap_or_else(|| setting_def(key).map(|d| d.default_int).unwrap_or(0))
     }
 
+    pub fn setting_string(&self, key: &str) -> String {
+        self.get_setting(key)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default()
+    }
+
+    /// Normalized workspace-relative globs allowed for code edits. An empty
+    /// list means unrestricted.
+    pub fn policy_write_globs(&self) -> Vec<String> {
+        let raw = self.setting_string("policy.write_globs");
+        match parse_write_globs(&raw) {
+            Ok(globs) => globs,
+            Err(_) => raw
+                .split([',', '\n'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+        }
+    }
+
+    /// Whether a workspace-relative path may be changed by code edits under
+    /// `policy.write_globs`. Invalid stored globs fail closed.
+    pub fn policy_path_allowed(&self, rel_path: &str) -> bool {
+        let raw = self.setting_string("policy.write_globs");
+        if raw.trim().is_empty() {
+            return true;
+        }
+        let Ok(patterns) = parse_write_globs(&raw) else {
+            return false;
+        };
+        if patterns.is_empty() {
+            return true;
+        }
+        let Some(norm_path) = normalize_policy_path(rel_path) else {
+            return false;
+        };
+        patterns
+            .iter()
+            .any(|pattern| glob_match_normalized(pattern, &norm_path))
+    }
+
+    /// Default-safe rollback policy consumed by the MCP policy layer.
+    pub fn policy_rollback_dry_run(&self) -> bool {
+        self.setting_bool("policy.rollback_dry_run")
+    }
+
+    /// Whether code edits require a matching preview token.
+    pub fn policy_require_preview(&self) -> bool {
+        self.setting_bool("policy.require_preview")
+    }
+
     pub fn set_setting_value(&self, key: &str, value: Value) -> Result<Value> {
         let def = setting_def(key)
             .ok_or_else(|| CortexError::invalid(format!("unknown setting '{key}'")))?;
+        if def.kind == SettingKind::String
+            && def.key == "policy.write_globs"
+            && let Some(text) = value.as_str()
+            && text.chars().count() <= 512
+        {
+            parse_write_globs(text)?;
+        }
         if !value_valid(def, &value) {
             return Err(CortexError::invalid(match def.kind {
                 SettingKind::Bool => format!("setting '{key}' expects true or false"),
@@ -450,5 +673,408 @@ mod tests {
             list.iter()
                 .any(|s| s.key == "cache.local_prewarm" && s.value == json!(true))
         );
+    }
+}
+
+/// One diagnostic finding from [`Store::project_health`]. Codes come from a
+/// closed set so callers (MCP/CLI/tests) can match without parsing prose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthIssue {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+}
+
+/// Read-only, bounded project health snapshot used by MCP `settings
+/// status|doctor`, CLI `doctor` and `settings status|doctor`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectHealth {
+    pub project_id: String,
+    pub root: String,
+    pub schema_version: i64,
+    pub sqlite_integrity: String,
+    pub workspace_exists: bool,
+    pub data_dir: String,
+    pub data_dir_writable_estimate: bool,
+    pub db_bytes: u64,
+    pub nodes: i64,
+    pub edges: i64,
+    pub pending_reviews: i64,
+    pub latest_checkpoint: Option<String>,
+    pub latest_verification: Option<String>,
+    pub code_enabled: bool,
+    pub code_indexed_files: i64,
+    pub code_symbols: i64,
+    pub code_indexed_at: Option<i64>,
+    pub code_stale_files: i64,
+    pub issues: Vec<HealthIssue>,
+}
+
+const HEALTH_STALE_SCAN_CAP: usize = 2_000;
+
+fn health_issue(code: &str, severity: &str, message: impl Into<String>) -> HealthIssue {
+    HealthIssue {
+        code: code.to_string(),
+        severity: severity.to_string(),
+        message: message.into(),
+    }
+}
+
+fn health_hint(code: &str) -> &'static str {
+    match code {
+        "workspace_missing" => "restore the workspace folder or re-run `cortex init` for it",
+        "sqlite_integrity" => "back up the database and investigate before writing more data",
+        "data_dir_not_writable" => "check permissions on the Cortex data directory",
+        "code_disabled" => {
+            "enable code.enabled in Settings (or `cortex settings set code.enabled true`)"
+        }
+        "code_index_empty" => "run `cortex code index` (or call the MCP code action=index)",
+        "code_index_stale" => "run `cortex code index` to refresh changed or missing files",
+        "pending_reviews" => "review captures with `cortex review list` and approve/reject them",
+        "no_checkpoint" => "create a checkpoint before risky edits (`cortex checkpoint create`)",
+        "no_verification" => "record a check result with `cortex verify` or MCP verify",
+        _ => "inspect the message and run `cortex doctor`",
+    }
+}
+
+impl Store {
+    /// Count indexed files whose current content no longer matches the stored
+    /// sha (missing, symlinked, oversized or changed files count as stale).
+    /// Bounded to [`HEALTH_STALE_SCAN_CAP`] files; never writes.
+    fn health_stale_code_files(&self, project_id: &str, root: &str) -> Result<i64> {
+        let max_bytes = self
+            .setting_int("code.max_file_kb")
+            .max(1)
+            .saturating_mul(1024) as u64;
+        let mut stmt = self.conn.prepare(
+            "SELECT path, sha FROM code_files WHERE project_id = ?1 ORDER BY path LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![project_id, HEALTH_STALE_SCAN_CAP as i64],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        let root_path = std::path::Path::new(root);
+        let mut stale = 0i64;
+        for row in rows {
+            let (path, sha) = row?;
+            if root.trim().is_empty() {
+                stale += 1;
+                continue;
+            }
+            let full = root_path.join(&path);
+            let Ok(meta) = std::fs::symlink_metadata(&full) else {
+                stale += 1;
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+                stale += 1;
+                continue;
+            }
+            match std::fs::read(&full) {
+                Ok(bytes) => {
+                    if crate::ids::full_hash(&bytes) != sha {
+                        stale += 1;
+                    }
+                }
+                Err(_) => stale += 1,
+            }
+        }
+        Ok(stale)
+    }
+
+    /// Read-only, bounded project health snapshot. No repairs, no writes, no
+    /// probe writes (writability is estimated from metadata permissions).
+    pub fn project_health(&self, project_id: &str) -> Result<ProjectHealth> {
+        let project = self.require_project(project_id)?;
+        let root = project.root_path.clone().unwrap_or_default();
+        let schema_version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        let sqlite_integrity: String = match self
+            .conn
+            .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+        {
+            Ok(v) => v,
+            Err(e) => format!("error: {e}"),
+        };
+        let workspace_exists = !root.trim().is_empty() && std::path::Path::new(&root).is_dir();
+        let data_dir = self.paths.root.display().to_string();
+        let data_dir_writable_estimate = std::fs::metadata(&self.paths.root)
+            .map(|m| m.is_dir() && !m.permissions().readonly())
+            .unwrap_or(false);
+        let stats = self.stats(project_id)?;
+        let pending_reviews: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM review_items WHERE project_id = ?1 AND state = 'pending'",
+                [project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let latest_checkpoint = self
+            .list_checkpoints(project_id, 1)
+            .ok()
+            .and_then(|list| list.into_iter().next())
+            .map(|cp| cp.id);
+        let latest_verification = self
+            .list_verifications(project_id, 1)
+            .ok()
+            .and_then(|list| list.into_iter().next())
+            .map(|v| {
+                let (name, _) = crate::redact::sanitize_untrusted(&v.name);
+                format!(
+                    "{} {} [{}]",
+                    v.result,
+                    crate::util::truncate_chars(name.trim(), 80),
+                    v.id
+                )
+            });
+        let code_enabled = self.setting_bool("code.enabled");
+        let code_indexed_files: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM code_files WHERE project_id = ?1",
+                [project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let code_symbols: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM code_symbols WHERE project_id = ?1",
+                [project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let code_indexed_at: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(indexed_at) FROM code_files WHERE project_id = ?1",
+                [project_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(None);
+        let mut code_stale_files = 0i64;
+        let mut stale_scan_error: Option<String> = None;
+        if code_enabled && code_indexed_files > 0 {
+            match self.health_stale_code_files(project_id, &root) {
+                Ok(n) => code_stale_files = n,
+                Err(e) => stale_scan_error = Some(crate::util::truncate_chars(&e.to_string(), 160)),
+            }
+        }
+
+        let mut issues = Vec::new();
+        if !workspace_exists {
+            issues.push(health_issue(
+                "workspace_missing",
+                "error",
+                format!("workspace root is missing or not a directory: {root}"),
+            ));
+        }
+        if sqlite_integrity != "ok" {
+            issues.push(health_issue(
+                "sqlite_integrity",
+                "error",
+                format!("PRAGMA quick_check reported: {sqlite_integrity}"),
+            ));
+        }
+        if !data_dir_writable_estimate {
+            issues.push(health_issue(
+                "data_dir_not_writable",
+                "error",
+                format!("data directory is missing or appears read-only: {data_dir}"),
+            ));
+        }
+        if !code_enabled {
+            issues.push(health_issue(
+                "code_disabled",
+                "info",
+                "code brain is disabled (code.enabled=false)",
+            ));
+        }
+        if code_enabled && code_indexed_files == 0 {
+            issues.push(health_issue(
+                "code_index_empty",
+                "info",
+                "code index has no indexed files",
+            ));
+        }
+        if let Some(err) = &stale_scan_error {
+            issues.push(health_issue(
+                "code_index_stale",
+                "warn",
+                format!("stale-file scan was incomplete: {err}"),
+            ));
+        } else if code_stale_files > 0 {
+            issues.push(health_issue(
+                "code_index_stale",
+                "warn",
+                format!("{code_stale_files} indexed file(s) are missing or changed"),
+            ));
+        }
+        if pending_reviews > 0 {
+            issues.push(health_issue(
+                "pending_reviews",
+                "info",
+                format!("{pending_reviews} capture(s) are pending review"),
+            ));
+        }
+        if latest_checkpoint.is_none() {
+            issues.push(health_issue(
+                "no_checkpoint",
+                "info",
+                "no workspace checkpoint exists yet",
+            ));
+        }
+        if latest_verification.is_none() {
+            issues.push(health_issue(
+                "no_verification",
+                "info",
+                "no verification result has been recorded yet",
+            ));
+        }
+
+        Ok(ProjectHealth {
+            project_id: project.id,
+            root,
+            schema_version,
+            sqlite_integrity,
+            workspace_exists,
+            data_dir,
+            data_dir_writable_estimate,
+            db_bytes: stats.db_bytes,
+            nodes: stats.total_nodes,
+            edges: stats.total_edges,
+            pending_reviews,
+            latest_checkpoint,
+            latest_verification,
+            code_enabled,
+            code_indexed_files,
+            code_symbols,
+            code_indexed_at,
+            code_stale_files,
+            issues,
+        })
+    }
+
+    /// Compact one-screen health status text (shared by MCP and CLI).
+    pub fn settings_status_text(&self, project_id: &str) -> Result<String> {
+        let h = self.project_health(project_id)?;
+        let mut out = String::new();
+        out.push_str("Cortex status\n");
+        out.push_str(&format!("project: {} ({})\n", h.project_id, h.root));
+        out.push_str(&format!(
+            "sqlite: {} (schema v{})\n",
+            h.sqlite_integrity, h.schema_version
+        ));
+        out.push_str(&format!(
+            "workspace: exists={} ({})\n",
+            h.workspace_exists, h.root
+        ));
+        out.push_str(&format!(
+            "data: writable≈{} db={} bytes ({})\n",
+            h.data_dir_writable_estimate, h.db_bytes, h.data_dir
+        ));
+        out.push_str(&format!(
+            "graph: {} nodes, {} edges, {} pending review(s)\n",
+            h.nodes, h.edges, h.pending_reviews
+        ));
+        out.push_str(&format!(
+            "latest checkpoint: {}\n",
+            h.latest_checkpoint.as_deref().unwrap_or("none")
+        ));
+        out.push_str(&format!(
+            "latest verification: {}\n",
+            h.latest_verification.as_deref().unwrap_or("none")
+        ));
+        out.push_str(&format!(
+            "code: {} ({} files, {} symbols, {} stale, indexed_at={})\n",
+            if h.code_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            h.code_indexed_files,
+            h.code_symbols,
+            h.code_stale_files,
+            h.code_indexed_at
+                .map(crate::util::iso_from_ms)
+                .unwrap_or_else(|| "never".into())
+        ));
+        if h.issues.is_empty() {
+            out.push_str("issues: none");
+        } else {
+            out.push_str(&format!(
+                "issues: {}",
+                h.issues
+                    .iter()
+                    .map(|i| format!("{}[{}]", i.code, i.severity))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Diagnostic health text with coded issues and actionable hints.
+    pub fn settings_doctor_text(&self, project_id: &str) -> Result<String> {
+        let h = self.project_health(project_id)?;
+        let mut out = String::new();
+        out.push_str("Cortex settings doctor\n");
+        out.push_str(&format!("project: {} ({})\n", h.project_id, h.root));
+        out.push_str(&format!("schema version: {}\n", h.schema_version));
+        out.push_str(&format!("sqlite integrity: {}\n", h.sqlite_integrity));
+        out.push_str(&format!(
+            "workspace exists: {} ({})\n",
+            h.workspace_exists, h.root
+        ));
+        out.push_str(&format!(
+            "data dir: {} (writable≈{}, db={} bytes)\n",
+            h.data_dir, h.data_dir_writable_estimate, h.db_bytes
+        ));
+        out.push_str(&format!("graph: {} nodes, {} edges\n", h.nodes, h.edges));
+        out.push_str(&format!("pending reviews: {}\n", h.pending_reviews));
+        out.push_str(&format!(
+            "latest checkpoint: {}\n",
+            h.latest_checkpoint.as_deref().unwrap_or("none")
+        ));
+        out.push_str(&format!(
+            "latest verification: {}\n",
+            h.latest_verification.as_deref().unwrap_or("none")
+        ));
+        out.push_str(&format!(
+            "code: {} ({} files, {} symbols, {} stale, indexed_at={})\n",
+            if h.code_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            h.code_indexed_files,
+            h.code_symbols,
+            h.code_stale_files,
+            h.code_indexed_at
+                .map(crate::util::iso_from_ms)
+                .unwrap_or_else(|| "never".into())
+        ));
+        if h.issues.is_empty() {
+            out.push_str("issues: none");
+        } else {
+            out.push_str("issues:\n");
+            for issue in &h.issues {
+                out.push_str(&format!(
+                    "- [{}] {}: {}\n  hint: {}\n",
+                    issue.severity,
+                    issue.code,
+                    issue.message,
+                    health_hint(&issue.code)
+                ));
+            }
+            let len = out.trim_end().len();
+            out.truncate(len);
+        }
+        Ok(out)
     }
 }

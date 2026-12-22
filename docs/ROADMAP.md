@@ -2,9 +2,11 @@
 
 This roadmap combines the v0.1 prototype and Phases 3–9 with the research findings (R01–R35, 42 Phase 6 reports, ecosystem review, independent audits). Everything in v0.1 and the Phase 3–8 sections below is implemented and tested; later items are plans, not promises.
 
-## Now — R7 harness helper, Phase 8 diagnostics, Phase 9 capture review (21 Dec 2026)
+## Shipped — R7–R13 (Phases 8–10 + local agent workbench, schema v16; 22 Dec 2026)
 
 **Shipped in R7 (`r7-windows`, schema v11, on top of R6):** multilingual token estimator (`chars/4-tr-script@v3`), embedding v2 (`cortex-hash-v2` + maintenance re-embed), skill router (`skill_route.rs`, BM25F, Turkish→English glossary, shortlist + usage learning schema v11, `evals/skill_routing.jsonl`), Claude Code hooks (`hook install/user-prompt-submit/session-start/post-tool-use`), Windows hardening (Job Object process-tree timeout, hidden consoles, handle identity checks, verbatim paths, `windows-latest` CI), rollback safety (dry-run default, only files created after the checkpoint removed, root/home refusal), same-tick code re-hash, Turkish contraction fix, batched MCP `search`/`code` calls, `skills.suggest` on by default. Clean-room/philosophy constraints unchanged: local-first, zero telemetry/egress, no LLM in core, SQLite single source, no new network/analytics dependency.
+
+**Shipped in R11–R13 (working tree on top of `b4876ed`, schema v16):** local agent workbench — query-aware/fence-aware snippets, hardened hook file writes, evidence trail + contradiction visibility, MCP `outputSchema`/`structuredContent`/structured errors, `code action=plan`; `task start|finish`, policy flags (`policy.write_globs`, `policy.rollback_dry_run`, `policy.require_preview`) with preview tokens, `settings action=status|doctor`, Claude Code/Cursor/Codex `integrate --apply/--revoke`, 24-task agent-loop eval harness; guarded `workspace` tool (`tree|grep|apply`, preview default, one atomic checkpoint, `workspace_ops` journal), digest pins for review/evidence (`unpinned`/`stale`), eval coverage ledger + paired cluster bootstrap (roster hashes pinned), and the trigram side-index experiment (v16). 14 compact MCP tools; default catalog 12,911 B / 3,228 tokens. New tests: `r12_mcp_flow`, `r12_flow`, `r13_flow`, `r13_workspace_mcp`, `workspace_tool`, `evidence_pins`, `policy`, `task_flow`, `change_plan`, `integrations_apply`, `agent_loop_eval`, `eval_coverage`, `hook_safety`, `trigram_retrieval`; frozen eval 14/14 and heldout 0.828/0.970 remain.
 
 ### Phase 8 — Local product analytics & one-click diagnostics export (implemented in this round, schema v12)
 
@@ -44,6 +46,46 @@ This roadmap combines the v0.1 prototype and Phases 3–9 with the research find
 - **Evaluation:** the frozen fixture and ranking are retained. The separate bilingual cases exercise Turkish case folding, English/Turkish recall, superseded decisions, project scope, file focus and abstention.
 
 In the synthetic `budgeted_archives_are_paged_and_bound_to_the_stream_generation` fixture, the initial render dropped from 714 to 185 estimated tokens (74%, above the 25% initial-view target). Expanding both archived blocks added 590 estimated MCP response tokens, for 775 in total before counting request overhead. This fixture measures local output size, not provider billing or cache reuse.
+
+## Now — R10 rolling recovery, Phase 10 (22 Dec 2026)
+
+**Current shipped state:** R10 (`b4876ed`, schema v14) is on `main`; R11–R13 are implemented in this working tree (schema v16). The Phase 8–10 sections above and R11–R13 below are shipped. R14 items remain trigger-gated until a real host/user signal exists.
+
+## R11–R14 — Local agent workbench (R11–R13 shipped, R14 trigger-gated)
+
+**Goal:** make Cortex a local agent tool that helps an AI finish more work in fewer calls, without giving up zero egress, model-free core, human review, or rollback safety. Status labels: `now` (safe, schema-free), `measured` (needs an evaluation gate), `trigger-gated` (only after a real user/host signal).
+
+### R11 — Agent contract and quick wins (`shipped`, no schema change)
+
+- Query-aware, block/fence-aware snippets for search excerpts and context-pack items; keep ranking and rendered budgets unchanged.
+- MCP success contract: `outputSchema`/`structuredContent` where host cost permits, parameter descriptions, `title`, `openWorldHint:false`, safe `idempotentHint`, structured errors (`code`, `hint`, `allowed`, `retryable`), and explicit truncation/pagination hints (`truncated`, omitted count, next call). Keep the compact catalog budget measured.
+- `code action=plan`: one read-only call returns callers/importers, heuristic test candidates, related decisions/dead ends, file sha and staleness; label lexical edges and heuristic tests honestly.
+- Hook hardening: use private atomic writes, symlink refusal, locking and unique backups in `cortex hook install`; share repo-safe git flags in `hooks::git`.
+- Evidence trail and contradiction visibility: show approved trusted contradictions/mixed evidence without changing node status; pending/rejected evidence stays hidden and secret-tagged evidence is not exposed.
+
+### R12 — Task loop and control (`shipped`, no schema change unless noted)
+
+- `task start|finish`: start combines project/git summary, budgeted pack, latest checkpoint/verification and pending-review count; finish combines verification record, batch remember (review semantics preserved) and read-only hygiene scan. Each sub-result is reported even if another fails.
+- Action policy and preview: `policy.write_globs`, `policy.rollback_dry_run`, `policy.require_preview`; MCP checkpoint rollback gains preview/confirm; reads are unaffected.
+- `settings action=status|doctor`: project/workspace health, index staleness, counts and coded issues; repairs remain CLI/GUI-only and preview first.
+- Integration UX: `integrate --apply/--revoke` for Claude Code, Cursor and Codex with comment-preserving JSONC/TOML merge, 0600 backup, lock, symlink refusal and MCP self-test; `doctor` reports MCP/hook/skill/plugin state. Four targets only; no universal adapter.
+- Agent-loop evaluation harness: 20–30 real tasks; measure task success, tool calls, model turns, host-reported tokens, wall time, errors, approvals and rollback success with fixed seeds and repeated trials.
+
+### R13 — Guarded workspace and evidence pins (`shipped`, schema v15/v16)
+
+- `workspace` tool: ignore-aware `tree`/`grep`; `apply` with create, unique `old_text` replace, rename and delete; preview by default, one atomic checkpoint, path/symlink/data-root checks, index refresh and a no-content `workspace_ops` journal. It must not launch without R12 policy gates.
+- Content digest pins for review candidates and `supports` evidence: changed captured content cannot be silently approved; changed evidence no longer counts as trusted support; legacy rows are explicitly `unpinned`; no automatic status promotion.
+- Eval coverage ledger and paired cluster bootstrap for the agent/retrieval suites; preserve frozen 14/14 and heldout 0.824/0.970 gates.
+- Optional snippet/trigram retrieval experiment behind flags and a new typo/Turkish-suffix/identifier set; `kept=false` if it does not win on pre-registered measures while controlling p95 and DB growth. **Result:** trigram fixture (54 nodes, 38 queries: 32 positives + 6 negatives) Recall@5 0.906→1.000 (+0.094) and MRR 0.760→0.839 (+0.078), frozen 14/14, heldout 0.828/0.970 preserved, negatives 6/6; p95 regressed on the micro fixture (1.54→6.47 ms) and the 10k synthetic release check (18.4→26.2 ms, +43%) with +74% DB growth, so `kept=false`; `retrieval.trigram` stays default-off opt-in and `retrieval.rrf` stays off.
+
+### R14 — Trigger-gated expansion (`trigger-gated`, not started)
+
+- `verify action=run`: human-defined allowlisted checks only, no shell, `checks.enabled=false` by default, bounded/redacted output, timeout/process-tree handling, existing rollback semantics; clearly not a sandbox.
+- `search scope=journal|all`/rolling archive FTS after long-session need is measured; include `workspace_ops` to avoid a second migration.
+- Optional loopback HTTP daemon and `resource_link`/recall handles only if external clients or large outputs require them; MCP 2026-07-28 dual-stack only when a host actually negotiates it (no partial migration). Tool search is not added while the catalog stays compact (currently 14 tools).
+- Raw tool-output capture/PostToolUse replacement remains trigger-gated: it conflicts with the dropped-v3 Squeeze/artifact-spill boundary and needs real host token/accuracy evidence. Do not reopen it without a new decision record.
+
+**Explicit non-goals for R11–R14:** arbitrary shell/exec, auto-approve hooks, LLM/network calls in core, raw logs into the memory graph, BUSL/RTK engine code, Open Recursion governance machinery, and savings claims without host-reported or billed evidence.
 
 **Next:** edge-text FTS, code health/named undo, decision timeline using the accessible list, TTL task KV, hash-chained ledger mirror, one-way Markdown/JSON export and prediction calibration. Phase 6 P2 remains trigger-gated. Pilot and release evidence remains separate: real host sessions, cross-platform native smoke, user testing, packaging/signing and brand.
 

@@ -1790,6 +1790,7 @@ function settingSeed(): SettingItem[] {
     bool('context.include_skills', 'context', 'Suggest relevant skills', 'Include a compact shortlist of task-relevant skills from the skill router in context_pack.', true),
     bool('retrieval.rrf', 'context', 'RRF hybrid fusion (A/B experiment)', 'Use Reciprocal Rank Fusion instead of fixed lexical/semantic weights in search and context packs. Off by default: keep only if frozen eval A/B shows non-regression + improvement.', false),
     int('retrieval.rrf_k', 'context', 'RRF smoothing constant k', 'Reciprocal Rank Fusion k constant (default 60 is a baseline to beat, not a law).', 60, 1, 1000),
+    bool('retrieval.trigram', 'context', 'Trigram lexical index (A/B experiment)', 'Add the contentless FTS5 trigram index to lexical candidates (substring, typo and Turkish suffix recall) via RRF fusion. Off by default: keep only if frozen + trigram A/B passes all pre-registered gates.', false),
     bool('code.enabled', 'code', 'Code brain', 'Enable the unified code index (file/symbol graph, block search, outline, references, safe edits) and the code tool.', true),
     bool('code.auto_index', 'code', 'Auto refresh code index', 'Incrementally refresh changed files before context packs and code searches instead of waiting for an explicit index call.', true),
     bool('code.auto_checkpoint', 'code', 'Checkpoint before code edits', 'Create a recovery snapshot before applying a code edit through Cortex. Turn off only for tiny throwaway workspaces.', true),

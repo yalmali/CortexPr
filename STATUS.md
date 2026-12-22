@@ -1,11 +1,26 @@
 # Cortex — Çalışma Durumu / Done-Doing-Next
 
-**Son güncelleme:** 21 Aralık 2026, 23:30 TRT
+**Son güncelleme:** 22 Aralık 2026 (R10–R13 + trigram deneyi)
 **Depo:** `cortex/` · **Plan ve ölçümler:** `docs/`
 
 Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir şeyin kanıtı test/komut/rapor satırıyla aynı dosyada veya bağlantılı dosyada bulunur.
 
 **Faz 6 planı:** `docs/PHASE6-PLAN.md` **v4** — v3'ün bağımsız karşıt denetimi (R34) ve R35 takip kontrolleri sonrası kanıta dayalı yol haritası. **P0 ve P1 tamamlandı (19–20 Ara 2026); P2'den yalnız doğrulanmış tetikleyicilerle açılan `usage.v2` ve retrieval precision düzeltmesi tamamlandı; diğer P2 kapıları kapalı.** Dayanaklar: Phase 6 ölçümleri, denetimler ve R30–R33/R34–R35 sentezleri. Yol haritası: `docs/ROADMAP.md` üstündeki “Next — Phase 6 Plan v4” bölümü.
+
+## R11–R13 — Yerel ajan çalışma tezgâhı + R10 (22 Ara 2026, şema v16)
+
+| İş | Durum | Kanıt |
+|---|---|---|
+| R11 sözleşme | **Bitti** | `snippet.rs` sorgu-farkında blok/fence pencere; `evidence.rs` + CLI `cortex evidence`; MCP `title`/`openWorldHint`/`idempotentHint`, `outputSchema`+`structuredContent`, `code action=plan`; hook admin private atomic 0600 yazma/symlink ret/lock/unique backup. Testler: `evidence_snippets`, `hook_safety`, `harness_hooks`. |
+| R12 görev döngüsü | **Bitti** | 14. MCP aracı `task` (`start|finish`); `policy.write_globs`, `policy.rollback_dry_run`, `policy.require_preview`; `edit_code_checked`+`preview_token`; `settings action=status|doctor`; Claude Code/Cursor/Codex `integrate --apply|--revoke`; 24 görevli `evals/agent_loop.jsonl` harness. Testler: `task_flow`, `policy`, `change_plan`, `integrations_apply`, `agent_loop_eval`, `r12_mcp_flow`, `r12_flow`. |
+| R13 workspace + pinler | **Bitti** | `workspace` (`tree|grep|apply`, preview default, `preview_token`, tek checkpoint, ignore/symlink/data-root kontrolü, `workspace_ops` içeriksiz jurnal); şema v15 `review_items.content_hash` + `edges.pinned_hash`, bayat onay reddi, legacy `unpinned`/`stale`; `evidence_pins`, `workspace_tool`, `r13_workspace_mcp`, `r13_flow`. |
+| R13 eval kapsamı | **Bitti** | `eval.rs` coverage ledger + paired split + seeded cluster bootstrap; `eval_roster_hash`/`agent_loop_roster_hash`; `eval_coverage`; frozen 14/14 ve heldout 0.828/0.970 korunuyor. |
+| R13 trigram deneyi | **Bitti — kept=false** | Şema v16 contentless `node_fts_tri` (trigram), `remember`/`update_node`/`delete_node` aynı tx senkron, v15→v16 backfill; `retrieval.trigram` varsayılan kapalı; `fixtures/trigram-v1.json` (54 düğüm, 38 sorgu: 32 pozitif + 6 negatif) ve `trigram_retrieval` 4 test. Fixture Recall@5 0.906→1.000 (+0.094), MRR 0.760→0.839 (+0.078), frozen 14/14, heldout 0.828/0.970 korundu, negatifler 6/6; p95 (mikro 1.54→6.47 ms; 10k release 18.4→26.2 ms +%43) ve 10k DB büyümesi (+%74) eşiklerini geçemediği için `kept=false`; `retrieval.rrf` da kapalı (kept=false). |
+| R10 rolling + Phase 10 | **Bitti (commit `b4876ed`)** | Generation-bound rolling arşiv referansları, `pack --json --explain`, `check-quote`, private no-clobber backup/rollback, content-free diagnostics; şema v14. |
+
+**Katalog:** 14 araç varsayılan 12.911 B / 3.228 token; `roll` kapalı 13 araç 11.258 B; tüm modüller kapalı 10 araç 8.488 B / 2.122 token (cap ≤13.500 B / ≤3.400 token). **R14 tetikleyici bekliyor** (gerçek host sinyali yok; `verify action=run`, rolling arşiv FTS, loopback/MCP 2026-07-28, raw output capture açılmadı). Araştırma notlarındaki "şimdi yapılabilir" görünen rolling arşiv araması ve oturum jurnalı maddeleri de tetikleyiciye bağlı R14/R9 kapsamında bırakıldı; R11–R13 planındaki aktif maddelerin tamamı uygulandı ve test edildi.
+
+**Doğrulama (22 Ara 2026):** `cargo test --locked --workspace` **387 test geçti** (0 başarısız, 1 ignored); `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo deny --locked check`, `npx tsc --noEmit`, `npm run build` ve `scripts/security-check.sh` PASS; zero-egress/secret taraması temiz. Alt-ajan kotası dolduğu için iki bağımsız QA turu ana oturumda ayrı salt-okunur inceleme + otomatik kapılar olarak yürütüldü; açık R14 tetikleyicileri yok.
 
 ## Faz 9 — Capture ≠ belief inceleme kuyruğu (21 Ara 2026, şema v13)
 

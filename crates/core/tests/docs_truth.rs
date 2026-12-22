@@ -74,7 +74,7 @@ fn documented_tool_catalog_bytes_match_code() {
         .filter(|t| t.get("name").and_then(|n| n.as_str()) != Some("roll"))
         .cloned()
         .collect();
-    assert_eq!(no_roll.len(), 11);
+    assert_eq!(no_roll.len(), 13);
     let no_roll_bytes = payload_bytes(&no_roll);
 
     let core_names = [
@@ -84,6 +84,8 @@ fn documented_tool_catalog_bytes_match_code() {
         "link",
         "checkpoint",
         "verify",
+        "task",
+        "workspace",
         "hygiene",
         "settings",
     ];
@@ -97,7 +99,7 @@ fn documented_tool_catalog_bytes_match_code() {
         })
         .cloned()
         .collect();
-    assert_eq!(core.len(), 8);
+    assert_eq!(core.len(), 10);
     let core_bytes = payload_bytes(&core);
     let core_tokens = estimate_tokens(&serde_json::to_string(&json!({ "tools": core })).unwrap());
 
@@ -106,24 +108,28 @@ fn documented_tool_catalog_bytes_match_code() {
         r"default (\d+)-tool payload = ([\d,]+) bytes JSON ≈([\d,]+) chars/4 tokens; `roll` off = (\d+) tools / ([\d,]+) bytes; disabling code/skills/extensions/rolling gives (\d+) tools = ([\d,]+) bytes ≈([\d,]+) tokens",
     );
     assert_eq!(parse_num(&caps[0]), all.len());
-    assert_eq!(parse_num(&caps[1]), all_bytes, "README 12-tool bytes stale");
+    assert_eq!(parse_num(&caps[1]), all_bytes, "README 14-tool bytes stale");
     assert_eq!(
         parse_num(&caps[2]),
         all_tokens,
-        "README 12-tool tokens stale"
+        "README 14-tool tokens stale"
     );
     assert_eq!(parse_num(&caps[3]), no_roll.len());
     assert_eq!(
         parse_num(&caps[4]),
         no_roll_bytes,
-        "README 11-tool bytes stale"
+        "README 13-tool bytes stale"
     );
     assert_eq!(parse_num(&caps[5]), core.len());
-    assert_eq!(parse_num(&caps[6]), core_bytes, "README 8-tool bytes stale");
+    assert_eq!(
+        parse_num(&caps[6]),
+        core_bytes,
+        "README 10-tool bytes stale"
+    );
     assert_eq!(
         parse_num(&caps[7]),
         core_tokens,
-        "README 8-tool tokens stale"
+        "README 10-tool tokens stale"
     );
 }
 

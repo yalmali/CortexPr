@@ -18,7 +18,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde_json::{Value, json};
 
@@ -256,13 +255,24 @@ fn fastrand_prune() -> bool {
     now_ms() % 32 == 0
 }
 
+fn empty_git_hooks_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let dir = std::env::temp_dir().join("cortex-empty-git-hooks");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/dev/null")
+    }
+}
+
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .ok()?;
+    let hooks_path = empty_git_hooks_path();
+    let mut cmd = crate::hygiene::git_command(root, &hooks_path);
+    cmd.args(args);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
