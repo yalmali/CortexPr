@@ -6753,30 +6753,6 @@ kbd {
   }
 }
 
-/* UX-A11Y-LIST: accessible brain node list fallback */
-.brain-node-list {
-  position: absolute;
-  left: 16px;
-  bottom: 76px;
-  z-index: 25;
-  width: min(420px, 90vw);
-  max-height: 46vh;
-  overflow-y: auto;
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.brain-node-list-count { margin: 2px 6px 6px; font-size: 12px; color: var(--muted); }
-.brain-node-option {
-  display: flex; gap: 8px; align-items: baseline; text-align: left;
-  padding: 6px 8px; border-radius: 8px; background: transparent; border: 0;
-  color: var(--text-1); font: inherit; font-size: 13px; cursor: pointer;
-}
-.brain-node-option:hover, .brain-node-option:focus-visible { background: var(--bg-2); outline: 2px solid var(--accent); }
-.brain-node-option.is-selected { background: var(--bg-2); }
-.brain-node-option-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
 /* UX-RESPONSIVE: icon-rail sidebar below 900px */
 @media (max-width: 900px) {
   .sidebar { width: 64px; padding: 14px 8px; }
@@ -7110,11 +7086,6 @@ kbd {
   font-size: 11px;
   color: var(--muted);
 }
-.brain-node-list-note {
-  margin: 2px 6px 6px;
-  font-size: 11px;
-  color: var(--faint);
-}
 .brain-empty-wrap-soft {
   background: rgba(4, 6, 15, 0.35);
 }
@@ -7239,25 +7210,6 @@ kbd {
 }
 .legend-code-foot {
   cursor: default;
-}
-
-.brain-node-option.is-code .brain-node-option-title {
-  font-family: var(--mono);
-  font-size: 12px;
-}
-.brain-node-option-lang {
-  font-family: var(--mono);
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  min-width: 54px;
-  flex-shrink: 0;
-}
-.brain-node-list-empty {
-  margin: 4px 8px;
-  font-size: 12px;
-  color: var(--muted);
 }
 
 /* Code file inspector */
@@ -7392,5 +7344,537 @@ kbd {
   .legend-layer-btn {
     font-size: 10px;
     padding: 4px 2px;
+  }
+}
+
+/* ==========================================================================
+   R16 — Code Atlas: persistent navigator, 2D labels, module crumbs, edge modes
+   ========================================================================== */
+.brain-legend {
+  width: 286px;
+  padding: 11px 10px 10px;
+}
+@media (max-width: 900px) {
+  .brain-legend {
+    width: 196px;
+  }
+}
+@media (min-width: 1281px) {
+  .brain-view.has-inspector .searchbox {
+    width: 220px;
+  }
+}
+.brain-subtitle {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.brain-crumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  width: fit-content;
+  max-width: min(100%, 520px);
+  padding: 4px 6px;
+  border-radius: 11px;
+  background: rgba(11, 15, 30, 0.74);
+  pointer-events: auto;
+}
+.brain-crumb-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: #e2e8ff;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.brain-crumb-back:hover,
+.brain-crumb-back:focus-visible {
+  border-color: rgba(34, 211, 238, 0.45);
+  background: rgba(34, 211, 238, 0.1);
+  outline: none;
+}
+.brain-crumb-module {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: #cbd5ff;
+}
+.brain-crumb-file {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: #67e8f9;
+}
+.brain-crumb-sep {
+  color: rgba(255, 255, 255, 0.25);
+  font-size: 10.5px;
+}
+.brain-node-labels {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.brain-node-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: none;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 255, 0.22);
+  background: rgba(7, 10, 22, 0.86);
+  color: #e8ecff;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: auto;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  will-change: transform;
+}
+.brain-node-label-module {
+  height: 26px;
+  border-color: rgba(148, 163, 255, 0.34);
+  background: rgba(11, 16, 34, 0.92);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.brain-node-label:hover,
+.brain-node-label:focus-visible {
+  border-color: rgba(34, 211, 238, 0.65);
+  background: rgba(16, 24, 48, 0.98);
+  outline: none;
+  z-index: 2;
+}
+.brain-node-label-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.brain-node-label-name {
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.brain-node-label-meta {
+  color: #8b94b0;
+  font-size: 9.5px;
+  font-weight: 500;
+}
+.code-search-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px;
+}
+.code-search-row .legend-code-filter {
+  flex: 1;
+  width: auto;
+  margin: 0;
+}
+.code-search-clear {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: #9aa3c0;
+  cursor: pointer;
+}
+.code-search-clear:hover,
+.code-search-clear:focus-visible {
+  color: #e6eaff;
+  border-color: rgba(34, 211, 238, 0.35);
+  outline: none;
+}
+.code-lang-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 4px 2px;
+}
+.code-lang-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.03);
+  color: #cdd5f0;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.code-lang-chip:hover,
+.code-lang-chip:focus-visible {
+  border-color: rgba(139, 92, 246, 0.45);
+  outline: none;
+}
+.code-lang-chip.is-off {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+.code-lang-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+}
+.code-lang-count {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: #8b94b0;
+}
+.code-modules {
+  max-height: 210px;
+  overflow-y: auto;
+  padding: 2px 2px 4px;
+  scrollbar-width: thin;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.brain-legend.is-code-layer .code-modules {
+  max-height: 380px;
+}
+.code-module {
+  border-radius: 9px;
+}
+.code-module.is-active > .code-module-head {
+  background: rgba(34, 211, 238, 0.08);
+  border-color: rgba(34, 211, 238, 0.25);
+  color: #e6eaff;
+}
+.code-module-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 5px 6px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #c5ceea;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.code-module-head:hover,
+.code-module-head:focus-visible {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(148, 163, 255, 0.2);
+  outline: none;
+}
+.code-module-folder {
+  color: #8b94b0;
+  flex-shrink: 0;
+}
+.code-module-name {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.code-module-count {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: #8b94b0;
+  flex-shrink: 0;
+}
+.code-file-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 3px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.code-file-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #dce3fa;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.code-file-row:hover,
+.code-file-row:focus-visible {
+  background: rgba(255, 255, 255, 0.055);
+  border-color: rgba(34, 211, 238, 0.25);
+  outline: none;
+}
+.code-file-row.is-selected {
+  background: rgba(34, 211, 238, 0.1);
+  border-color: rgba(34, 211, 238, 0.4);
+}
+.code-file-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.code-file-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+.code-file-name {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #edf1ff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.code-file-meta {
+  font-size: 9.5px;
+  color: #7f89a8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.code-file-degree {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: #8b94b0;
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 6px;
+  padding: 1px 4px;
+  flex-shrink: 0;
+}
+.code-nav-empty {
+  margin: 8px 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.code-edge-control {
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  margin-top: 4px;
+  padding: 7px 2px 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.code-edge-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.code-edge-count {
+  font-size: 9.5px;
+  color: #8b94b0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.code-edge-modes {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+}
+.code-edge-btn {
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.03);
+  color: #98a2c0;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 4px 2px;
+  cursor: pointer;
+}
+.code-edge-btn:hover {
+  color: #e6eaff;
+  border-color: rgba(139, 92, 246, 0.4);
+}
+.code-edge-btn.is-active {
+  color: #eaffff;
+  border-color: rgba(34, 211, 238, 0.5);
+  background: rgba(34, 211, 238, 0.12);
+}
+.code-edge-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* ==========================================================================
+   R16.1 — Code Atlas: the panel keeps the link control in view, only the file
+   list scrolls; memory badges and link direction key
+   ========================================================================== */
+.brain-legend {
+  display: flex;
+  flex-direction: column;
+}
+.brain-legend > * {
+  flex-shrink: 0;
+}
+.brain-legend > .code-nav {
+  flex: 1 1 auto;
+  min-height: 300px;
+}
+.brain-legend .code-modules,
+.brain-legend.is-code-layer .code-modules {
+  flex: 1 1 auto;
+  min-height: 84px;
+  max-height: 460px;
+}
+.brain-legend.is-both-layer .legend-list {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1px 4px;
+}
+.brain-legend.is-both-layer .legend-hint {
+  display: none;
+}
+.brain-legend.is-both-layer .legend-item {
+  padding: 4px 6px;
+  font-size: 11.5px;
+}
+.brain-legend.is-both-layer .legend-name {
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 900px) {
+  .brain-legend.is-both-layer .legend-list {
+    grid-template-columns: 1fr;
+  }
+}
+.brain-memory-badge {
+  flex-shrink: 0;
+  min-width: 15px;
+  padding: 1px 4px;
+  border-radius: 6px;
+  background: rgba(139, 92, 246, 0.28);
+  color: #ddd6fe;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  text-align: center;
+}
+.brain-node-label {
+  transition: opacity 0.14s;
+}
+.brain-node-label.is-dim {
+  opacity: 0.32;
+}
+.brain-node-label-memory {
+  border-color: rgba(167, 139, 250, 0.4);
+}
+.code-flow-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  margin: 0;
+  padding: 0 4px;
+  font-size: 10px;
+  line-height: 1.35;
+  color: #98a2c0;
+}
+.code-flow-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.code-flow-item > span {
+  width: 14px;
+  height: 2px;
+  border-radius: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .brain-node-label {
+    transition: none;
+  }
+}
+
+/* R16 narrow/short viewports: keep panel lanes usable and crumbs clear of the navigator */
+@media (max-width: 1180px) {
+  .brain-legend {
+    width: 204px;
+    padding: 10px 8px 8px;
+  }
+  .brain-view.has-inspector .brain-legend {
+    width: 176px;
+  }
+}
+@media (max-width: 900px) {
+  .brain-legend,
+  .brain-view.has-inspector .brain-legend {
+    width: 150px;
+    padding: 8px 6px 6px;
+  }
+  /* With the Inspector open the header lane is tiny: drop search (the
+     Inspector already offers path filtering), keep tabs/crumbs on one line. */
+  .brain-view.has-inspector .searchbox {
+    display: none;
+  }
+  .brain-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    scrollbar-width: none;
+  }
+  .brain-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .brain-tabs-list {
+    flex-wrap: nowrap;
+  }
+  .brain-crumbs {
+    flex-wrap: nowrap;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .brain-crumb-module,
+  .brain-crumb-file {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+@media (max-height: 900px) {
+  .brain-legend {
+    max-height: calc(100vh - 330px);
   }
 }

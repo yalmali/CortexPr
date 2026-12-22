@@ -378,9 +378,15 @@ impl Store {
         evidence_kind: &str,
         evidence_ref: &str,
     ) -> Result<ReviewItem> {
-        let current = review_state_for(&self.conn, node_id)?;
-        let queued_row: Option<(String, Option<String>)> = self
-            .conn
+        // Serialize review transitions before reading state. A deferred
+        // transaction could read "pending" before another writer commits and
+        // then read the row's new state for the UPDATE guard, letting both
+        // concurrent same-state decisions succeed and append two events.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let queued_row: Option<(String, Option<String>)> = tx
             .query_row(
                 "SELECT state, content_hash FROM review_items WHERE node_id = ?1 AND project_id = ?2",
                 params![node_id, project_id],
@@ -392,12 +398,12 @@ impl Store {
                 "node '{node_id}' is not a captured candidate in this project's review queue"
             )));
         };
-        if decision == "approved" && current == "approved" {
+        if decision == "approved" && queued == "approved" {
             return Err(CortexError::validation(format!(
                 "capture '{node_id}' is already approved (state from queue: {queued})"
             )));
         }
-        if decision == "rejected" && current == "rejected" {
+        if decision == "rejected" && queued == "rejected" {
             return Err(CortexError::validation(format!(
                 "capture '{node_id}' is already rejected"
             )));
@@ -408,17 +414,28 @@ impl Store {
         if decision == "approved"
             && let Some(pin) = stored_hash.as_deref()
         {
-            let node = self.get_node_scoped(project_id, node_id)?;
-            if pin != node.content_hash {
+            let node_hash: Option<String> = tx
+                .query_row(
+                    "SELECT content_hash FROM nodes WHERE id = ?1 AND project_id = ?2",
+                    params![node_id, project_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(node_hash) = node_hash else {
+                return Err(CortexError::validation(format!(
+                    "node '{node_id}' is not a captured candidate in this project's review queue"
+                )));
+            };
+            if pin != node_hash {
                 return Err(CortexError::validation(format!(
                     "capture '{node_id}' content changed since capture: its content digest pin is stale; re-capture the updated content or reject it"
                 )));
             }
         }
         let now = now_ms();
-        let tx = self.conn.unchecked_transaction()?;
-        // State-guarded update: two concurrent decisions (CLI + GUI/another
-        // process) cannot both append an event; the loser gets a conflict hint.
+        // State-guarded update: the BEGIN IMMEDIATE transaction plus the state
+        // guard ensure two concurrent decisions (CLI + GUI/another process)
+        // cannot both append an event; the loser gets the validation error.
         let changed = tx.execute(
             "UPDATE review_items
              SET state = ?1, reason = ?2, evidence_kind = ?3, evidence_ref = ?4, reviewed_at = ?5
@@ -435,7 +452,6 @@ impl Store {
             ],
         )?;
         if changed != 1 {
-            let _ = tx.rollback();
             return Err(CortexError::validation(format!(
                 "capture '{node_id}' review state changed concurrently; refresh the queue and retry"
             )));

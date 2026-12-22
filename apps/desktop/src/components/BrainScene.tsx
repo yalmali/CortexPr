@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MutableRefObject } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
@@ -6,7 +6,7 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { useI18n } from '../i18n';
-import { REGIONS, REGION_ANCHOR, REGION_COLOR, relationColor, statusTone } from '../theme';
+import { FLOW_COLOR, REGIONS, REGION_ANCHOR, REGION_COLOR, relationColor, statusTone } from '../theme';
 import type { GraphEdge, GraphNode, Region } from '../types';
 import { clamp, normalizeError } from '../utils';
 
@@ -15,6 +15,8 @@ export interface SceneLabels {
   kindName: (kind: string) => string;
   statusName: (status: string) => string;
   codeMeta: (lang: string, lines: number, symbols: number) => string;
+  fileCount: (count: number) => string;
+  memoryCount: (count: number) => string;
 }
 
 export interface BrainSceneProps {
@@ -29,6 +31,12 @@ export interface BrainSceneProps {
   labels: SceneLabels;
   focusNonce: number;
   resetNonce: number;
+  /** Both mode: frame a linked memory + module pair in the area left of the Inspector. */
+  framePair?: [string, string] | null;
+  /** Links shown only while one of their ends is hovered or focused. */
+  lensEdges?: GraphEdge[];
+  /** Lets list rows outside the canvas highlight a node without a re-render. */
+  hoverRef?: MutableRefObject<((id: string | null) => void) | null>;
   panelLabelledBy?: string;
   onSelect: (id: string | null) => void;
   onAutoRotatePause: () => void;
@@ -379,6 +387,27 @@ interface EngineCallbacks {
   onError: (message: string) => void;
 }
 
+interface NodeLabel {
+  id: string;
+  el: HTMLButtonElement;
+  nameEl: HTMLSpanElement;
+  metaEl: HTMLSpanElement | null;
+  badgeEl: HTMLSpanElement | null;
+}
+
+interface LabelRect {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+/** Labels kept in the DOM; at most `MAX_FILE_LABELS` of them are visible. */
+const MAX_LABEL_ELEMENTS = 96;
+const MAX_FILE_LABELS = 24;
+/** Full frame rate is kept this long after the last movement or change. */
+const ACTIVE_MS = 1200;
+
 interface CameraTween {
   start: number;
   dur: number;
@@ -398,8 +427,7 @@ class BrainEngine {
   private composer: EffectComposer;
   private bloomPass: UnrealBloomPass;
   private overlay: HTMLDivElement;
-  private raycaster = new THREE.Raycaster();
-  private pointer = new THREE.Vector2(-10, -10);
+  private labelLayer: HTMLDivElement;
   private pointerClient = { x: -999, y: -999 };
   private readonly timer = new THREE.Timer();
   private elapsed = 0;
@@ -420,6 +448,8 @@ class BrainEngine {
   private selectedChip: HTMLDivElement;
   private selectedChipDot: HTMLSpanElement;
   private selectedChipText: HTMLSpanElement;
+  /** Measured once per selection so labels can stay clear of the chip. */
+  private chipSize: [number, number] = [0, 0];
   private tooltip: HTMLDivElement;
   private tooltipDot: HTMLSpanElement;
   private tooltipMeta: HTMLDivElement;
@@ -448,13 +478,20 @@ class BrainEngine {
   private haloAlphaAttr: THREE.BufferAttribute | null = null;
   private haloColorAttr: THREE.BufferAttribute | null = null;
   private explicitLines: THREE.LineSegments | null = null;
+  private codeLines: THREE.LineSegments | null = null;
   private semanticLines: THREE.LineSegments | null = null;
   private ring: THREE.Mesh | null = null;
   private ringMat: THREE.MeshBasicMaterial | null = null;
+  private lensLines: THREE.LineSegments | null = null;
+  private nodeLabels: NodeLabel[] = [];
 
   // graph state
   private nodes: GraphNode[] = [];
   private edges: GraphEdge[] = [];
+  /** Links revealed only while one of their ends is hovered or focused. */
+  private lensEdges: GraphEdge[] = [];
+  private lensIds: Set<string> | null = null;
+  private largestModule = 1;
   private nodeIndex = new Map<string, number>();
   private regionColors = new Map<string, THREE.Color>();
   private hiddenRegions = new Set<Region>();
@@ -473,6 +510,10 @@ class BrainEngine {
   private downY = 0;
   private hoverDirty = false;
   private lastHoverPick = 0;
+  /** Hover that came from a label or a list row instead of the canvas. */
+  private hoverFromUi = false;
+  private lastActive = 0;
+  private lastRender = 0;
   private tween: CameraTween | null = null;
   private dummy = new THREE.Object3D();
   private tmpColor = new THREE.Color();
@@ -480,6 +521,12 @@ class BrainEngine {
   private whiteColor = new THREE.Color(0xffffff);
   private fallbackColor = new THREE.Color('#8b94b0');
   private visibleFlags: boolean[] = [];
+  /** Canvas-safe overlay rectangle excluding the navigator, header, dock and Inspector. */
+  private safe = { left: 12, right: 12, top: 12, bottom: 12 };
+  private avoidRects: LabelRect[] = [];
+  /** Folder touched by the selected memory: its name always stays readable. */
+  private linkedId: string | null = null;
+  private safeCheckedAt = -1;
 
   constructor(container: HTMLDivElement, cb: EngineCallbacks) {
     this.container = container;
@@ -546,6 +593,10 @@ class BrainEngine {
       this.overlay.appendChild(el);
       this.regionEls.set(region, el);
     }
+
+    this.labelLayer = document.createElement('div');
+    this.labelLayer.className = 'brain-node-labels';
+    this.overlay.appendChild(this.labelLayer);
 
     this.selectedChip = document.createElement('div');
     this.selectedChip.className = 'brain-selected-chip';
@@ -715,6 +766,7 @@ class BrainEngine {
     window.addEventListener('pointerup', this.onPointerUp);
     window.addEventListener('pointercancel', this.onPointerUp);
     this.controls.addEventListener('start', this.onControlsStart);
+    this.controls.addEventListener('change', this.wake);
 
     this.resizeObs = new ResizeObserver(() => this.resize());
     this.resizeObs.observe(container);
@@ -730,7 +782,11 @@ class BrainEngine {
     this.nodes = nodes;
     this.edges = edges;
     this.nodeIndex = new Map(nodes.map((n, i) => [n.id, i]));
+    this.largestModule = Math.max(1, ...nodes.map((n) => n.fileCount ?? 1));
     this.hoveredId = null;
+    this.hoverFromUi = false;
+    this.lensIds = null;
+    this.wake();
     this.tooltip.style.display = 'none';
     this.disposeGraphObjects();
 
@@ -804,12 +860,27 @@ class BrainEngine {
       this.scene.add(this.ring);
     }
 
+    this.rebuildNodeLabels();
     this.applyStyle();
+  }
+
+  setLensEdges(edges: GraphEdge[]): void {
+    this.lensEdges = edges;
+    if (this.updateLens()) this.applyNodes();
+  }
+
+  /** Highlight a node from outside the canvas (label or navigator row). */
+  setUiHover(id: string | null): void {
+    if (this.disposed) return;
+    this.hoverFromUi = id !== null;
+    this.setHovered(id !== null && this.nodeIndex.has(id) ? id : null);
   }
 
   setSelected(id: string | null): void {
     if (this.selectedId === id) return;
     this.selectedId = id;
+    this.refreshSafeBounds();
+    this.wake();
     // Selection affects node cores/halos, ring and chip; line geometry/colors
     // deliberately do not depend on selection so clicking never rebuilds 16k
     // line segments on a large code graph.
@@ -818,6 +889,7 @@ class BrainEngine {
 
   setHiddenRegions(regions: Set<Region>): void {
     this.hiddenRegions = new Set(regions);
+    this.wake();
     this.applyStyle();
   }
 
@@ -834,10 +906,11 @@ class BrainEngine {
       return;
     }
     this.highlightIds = next;
+    this.wake();
     this.highlightHasCode = false;
     if (this.highlightIds) {
       for (const id of this.highlightIds) {
-        if (id.startsWith('code:')) {
+        if (id.startsWith('code:') || id.startsWith('module:')) {
           this.highlightHasCode = true;
           break;
         }
@@ -847,11 +920,13 @@ class BrainEngine {
   }
 
   setShowSemantic(show: boolean): void {
+    this.wake();
     this.showSemantic = show;
     if (this.semanticLines) this.semanticLines.visible = show;
   }
 
   setShowLabels(show: boolean): void {
+    this.wake();
     this.showLabels = show;
   }
 
@@ -865,6 +940,11 @@ class BrainEngine {
     for (const region of REGIONS) {
       const el = this.regionEls.get(region);
       if (el?.lastElementChild) el.lastElementChild.textContent = labels.regionNames[region];
+    }
+    for (const label of this.nodeLabels) {
+      const node = this.nodes[this.nodeIndex.get(label.id) ?? -1];
+      if (!node) continue;
+      this.fillNodeLabel(label, node);
     }
     this.refreshSelectedChip();
     this.refreshTooltip();
@@ -893,6 +973,7 @@ class BrainEngine {
     window.removeEventListener('pointerup', this.onPointerUp);
     window.removeEventListener('pointercancel', this.onPointerUp);
     this.controls.removeEventListener('start', this.onControlsStart);
+    this.controls.removeEventListener('change', this.wake);
     this.controls.dispose();
     this.disposeGraphObjects();
     // Brain cloud + atmosphere
@@ -935,7 +1016,94 @@ class BrainEngine {
 
   // -------------------------------------------------------------- internals
 
+  private clearNodeLabels(): void {
+    for (const label of this.nodeLabels) label.el.remove();
+    this.nodeLabels = [];
+  }
+
+  private fillNodeLabel(label: NodeLabel, node: GraphNode): void {
+    label.nameEl.textContent = node.shortName ?? node.title;
+    const parts = [node.title];
+    if (node.layer === 'module') {
+      const files = this.labels?.fileCount(node.fileCount ?? 0) ?? `${node.fileCount ?? 0} files`;
+      if (label.metaEl) label.metaEl.textContent = files;
+      parts.push(files);
+    }
+    const memories = node.memoryCount ?? 0;
+    if (label.badgeEl) label.badgeEl.textContent = String(memories);
+    if (memories > 0 && this.labels) parts.push(this.labels.memoryCount(memories));
+    label.el.title = parts.join(' — ');
+    label.el.setAttribute('aria-label', parts.join(', '));
+  }
+
+  private rebuildNodeLabels(): void {
+    this.clearNodeLabels();
+    // A label is only ever placed for the most important files, so a folder
+    // with hundreds of them does not need hundreds of DOM buttons.
+    let candidates = this.nodes.filter((n) => n.shortName !== undefined);
+    if (candidates.length > MAX_LABEL_ELEMENTS) {
+      candidates = [...candidates]
+        .sort((a, b) => b.importance - a.importance || a.title.localeCompare(b.title))
+        .slice(0, MAX_LABEL_ELEMENTS);
+    }
+    for (const node of candidates) {
+      const kind = node.layer ?? 'memory';
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = `brain-node-label brain-node-label-${kind}`;
+      el.dataset.nodeId = node.id;
+      const dot = document.createElement('span');
+      dot.className = 'brain-node-label-dot';
+      dot.style.background = node.color ?? REGION_COLOR[node.region];
+      const nameEl = document.createElement('span');
+      nameEl.className = 'brain-node-label-name';
+      el.append(dot, nameEl);
+      let metaEl: HTMLSpanElement | null = null;
+      if (kind === 'module') {
+        metaEl = document.createElement('span');
+        metaEl.className = 'brain-node-label-meta';
+        el.append(metaEl);
+      }
+      let badgeEl: HTMLSpanElement | null = null;
+      if ((node.memoryCount ?? 0) > 0) {
+        badgeEl = document.createElement('span');
+        badgeEl.className = 'brain-memory-badge';
+        el.append(badgeEl);
+      }
+      const label: NodeLabel = { id: node.id, el, nameEl, metaEl, badgeEl };
+      this.fillNodeLabel(label, node);
+      el.addEventListener('click', (event) => {
+        event.stopPropagation();
+        this.cb.onSelect(node.id);
+      });
+      el.addEventListener('pointerenter', () => this.setUiHover(node.id));
+      el.addEventListener('pointerleave', () => this.setUiHover(null));
+      el.addEventListener('focus', () => this.setUiHover(node.id));
+      el.addEventListener('blur', () => this.setUiHover(null));
+      // Zooming must keep working while the cursor is over a label.
+      el.addEventListener(
+        'wheel',
+        (event) => {
+          event.preventDefault();
+          this.renderer.domElement.dispatchEvent(new WheelEvent('wheel', event));
+        },
+        { passive: false },
+      );
+      el.style.display = 'none';
+      this.labelLayer.appendChild(el);
+      this.nodeLabels.push(label);
+    }
+  }
+
   private disposeGraphObjects(): void {
+    this.clearNodeLabels();
+    this.disposeLens();
+    if (this.codeLines) {
+      this.scene.remove(this.codeLines);
+      this.codeLines.geometry.dispose();
+      (this.codeLines.material as THREE.Material).dispose();
+      this.codeLines = null;
+    }
     if (this.neurons) {
       this.scene.remove(this.neurons);
       this.neurons.dispose();
@@ -986,9 +1154,9 @@ class BrainEngine {
   }
 
   private isHidden(node: GraphNode): boolean {
-    // Indexed code files are filtered by the layer/language controls in
+    // Indexed code files/modules are filtered by the layer/language controls in
     // BrainMap; the anatomical region toggles only hide memory nodes.
-    if (node.layer === 'code') return false;
+    if (node.layer === 'code' || node.layer === 'module') return false;
     return this.hiddenRegions.has(node.region);
   }
 
@@ -998,19 +1166,38 @@ class BrainEngine {
   }
 
   private isLit(node: GraphNode): boolean {
+    if (this.lensIds) return this.lensIds.has(node.id) || node.id === this.selectedId;
     const hl = this.highlightIds;
     if (!hl) return true;
     // Memory search results do not mention code files: keep the code layer
     // fully lit instead of dimming every file when no file is highlighted.
-    if (node.layer === 'code' && !this.highlightHasCode) return true;
+    if ((node.layer === 'code' || node.layer === 'module') && !this.highlightHasCode) return true;
     return hl.has(node.id) || node.id === this.selectedId;
   }
 
+  /** Folder size relative to the largest one on screen, so big folders stand
+   *  out in a 10-file project and in a 2,000-file one. */
+  private moduleShare(node: GraphNode): number {
+    return Math.sqrt((node.fileCount ?? 1) / this.largestModule);
+  }
+
   private nodeRadius(node: GraphNode): number {
+    if (node.layer === 'module') {
+      return 0.016 + 0.026 * this.moduleShare(node);
+    }
+    if (node.layer === 'code') {
+      return 0.013 + 0.007 * clamp(node.importance, 0, 1);
+    }
     return 0.007 + 0.0105 * Math.sqrt(clamp(node.importance, 0, 1)) + 0.001 * Math.min(node.degree, 10);
   }
 
   private haloBaseSize(node: GraphNode): number {
+    if (node.layer === 'module') {
+      return 11 + 13 * this.moduleShare(node);
+    }
+    if (node.layer === 'code') {
+      return 10 + clamp(node.importance, 0, 1) * 8;
+    }
     return 14 + clamp(node.importance, 0, 1) * 15 + Math.min(node.degree, 10) * 0.75;
   }
 
@@ -1025,6 +1212,7 @@ class BrainEngine {
       const lit = this.isLit(node);
       const selected = node.id === this.selectedId;
       const hovered = node.id === this.hoveredId;
+      const isIndexed = node.layer === 'code' || node.layer === 'module';
       const regionColor = this.nodeColor(node);
 
       // Neuron core
@@ -1047,9 +1235,10 @@ class BrainEngine {
       if (selected) this.tmpColor.lerp(this.whiteColor, 0.24);
       this.neurons.setColorAt(i, this.tmpColor);
 
-      // Halo
+      // Halo — code/module neurons use a softer halo so they feel at home in
+      // the brain cloud without outshining memory nodes.
       let hSize = this.haloBaseSize(node);
-      let hAlpha = 0.44 + 0.26 * node.importance;
+      let hAlpha = isIndexed ? 0.32 + 0.2 * node.importance : 0.44 + 0.26 * node.importance;
       if (hidden) {
         hSize = 0;
         hAlpha = 0;
@@ -1060,10 +1249,10 @@ class BrainEngine {
         }
         if (selected) {
           hSize *= 1.55;
-          hAlpha = 0.96;
+          hAlpha = isIndexed ? 0.78 : 0.96;
         } else if (hovered) {
           hSize *= 1.25;
-          hAlpha = 0.82;
+          hAlpha = isIndexed ? 0.68 : 0.82;
         }
       }
       this.haloSizeAttr.setX(i, hSize);
@@ -1088,6 +1277,130 @@ class BrainEngine {
     this.refreshTooltip();
   }
 
+  /** Append one code link as a curve that brightens from its source towards its
+   *  target, so direction stays readable without arrowheads. */
+  private pushCodeCurve(edge: GraphEdge, a: GraphNode, b: GraphNode, pos: number[], col: number[]): void {
+    const [ax, ay, az] = a.pos;
+    const [bx, by, bz] = b.pos;
+    const wobble = Math.sin(edge.id * 1.618 + 0.7);
+    const cx = (ax + bx) * 0.42 + 0.05 * wobble;
+    const cy = (ay + by) * 0.42 + 0.06 * Math.cos(edge.id * 0.77);
+    const cz = (az + bz) * 0.42 + 0.05 * wobble;
+    const base = new THREE.Color(edge.flow ? FLOW_COLOR[edge.flow] : relationColor(edge.relation));
+    base.multiplyScalar(0.5 + 0.5 * clamp(edge.weight, 0, 1));
+    const SEGMENTS = 8;
+    const at = (t: number): [number, number, number] => {
+      const u = 1 - t;
+      return [
+        u * u * ax + 2 * u * t * cx + t * t * bx,
+        u * u * ay + 2 * u * t * cy + t * t * by,
+        u * u * az + 2 * u * t * cz + t * t * bz,
+      ];
+    };
+    let prev = at(0);
+    let prevShade = 0.3;
+    for (let s = 1; s <= SEGMENTS; s++) {
+      const t = s / SEGMENTS;
+      const next = at(t);
+      const shade = 0.3 + 0.8 * t;
+      pos.push(...prev, ...next);
+      col.push(base.r * prevShade, base.g * prevShade, base.b * prevShade);
+      col.push(base.r * shade, base.g * shade, base.b * shade);
+      prev = next;
+      prevShade = shade;
+    }
+  }
+
+  private buildCodeLines(pos: number[], col: number[]): THREE.LineSegments {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(col), 3));
+    const mat = new THREE.LineBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.NormalBlending,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const lines = new THREE.LineSegments(geo, mat);
+    lines.frustumCulled = false;
+    lines.renderOrder = 2;
+    this.scene.add(lines);
+    return lines;
+  }
+
+  private disposeLens(): void {
+    if (!this.lensLines) return;
+    this.scene.remove(this.lensLines);
+    this.lensLines.geometry.dispose();
+    (this.lensLines.material as THREE.Material).dispose();
+    this.lensLines = null;
+  }
+
+  /** Draw the links of the hovered node and fade the rest. Returns true when the
+   *  node styling has to be refreshed. */
+  private updateLens(): boolean {
+    const hadLens = this.lensIds !== null;
+    this.disposeLens();
+    this.lensIds = null;
+    const id = this.hoveredId;
+    const node = id ? this.nodes[this.nodeIndex.get(id) ?? -1] : undefined;
+    if (id && node && this.lensEdges.length > 0) {
+      const pos: number[] = [];
+      const col: number[] = [];
+      const ids = new Set<string>([id]);
+      for (const edge of this.lensEdges) {
+        if (edge.source !== id && edge.target !== id) continue;
+        const a = this.nodes[this.nodeIndex.get(edge.source) ?? -1];
+        const b = this.nodes[this.nodeIndex.get(edge.target) ?? -1];
+        if (!a || !b || this.isHidden(a) || this.isHidden(b)) continue;
+        const flow = edge.layer === 'code' ? (edge.source === id ? 'out' : 'in') : undefined;
+        this.pushCodeCurve({ ...edge, flow }, a, b, pos, col);
+        ids.add(a.id);
+        ids.add(b.id);
+      }
+      if (pos.length > 0) {
+        this.lensLines = this.buildCodeLines(pos, col);
+        // Hovering a memory only reveals its file link; it never fades the brain.
+        if (node.layer === 'module' || node.layer === 'code') this.lensIds = ids;
+      }
+    }
+    const faded = this.lensIds !== null;
+    if (this.codeLines) (this.codeLines.material as THREE.LineBasicMaterial).opacity = faded ? 0.14 : 0.92;
+    if (this.pulsePoints) this.pulsePoints.visible = !faded;
+    if (this.explicitLines) {
+      const mat = this.explicitLines.material as THREE.LineBasicMaterial;
+      mat.userData.fullOpacity ??= mat.opacity;
+      mat.opacity = (mat.userData.fullOpacity as number) * (faded ? 0.25 : 1);
+    }
+    return hadLens || faded;
+  }
+
+  private setHovered(id: string | null): void {
+    if (id === this.hoveredId) return;
+    this.hoveredId = id;
+    this.wake();
+    this.updateLens();
+    this.applyNodes();
+    this.refreshTooltip();
+  }
+
+  /** Return to full frame rate for a moment. */
+  private wake = (): void => {
+    this.lastActive = performance.now();
+  };
+
+  /** Minimum time between frames. A still map does not need 60 fps, and the
+   *  window often sits next to a terminal while the user works there. */
+  private frameGap(nowMs: number): number {
+    if (this.tween || this.dragging || nowMs - this.lastActive < ACTIVE_MS) return 0;
+    const focused = document.hasFocus();
+    if (this.autoRotate) return focused ? 0 : 33;
+    if (!focused) return 125;
+    return this.pulsePoints ? 33 : 66;
+  }
+
   private updateLines(): void {
     // Dispose previous line objects.
     if (this.explicitLines) {
@@ -1095,6 +1408,12 @@ class BrainEngine {
       this.explicitLines.geometry.dispose();
       (this.explicitLines.material as THREE.Material).dispose();
       this.explicitLines = null;
+    }
+    if (this.codeLines) {
+      this.scene.remove(this.codeLines);
+      this.codeLines.geometry.dispose();
+      (this.codeLines.material as THREE.Material).dispose();
+      this.codeLines = null;
     }
     if (this.semanticLines) {
       this.scene.remove(this.semanticLines);
@@ -1113,6 +1432,8 @@ class BrainEngine {
 
     const explicitPos: number[] = [];
     const explicitCol: number[] = [];
+    const codePos: number[] = [];
+    const codeCol: number[] = [];
     const semPos: number[] = [];
     const semCol: number[] = [];
     const pulsePos: number[] = [];
@@ -1123,8 +1444,6 @@ class BrainEngine {
     const pulseSpeed: number[] = [];
     const pulseSize: number[] = [];
     const MAX_PULSES = 720;
-    const MAX_CODE_PULSES = 180;
-    let codePulses = 0;
     const baseColor = new THREE.Color();
     const semBase = new THREE.Color(relationColor('similar_to'));
     const hl = this.highlightIds;
@@ -1137,34 +1456,6 @@ class BrainEngine {
       const b = this.nodes[bi];
       if (this.isHidden(a) || this.isHidden(b)) continue;
 
-      const isCode = edge.layer === 'code';
-      const bothHighlighted = Boolean(hl && hl.has(a.id) && hl.has(b.id));
-      const litEdge =
-        !hl || (isCode && !this.highlightHasCode) || bothHighlighted;
-      const dim = !litEdge;
-
-      if (edge.semantic) {
-        baseColor.copy(semBase);
-        let factor = dim ? 0.16 : 0.5;
-        if (bothHighlighted) factor = 0.95;
-        baseColor.multiplyScalar(factor);
-        semPos.push(a.pos[0], a.pos[1], a.pos[2], b.pos[0], b.pos[1], b.pos[2]);
-        for (let k = 0; k < 2; k++) semCol.push(baseColor.r, baseColor.g, baseColor.b);
-        continue;
-      }
-
-      baseColor.set(relationColor(edge.relation));
-      let factor = isCode
-        ? dim
-          ? 0.14
-          : 0.32 + 0.28 * clamp(edge.weight, 0, 1)
-        : dim
-          ? 0.22
-          : 0.82 + 0.25 * clamp(edge.weight, 0, 1);
-      if (bothHighlighted) factor = isCode ? 0.9 : 1.2;
-      baseColor.multiplyScalar(factor);
-
-      // Curved (quadratic bezier) line so explicit links read as organic synapses.
       const ax = a.pos[0];
       const ay = a.pos[1];
       const az = a.pos[2];
@@ -1178,30 +1469,48 @@ class BrainEngine {
       const cx = mx * 0.84 + 0.05 * wobble;
       const cy = my * 0.84 + 0.06 * Math.cos(edge.id * 0.77);
       const cz = mz * 0.84 + 0.05 * wobble;
-      if (
-        pulsePos.length / 3 < MAX_PULSES &&
-        (!isCode || codePulses < MAX_CODE_PULSES)
-      ) {
-        if (isCode) codePulses++;
+
+      // Code links are an opt-in lens, drawn as crisp solid lines with normal
+      // blending and no pulses so 746 links cannot bloom into a white cloud.
+      if (edge.layer === 'code') {
+        this.pushCodeCurve(edge, a, b, codePos, codeCol);
+        continue;
+      }
+
+      const bothHighlighted = Boolean(hl && hl.has(a.id) && hl.has(b.id));
+      const litEdge = !hl || bothHighlighted;
+      const dim = !litEdge;
+
+      if (edge.semantic) {
+        baseColor.copy(semBase);
+        let factor = dim ? 0.16 : 0.5;
+        if (bothHighlighted) factor = 0.95;
+        baseColor.multiplyScalar(factor);
+        semPos.push(ax, ay, az, bx, by, bz);
+        for (let k = 0; k < 2; k++) semCol.push(baseColor.r, baseColor.g, baseColor.b);
+        continue;
+      }
+
+      baseColor.set(relationColor(edge.relation));
+      let factor = dim ? 0.22 : 0.82 + 0.25 * clamp(edge.weight, 0, 1);
+      if (bothHighlighted) factor = 1.2;
+      baseColor.multiplyScalar(factor);
+
+      if (pulsePos.length / 3 < MAX_PULSES) {
         pulsePos.push(ax, ay, az);
         pulseControl.push(cx, cy, cz);
         pulseEnd.push(bx, by, bz);
         const pc = baseColor.clone().lerp(this.whiteColor, 0.06);
         pulseColor.push(pc.r, pc.g, pc.b);
         pulsePhase.push(((edge.id * 0.6180339887) % 1 + 1) % 1);
-        const pulseScale = isCode ? 0.7 : 1;
-        pulseSpeed.push(
-          (0.09 + 0.13 * clamp(edge.weight, 0, 1) + 0.04 * ((edge.id * 0.37) % 1)) *
-            (isCode ? 0.65 : 1),
-        );
-        pulseSize.push((8 + 5 * clamp(edge.weight, 0, 1)) * pulseScale);
+        pulseSpeed.push(0.09 + 0.13 * clamp(edge.weight, 0, 1) + 0.04 * ((edge.id * 0.37) % 1));
+        pulseSize.push(8 + 5 * clamp(edge.weight, 0, 1));
       }
-      const segments = isCode ? 4 : 10;
       let px = ax;
       let py = ay;
       let pz = az;
-      for (let s = 1; s <= segments; s++) {
-        const t = s / segments;
+      for (let s = 1; s <= 10; s++) {
+        const t = s / 10;
         const u = 1 - t;
         const qx = u * u * ax + 2 * u * t * cx + t * t * bx;
         const qy = u * u * ay + 2 * u * t * cy + t * t * by;
@@ -1233,6 +1542,8 @@ class BrainEngine {
       this.explicitLines.renderOrder = 2;
       this.scene.add(this.explicitLines);
     }
+
+    if (codePos.length > 0) this.codeLines = this.buildCodeLines(codePos, codeCol);
 
     if (pulsePos.length > 0) {
       const geo = new THREE.BufferGeometry();
@@ -1279,6 +1590,7 @@ class BrainEngine {
       this.semanticLines.visible = this.showSemantic;
       this.scene.add(this.semanticLines);
     }
+    this.updateLens();
   }
 
   private refreshSelectedChip(): void {
@@ -1292,6 +1604,7 @@ class BrainEngine {
     this.selectedChipDot.style.background = color;
     this.selectedChipDot.style.boxShadow = `0 0 10px ${color}`;
     this.selectedChipText.textContent = node.title;
+    this.chipSize = [0, 0];
   }
 
   private refreshTooltip(): void {
@@ -1307,7 +1620,12 @@ class BrainEngine {
     this.tooltipMeta.textContent =
       node.layer === 'code'
         ? labels.codeMeta(node.lang ?? 'file', node.lines ?? 0, node.symbols ?? 0)
-        : `${labels.kindName(node.kind)} · ${Math.round(node.confidence * 100)}%`;
+        : node.layer === 'module'
+          ? [
+              labels.fileCount(node.fileCount ?? 0),
+              ...(node.memoryCount ? [labels.memoryCount(node.memoryCount)] : []),
+            ].join(' · ')
+          : `${labels.kindName(node.kind)} · ${Math.round(node.confidence * 100)}%`;
     this.tooltipTitle.textContent = node.title;
     this.tooltipStatus.textContent = labels.statusName(node.status);
     this.tooltipStatus.style.color = TONE_COLOR[statusTone(node.status)] ?? '#8b94b0';
@@ -1315,6 +1633,7 @@ class BrainEngine {
   }
 
   private startTween(toPos: THREE.Vector3, toTarget: THREE.Vector3, dur: number): void {
+    this.wake();
     this.tween = {
       start: performance.now(),
       dur: Math.max(1, dur),
@@ -1334,28 +1653,107 @@ class BrainEngine {
     const dir = this.camera.position.clone().sub(this.controls.target);
     if (dir.lengthSq() < 1e-6) dir.set(0, 0.2, 1);
     dir.normalize();
-    const toPos = target.clone().add(dir.multiplyScalar(1.85));
+    // Code/module layouts are 3D lobes: keep the camera far enough to show the
+    // whole local cluster instead of zooming onto a single dot. In Both mode a
+    // memory focus also keeps the outer module ring in view so the single
+    // touches bridge remains visible.
+    const hasModules = this.nodes.some((n) => n.layer === 'module');
+    const distance =
+      node.layer === 'code' || node.layer === 'module' ? 3.05 : hasModules ? 2.9 : 1.85;
+    // The Inspector covers the right side while a file is open: aim slightly to
+    // its right so the lens sits in the free area between the two panels.
+    if (node.layer === 'code') {
+      target.add(new THREE.Vector3().crossVectors(this.camera.up, dir).normalize().multiplyScalar(0.1));
+    }
+    const toPos = target.clone().add(dir.multiplyScalar(distance));
     this.startTween(toPos, target, this.reducedMotion ? 1 : 720);
   }
 
+  setLinked(id: string | null): void {
+    if (this.linkedId === id) return;
+    this.linkedId = id;
+    this.wake();
+  }
+
+  /** Both mode: frame two linked nodes (memory + touched module) inside the
+   *  visible canvas between the left navigator and the right Inspector. */
+  framePair(ids: [string, string]): void {
+    if (this.disposed) return;
+    const p1 = this.nodes[this.nodeIndex.get(ids[0]) ?? -1];
+    const p2 = this.nodes[this.nodeIndex.get(ids[1]) ?? -1];
+    if (!p1 || !p2) return;
+    const w = Math.max(1, this.width);
+    const h = Math.max(1, this.height);
+    this.refreshSafeBounds();
+    // `safe` holds canvas coordinates of the free rectangle, not insets.
+    const { left, right, top, bottom } = this.safe;
+    const safeW = Math.max(140, right - left);
+    const safeH = Math.max(140, bottom - top);
+    // Measure and shift along the camera's own axes, so a rotated view frames too.
+    const dir = this.camera.position.clone().sub(this.controls.target);
+    if (dir.lengthSq() < 1e-6) dir.set(0.074, 0.116, 0.99);
+    dir.normalize();
+    const camRight = new THREE.Vector3().crossVectors(this.camera.up, dir).normalize();
+    const camUp = new THREE.Vector3().crossVectors(dir, camRight);
+    const a = new THREE.Vector3(...p1.pos);
+    const b = new THREE.Vector3(...p2.pos);
+    const span = b.clone().sub(a);
+    const dx = Math.abs(span.dot(camRight));
+    const dy = Math.abs(span.dot(camUp));
+    const tanHalf = Math.tan((FOV * Math.PI) / 360);
+    const homeDist = HOME_POS.distanceTo(HOME_TARGET);
+    const sHome = h / (2 * tanHalf * homeDist);
+    // Reserve room for the memory chip and module label on each side.
+    const sFitX = Math.max(60, safeW - 230) / Math.max(0.05, dx);
+    const sFitY = Math.max(60, safeH - 90) / Math.max(0.05, dy);
+    const fit = Math.max(80, Math.min(sHome, sFitX, sFitY));
+    const distance = clamp(h / (2 * tanHalf * fit), 2.6, 8.6);
+    const s = h / (2 * tanHalf * distance);
+    // Shift the camera target so the pair midpoint lands at the safe-area center.
+    const target = a
+      .add(b)
+      .multiplyScalar(0.5)
+      .addScaledVector(camRight, -((left + right) / 2 - w / 2) / s)
+      .addScaledVector(camUp, -(h / 2 - (top + bottom) / 2) / s);
+    const toPos = target.clone().add(dir.multiplyScalar(distance));
+    this.startTween(toPos, target, this.reducedMotion ? 1 : 720);
+  }
+
+  /** Screen-space picking with a generous 18 px slop: forgiving on desktop
+   *  and reliable when nodes overlap in a 3D perspective projection. */
   private pickAt(clientX: number, clientY: number): string | null {
     if (!this.neurons || this.nodes.length === 0) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return null;
-    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
-    const ny = -((clientY - rect.top) / rect.height) * 2 + 1;
-    this.pointer.set(nx, ny);
-    this.raycaster.setFromCamera(this.pointer, this.camera);
-    const hits = this.raycaster.intersectObject(this.neurons, false);
-    for (const hit of hits) {
-      const idx = hit.instanceId;
-      if (idx === undefined) continue;
-      // Zero-scaled (hidden) instances must never be selectable.
-      if (!this.visibleFlags[idx]) continue;
-      const node = this.nodes[idx];
-      if (node) return node.id;
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    if (!this.visibleFlags.length) return null;
+    const v = new THREE.Vector3();
+    const camSpace = new THREE.Vector3();
+    const HIT_RADIUS = 18;
+    let bestId: string | null = null;
+    let bestScore = Infinity;
+    for (let i = 0; i < this.nodes.length; i++) {
+      if (!this.visibleFlags[i]) continue;
+      const node = this.nodes[i];
+      v.set(node.pos[0], node.pos[1], node.pos[2]).project(this.camera);
+      if (v.z <= -1 || v.z >= 1) continue;
+      const px = (v.x * 0.5 + 0.5) * rect.width;
+      const py = (-v.y * 0.5 + 0.5) * rect.height;
+      const slop = HIT_RADIUS + (node.layer === 'module' ? 6 : 0);
+      const d = Math.hypot(px - x, py - y);
+      if (d > slop) continue;
+      camSpace.set(node.pos[0], node.pos[1], node.pos[2]).applyMatrix4(this.camera.matrixWorldInverse);
+      const depth = Math.max(0.6, -camSpace.z);
+      // Prefer the node nearest the cursor; break near-ties with the front-most
+      // node so overlapping 3D neurons still pick the one on top.
+      const score = Math.max(0, d - (node.layer === 'module' ? 6 : 0)) + Math.max(0, depth - 2.2) * 4;
+      if (score < bestScore) {
+        bestScore = score;
+        bestId = node.id;
+      }
     }
-    return null;
+    return bestId;
   }
 
   // -------------------------------------------------------------- events
@@ -1365,6 +1763,7 @@ class BrainEngine {
     this.pointerClient.x = event.clientX - rect.left;
     this.pointerClient.y = event.clientY - rect.top;
     this.hoverDirty = true;
+    this.wake();
     if (this.dragging) {
       this.tooltip.style.display = 'none';
     }
@@ -1394,11 +1793,7 @@ class BrainEngine {
 
   private onPointerLeave = (): void => {
     this.hoverDirty = false;
-    this.pointer.set(-10, -10);
-    if (this.hoveredId !== null) {
-      this.hoveredId = null;
-      this.applyNodes();
-    }
+    if (!this.hoverFromUi) this.setHovered(null);
     this.tooltip.style.display = 'none';
   };
 
@@ -1432,6 +1827,62 @@ class BrainEngine {
     this.renderer.setSize(w, h, false);
     this.composer.setSize(w, h);
     this.bloomPass.setSize(w, h);
+    this.safeCheckedAt = -1;
+  }
+
+  /** Measure actual overlay panels so labels/chips never sit underneath them. */
+  private refreshSafeBounds(): void {
+    const w = Math.max(1, this.width);
+    const h = Math.max(1, this.height);
+    const base = this.container.getBoundingClientRect();
+    let left = 12;
+    let right = Math.max(12, w - 12);
+    let top = 12;
+    let bottom = Math.max(12, h - 12);
+    const view = this.container.closest('.brain-view');
+    const avoid: LabelRect[] = [];
+    if (view) {
+      const rectOf = (sel: string): DOMRect | null => {
+        const el = view.querySelector<HTMLElement>(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 ? r : null;
+      };
+      const addAvoid = (r: DOMRect | null, pad = 6) => {
+        if (!r) return;
+        avoid.push({
+          x1: r.left - base.left - pad,
+          y1: r.top - base.top - pad,
+          x2: r.right - base.left + pad,
+          y2: r.bottom - base.top + pad,
+        });
+      };
+      const legend = rectOf('.brain-legend');
+      if (legend) left = Math.max(left, legend.right - base.left + 10);
+      addAvoid(legend);
+      const inspector = rectOf('.brain-inspector');
+      if (inspector) right = Math.min(right, inspector.left - base.left - 10);
+      addAvoid(inspector);
+      const header = rectOf('.brain-top-left');
+      if (header) top = Math.max(top, header.bottom - base.top + 6);
+      addAvoid(header, 4);
+      addAvoid(rectOf('.brain-top-right'), 4);
+      const dock = rectOf('.brain-dock');
+      if (dock) bottom = Math.min(bottom, dock.top - base.top - 8);
+      addAvoid(dock, 4);
+      const hint = rectOf('.brain-hint');
+      if (hint) bottom = Math.min(bottom, hint.top - base.top - 8);
+      addAvoid(hint, 4);
+    }
+    this.avoidRects = avoid;
+    const safeLeft = clamp(left, 0, Math.max(0, w - 40));
+    const safeTop = clamp(top, 0, Math.max(0, h - 40));
+    this.safe = {
+      left: safeLeft,
+      right: clamp(right, safeLeft + 40, w),
+      top: safeTop,
+      bottom: clamp(bottom, safeTop + 40, h),
+    };
   }
 
   private applyPixelRatio(pr: number): void {
@@ -1450,9 +1901,12 @@ class BrainEngine {
     if (this.disposed) return;
     this.raf = requestAnimationFrame(this.frame);
     if (document.hidden) return;
+    const gap = this.frameGap(nowMs);
+    if (gap > 0 && nowMs - this.lastRender < gap - 5) return;
+    this.lastRender = nowMs;
 
     this.timer.update(nowMs);
-    const dt = clamp(this.timer.getDelta(), 0, 0.05);
+    const dt = clamp(this.timer.getDelta(), 0, gap > 0 ? 0.13 : 0.05);
     this.elapsed += dt * (this.reducedMotion ? 0.45 : 1);
 
     // Camera tween (intro / focus / reset)
@@ -1480,11 +1934,8 @@ class BrainEngine {
         this.renderer.domElement.getBoundingClientRect().left + this.pointerClient.x,
         this.renderer.domElement.getBoundingClientRect().top + this.pointerClient.y,
       );
-      if (id !== this.hoveredId) {
-        this.hoveredId = id;
-        this.applyNodes();
-        this.refreshTooltip();
-      }
+      this.hoverFromUi = false;
+      this.setHovered(id);
       this.renderer.domElement.style.cursor = id ? 'pointer' : 'grab';
     }
 
@@ -1533,6 +1984,8 @@ class BrainEngine {
     this.composer.render(dt);
 
     // Adaptive quality: drop pixel ratio a notch if the frame budget is exceeded.
+    // Deliberately slow idle frames say nothing about the GPU.
+    if (gap > 0) return;
     this.frameAccum += dt;
     this.frameCount++;
     if (this.frameCount >= 50) {
@@ -1549,6 +2002,12 @@ class BrainEngine {
   private updateOverlay(): void {
     const w = this.width;
     const h = this.height;
+    const nowMs = performance.now();
+    if (this.safeCheckedAt < 0 || nowMs - this.safeCheckedAt > 250) {
+      this.safeCheckedAt = nowMs;
+      this.refreshSafeBounds();
+    }
+    const safe = this.safe;
     const v = new THREE.Vector3();
 
     const project = (pos: [number, number, number] | THREE.Vector3): { x: number; y: number; visible: boolean } => {
@@ -1561,11 +2020,52 @@ class BrainEngine {
       return { x, y, visible };
     };
 
-    // Region labels
+    const placed: LabelRect[] = [];
+
+    // Selected chip
+    const selNode = this.selectedId ? this.nodes[this.nodeIndex.get(this.selectedId) ?? -1] : undefined;
+    if (selNode && !this.isHidden(selNode)) {
+      const p = project(selNode.pos);
+      if (p.visible) {
+        this.selectedChip.style.display = 'flex';
+        const chipMaxStyle = `${Math.max(72, Math.floor(safe.right - safe.left))}px`;
+        if (this.selectedChip.style.maxWidth !== chipMaxStyle) {
+          this.selectedChip.style.maxWidth = chipMaxStyle;
+          this.chipSize = [0, 0];
+        }
+        if (this.chipSize[0] === 0) {
+          this.chipSize = [this.selectedChip.offsetWidth, this.selectedChip.offsetHeight];
+        }
+        const [cw, ch] = this.chipSize;
+        const chipX = clamp(p.x, safe.left + cw / 2, Math.max(safe.left + cw / 2, safe.right - cw / 2));
+        const chipY = clamp(p.y, safe.top + ch * 1.9 + 4, Math.max(safe.top + ch * 1.9 + 4, safe.bottom));
+        this.selectedChip.style.transform = `translate3d(${chipX.toFixed(1)}px, ${chipY.toFixed(1)}px, 0) translate(-50%, -190%)`;
+        placed.push({ x1: chipX - cw / 2, y1: chipY - ch * 1.9, x2: chipX + cw / 2, y2: chipY - ch * 0.9 });
+      } else {
+        this.selectedChip.style.display = 'none';
+      }
+    } else {
+      this.selectedChip.style.display = 'none';
+    }
+
+    // Region names give way to the selected memory and the folder it is about.
+    const reserved: LabelRect[] = [...placed];
+    const linkedNode = this.linkedId ? this.nodes[this.nodeIndex.get(this.linkedId) ?? -1] : undefined;
+    if (linkedNode && this.showLabels) {
+      const p = project(linkedNode.pos);
+      if (p.visible) reserved.push({ x1: p.x - 90, y1: p.y - 40, x2: p.x + 90, y2: p.y - 10 });
+    }
+
+    // Region labels belong to the memory brain; around a focused file the few
+    // linked memories are satellites, not anatomy.
+    const hasMemory =
+      this.nodes.some((node) => node.layer !== 'code' && node.layer !== 'module') &&
+      !this.nodes.some((node) => node.layer === 'code');
+
     for (const region of REGIONS) {
       const el = this.regionEls.get(region);
       if (!el) continue;
-      if (!this.showLabels || this.hiddenRegions.has(region)) {
+      if (!hasMemory || !this.showLabels || this.hiddenRegions.has(region)) {
         el.style.display = 'none';
         continue;
       }
@@ -1574,36 +2074,199 @@ class BrainEngine {
         el.style.display = 'none';
         continue;
       }
+      const half = 18 + (this.labels?.regionNames[region].length ?? 8) * 4.2;
+      const rect = { x1: p.x - half, y1: p.y - 32, x2: p.x + half, y2: p.y - 9 };
+      if (reserved.some((r) => rect.x2 > r.x1 && rect.x1 < r.x2 && rect.y2 > r.y1 && rect.y1 < r.y2)) {
+        el.style.display = 'none';
+        continue;
+      }
       el.style.display = 'flex';
       el.style.transform = `translate3d(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px, 0) translate(-50%, -140%)`;
+      placed.push(rect);
     }
 
-    // Selected chip
-    const selNode = this.selectedId ? this.nodes[this.nodeIndex.get(this.selectedId) ?? -1] : undefined;
-    if (selNode && !this.isHidden(selNode)) {
-      const p = project(selNode.pos);
-      if (p.visible) {
-        this.selectedChip.style.display = 'flex';
-        this.selectedChip.style.transform = `translate3d(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px, 0) translate(-50%, -190%)`;
-      } else {
-        this.selectedChip.style.display = 'none';
+    // 2D clickable DOM labels for code/module nodes. Priority-first placement
+    // with rectangle collision culling; file labels are capped so a focused
+    // folder never becomes a wall of text.
+    const candidates: Array<{
+      el: HTMLButtonElement;
+      node: GraphNode;
+      x: number;
+      y: number;
+      priority: number;
+      forced: boolean;
+    }> = [];
+    for (const label of this.nodeLabels) {
+      const node = this.nodes[this.nodeIndex.get(label.id) ?? -1];
+      if (
+        !node ||
+        !this.showLabels ||
+        this.isHidden(node) ||
+        node.id === this.selectedId ||
+        !this.labelLayer.contains(label.el)
+      ) {
+        label.el.style.display = 'none';
+        continue;
       }
-    } else {
-      this.selectedChip.style.display = 'none';
+      const p = project(node.pos);
+      if (!p.visible || p.x < 6 || p.x > w - 6 || p.y < 8 || p.y > h - 8) {
+        label.el.style.display = 'none';
+        continue;
+      }
+      const hovered = node.id === this.hoveredId;
+      const highlighted = Boolean(this.highlightIds?.has(node.id)) || node.id === this.linkedId;
+      const inLens = Boolean(this.lensIds?.has(node.id));
+      label.el.classList.toggle('is-dim', this.lensIds !== null && !inLens);
+      const priority = hovered || highlighted ? 0 : inLens ? 1 : node.layer === 'code' ? 3 : 2;
+      candidates.push({ el: label.el, node, x: p.x, y: p.y, priority, forced: hovered || highlighted });
+    }
+    candidates.sort(
+      (a, b) =>
+        a.priority - b.priority ||
+        (b.node.importance ?? 0) - (a.node.importance ?? 0) ||
+        a.node.title.localeCompare(b.node.title),
+    );
+    const collidesWithPlaced = (rect: LabelRect) =>
+      placed.some(
+        (r) => !(rect.x2 + 4 < r.x1 || rect.x1 - 4 > r.x2 || rect.y2 + 4 < r.y1 || rect.y1 - 4 > r.y2),
+      );
+    // In the 3D cloud neighbouring folders can project near each other, so try a
+    // few nearby anchor offsets. When none is free the label is hidden rather than
+    // stacked on another one; hovering the neuron or its list row brings it back.
+    const MODULE_OFFSETS: Array<[number, number]> = [
+      [0, 0],
+      [0, 50],
+      [-54, 0],
+      [54, 0],
+      [-38, 50],
+      [38, 50],
+      [0, -28],
+      [0, 78],
+    ];
+    let shownFileLabels = 0;
+    for (const candidate of candidates) {
+      const isModule = candidate.node.layer === 'module';
+      if (!isModule && !candidate.forced && shownFileLabels >= MAX_FILE_LABELS) {
+        candidate.el.style.display = 'none';
+        continue;
+      }
+      const name = candidate.node.shortName ?? candidate.node.title;
+      const meta =
+        isModule && this.labels ? this.labels.fileCount(candidate.node.fileCount ?? 0) : '';
+      const bw = clamp(
+        24 +
+          Math.min(name.length, 34) * 6.5 +
+          (isModule ? 8 + Math.min(meta.length, 12) * 5.4 : 0) +
+          (candidate.node.memoryCount ? 20 : 0),
+        42,
+        252,
+      );
+      const bh = isModule ? 26 : 22;
+      const rectAt = (dx: number, dy: number) => {
+        const x = candidate.x + dx;
+        const y = candidate.y + dy;
+        return { x1: x - bw / 2, y1: y - 12 - bh, x2: x + bw / 2, y2: y - 12 };
+      };
+      let dx = 0;
+      let dy = 0;
+      let rect = rectAt(0, 0);
+      if (isModule) {
+        const hitsPanel = (r: LabelRect) =>
+          this.avoidRects.some(
+            (a) => !(r.x2 < a.x1 || r.x1 > a.x2 || r.y2 < a.y1 || r.y1 > a.y2),
+          );
+        const fits = (r: LabelRect) =>
+          r.x1 >= 4 && r.x2 <= w - 4 && r.y1 >= 4 && r.y2 <= h - 4 && !hitsPanel(r);
+        const option = MODULE_OFFSETS.find(([ox, oy]) => {
+          const r = rectAt(ox, oy);
+          return !collidesWithPlaced(r) && fits(r);
+        });
+        if (option) {
+          dx = option[0];
+          dy = option[1];
+          rect = rectAt(dx, dy);
+        } else if (!candidate.forced) {
+          candidate.el.style.display = 'none';
+          continue;
+        } else if (bw > safe.right - safe.left + 1) {
+          candidate.el.style.display = 'none';
+          continue;
+        } else {
+          // A forced label (hover/linked module) is clamped into the safe lane
+          // instead of falling back over the navigator or Inspector.
+          const half = bw / 2;
+          const lo = safe.left + half;
+          const hi = safe.right - half;
+          const nx = hi >= lo ? clamp(candidate.x, lo, hi) : (safe.left + safe.right) / 2;
+          const ny = clamp(
+            candidate.y,
+            16 + bh,
+            Math.max(16 + bh, Math.min(h - 12, safe.bottom + 12)),
+          );
+          dx = nx - candidate.x;
+          dy = ny - candidate.y;
+          rect = rectAt(dx, dy);
+        }
+        placed.push(rect);
+      } else {
+        const hitsPanel = (r: LabelRect) =>
+          this.avoidRects.some(
+            (a) => !(r.x2 < a.x1 || r.x1 > a.x2 || r.y2 < a.y1 || r.y1 > a.y2),
+          );
+        const bad =
+          collidesWithPlaced(rect) ||
+          hitsPanel(rect) ||
+          rect.x1 < 4 ||
+          rect.x2 > w - 4 ||
+          rect.y1 < 4 ||
+          rect.y2 > h - 4;
+        if (bad && !candidate.forced) {
+          const half = bw / 2;
+          if (bw > safe.right - safe.left + 1) {
+            candidate.el.style.display = 'none';
+            continue;
+          }
+          const nx = clamp(candidate.x, safe.left + half, Math.max(safe.left + half, safe.right - half));
+          const ny = clamp(
+            candidate.y,
+            16 + bh,
+            Math.max(16 + bh, Math.min(h - 12, safe.bottom + 12)),
+          );
+          const next = rectAt(nx - candidate.x, ny - candidate.y);
+          const nextBad =
+            collidesWithPlaced(next) ||
+            hitsPanel(next) ||
+            next.x1 < 4 ||
+            next.x2 > w - 4 ||
+            next.y1 < 4 ||
+            next.y2 > h - 4;
+          if (nextBad) {
+            candidate.el.style.display = 'none';
+            continue;
+          }
+          dx = nx - candidate.x;
+          dy = ny - candidate.y;
+          rect = next;
+        }
+        placed.push(rect);
+      }
+      candidate.el.style.display = 'inline-flex';
+      candidate.el.style.transform = `translate3d(${(candidate.x + dx).toFixed(1)}px, ${(candidate.y + dy).toFixed(1)}px, 0) translate(-50%, -140%)`;
+      if (!isModule) shownFileLabels++;
     }
 
     // Hover tooltip
-    const hoverNode = !this.dragging && this.hoveredId ? this.nodes[this.nodeIndex.get(this.hoveredId) ?? -1] : undefined;
+    const hoverNode = !this.dragging && !this.hoverFromUi && this.hoveredId ? this.nodes[this.nodeIndex.get(this.hoveredId) ?? -1] : undefined;
     if (hoverNode && hoverNode.id !== this.selectedId) {
       this.tooltip.style.display = 'block';
       const tw = this.tooltip.offsetWidth || 220;
       const th = this.tooltip.offsetHeight || 64;
       let x = this.pointerClient.x + 18;
       let y = this.pointerClient.y - th - 12;
-      if (x + tw > w - 12) x = this.pointerClient.x - tw - 18;
-      if (y < 12) y = this.pointerClient.y + 20;
-      x = clamp(x, 10, Math.max(10, w - tw - 10));
-      y = clamp(y, 10, Math.max(10, h - th - 10));
+      if (x + tw > safe.right) x = this.pointerClient.x - tw - 18;
+      if (y < safe.top) y = this.pointerClient.y + 20;
+      x = clamp(x, safe.left, Math.max(safe.left, safe.right - tw));
+      y = clamp(y, safe.top, Math.max(safe.top, safe.bottom - th));
       this.tooltip.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
     } else {
       this.tooltip.style.display = 'none';
@@ -1614,6 +2277,8 @@ class BrainEngine {
 // ---------------------------------------------------------------------------
 // React wrapper
 // ---------------------------------------------------------------------------
+
+const NO_EDGES: GraphEdge[] = [];
 
 export function BrainScene(props: BrainSceneProps) {
   const { t } = useI18n();
@@ -1626,8 +2291,9 @@ export function BrainScene(props: BrainSceneProps) {
 
   const {
     nodes, edges, selectedId, hiddenRegions, showSemantic, showLabels,
-    autoRotate, highlightIds, labels, focusNonce, resetNonce,
+    autoRotate, highlightIds, labels, focusNonce, resetNonce, framePair, hoverRef,
   } = props;
+  const lensEdges = props.lensEdges ?? NO_EDGES;
 
   // Mount / unmount the WebGL engine once (dispose makes StrictMode double-mount safe).
   useEffect(() => {
@@ -1641,6 +2307,7 @@ export function BrainScene(props: BrainSceneProps) {
         onError: () => setFailed(true),
       });
       engineRef.current = engine;
+      if (hoverRef) hoverRef.current = (id) => engineRef.current?.setUiHover(id);
       setFailed(false);
     } catch (err) {
       setFailed(true);
@@ -1648,13 +2315,18 @@ export function BrainScene(props: BrainSceneProps) {
     }
     return () => {
       engineRef.current = null;
+      if (hoverRef) hoverRef.current = null;
       engine?.dispose();
     };
-  }, []);
+  }, [hoverRef]);
 
   useEffect(() => {
     engineRef.current?.setGraph(nodes, edges);
   }, [nodes, edges]);
+
+  useEffect(() => {
+    engineRef.current?.setLensEdges(lensEdges);
+  }, [lensEdges]);
 
   useEffect(() => {
     engineRef.current?.setSelected(selectedId);
@@ -1701,6 +2373,22 @@ export function BrainScene(props: BrainSceneProps) {
     }
     engineRef.current?.resetView();
   }, [resetNonce]);
+
+  // Both: frame the selected memory + linked module pair; clearing the
+  // selection restores the full brain + orbit view.
+  const framePairKey = framePair ? framePair.join('|') : null;
+  const prevFramePair = useRef<string | null>(null);
+  useEffect(() => {
+    engineRef.current?.setLinked(framePair?.[1] ?? null);
+    if (framePairKey && framePair) {
+      engineRef.current?.framePair(framePair);
+    } else if (prevFramePair.current) {
+      engineRef.current?.resetView();
+    }
+    prevFramePair.current = framePairKey;
+    // framePair is represented by framePairKey; avoid re-tweening on new arrays.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [framePairKey]);
 
   return (
     <div

@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronRight,
   Crosshair,
   Eraser,
   Focus,
-  List,
+  Folder,
   Orbit,
   Plus,
   RotateCcw,
@@ -19,6 +22,23 @@ import { DetailPanel } from '../components/DetailPanel';
 import { SearchBox } from '../components/SearchBox';
 import { InlineError, Spinner } from '../components/ui';
 import {
+  baseName,
+  bothModulePosition,
+  buildCodeModules,
+  codeNeighbors,
+  egoLayout,
+  moduleFilesLayout,
+  moduleKeyFor,
+  moduleLinks,
+  moduleOverviewLayout,
+  partitionCodeFiles,
+  pathInModule,
+  strongestNeighbors,
+  type CodeModule,
+  type CodeNeighbor,
+  type ModuleLink,
+} from '../codeLayout';
+import {
   useI18n,
   kindNameKey,
   regionHintKey,
@@ -26,8 +46,10 @@ import {
   statusNameKey,
 } from '../i18n';
 import { useToast } from '../toast';
-import { REGIONS, REGION_COLOR, langColor } from '../theme';
+import { FLOW_COLOR, REGIONS, REGION_COLOR, langColor } from '../theme';
 import type {
+  CodeGraphEdge,
+  CodeGraphFile,
   GraphData,
   GraphEdge,
   GraphNode,
@@ -44,11 +66,150 @@ export interface BrainSelection {
 }
 
 type BrainLayer = 'memory' | 'code' | 'both';
+type CodeEdgeMode = 'hidden' | 'selected' | 'all';
 
 const OPEN_GRAPHS_KEY = 'cortex.openGraphs';
 const LAYER_KEY = 'cortex.brainLayer';
+const EDGE_MODE_KEY = 'cortex.brainEdges';
 const MAX_OPEN_GRAPHS = 8;
-const MAX_LIST_RENDER = 400;
+/** Linked memories drawn around a selected file; the Inspector lists them all. */
+const MAX_EGO_MEMORIES = 6;
+const NO_HIDDEN_REGIONS: Set<Region> = new Set();
+
+function readEdgeMode(): CodeEdgeMode {
+  try {
+    const raw = localStorage.getItem(EDGE_MODE_KEY);
+    if (raw === 'hidden' || raw === 'selected' || raw === 'all') return raw;
+  } catch {
+    /* storage unavailable */
+  }
+  return 'selected';
+}
+
+function moduleLabelName(key: string): string {
+  const parts = key.split('/').filter(Boolean);
+  return parts.length <= 2 ? key : parts.slice(-2).join('/');
+}
+
+function moduleGraphNode(
+  module: CodeModule,
+  pos: [number, number, number],
+  memoryCount: number,
+): GraphNode {
+  return {
+    id: `module:${module.key}`,
+    kind: 'file',
+    title: module.key,
+    shortName: moduleLabelName(module.key),
+    summary: '',
+    status: 'indexed',
+    confidence: 1,
+    region: 'parietal',
+    pos,
+    importance: Math.min(1, 0.48 + Math.log10(module.count + 1) / 4),
+    degree: module.count,
+    tags: [module.dominantLang],
+    filePath: null,
+    sourceUrl: null,
+    createdAt: 0,
+    updatedAt: 0,
+    accessCount: 0,
+    layer: 'module',
+    color: langColor(module.dominantLang),
+    lang: module.dominantLang,
+    lines: module.lines,
+    symbols: module.symbols,
+    moduleKey: module.key,
+    fileCount: module.count,
+    memoryCount,
+  };
+}
+
+function fileGraphNode(
+  file: CodeGraphFile,
+  pos: [number, number, number],
+  moduleKey: string,
+  memoryCount: number,
+): GraphNode {
+  return {
+    id: file.id,
+    kind: 'file',
+    title: file.path,
+    shortName: baseName(file.path),
+    summary: '',
+    status: 'indexed',
+    confidence: 1,
+    region: 'parietal',
+    pos,
+    importance: codeNodeImportance(file.symbols, file.degree),
+    degree: file.degree,
+    tags: [file.lang],
+    filePath: file.path,
+    sourceUrl: null,
+    createdAt: 0,
+    updatedAt: 0,
+    accessCount: 0,
+    layer: 'code',
+    color: langColor(file.lang),
+    lang: file.lang,
+    lines: file.lines,
+    symbols: file.symbols,
+    moduleKey,
+    memoryCount,
+  };
+}
+
+/** Two `mod.rs` on screen need their folder to be told apart. */
+function disambiguateLabels(nodes: GraphNode[]): GraphNode[] {
+  const seen = new Map<string, number>();
+  for (const n of nodes) {
+    if (n.layer === 'code' && n.shortName) seen.set(n.shortName, (seen.get(n.shortName) ?? 0) + 1);
+  }
+  return nodes.map((n) =>
+    n.layer === 'code' && n.shortName && (seen.get(n.shortName) ?? 0) > 1
+      ? { ...n, shortName: n.title.split('/').slice(-2).join('/') }
+      : n,
+  );
+}
+
+function normalizePath(path: string): string {
+  return path.replace(/^\.\//, '');
+}
+
+function moduleSceneEdges(links: readonly ModuleLink[], visibleIds: ReadonlySet<string>): GraphEdge[] {
+  const strongest = Math.log1p(Math.max(1, ...links.map((l) => l.calls + l.imports)));
+  const out: GraphEdge[] = [];
+  links.forEach((link, i) => {
+    const source = `module:${link.source}`;
+    const target = `module:${link.target}`;
+    if (!visibleIds.has(source) || !visibleIds.has(target)) return;
+    out.push({
+      id: 3_000_000 + i,
+      source,
+      target,
+      relation: link.calls > 0 && link.calls >= link.imports ? 'calls' : 'imports',
+      weight: Math.log1p(link.calls + link.imports) / strongest,
+      semantic: false,
+      note: null,
+      layer: 'code',
+    });
+  });
+  return out;
+}
+
+function fileSceneEdge(e: CodeGraphEdge, seq: number, focusId?: string): GraphEdge {
+  return {
+    id: 1_000_000 + seq,
+    source: e.source,
+    target: e.target,
+    relation: e.calls > 0 && e.calls >= e.imports ? 'calls' : 'imports',
+    weight: e.weight,
+    semantic: false,
+    note: null,
+    layer: 'code',
+    flow: e.source === focusId ? 'out' : e.target === focusId ? 'in' : undefined,
+  };
+}
 
 function readBrainLayer(): BrainLayer {
   try {
@@ -111,7 +272,8 @@ export function BrainMapView({
   const seqRef = useRef(0);
   const graphRef = useRef<GraphData | null>(null);
   const pendingFocusRef = useRef<string | null>(null);
-  const listRef = useRef<HTMLDivElement | null>(null);
+  const codeSearchRef = useRef<HTMLInputElement | null>(null);
+  const hoverRef = useRef<((id: string | null) => void) | null>(null);
   const addBtnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -129,11 +291,15 @@ export function BrainMapView({
   const [autoRotate, setAutoRotate] = useState(!reducedMotion);
   const [highlightIds, setHighlightIds] = useState<Set<string> | null>(null);
   const [demoBusy, setDemoBusy] = useState(false);
-  const [listOpen, setListOpen] = useState(false);
   const [layer, setLayer] = useState<BrainLayer>(() => readBrainLayer());
+  const layerRef = useRef<BrainLayer>(layer);
+  layerRef.current = layer;
   const [hiddenLangs, setHiddenLangs] = useState<Set<string>>(new Set());
   const [codeQuery, setCodeQuery] = useState('');
   const [appliedCodeQuery, setAppliedCodeQuery] = useState('');
+  const [edgeMode, setEdgeMode] = useState<CodeEdgeMode>(() => readEdgeMode());
+  const [activeModule, setActiveModule] = useState<string | null>(null);
+  const [expandedModules, setExpandedModules] = useState<Set<string>>(new Set());
   const [openIds, setOpenIds] = useState<string[]>(() => readOpenGraphIds());
   const [addOpen, setAddOpen] = useState(false);
   const tabsRef = useRef<HTMLDivElement | null>(null);
@@ -179,6 +345,24 @@ export function BrainMapView({
       /* storage unavailable */
     }
   }, [layer]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(EDGE_MODE_KEY, edgeMode);
+    } catch {
+      /* storage unavailable */
+    }
+  }, [edgeMode]);
+
+  useEffect(() => {
+    if (!activeModule) return;
+    setExpandedModules((prev) => {
+      if (prev.has(activeModule)) return prev;
+      const next = new Set(prev);
+      next.add(activeModule);
+      return next;
+    });
+  }, [activeModule]);
 
   // Debounce path filtering so each keystroke does not rebuild the 3D graph.
   useEffect(() => {
@@ -251,6 +435,8 @@ export function BrainMapView({
     setHiddenLangs(new Set());
     setCodeQuery('');
     setAppliedCodeQuery('');
+    setActiveModule(null);
+    setExpandedModules(new Set());
     setHighlightIds(null);
     setError(null);
     setLoading(true);
@@ -278,7 +464,26 @@ export function BrainMapView({
         if (pending && hasNode(pending)) {
           pendingFocusRef.current = null;
           setSelectedId(pending);
-          setFocusNonce((n) => n + 1);
+          const pendingIsCode = isCodeId(pending);
+          if (pendingIsCode) {
+            const file = codeFiles.find((f) => f.id === pending);
+            if (file) {
+              const key = moduleKeyFor(codeFiles, file.id);
+              setActiveModule(key);
+              setExpandedModules((prev) => {
+                if (prev.has(key)) return prev;
+                const next = new Set(prev);
+                next.add(key);
+                return next;
+              });
+            }
+          }
+          // In Both keep the whole brain + module orbit framed so the single
+          // touches bridge stays visible; focusing a memory node would zoom it
+          // under the Inspector.
+          if (pendingIsCode || layerRef.current !== 'both') {
+            setFocusNonce((n) => n + 1);
+          }
         } else if (pending) {
           pendingFocusRef.current = null;
         }
@@ -312,9 +517,17 @@ export function BrainMapView({
     setSelectedId(selection.id);
     const g = graphRef.current;
     if (isCodeId(selection.id)) {
-      setLayer((cur) => (cur === 'memory' ? 'both' : cur));
+      setLayer('code');
       const file = g?.code?.files.find((f) => f.id === selection.id);
       if (file) {
+        const key = moduleKeyFor(g?.code?.files ?? [], file.id);
+        setActiveModule(key);
+        setExpandedModules((prev) => {
+          if (prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.add(key);
+          return next;
+        });
         setHiddenLangs((prev) => {
           if (!prev.has(file.lang)) return prev;
           const next = new Set(prev);
@@ -340,8 +553,14 @@ export function BrainMapView({
       Boolean(g) &&
       (g!.nodes.some((n) => n.id === selection.id) ||
         (g!.code?.files ?? []).some((f) => f.id === selection.id));
+    const currentLayer = layerRef.current;
+    const nextLayer: BrainLayer = isCodeId(selection.id)
+      ? 'code'
+      : currentLayer === 'code'
+        ? 'both'
+        : currentLayer;
     if (hasNode) {
-      setFocusNonce((n) => n + 1);
+      if (nextLayer !== 'both') setFocusNonce((n) => n + 1);
     } else {
       pendingFocusRef.current = selection.id;
     }
@@ -360,6 +579,14 @@ export function BrainMapView({
           lines: formatNumber(lines, lang),
           symbols: formatNumber(symbols, lang),
         }),
+      fileCount: (count) =>
+        count === 1
+          ? t('brain.moduleFilesOne')
+          : t('brain.moduleFiles', { count: formatNumber(count, lang) }),
+      memoryCount: (count) =>
+        count === 1
+          ? t('brain.linkedMemoriesOne')
+          : t('brain.linkedMemories', { count: formatNumber(count, lang) }),
     };
   }, [t, lang]);
 
@@ -380,10 +607,6 @@ export function BrainMapView({
     }
   };
 
-  const handleSceneSelect = useCallback((id: string | null) => {
-    setSelectedId(id);
-  }, []);
-
   const handleAutoRotatePause = useCallback(() => {
     setAutoRotate(false);
   }, []);
@@ -394,14 +617,42 @@ export function BrainMapView({
   const code = activeGraph?.code;
   const codeFiles = useMemo(() => code?.files ?? [], [code]);
   const codeEdges = useMemo(() => code?.edges ?? [], [code]);
+  const selectedCode =
+    activeGraph && selectedId ? codeFiles.find((f) => f.id === selectedId) ?? null : null;
+  const selectedMemory =
+    activeGraph && selectedId && !selectedCode
+      ? memoryNodes.find((n) => n.id === selectedId) ?? null
+      : null;
 
   const handleSelectAndFocus = useCallback(
     (id: string) => {
+      if (id.startsWith('module:')) {
+        const key = id.slice('module:'.length);
+        setLayer('code');
+        setActiveModule(key);
+        setExpandedModules((prev) => {
+          if (prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.add(key);
+          return next;
+        });
+        setSelectedId(null);
+        setResetNonce((n) => n + 1);
+        return;
+      }
       setSelectedId(id);
       if (isCodeId(id)) {
-        setLayer((cur) => (cur === 'memory' ? 'both' : cur));
+        setLayer('code');
         const file = codeFiles.find((f) => f.id === id);
         if (file) {
+          const key = moduleKeyFor(codeFiles, file.id);
+          setActiveModule(key);
+          setExpandedModules((prev) => {
+            if (prev.has(key)) return prev;
+            const next = new Set(prev);
+            next.add(key);
+            return next;
+          });
           setHiddenLangs((prev) => {
             if (!prev.has(file.lang)) return prev;
             const next = new Set(prev);
@@ -415,6 +666,7 @@ export function BrainMapView({
           }
         }
       } else {
+        const nextLayer = layer === 'code' ? 'both' : layer;
         setLayer((cur) => (cur === 'code' ? 'both' : cur));
         const node = memoryNodes.find((n) => n.id === id);
         if (node) {
@@ -425,11 +677,128 @@ export function BrainMapView({
             return next;
           });
         }
+        // In Both keep the whole brain + module orbit framed so the single
+        // touches bridge stays visible; focusing a memory node would zoom it
+        // under the Inspector.
+        if (nextLayer !== 'both') setFocusNonce((n) => n + 1);
+        else if (layer === 'code') setResetNonce((n) => n + 1);
+        return;
       }
       setFocusNonce((n) => n + 1);
     },
-    [codeFiles, appliedCodeQuery, memoryNodes],
+    [codeFiles, appliedCodeQuery, memoryNodes, layer],
   );
+
+  const openModule = useCallback((key: string) => {
+    setLayer('code');
+    setActiveModule(key);
+    setExpandedModules((prev) => new Set(prev).add(key));
+    setSelectedId(null);
+    setResetNonce((n) => n + 1);
+  }, []);
+
+  const handleSceneSelect = useCallback(
+    (id: string | null) => {
+      if (id === null) {
+        setSelectedId(null);
+        return;
+      }
+      if (id.startsWith('module:')) {
+        openModule(id.slice('module:'.length));
+        return;
+      }
+      // A memory drawn around a file lives in the memory brain: go there.
+      if (isCodeId(id) || layer === 'code') {
+        handleSelectAndFocus(id);
+        return;
+      }
+      setSelectedId(id);
+    },
+    [handleSelectAndFocus, openModule, layer],
+  );
+
+  const changeLayer = useCallback((next: BrainLayer) => {
+    setLayer(next);
+    setSelectedId((cur) => {
+      if (!cur) return cur;
+      if (isCodeId(cur) && next !== 'code') return null;
+      if (!isCodeId(cur) && next === 'code') return null;
+      return cur;
+    });
+    // Frame the new layer layout (memory brain, code atlas, or Both ring).
+    setResetNonce((n) => n + 1);
+  }, []);
+
+  const backToModules = useCallback(() => {
+    setActiveModule(null);
+    setSelectedId(null);
+    setResetNonce((n) => n + 1);
+  }, []);
+
+  // `/` focuses the code navigator search; Escape backs out of a folder focus.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.closest(
+          'input, textarea, select, [contenteditable="true"], [role="dialog"], [role="menu"]',
+        )
+      ) {
+        return;
+      }
+      if (event.key === '/' && layer !== 'memory') {
+        event.preventDefault();
+        codeSearchRef.current?.focus();
+        return;
+      }
+      if (event.key === 'Escape' && !selectedId && layer === 'code' && activeModule) {
+        event.preventDefault();
+        backToModules();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [layer, selectedId, activeModule, backToModules]);
+
+  const toggleModule = useCallback(
+    (key: string) => {
+      const queryActive = appliedCodeQuery.trim().length > 0;
+      const isOpen = expandedModules.has(key) || queryActive;
+      if (isOpen && !queryActive) {
+        setExpandedModules((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+        if (layer === 'code' && activeModule === key && !selectedCode) {
+          setActiveModule(null);
+          setResetNonce((n) => n + 1);
+        }
+        return;
+      }
+      setExpandedModules((prev) => {
+        if (prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+      if (layer === 'code' && !selectedCode) {
+        setActiveModule(key);
+        setSelectedId(null);
+        setResetNonce((n) => n + 1);
+      }
+    },
+    [expandedModules, appliedCodeQuery, layer, activeModule, selectedCode],
+  );
+
+  // Pointing at a list row lights up the same node in the scene.
+  const hoverProps = (id: string) => ({
+    onPointerEnter: () => hoverRef.current?.(id),
+    onPointerLeave: () => hoverRef.current?.(null),
+    onFocus: () => hoverRef.current?.(id),
+    onBlur: () => hoverRef.current?.(null),
+  });
 
   const handleSearchResults = useCallback((ids: string[] | null) => {
     setHighlightIds(ids ? new Set(ids) : null);
@@ -459,16 +828,6 @@ export function BrainMapView({
     setCodeQuery('');
     setAppliedCodeQuery('');
   }, []);
-
-  useEffect(() => {
-    if (!listOpen) return;
-    const root = listRef.current;
-    if (!root) return;
-    const target =
-      root.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]') ??
-      root.querySelector<HTMLButtonElement>('[role="option"]');
-    target?.focus();
-  }, [listOpen]);
 
   const openCodeSettings = useCallback(() => {
     try {
@@ -518,11 +877,11 @@ export function BrainMapView({
     [filteredCodeFiles],
   );
 
-  // Close the inspector when the selected node is hidden by layer/filter/region.
+  // Close the inspector when the selected node is hidden by layer/region.
   useEffect(() => {
     if (!selectedId || !activeGraph) return;
     if (isCodeId(selectedId)) {
-      if (layer === 'memory' || !filteredCodeIds.has(selectedId)) setSelectedId(null);
+      if (layer === 'memory') setSelectedId(null);
       return;
     }
     if (layer === 'code') {
@@ -531,120 +890,318 @@ export function BrainMapView({
     }
     const node = memoryNodes.find((n) => n.id === selectedId);
     if (!node || hiddenRegions.has(node.region)) setSelectedId(null);
-  }, [selectedId, activeGraph, layer, filteredCodeIds, memoryNodes, hiddenRegions]);
+  }, [selectedId, activeGraph, layer, memoryNodes, hiddenRegions]);
+
+  const codeFileById = useMemo(() => new Map(codeFiles.map((f) => [f.id, f])), [codeFiles]);
+  const codeFileByPath = useMemo(() => new Map(codeFiles.map((f) => [f.path, f])), [codeFiles]);
+  const moduleOf = useMemo(() => partitionCodeFiles(codeFiles), [codeFiles]);
+  const allModules = useMemo(() => buildCodeModules(codeFiles), [codeFiles]);
+  const visibleModules = useMemo(
+    () => buildCodeModules(filteredCodeFiles, codeFiles),
+    [filteredCodeFiles, codeFiles],
+  );
+  const allModuleByKey = useMemo(() => new Map(allModules.map((m) => [m.key, m])), [allModules]);
+  const visibleModuleByKey = useMemo(
+    () => new Map(visibleModules.map((m) => [m.key, m])),
+    [visibleModules],
+  );
+
+  // Memories attached to indexed files: the bridge between the two layers.
+  const memoriesByFile = useMemo(() => {
+    const out = new Map<string, GraphNode[]>();
+    for (const n of memoryNodes) {
+      const file = n.filePath ? codeFileByPath.get(normalizePath(n.filePath)) : undefined;
+      if (!file) continue;
+      const list = out.get(file.id);
+      if (list) list.push(n);
+      else out.set(file.id, [n]);
+    }
+    for (const list of out.values()) list.sort((a, b) => b.importance - a.importance);
+    return out;
+  }, [memoryNodes, codeFileByPath]);
+  const memoryCountByModule = useMemo(() => {
+    const out = new Map<string, number>();
+    for (const [fileId, list] of memoriesByFile) {
+      const key = moduleOf.get(fileId);
+      if (key) out.set(key, (out.get(key) ?? 0) + list.length);
+    }
+    return out;
+  }, [memoriesByFile, moduleOf]);
+
+  // Positions come from the full index: filtering hides folders and files
+  // without moving the ones that stay, so the map keeps its shape.
+  const allModuleLinks = useMemo(() => moduleLinks(codeEdges, moduleOf), [codeEdges, moduleOf]);
+  const overviewPositions = useMemo(
+    () => moduleOverviewLayout(allModules, allModuleLinks),
+    [allModules, allModuleLinks],
+  );
+  const visibleModuleLinks = useMemo(() => {
+    if (filteredCodeFiles.length === codeFiles.length) return allModuleLinks;
+    const visible = new Map(
+      filteredCodeFiles.map((f) => [f.id, moduleOf.get(f.id) ?? ''] as const),
+    );
+    return moduleLinks(codeEdges, visible);
+  }, [allModuleLinks, codeEdges, codeFiles, filteredCodeFiles, moduleOf]);
+
+  // Close the Inspector when the selected file is excluded by language/path filters.
+  useEffect(() => {
+    if (selectedCode && !filteredCodeIds.has(selectedCode.id)) setSelectedId(null);
+  }, [selectedCode, filteredCodeIds]);
+
+  // Module overview, folder focus and one-hop file ego are the three Code views.
+  const moduleFocusActive =
+    layer === 'code' && !selectedCode && Boolean(activeModule && allModuleByKey.has(activeModule));
+
+  const focusPositions = useMemo(() => {
+    const mod = moduleFocusActive && activeModule ? allModuleByKey.get(activeModule) : undefined;
+    return mod ? moduleFilesLayout(mod.files, codeEdges) : null;
+  }, [moduleFocusActive, activeModule, allModuleByKey, codeEdges]);
+  const egoNeighbors = useMemo<CodeNeighbor[]>(
+    () =>
+      selectedCode
+        ? codeNeighbors(selectedCode.id, codeEdges, codeFileById).filter((row) =>
+            filteredCodeIds.has(row.file.id),
+          )
+        : [],
+    [selectedCode, codeEdges, codeFileById, filteredCodeIds],
+  );
+  const shownNeighbors = useMemo(
+    () => (edgeMode === 'all' ? egoNeighbors : strongestNeighbors(egoNeighbors)),
+    [egoNeighbors, edgeMode],
+  );
 
   const sceneNodes = useMemo<GraphNode[]>(() => {
     const out: GraphNode[] = [];
+    const fileNode = (file: CodeGraphFile, pos: [number, number, number]) =>
+      fileGraphNode(
+        file,
+        pos,
+        moduleOf.get(file.id) ?? '',
+        memoriesByFile.get(file.id)?.length ?? 0,
+      );
     if (layer !== 'code') out.push(...memoryNodes);
-    if (layer !== 'memory') {
-      for (const f of filteredCodeFiles) {
-        out.push({
-          id: f.id,
-          kind: 'file',
-          title: f.path,
-          summary: '',
-          status: 'indexed',
-          confidence: 1,
-          region: 'parietal',
-          pos: f.pos,
-          importance: codeNodeImportance(f.symbols, f.degree),
-          degree: f.degree,
-          tags: [f.lang],
-          filePath: f.path,
-          sourceUrl: null,
-          createdAt: 0,
-          updatedAt: 0,
-          accessCount: 0,
-          layer: 'code',
-          color: langColor(f.lang),
-          lang: f.lang,
-          lines: f.lines,
-          symbols: f.symbols,
-        });
+    if (layer === 'memory') return out;
+    if (layer === 'both') {
+      allModules.forEach((mod, i) => {
+        const visible = visibleModuleByKey.get(mod.key);
+        if (!visible) return;
+        const pos = bothModulePosition(i, allModules.length);
+        out.push(moduleGraphNode(visible, pos, memoryCountByModule.get(mod.key) ?? 0));
+      });
+      return out;
+    }
+    if (selectedCode) {
+      const satellites = (memoriesByFile.get(selectedCode.id) ?? []).slice(0, MAX_EGO_MEMORIES);
+      const layout = egoLayout(selectedCode.id, shownNeighbors, satellites.map((n) => n.id));
+      const center = layout.get(selectedCode.id);
+      if (center) out.push(fileNode(selectedCode, center));
+      for (const { file } of shownNeighbors) {
+        const pos = layout.get(file.id);
+        if (pos) out.push(fileNode(file, pos));
       }
+      for (const memory of satellites) {
+        const pos = layout.get(memory.id);
+        if (pos) out.push({ ...memory, pos, shortName: memory.title });
+      }
+      return disambiguateLabels(out);
+    }
+    if (moduleFocusActive && activeModule) {
+      for (const file of visibleModuleByKey.get(activeModule)?.files ?? []) {
+        const pos = focusPositions?.get(file.id);
+        if (pos) out.push(fileNode(file, pos));
+      }
+      return disambiguateLabels(out);
+    }
+    for (const mod of visibleModules) {
+      const pos = overviewPositions.get(mod.key);
+      if (pos) out.push(moduleGraphNode(mod, pos, memoryCountByModule.get(mod.key) ?? 0));
     }
     return out;
-  }, [layer, memoryNodes, filteredCodeFiles]);
+  }, [
+    layer,
+    memoryNodes,
+    allModules,
+    visibleModules,
+    selectedCode,
+    shownNeighbors,
+    moduleOf,
+    memoriesByFile,
+    memoryCountByModule,
+    overviewPositions,
+    focusPositions,
+    moduleFocusActive,
+    activeModule,
+    visibleModuleByKey,
+  ]);
+  const sceneIds = useMemo(() => new Set(sceneNodes.map((n) => n.id)), [sceneNodes]);
+
+  const touchEdge = useCallback(
+    (memoryId: string, target: string, seq: number): GraphEdge => ({
+      id: 4_000_000 + seq,
+      source: memoryId,
+      target,
+      relation: 'touches',
+      weight: 0.8,
+      semantic: false,
+      note: null,
+    }),
+    [],
+  );
 
   const sceneEdges = useMemo<GraphEdge[]>(() => {
-    const visibleIds = new Set(sceneNodes.map((n) => n.id));
     const out: GraphEdge[] = [];
     if (layer !== 'code') {
       for (const e of memoryEdges) {
-        if (visibleIds.has(e.source) && visibleIds.has(e.target)) out.push(e);
+        if (sceneIds.has(e.source) && sceneIds.has(e.target)) out.push(e);
       }
     }
-    if (layer !== 'memory') {
-      let seq = 0;
-      for (const e of codeEdges) {
-        if (!visibleIds.has(e.source) || !visibleIds.has(e.target)) continue;
-        out.push({
-          id: 1_000_000 + seq++,
-          source: e.source,
-          target: e.target,
-          relation: e.calls > 0 ? 'calls' : 'imports',
-          weight: e.weight,
-          semantic: false,
-          note: null,
-          layer: 'code',
-        });
+    if (layer === 'memory' || edgeMode === 'hidden') return out;
+    if (layer === 'both') {
+      if (edgeMode === 'all') out.push(...moduleSceneEdges(visibleModuleLinks, sceneIds));
+      const file = selectedMemory?.filePath
+        ? codeFileByPath.get(normalizePath(selectedMemory.filePath))
+        : undefined;
+      const target = file && filteredCodeIds.has(file.id) ? `module:${moduleOf.get(file.id)}` : null;
+      if (selectedMemory && target && sceneIds.has(target)) {
+        out.push(touchEdge(selectedMemory.id, target, 0));
       }
-      if (layer === 'both') {
-        const fileByPath = new Map(filteredCodeFiles.map((f) => [f.path, f.id]));
-        let bridgeSeq = 0;
-        for (const m of memoryNodes) {
-          if (!m.filePath) continue;
-          const target = fileByPath.get(m.filePath.replace(/^\.\//, ''));
-          if (!target || !visibleIds.has(target)) continue;
-          out.push({
-            id: 2_000_000 + bridgeSeq++,
-            source: m.id,
-            target,
-            relation: 'touches',
-            weight: 0.8,
-            semantic: false,
-            note: null,
-          });
-        }
+      return out;
+    }
+    if (selectedCode) {
+      codeEdges.forEach((e, i) => {
+        if (!sceneIds.has(e.source) || !sceneIds.has(e.target)) return;
+        const own = e.source === selectedCode.id || e.target === selectedCode.id;
+        if (own || edgeMode === 'all') out.push(fileSceneEdge(e, i, selectedCode.id));
+      });
+      (memoriesByFile.get(selectedCode.id) ?? []).forEach((n, i) => {
+        if (sceneIds.has(n.id)) out.push(touchEdge(n.id, selectedCode.id, i));
+      });
+      return out;
+    }
+    if (edgeMode !== 'all') return out;
+    if (moduleFocusActive) {
+      codeEdges.forEach((e, i) => {
+        if (sceneIds.has(e.source) && sceneIds.has(e.target)) out.push(fileSceneEdge(e, i));
+      });
+      return out;
+    }
+    out.push(...moduleSceneEdges(visibleModuleLinks, sceneIds));
+    return out;
+  }, [
+    layer,
+    memoryEdges,
+    codeEdges,
+    sceneIds,
+    edgeMode,
+    selectedCode,
+    selectedMemory,
+    moduleFocusActive,
+    visibleModuleLinks,
+    codeFileByPath,
+    filteredCodeIds,
+    moduleOf,
+    memoriesByFile,
+    touchEdge,
+  ]);
+
+  // Links that appear on hover: a folder's or file's connections, and in Both
+  // the memories written about a folder. Nothing is drawn until then.
+  const lensEdges = useMemo<GraphEdge[]>(() => {
+    if (layer === 'memory' || edgeMode === 'hidden') return [];
+    if (layer === 'code' && (selectedCode || moduleFocusActive)) {
+      return codeEdges
+        .map((e, i) => fileSceneEdge(e, i))
+        .filter((e) => sceneIds.has(e.source) && sceneIds.has(e.target));
+    }
+    const out = moduleSceneEdges(visibleModuleLinks, sceneIds);
+    if (layer === 'both') {
+      let seq = 1;
+      for (const [fileId, list] of memoriesByFile) {
+        const target = `module:${moduleOf.get(fileId)}`;
+        if (!filteredCodeIds.has(fileId) || !sceneIds.has(target)) continue;
+        for (const n of list) out.push(touchEdge(n.id, target, seq++));
       }
     }
     return out;
-  }, [layer, memoryNodes, memoryEdges, codeEdges, filteredCodeFiles, sceneNodes]);
+  }, [
+    layer,
+    edgeMode,
+    selectedCode,
+    moduleFocusActive,
+    codeEdges,
+    sceneIds,
+    visibleModuleLinks,
+    memoriesByFile,
+    moduleOf,
+    filteredCodeIds,
+    touchEdge,
+  ]);
 
   const visibleCodeLinkCount = useMemo(
     () => codeEdges.filter((e) => filteredCodeIds.has(e.source) && filteredCodeIds.has(e.target)).length,
     [codeEdges, filteredCodeIds],
   );
+  const drawnCodeLinkCount = useMemo(() => {
+    if (layer === 'memory' || edgeMode === 'hidden') return 0;
+    if (edgeMode === 'all') {
+      if (layer === 'code' && (selectedCode || moduleFocusActive)) {
+        return codeEdges.filter((e) => sceneIds.has(e.source) && sceneIds.has(e.target)).length;
+      }
+      // The overview draws one line per folder pair: count the file links those
+      // lines stand for, so "shown" and "total" use the same unit.
+      return codeEdges.filter((e) => {
+        if (!filteredCodeIds.has(e.source) || !filteredCodeIds.has(e.target)) return false;
+        const source = moduleOf.get(e.source);
+        const target = moduleOf.get(e.target);
+        return source !== target && sceneIds.has(`module:${source}`) && sceneIds.has(`module:${target}`);
+      }).length;
+    }
+    if (layer === 'code' && selectedCode) {
+      return codeEdges.filter(
+        (e) =>
+          (e.source === selectedCode.id || e.target === selectedCode.id) &&
+          sceneIds.has(e.source) &&
+          sceneIds.has(e.target),
+      ).length;
+    }
+    return 0;
+  }, [
+    layer,
+    edgeMode,
+    selectedCode,
+    codeEdges,
+    sceneIds,
+    moduleFocusActive,
+    filteredCodeIds,
+    moduleOf,
+  ]);
 
-  const listNodes = useMemo(
-    () =>
-      [...sceneNodes]
-        .filter((n) => n.layer === 'code' || !hiddenRegions.has(n.region))
-        .sort((a, b) => {
-          const layerDiff = (a.layer === 'code' ? 1 : 0) - (b.layer === 'code' ? 1 : 0);
-          if (layerDiff !== 0) return layerDiff;
-          if (a.layer === 'code') return a.title.localeCompare(b.title);
-          return (
-            REGIONS.indexOf(a.region) - REGIONS.indexOf(b.region) ||
-            a.title.localeCompare(b.title)
-          );
-        }),
-    [sceneNodes, hiddenRegions],
-  );
-
-  const selectedCode =
-    activeGraph && selectedId ? codeFiles.find((f) => f.id === selectedId) ?? null : null;
-  const selectedMemory =
-    activeGraph && selectedId && !selectedCode
-      ? memoryNodes.find((n) => n.id === selectedId) ?? null
-      : null;
-  const selectedSceneNode = selectedId
-    ? listNodes.find((n) => n.id === selectedId) ?? null
-    : null;
+  const selectedSceneNode = selectedId ? sceneNodes.find((n) => n.id === selectedId) ?? null : null;
   const hasInspector = Boolean(selectedCode || selectedMemory);
-
-  const nodeCount = activeGraph ? sceneNodes.length : overview?.stats.totalNodes ?? 0;
-  const edgeCount = activeGraph ? sceneEdges.length : overview?.stats.totalEdges ?? 0;
+  const bothFramePair = useMemo<[string, string] | null>(() => {
+    if (layer !== 'both' || !selectedMemory?.filePath) return null;
+    const file = codeFileByPath.get(normalizePath(selectedMemory.filePath));
+    if (!file || !filteredCodeIds.has(file.id)) return null;
+    const moduleId = `module:${moduleOf.get(file.id)}`;
+    if (!sceneIds.has(selectedMemory.id) || !sceneIds.has(moduleId)) return null;
+    return [selectedMemory.id, moduleId];
+  }, [layer, selectedMemory, codeFileByPath, filteredCodeIds, moduleOf, sceneIds]);
+  const codeTotalFiles = code?.totalFiles ?? codeFiles.length;
+  const codeTotalEdges = code?.totalEdges ?? codeEdges.length;
+  const nodeCount = activeGraph
+    ? layer === 'memory'
+      ? activeGraph.total ?? memoryNodes.length
+      : layer === 'code'
+        ? codeTotalFiles
+        : (activeGraph.total ?? memoryNodes.length) + codeTotalFiles
+    : overview?.stats.totalNodes ?? 0;
+  const edgeCount = activeGraph
+    ? layer === 'memory'
+      ? memoryEdges.length
+      : layer === 'code'
+        ? codeTotalEdges
+        : memoryEdges.length + codeTotalEdges
+    : overview?.stats.totalEdges ?? 0;
   const verifiedPct = overview ? `${Math.round(overview.verifiedRatio * 100)}%` : '—';
   const packs = overview ? overview.stats.contextPacks : null;
   const sceneHighlight = useMemo<Set<string> | null>(() => {
@@ -654,15 +1211,17 @@ export function BrainMapView({
       for (const n of memoryNodes) if (highlightIds.has(n.id)) out.add(n.id);
     }
     if (layer !== 'memory') {
-      const fileByPath = new Map(filteredCodeFiles.map((f) => [f.path, f.id]));
       for (const n of memoryNodes) {
         if (!highlightIds.has(n.id) || !n.filePath) continue;
-        const target = fileByPath.get(n.filePath.replace(/^\.\//, ''));
-        if (target) out.add(target);
+        const file = codeFileByPath.get(normalizePath(n.filePath));
+        if (!file) continue;
+        const moduleId = `module:${moduleOf.get(file.id)}`;
+        if (sceneIds.has(file.id)) out.add(file.id);
+        else if (sceneIds.has(moduleId)) out.add(moduleId);
       }
     }
     return out.size > 0 ? out : null;
-  }, [highlightIds, layer, memoryNodes, filteredCodeFiles]);
+  }, [highlightIds, layer, memoryNodes, codeFileByPath, moduleOf, sceneIds]);
 
   const filtersActive =
     (layer !== 'code' && hiddenRegions.size > 0) ||
@@ -681,49 +1240,43 @@ export function BrainMapView({
       memoryNodes.length > 0 &&
       !filtersActive,
   );
-  const showFilteredEmpty = Boolean(
-    activeGraph &&
-      !loading &&
-      !showEmpty &&
-      !noCodeButMemory &&
-      listNodes.length === 0,
-  );
-  const layerTotal =
+  const visibleSceneNodeCount =
     layer === 'memory'
-      ? activeGraph?.total ?? memoryNodes.length
+      ? sceneNodes.filter((n) => !hiddenRegions.has(n.region)).length
       : layer === 'code'
-        ? code?.totalFiles ?? codeFiles.length
-        : (activeGraph?.total ?? memoryNodes.length) + (code?.totalFiles ?? codeFiles.length);
-  const listShown = listNodes.length;
-  const listTotal = Math.max(layerTotal, listShown);
-  const renderedListNodes = useMemo(() => {
-    const memoryRows = listNodes.filter((n) => n.layer !== 'code');
-    const codeRows = listNodes.filter((n) => n.layer === 'code');
-    let rendered = [
-      ...memoryRows.slice(0, MAX_LIST_RENDER),
-      ...(layer !== 'memory' ? codeRows.slice(0, MAX_LIST_RENDER) : []),
-    ];
-    const selectedRow = selectedId ? listNodes.find((n) => n.id === selectedId) : undefined;
-    if (selectedRow && !rendered.some((n) => n.id === selectedRow.id)) {
-      rendered = [selectedRow, ...rendered.slice(0, Math.max(0, rendered.length - 1))];
-    }
-    return rendered;
-  }, [listNodes, layer, selectedId]);
+        ? sceneNodes.length
+        : sceneNodes.filter(
+            (n) => n.layer === 'module' || n.layer === 'code' || !hiddenRegions.has(n.region),
+          ).length;
+  const showFilteredEmpty = Boolean(
+    activeGraph && !loading && !showEmpty && !noCodeButMemory && visibleSceneNodeCount === 0,
+  );
+  const queryActive = appliedCodeQuery.trim().length > 0;
 
   return (
-    <div className={cx('brain-view', hasInspector && 'has-inspector')} aria-busy={loading}>
+    <div
+      className={cx('brain-view', hasInspector && 'has-inspector')}
+      aria-busy={loading}
+      data-layer={layer}
+      data-scene-nodes={sceneNodes.length}
+      data-scene-edges={sceneEdges.length}
+      data-touches={sceneEdges.filter((e) => e.relation === 'touches').length}
+    >
       <BrainScene
         nodes={sceneNodes}
         edges={sceneEdges}
+        lensEdges={lensEdges}
+        hoverRef={hoverRef}
         selectedId={selectedId}
-        hiddenRegions={hiddenRegions}
+        hiddenRegions={layer === 'code' ? NO_HIDDEN_REGIONS : hiddenRegions}
         showSemantic={showSemantic}
         showLabels={showLabels}
-        autoRotate={autoRotate}
+        autoRotate={layer === 'code' ? false : autoRotate}
         highlightIds={sceneHighlight}
         labels={labels}
         focusNonce={focusNonce}
         resetNonce={resetNonce}
+        framePair={bothFramePair}
         panelLabelledBy={`brain-tab-${project.id}`}
         onSelect={handleSceneSelect}
         onAutoRotatePause={handleAutoRotatePause}
@@ -883,6 +1436,29 @@ export function BrainMapView({
               <strong>{packs ?? '—'}</strong> {t('brain.chip.packs')}
             </span>
           </div>
+          {layer === 'code' && (activeModule || selectedCode) && (
+            <nav className="brain-crumbs glass" aria-label={t('brain.crumbsLabel')}>
+              <button type="button" className="brain-crumb-back" onClick={backToModules}>
+                <ArrowLeft size={13} aria-hidden="true" />
+                {t('brain.allModules')}
+              </button>
+              {activeModule && (
+                <>
+                  <span className="brain-crumb-sep" aria-hidden="true">/</span>
+                  <span className="brain-crumb-module">
+                    <Folder size={12} aria-hidden="true" />
+                    {activeModule}
+                  </span>
+                </>
+              )}
+              {selectedCode && (
+                <>
+                  <span className="brain-crumb-sep" aria-hidden="true">/</span>
+                  <span className="brain-crumb-file">{baseName(selectedCode.path)}</span>
+                </>
+              )}
+            </nav>
+          )}
         </div>
         <div className="brain-top-right">
           <SearchBox projectId={project.id} onSelect={handleSelectAndFocus} onResults={handleSearchResults} />
@@ -894,7 +1470,14 @@ export function BrainMapView({
       </div>
 
       {/* ------------------------------------------------------------ legend */}
-      <aside className="brain-legend glass" aria-label={t('brain.legendTitle')}>
+      <aside
+        className={cx(
+          'brain-legend glass',
+          layer === 'code' && 'is-code-layer',
+          layer === 'both' && 'is-both-layer',
+        )}
+        aria-label={t('brain.legendTitle')}
+      >
         <div className="legend-head">
           <span className="legend-title">{t('brain.layersLabel')}</span>
         </div>
@@ -905,7 +1488,7 @@ export function BrainMapView({
               type="button"
               className={cx('legend-layer-btn', layer === value && 'is-active')}
               aria-pressed={layer === value}
-              onClick={() => setLayer(value)}
+              onClick={() => changeLayer(value)}
             >
               {value === 'memory'
                 ? t('brain.layerMemory')
@@ -970,7 +1553,7 @@ export function BrainMapView({
         )}
 
         {layer !== 'memory' && (
-          <div className="legend-code">
+          <div className="legend-code code-nav">
             <div className="legend-code-head">
               <span className="legend-title">{t('brain.codeTitle')}</span>
               <span className="legend-code-count">
@@ -980,43 +1563,220 @@ export function BrainMapView({
             </div>
             {codeFiles.length > 0 ? (
               <>
-                <input
-                  type="search"
-                  className="legend-code-filter"
-                  value={codeQuery}
-                  onChange={(e) => setCodeQuery(e.target.value)}
-                  placeholder={t('brain.codeFilterPlaceholder')}
-                  aria-label={t('brain.codeFilterAria')}
-                />
-                <ul className="legend-list legend-lang-list">
+                <div className="code-search-row">
+                  <input
+                    ref={codeSearchRef}
+                    type="search"
+                    className="legend-code-filter"
+                    value={codeQuery}
+                    onChange={(e) => setCodeQuery(e.target.value)}
+                    placeholder={t('brain.codeFilterPlaceholder')}
+                    aria-label={t('brain.codeFilterAria')}
+                  />
+                  {codeQuery.length > 0 && (
+                    <button
+                      type="button"
+                      className="code-search-clear"
+                      aria-label={t('brain.codeSearchClear')}
+                      onClick={() => {
+                        setCodeQuery('');
+                        setAppliedCodeQuery('');
+                        codeSearchRef.current?.focus();
+                      }}
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+                <div
+                  className="code-lang-chips"
+                  role="group"
+                  aria-label={t('brain.codeLangAria')}
+                >
                   {languageCounts.map(([name, count]) => {
                     const hidden = hiddenLangs.has(name);
                     const color = langColor(name);
                     return (
-                      <li key={name}>
-                        <button
-                          type="button"
-                          className={cx('legend-item', hidden && 'is-off')}
-                          aria-pressed={!hidden}
-                          onClick={() => toggleLang(name)}
-                          title={`${name} — ${t('brain.codeTitle')}`}
-                        >
-                          <span
-                            className="legend-dot"
-                            style={{
-                              background: hidden ? 'transparent' : color,
-                              borderColor: color,
-                              boxShadow: hidden ? 'none' : `0 0 9px ${hexToRgba(color, 0.75)}`,
-                            }}
-                            aria-hidden="true"
-                          />
-                          <span className="legend-name">{name}</span>
-                          <span className="legend-count">{count}</span>
-                        </button>
-                      </li>
+                      <button
+                        key={name}
+                        type="button"
+                        className={cx('code-lang-chip', hidden && 'is-off')}
+                        aria-pressed={!hidden}
+                        onClick={() => toggleLang(name)}
+                        title={`${name} — ${t('brain.codeTitle')}`}
+                      >
+                        <span
+                          className="code-lang-dot"
+                          style={{
+                            background: hidden ? 'transparent' : color,
+                            borderColor: color,
+                          }}
+                          aria-hidden="true"
+                        />
+                        <span>{name}</span>
+                        <span className="code-lang-count">{count}</span>
+                      </button>
                     );
                   })}
-                </ul>
+                </div>
+                <div
+                  className="code-modules"
+                  role="list"
+                  aria-label={t('brain.codeModulesAria')}
+                >
+                  {visibleModules.length === 0 ? (
+                    <p className="code-nav-empty">{t('brain.filteredEmptyTitle')}</p>
+                  ) : (
+                    visibleModules.map((mod) => {
+                      const isOpen = expandedModules.has(mod.key) || queryActive;
+                      const isActive = layer === 'code' && activeModule === mod.key;
+                      return (
+                        <div
+                          key={mod.key}
+                          role="listitem"
+                          className={cx(
+                            'code-module',
+                            isActive && 'is-active',
+                            isOpen && 'is-open',
+                          )}
+                        >
+                          <button
+                            type="button"
+                            className="code-module-head"
+                            aria-expanded={isOpen}
+                            onClick={() => toggleModule(mod.key)}
+                            title={mod.key}
+                            {...hoverProps(`module:${mod.key}`)}
+                          >
+                            {isOpen ? (
+                              <ChevronDown size={13} aria-hidden="true" />
+                            ) : (
+                              <ChevronRight size={13} aria-hidden="true" />
+                            )}
+                            <Folder size={13} className="code-module-folder" aria-hidden="true" />
+                            <span className="code-module-name">{mod.key}</span>
+                            <MemoryBadge
+                              count={memoryCountByModule.get(mod.key) ?? 0}
+                              label={labels.memoryCount}
+                            />
+                            <span className="code-module-count">
+                              {formatNumber(mod.files.length, lang)}
+                            </span>
+                          </button>
+                          {isOpen && (
+                            <ul className="code-file-list">
+                              {mod.files.map((file) => {
+                                const selected = selectedCode?.id === file.id;
+                                const meta = t('brain.codeFileMeta', {
+                                  lang: file.lang,
+                                  lines: formatNumber(file.lines, lang),
+                                  symbols: formatNumber(file.symbols, lang),
+                                });
+                                return (
+                                  <li key={file.id}>
+                                    <button
+                                      type="button"
+                                      className={cx(
+                                        'code-file-row',
+                                        selected && 'is-selected',
+                                      )}
+                                      aria-current={selected ? 'true' : undefined}
+                                      onClick={() => handleSelectAndFocus(file.id)}
+                                      title={`${file.path} — ${meta}`}
+                                      {...hoverProps(file.id)}
+                                    >
+                                      <span
+                                        className="code-file-dot"
+                                        style={{ background: langColor(file.lang) }}
+                                        aria-hidden="true"
+                                      />
+                                      <span className="code-file-main">
+                                        <span className="code-file-name">
+                                          {pathInModule(file.path, mod.key)}
+                                        </span>
+                                        <span className="code-file-meta">{meta}</span>
+                                      </span>
+                                      <MemoryBadge
+                                        count={memoriesByFile.get(file.id)?.length ?? 0}
+                                        label={labels.memoryCount}
+                                      />
+                                      {file.degree > 0 && (
+                                        <span
+                                          className="code-file-degree"
+                                          title={t('brain.codeFileDegree', {
+                                            count: formatNumber(file.degree, lang),
+                                          })}
+                                        >
+                                          {formatNumber(file.degree, lang)}
+                                        </span>
+                                      )}
+                                    </button>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+                <div className="code-edge-control">
+                  <div className="code-edge-head">
+                    <span className="legend-title">{t('brain.linksLabel')}</span>
+                    <span className="code-edge-count">
+                      {t('brain.codeLinksShown', {
+                        shown: formatNumber(drawnCodeLinkCount, lang),
+                        total: formatNumber(visibleCodeLinkCount, lang),
+                      })}
+                    </span>
+                  </div>
+                  <div
+                    className="code-edge-modes"
+                    role="group"
+                    aria-label={t('brain.linkModeAria')}
+                  >
+                    {(['hidden', 'selected', 'all'] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        className={cx('code-edge-btn', edgeMode === mode && 'is-active')}
+                        aria-pressed={edgeMode === mode}
+                        onClick={() => setEdgeMode(mode)}
+                      >
+                        {mode === 'hidden'
+                          ? t('brain.linkModeHidden')
+                          : mode === 'selected'
+                            ? t('brain.linkModeSelected')
+                            : t('brain.linkModeAll')}
+                      </button>
+                    ))}
+                  </div>
+                  {layer === 'code' && selectedCode && edgeMode !== 'hidden' ? (
+                    <p className="code-flow-key">
+                      <span className="code-flow-item">
+                        <span style={{ background: FLOW_COLOR.in }} aria-hidden="true" />
+                        {t('code.incoming')}
+                      </span>
+                      <span className="code-flow-item">
+                        <span style={{ background: FLOW_COLOR.out }} aria-hidden="true" />
+                        {t('code.outgoing')}
+                      </span>
+                    </p>
+                  ) : (
+                    edgeMode === 'selected' && (
+                      <p className="code-flow-key">{t('brain.linkHoverHint')}</p>
+                    )
+                  )}
+                  {layer === 'code' && selectedCode && shownNeighbors.length < egoNeighbors.length && (
+                    <p className="code-flow-key">
+                      {t('brain.neighborsCapped', {
+                        shown: formatNumber(shownNeighbors.length, lang),
+                        total: formatNumber(egoNeighbors.length, lang),
+                      })}
+                    </p>
+                  )}
+                </div>
                 <p
                   className="legend-code-foot"
                   title={
@@ -1074,13 +1834,15 @@ export function BrainMapView({
           label={t('brain.dockReset')}
           onClick={() => setResetNonce((n) => n + 1)}
         />
-        <DockButton
-          icon={<Orbit size={16} aria-hidden="true" />}
-          label={t('brain.dockRotate')}
-          active={autoRotate}
-          pressed={autoRotate}
-          onClick={() => setAutoRotate((v) => !v)}
-        />
+        {layer !== 'code' && (
+          <DockButton
+            icon={<Orbit size={16} aria-hidden="true" />}
+            label={t('brain.dockRotate')}
+            active={autoRotate}
+            pressed={autoRotate}
+            onClick={() => setAutoRotate((v) => !v)}
+          />
+        )}
         <span className="dock-sep" aria-hidden="true" />
         <DockButton
           icon={<Type size={16} aria-hidden="true" />}
@@ -1089,13 +1851,15 @@ export function BrainMapView({
           pressed={showLabels}
           onClick={() => setShowLabels((v) => !v)}
         />
-        <DockButton
-          icon={<Share2 size={16} aria-hidden="true" />}
-          label={t('brain.dockSemantic')}
-          active={showSemantic}
-          pressed={showSemantic}
-          onClick={() => setShowSemantic((v) => !v)}
-        />
+        {layer !== 'code' && (
+          <DockButton
+            icon={<Share2 size={16} aria-hidden="true" />}
+            label={t('brain.dockSemantic')}
+            active={showSemantic}
+            pressed={showSemantic}
+            onClick={() => setShowSemantic((v) => !v)}
+          />
+        )}
         <span className="dock-sep" aria-hidden="true" />
         <DockButton
           icon={<Crosshair size={16} aria-hidden="true" />}
@@ -1103,110 +1867,12 @@ export function BrainMapView({
           disabled={!selectedSceneNode}
           onClick={() => setFocusNonce((n) => n + 1)}
         />
-        <DockButton
-          icon={<List size={16} aria-hidden="true" />}
-          label={listOpen ? t('brain.listHide') : t('brain.listView')}
-          active={listOpen}
-          pressed={listOpen}
-          onClick={() => setListOpen((v) => !v)}
-        />
       </div>
 
       <div className="brain-hint" aria-hidden="true">
         <span className="brain-hint-dot" />
         {t('brain.hint')}
       </div>
-
-      {/* UX-A11Y-LIST: accessible list fallback (keyboard-first, no 2D canvas) */}
-      {listOpen && (
-        <div
-          ref={listRef}
-          className="brain-node-list glass"
-          role="listbox"
-          aria-label={t('brain.nodesLabel')}
-          onKeyDown={(e) => {
-            const opts = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="option"]'));
-            const idx = opts.indexOf(document.activeElement as HTMLButtonElement);
-            if (idx < 0) return;
-            if (e.key === 'ArrowDown' && opts[idx + 1]) { e.preventDefault(); opts[idx + 1].focus(); }
-            else if (e.key === 'ArrowUp' && opts[idx - 1]) { e.preventDefault(); opts[idx - 1].focus(); }
-            else if (e.key === 'Home' && opts[0]) { e.preventDefault(); opts[0].focus(); }
-            else if (e.key === 'End' && opts[opts.length - 1]) {
-              e.preventDefault();
-              opts[opts.length - 1].focus();
-            } else if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              const id = opts[idx].dataset.nodeId;
-              if (id) handleSelectAndFocus(id);
-            }
-          }}
-        >
-          {activeGraph && (
-            <p className="brain-node-list-count">
-              {t('brain.shownOf', {
-                shown: formatNumber(listShown, lang),
-                total: formatNumber(listTotal, lang),
-              })}
-            </p>
-          )}
-          {listNodes.length === 0 && (
-            <p className="brain-node-list-empty">
-              {loading
-                ? t('brain.loading')
-                : showEmpty
-                  ? t('brain.emptyTitle')
-                  : noCodeButMemory
-                    ? t('brain.codeEmpty')
-                    : filtersActive
-                      ? t('brain.filteredEmptyTitle')
-                      : t('brain.emptyTitle')}
-            </p>
-          )}
-          {listNodes.length > renderedListNodes.length && (
-            <p className="brain-node-list-note">
-              {t('brain.listTruncated', {
-                shown: formatNumber(renderedListNodes.length, lang),
-                total: formatNumber(listNodes.length, lang),
-              })}
-            </p>
-          )}
-          {renderedListNodes.map((n) => (
-            <button
-              key={n.id}
-              type="button"
-              role="option"
-              aria-selected={n.id === selectedId}
-              tabIndex={n.id === (selectedId ?? renderedListNodes[0]?.id) ? 0 : -1}
-              data-node-id={n.id}
-              className={cx(
-                'brain-node-option',
-                n.layer === 'code' && 'is-code',
-                n.id === selectedId && 'is-selected',
-              )}
-              onClick={() => handleSelectAndFocus(n.id)}
-            >
-              {n.layer === 'code' ? (
-                <>
-                  <span
-                    className="brain-node-option-lang"
-                    style={{ color: langColor(n.lang ?? '') }}
-                  >
-                    {n.lang}
-                  </span>
-                  <span className="brain-node-option-title">{n.title}</span>
-                  <span>{t('brain.lines', { count: formatNumber(n.lines ?? 0, lang) })}</span>
-                </>
-              ) : (
-                <>
-                  <span>{t(regionNameKey(n.region))}</span>
-                  <span className="brain-node-option-title">{n.title}</span>
-                  <span>{t(kindNameKey(n.kind))} · {t(statusNameKey(n.status))}</span>
-                </>
-              )}
-            </button>
-          ))}
-        </div>
-      )}
 
       {/* ------------------------------------------------------------ inspector */}
       {selectedMemory && (
@@ -1318,6 +1984,15 @@ export function BrainMapView({
         </div>
       )}
     </div>
+  );
+}
+
+function MemoryBadge({ count, label }: { count: number; label: (count: number) => string }) {
+  if (count === 0) return null;
+  return (
+    <span className="brain-memory-badge" title={label(count)} aria-label={label(count)}>
+      {count}
+    </span>
   );
 }
 

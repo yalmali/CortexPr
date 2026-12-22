@@ -270,7 +270,7 @@ struct PlanMemory {
     updated_at: i64,
 }
 
-fn is_test_path(path: &str) -> bool {
+pub(crate) fn is_test_path(path: &str) -> bool {
     let lower = path.replace('\\', "/").to_lowercase();
     let file = lower.rsplit('/').next().unwrap_or("");
     let stem = file.split('.').next().unwrap_or(file);
