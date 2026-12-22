@@ -52,15 +52,15 @@ enum Command {
         #[command(subcommand)]
         action: HookAction,
     },
-    /// Connect OpenCode (auto) or print setup for Claude Code, Cursor, Codex
+    /// Connect a host (--apply/--revoke) or preview setup for OpenCode, Claude Code, Cursor, Codex
     Integrate {
         /// opencode | claude-code | cursor | codex | list
         #[arg(default_value = "opencode")]
         target: String,
-        /// Write the OpenCode config + skill (creates a backup)
+        /// Write the host config + skill and the project AGENTS.md/CLAUDE.md reminder block (creates backups)
         #[arg(long)]
         apply: bool,
-        /// Remove the Cortex MCP entry and skill from OpenCode
+        /// Remove the Cortex MCP entry, skill and project reminder block
         #[arg(long)]
         revoke: bool,
         /// Explicit opt-in: also install (or with --revoke remove) the hash-pinned Cortex OpenCode plugin
@@ -1440,7 +1440,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 println!("Next steps:");
                 println!("  cortex integrate opencode          # preview OpenCode connection");
                 println!(
-                    "  cortex integrate opencode --apply  # add MCP server + skill (backup created)"
+                    "  cortex integrate opencode --apply  # add MCP server + skill + AGENTS.md/CLAUDE.md blocks (backups)"
                 );
                 println!("  cortex status");
             }

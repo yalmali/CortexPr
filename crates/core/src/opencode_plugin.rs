@@ -15,9 +15,9 @@ use crate::integrations::{
     IntegrationPaths, acquire_lock, refuse_symlink_target, write_private_atomic,
 };
 
-pub const OPENCODE_PLUGIN_VERSION: &str = "0.3.2";
+pub const OPENCODE_PLUGIN_VERSION: &str = "0.3.4";
 pub const OPENCODE_PLUGIN_SHA256: &str =
-    "c5dcce91e43bc6e36d72783b7221474ea1c698d5b4f991ca4c9bad692cd933ba";
+    "d9fd8c1842bd3fd10f88189b09a8d586fdb5d29320932003f387430913bfaa16";
 pub const OPENCODE_PLUGIN_SOURCE: &str = include_str!("../../../plugins/opencode/cortex/index.js");
 pub const OPENCODE_PLUGIN_MANIFEST: &str =
     include_str!("../../../plugins/opencode/cortex/manifest.json");

@@ -38,6 +38,7 @@ import type {
   Verification,
   CodeBlock,
   CodeEditReport,
+  CodeGraphData,
   CodeHit,
   CodeIndexReport,
   CodeIndexStats,
@@ -956,7 +957,7 @@ function mockSeedDemo(): Project {
   return requireProject(getDb(), DEMO_PROJECT_ID);
 }
 
-function mockGraph(projectId: string): GraphData {
+function mockGraph(projectId: string, includeCode = true): GraphData {
   const state = getDb();
   requireProject(state, projectId);
   const nodes = projectNodes(state, projectId);
@@ -994,7 +995,81 @@ function mockGraph(projectId: string): GraphData {
       .sort((a, b) => Number(a.semantic) - Number(b.semantic) || b.weight - a.weight)
       .slice(0, 12000);
   }
-  return { nodes: graphNodes, edges: graphEdges };
+  return {
+    nodes: graphNodes,
+    edges: graphEdges,
+    code: includeCode
+      ? mockCodeGraph()
+      : {
+          files: [],
+          edges: [],
+          totalFiles: 0,
+          shownFiles: 0,
+          totalSymbols: 0,
+          totalEdges: 0,
+          shownEdges: 0,
+          rawEdges: 0,
+        },
+    shown: graphNodes.length,
+    total: nodes.length,
+  };
+}
+
+const MOCK_CODE_FILE_META: Record<
+  string,
+  { lang: string; lines: number; tokens: number; symbols: number }
+> = {
+  'crates/core/src/util.rs': { lang: 'rust', lines: 420, tokens: 3120, symbols: 24 },
+  'crates/core/src/context.rs': { lang: 'rust', lines: 980, tokens: 6400, symbols: 41 },
+  'crates/core/src/store.rs': { lang: 'rust', lines: 4888, tokens: 12840, symbols: 114 },
+  'crates/core/src/skills.rs': { lang: 'rust', lines: 2698, tokens: 7300, symbols: 75 },
+  'crates/core/src/code_index.rs': { lang: 'rust', lines: 2436, tokens: 6900, symbols: 71 },
+  'apps/desktop/src/views/Overview.tsx': { lang: 'tsx', lines: 910, tokens: 5600, symbols: 12 },
+};
+
+function mockCodeGraph(): CodeGraphData {
+  const files = Object.entries(MOCK_CODE_FILE_META).map(([path, m]) => ({
+    id: `code:${path}`,
+    path,
+    lang: m.lang,
+    lines: m.lines,
+    tokens: m.tokens,
+    symbols: m.symbols,
+    degree: 0,
+    pos: brainPosition(`code:${path}`, 'file'),
+  }));
+  const byPath = new Map(files.map((f) => [f.path, f]));
+  const defs: Array<[string, string, number, number]> = [
+    ['crates/core/src/context.rs', 'crates/core/src/util.rs', 4, 1],
+    ['crates/core/src/store.rs', 'crates/core/src/util.rs', 6, 1],
+    ['crates/core/src/skills.rs', 'crates/core/src/store.rs', 3, 1],
+    ['crates/core/src/code_index.rs', 'crates/core/src/util.rs', 2, 1],
+    ['crates/core/src/code_index.rs', 'crates/core/src/store.rs', 1, 1],
+  ];
+  const edges = defs
+    .filter(([s, t]) => byPath.has(s) && byPath.has(t))
+    .map(([source, target, calls, imports], i) => {
+      const weight = Math.min(1, 0.35 + 0.11 * (calls + imports) + i * 0.02);
+      if (byPath.has(source)) byPath.get(source)!.degree += 1;
+      if (byPath.has(target)) byPath.get(target)!.degree += 1;
+      return {
+        source: `code:${source}`,
+        target: `code:${target}`,
+        calls,
+        imports,
+        weight,
+      };
+    });
+  return {
+    files,
+    edges,
+    totalFiles: files.length,
+    shownFiles: files.length,
+    totalSymbols: files.reduce((n, f) => n + f.symbols, 0),
+    totalEdges: edges.length,
+    shownEdges: edges.length,
+    rawEdges: 640,
+  };
 }
 
 function mockOverview(projectId: string): Overview {
@@ -2024,14 +2099,30 @@ const MOCK_CODE_SYMBOLS: MockCodeSymbol[] = [
 ];
 
 function mockCodeStats(): CodeIndexStats {
+  const files = Object.values(MOCK_CODE_FILE_META);
   return {
-    files: 48, symbols: 312, edges: 640, tokens: MOCK_CODE_SYMBOLS.reduce((n, s) => n + s.fileTokens, 0),
-    lines: 3210, lastIndexedAt: BASE_TIME - 5 * 60_000, languages: ['rust', 'typescript', 'tsx'],
+    files: files.length,
+    symbols: files.reduce((n, f) => n + f.symbols, 0),
+    edges: 640,
+    tokens: files.reduce((n, f) => n + f.tokens, 0),
+    lines: files.reduce((n, f) => n + f.lines, 0),
+    lastIndexedAt: BASE_TIME - 5 * 60_000,
+    languages: [...new Set(files.map((f) => f.lang))],
   };
 }
 
 function mockCodeIndex(): CodeIndexReport {
-  return { indexedFiles: 3, unchangedFiles: 45, removedFiles: 0, skippedFiles: 2, symbols: 312, edges: 640, truncated: false, durationMs: 41 };
+  const stats = mockCodeStats();
+  return {
+    indexedFiles: stats.files,
+    unchangedFiles: 0,
+    removedFiles: 0,
+    skippedFiles: 0,
+    symbols: stats.symbols,
+    edges: stats.edges,
+    truncated: false,
+    durationMs: 41,
+  };
 }
 
 function mockCodeSearch(query: string, kind?: string | null, path?: string | null, limit?: number | null): CodeHit[] {
@@ -2753,7 +2844,7 @@ export async function mockInvoke<T>(cmd: string, args?: Args): Promise<T> {
       result = mockOverview(str(args, 'project'));
       break;
     case 'graph':
-      result = mockGraph(str(args, 'project'));
+      result = mockGraph(str(args, 'project'), args?.includeCode !== false);
       break;
     case 'node_detail':
       result = mockNodeDetail(str(args, 'project'), str(args, 'id'));

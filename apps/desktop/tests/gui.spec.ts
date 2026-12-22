@@ -48,6 +48,43 @@ test('brain map list: arrows move, Enter opens inspector', async ({ page }) => {
   await expect(inspector).toContainText(/fact|decision|claim|source|note|task|idea|file|symbol|dead/i);
 });
 
+// R15: Brain Map code layer lists every indexed file and opens the file inspector.
+test('brain map code layer: file list opens code inspector', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Brain Map', exact: true }).click();
+  const layers = page.locator('.legend-layers');
+  await expect(layers).toBeVisible();
+  await layers.getByRole('button', { name: 'Code', exact: true }).click();
+  await expect(page.locator('.legend-code')).toContainText(/files/);
+  await page.getByRole('button', { name: /list view/i }).click();
+  const list = page.getByRole('listbox', { name: /brain map nodes/i });
+  await expect(list).toContainText('crates/core/src/store.rs');
+  await list.getByRole('option', { name: /crates\/core\/src\/store\.rs/i }).click();
+  const inspector = page.locator('.brain-inspector.code-inspector');
+  await expect(inspector).toBeVisible();
+  await expect(inspector).toContainText('File inspector');
+  await expect(inspector).toContainText('crates/core/src/store.rs');
+  const linked = inspector.locator('.code-insp-section', { hasText: 'Memories linked to this file' });
+  await expect(linked.locator('.code-insp-row').first()).toBeVisible();
+});
+
+// R15: code path filter narrows the filtered list/count and offers a clear action.
+test('brain map code filter: narrows list, shows filtered empty state, clears', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Brain Map', exact: true }).click();
+  await page.getByRole('button', { name: 'Code', exact: true }).click();
+  const filter = page.getByLabel('Filter indexed files by path');
+  await filter.fill('store.rs');
+  await expect(page.locator('.legend-code-count')).toContainText('1/6');
+  await page.getByRole('button', { name: 'List view', exact: true }).click();
+  const list = page.getByRole('listbox', { name: /brain map nodes/i });
+  await expect(list.getByRole('option')).toHaveCount(1);
+  await filter.fill('definitely-no-such-file');
+  await expect(page.getByRole('heading', { name: 'No nodes match these filters.' })).toBeVisible();
+  await page.getByRole('button', { name: 'Clear filters', exact: true }).click();
+  await expect(page.locator('.legend-code-count')).toContainText('6/6');
+});
+
 // UX-A11Y-LIST: brain project tabs support Arrow/Home/End roving tabindex.
 test('brain tabs: ArrowRight moves focus and activates tab', async ({ page }) => {
   await page.goto('/');

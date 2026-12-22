@@ -27,7 +27,7 @@ pub const SERVER_NAME: &str = "cortex";
 /// individually bounded by the core, so legitimate requests are far smaller.
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-const SERVER_INSTRUCTIONS: &str = "Cortex MCP: start tasks with task action=start (or context_pack); remember findings; verified needs evidence; checkpoint before risky edits and verify after checks (failed steps auto-rollback); finish tasks with task action=finish; use workspace for guarded tree/grep/apply (preview first).";
+const SERVER_INSTRUCTIONS: &str = "Cortex MCP: start with task action=start or context_pack; record durable findings as you work with remember (decisions/facts/dead ends/tasks; file_path when relevant) - do not wait to be asked; capture != belief (unverified -> capture:true; verified needs evidence); never store secrets; checkpoint before risky edits and verify after checks (failed steps auto-rollback); finish with task action=finish; workspace for guarded tree/grep/apply (preview first).";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

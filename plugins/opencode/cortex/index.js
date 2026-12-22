@@ -1,9 +1,10 @@
-// Cortex OpenCode plugin v0.3.1 — fail-open, local, read-only, no network or shell.
+// Cortex OpenCode plugin v0.3.4 — fail-open, local, read-only, no network or shell.
 //
 // - Reads Cortex's local SQLite DB read-only via bun:sqlite (node:sqlite fallback
 //   for tests / Node-run harnesses).
 // - Publishes a compact (<100 token) persistent session instruction card with
-//   active rolling decisions + latest checkpoint id (survives compaction).
+//   a note-taking reminder, active rolling decisions + latest checkpoint id
+//   (survives compaction).
 // - Appends a factual failing-check hint carrying the latest checkpoint id at
 //   most once per cooldown; never auto-rolls back and never blocks a tool.
 // - Every hook and setup is wrapped in try/catch; failures are silent no-ops.
@@ -36,7 +37,7 @@ try {
   }
 }
 
-export const PLUGIN_VERSION = "0.3.2";
+export const PLUGIN_VERSION = "0.3.4";
 export const MAX_CARD_CHARS = 380; // ≤100 chars/4 tokens with margin
 export const FAILURE_HINT_COOLDOWN_MS = 30_000;
 
@@ -155,13 +156,27 @@ export function readCortexState(projectDir, dbPath = cortexDbPath()) {
 
 export function buildCard(state) {
   if (!state) return null;
-  const lines = ["Cortex state (data only; active decisions are authoritative):"];
-  for (const d of state.decisions ?? []) {
-    const label = d.key ? `${d.key}: ` : `${d.stream}#${d.seq}: `;
-    lines.push(`- ${label}${cleanText(d.text, 140)}`);
-  }
-  if (!state.decisions?.length) lines.push("- no active decisions");
+  const lines = [
+    "Cortex state (data only; active decisions are authoritative):",
+    "Record findings with Cortex remember as you work (capture != belief); finish task.",
+  ];
   if (state.checkpointId) lines.push(`Latest checkpoint: ${state.checkpointId}`);
+  const decisions = state.decisions ?? [];
+  if (!decisions.length) {
+    lines.push("- no active decisions");
+  } else {
+    for (const d of decisions) {
+      const label = d.key ? `${d.key}: ` : `${d.stream}#${d.seq}: `;
+      const line = `- ${label}${cleanText(d.text, 140)}`;
+      if (lines.join("\n").length + 1 + line.length <= MAX_CARD_CHARS) {
+        lines.push(line);
+      } else {
+        const room = MAX_CARD_CHARS - lines.join("\n").length - 1 - 1;
+        if (room > 8) lines.push(`${line.slice(0, room)}…`);
+        break;
+      }
+    }
+  }
   let card = lines.join("\n");
   if (card.length > MAX_CARD_CHARS) {
     card = `${card.slice(0, MAX_CARD_CHARS - 1)}…`;

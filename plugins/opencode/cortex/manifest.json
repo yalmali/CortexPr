@@ -1,6 +1,6 @@
 {
   "id": "cortex",
-  "version": "0.3.2",
+  "version": "0.3.4",
   "entry": "index.js",
   "api": "@opencode/plugin (V2 setup/hooks)",
   "enabled_by": "explicit CLI opt-in: cortex integrate opencode --apply --plugin",
@@ -16,5 +16,5 @@
     "failure_hint_cooldown_ms": 30000,
     "sqlite_rows_read_max": 68
   },
-  "sha256": "c5dcce91e43bc6e36d72783b7221474ea1c698d5b4f991ca4c9bad692cd933ba"
+  "sha256": "d9fd8c1842bd3fd10f88189b09a8d586fdb5d29320932003f387430913bfaa16"
 }

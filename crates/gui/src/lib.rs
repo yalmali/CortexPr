@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex};
 
 use cortex_core::api::{
-    Boot, GraphData, NodeDetail, Overview, SearchLite, boot as core_boot, graph_data,
+    Boot, GraphData, NodeDetail, Overview, SearchLite, boot as core_boot, graph_data_with_code,
     node_detail as core_node_detail, overview as core_overview, search_lite,
 };
 use cortex_core::checkpoint::{CheckpointInfo, RollbackOutcome, Verification};
@@ -25,7 +25,7 @@ use cortex_core::hygiene::{CleanOutcome, HygieneReport};
 use cortex_core::integrations::{
     ApplyOutcome, IntegrationInfo, IntegrationPaths, IntegrationPreview, SKILL_MD,
     integration_apply as core_integration_apply, integration_infos,
-    integration_preview as core_integration_preview, integration_revoke_opencode,
+    integration_preview as core_integration_preview, integration_revoke as core_integration_revoke,
 };
 use cortex_core::model::{Node, NodeKind, Project, RememberInput, RememberOutcome, SearchHit};
 use cortex_core::review::ReviewItem;
@@ -165,9 +165,14 @@ async fn overview(state: State<'_, AppState>, project: String) -> Result<Overvie
 }
 
 #[tauri::command]
-async fn graph(state: State<'_, AppState>, project: String) -> Result<GraphData, String> {
+async fn graph(
+    state: State<'_, AppState>,
+    project: String,
+    include_code: Option<bool>,
+) -> Result<GraphData, String> {
     run_store_named(state, "graph", move |store| {
-        graph_data(store, &project).map_err(|e| e.to_string())
+        graph_data_with_code(store, &project, include_code.unwrap_or(true))
+            .map_err(|e| e.to_string())
     })
     .await
 }
@@ -402,41 +407,86 @@ async fn hygiene_clean(
     .await
 }
 
+/// Resolve the optional GUI project id to its registered workspace root so
+/// `cortex integrate` also updates the project's managed instruction block.
+/// An explicit id must resolve to an existing directory; never fall back to
+/// global host config when a project was requested.
+fn project_root_for_id(project: Option<&str>) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(raw) = project else {
+        return Ok(None);
+    };
+    let pid = raw.trim();
+    if pid.is_empty() {
+        return Err("invalid project id: project id is empty".into());
+    }
+    let store = Store::open(&CorePaths::from_env())
+        .map_err(|e| format!("cannot open Cortex store: {e}"))?;
+    let found = store.require_project(pid).map_err(|e| e.to_string())?;
+    let root = found
+        .root_path
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("project {pid} has no workspace root"))?;
+    let path = std::path::PathBuf::from(root);
+    let canonical = cortex_core::config::canonicalize_path(&path)
+        .map_err(|e| format!("project root {} is unavailable: {e}", path.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!(
+            "project root {} is not a directory",
+            canonical.display()
+        ));
+    }
+    Ok(Some(canonical))
+}
+
+fn integration_paths_for(project: Option<&str>) -> Result<IntegrationPaths, String> {
+    let mut paths = IntegrationPaths::from_env();
+    if let Some(root) = project_root_for_id(project)? {
+        paths.project_root = Some(root);
+    }
+    Ok(paths)
+}
+
 #[tauri::command]
-async fn integrations() -> Result<Vec<IntegrationInfo>, String> {
-    offload_named("integrations", || {
-        let paths = IntegrationPaths::from_env();
+async fn integrations(project: Option<String>) -> Result<Vec<IntegrationInfo>, String> {
+    offload_named("integrations", move || {
+        let paths = integration_paths_for(project.as_deref())?;
         Ok(integration_infos(&paths))
     })
     .await
 }
 
 #[tauri::command]
-async fn integration_preview(target: String) -> Result<IntegrationPreview, String> {
+async fn integration_preview(
+    target: String,
+    project: Option<String>,
+) -> Result<IntegrationPreview, String> {
     offload_named("integration_preview", move || {
-        let paths = IntegrationPaths::from_env();
+        let paths = integration_paths_for(project.as_deref())?;
         core_integration_preview(&paths, &target).map_err(|e| e.to_string())
     })
     .await
 }
 
 #[tauri::command]
-async fn integration_apply(target: String) -> Result<ApplyOutcome, String> {
+async fn integration_apply(
+    target: String,
+    project: Option<String>,
+) -> Result<ApplyOutcome, String> {
     offload_named("integration_apply", move || {
-        let paths = IntegrationPaths::from_env();
+        let paths = integration_paths_for(project.as_deref())?;
         core_integration_apply(&paths, &target).map_err(|e| e.to_string())
     })
     .await
 }
 
 #[tauri::command]
-async fn integration_revoke(target: String) -> Result<ApplyOutcome, String> {
+async fn integration_revoke(
+    target: String,
+    project: Option<String>,
+) -> Result<ApplyOutcome, String> {
     offload_named("integration_revoke", move || {
-        if target != "opencode" {
-            return Err("Revoke currently supports only OpenCode.".into());
-        }
-        let paths = IntegrationPaths::from_env();
-        integration_revoke_opencode(&paths).map_err(|e| e.to_string())
+        let paths = integration_paths_for(project.as_deref())?;
+        core_integration_revoke(&paths, &target).map_err(|e| e.to_string())
     })
     .await
 }

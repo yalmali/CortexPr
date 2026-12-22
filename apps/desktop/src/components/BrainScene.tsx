@@ -14,6 +14,7 @@ export interface SceneLabels {
   regionNames: Record<Region, string>;
   kindName: (kind: string) => string;
   statusName: (status: string) => string;
+  codeMeta: (lang: string, lines: number, symbols: number) => string;
 }
 
 export interface BrainSceneProps {
@@ -28,6 +29,7 @@ export interface BrainSceneProps {
   labels: SceneLabels;
   focusNonce: number;
   resetNonce: number;
+  panelLabelledBy?: string;
   onSelect: (id: string | null) => void;
   onAutoRotatePause: () => void;
 }
@@ -457,6 +459,7 @@ class BrainEngine {
   private regionColors = new Map<string, THREE.Color>();
   private hiddenRegions = new Set<Region>();
   private highlightIds: Set<string> | null = null;
+  private highlightHasCode = false;
   private selectedId: string | null = null;
   private hoveredId: string | null = null;
   private showSemantic = true;
@@ -469,9 +472,11 @@ class BrainEngine {
   private downX = 0;
   private downY = 0;
   private hoverDirty = false;
+  private lastHoverPick = 0;
   private tween: CameraTween | null = null;
   private dummy = new THREE.Object3D();
   private tmpColor = new THREE.Color();
+  private tmpNodeColor = new THREE.Color();
   private whiteColor = new THREE.Color(0xffffff);
   private fallbackColor = new THREE.Color('#8b94b0');
   private visibleFlags: boolean[] = [];
@@ -805,7 +810,10 @@ class BrainEngine {
   setSelected(id: string | null): void {
     if (this.selectedId === id) return;
     this.selectedId = id;
-    this.applyStyle();
+    // Selection affects node cores/halos, ring and chip; line geometry/colors
+    // deliberately do not depend on selection so clicking never rebuilds 16k
+    // line segments on a large code graph.
+    this.applyStyle(false);
   }
 
   setHiddenRegions(regions: Set<Region>): void {
@@ -814,14 +822,33 @@ class BrainEngine {
   }
 
   setHighlight(ids: Set<string> | null): void {
-    this.highlightIds = ids && ids.size > 0 ? ids : null;
+    const next = ids && ids.size > 0 ? ids : null;
+    const prev = this.highlightIds;
+    if (
+      (!prev && !next) ||
+      (prev &&
+        next &&
+        prev.size === next.size &&
+        [...next].every((id) => prev.has(id)))
+    ) {
+      return;
+    }
+    this.highlightIds = next;
+    this.highlightHasCode = false;
+    if (this.highlightIds) {
+      for (const id of this.highlightIds) {
+        if (id.startsWith('code:')) {
+          this.highlightHasCode = true;
+          break;
+        }
+      }
+    }
     this.applyStyle();
   }
 
   setShowSemantic(show: boolean): void {
     this.showSemantic = show;
     if (this.semanticLines) this.semanticLines.visible = show;
-    this.applyStyle();
   }
 
   setShowLabels(show: boolean): void {
@@ -959,12 +986,23 @@ class BrainEngine {
   }
 
   private isHidden(node: GraphNode): boolean {
+    // Indexed code files are filtered by the layer/language controls in
+    // BrainMap; the anatomical region toggles only hide memory nodes.
+    if (node.layer === 'code') return false;
     return this.hiddenRegions.has(node.region);
+  }
+
+  private nodeColor(node: GraphNode): THREE.Color {
+    if (node.color) return this.tmpNodeColor.set(node.color);
+    return this.regionColors.get(node.region) ?? this.fallbackColor;
   }
 
   private isLit(node: GraphNode): boolean {
     const hl = this.highlightIds;
     if (!hl) return true;
+    // Memory search results do not mention code files: keep the code layer
+    // fully lit instead of dimming every file when no file is highlighted.
+    if (node.layer === 'code' && !this.highlightHasCode) return true;
     return hl.has(node.id) || node.id === this.selectedId;
   }
 
@@ -987,7 +1025,7 @@ class BrainEngine {
       const lit = this.isLit(node);
       const selected = node.id === this.selectedId;
       const hovered = node.id === this.hoveredId;
-      const regionColor = this.regionColors.get(node.region) ?? this.fallbackColor;
+      const regionColor = this.nodeColor(node);
 
       // Neuron core
       let scale = this.nodeRadius(node);
@@ -1042,10 +1080,10 @@ class BrainEngine {
     this.haloColorAttr.needsUpdate = true;
   }
 
-  private applyStyle(): void {
+  private applyStyle(rebuildLines = true): void {
     if (this.disposed) return;
     this.applyNodes();
-    this.updateLines();
+    if (rebuildLines) this.updateLines();
     this.refreshSelectedChip();
     this.refreshTooltip();
   }
@@ -1085,6 +1123,8 @@ class BrainEngine {
     const pulseSpeed: number[] = [];
     const pulseSize: number[] = [];
     const MAX_PULSES = 720;
+    const MAX_CODE_PULSES = 180;
+    let codePulses = 0;
     const baseColor = new THREE.Color();
     const semBase = new THREE.Color(relationColor('similar_to'));
     const hl = this.highlightIds;
@@ -1097,15 +1137,16 @@ class BrainEngine {
       const b = this.nodes[bi];
       if (this.isHidden(a) || this.isHidden(b)) continue;
 
-      const touchesSelection = a.id === this.selectedId || b.id === this.selectedId;
-      const litEdge = !hl || (hl.has(a.id) && hl.has(b.id)) || touchesSelection;
+      const isCode = edge.layer === 'code';
+      const bothHighlighted = Boolean(hl && hl.has(a.id) && hl.has(b.id));
+      const litEdge =
+        !hl || (isCode && !this.highlightHasCode) || bothHighlighted;
       const dim = !litEdge;
 
       if (edge.semantic) {
         baseColor.copy(semBase);
         let factor = dim ? 0.16 : 0.5;
-        if (touchesSelection) factor = 1.15;
-        else if (hl && hl.has(a.id) && hl.has(b.id)) factor = 0.95;
+        if (bothHighlighted) factor = 0.95;
         baseColor.multiplyScalar(factor);
         semPos.push(a.pos[0], a.pos[1], a.pos[2], b.pos[0], b.pos[1], b.pos[2]);
         for (let k = 0; k < 2; k++) semCol.push(baseColor.r, baseColor.g, baseColor.b);
@@ -1113,9 +1154,14 @@ class BrainEngine {
       }
 
       baseColor.set(relationColor(edge.relation));
-      let factor = dim ? 0.22 : 0.82 + 0.25 * clamp(edge.weight, 0, 1);
-      if (touchesSelection) factor = 1.45;
-      else if (hl && hl.has(a.id) && hl.has(b.id)) factor = 1.2;
+      let factor = isCode
+        ? dim
+          ? 0.14
+          : 0.32 + 0.28 * clamp(edge.weight, 0, 1)
+        : dim
+          ? 0.22
+          : 0.82 + 0.25 * clamp(edge.weight, 0, 1);
+      if (bothHighlighted) factor = isCode ? 0.9 : 1.2;
       baseColor.multiplyScalar(factor);
 
       // Curved (quadratic bezier) line so explicit links read as organic synapses.
@@ -1132,17 +1178,25 @@ class BrainEngine {
       const cx = mx * 0.84 + 0.05 * wobble;
       const cy = my * 0.84 + 0.06 * Math.cos(edge.id * 0.77);
       const cz = mz * 0.84 + 0.05 * wobble;
-      if (pulsePos.length / 3 < MAX_PULSES) {
+      if (
+        pulsePos.length / 3 < MAX_PULSES &&
+        (!isCode || codePulses < MAX_CODE_PULSES)
+      ) {
+        if (isCode) codePulses++;
         pulsePos.push(ax, ay, az);
         pulseControl.push(cx, cy, cz);
         pulseEnd.push(bx, by, bz);
         const pc = baseColor.clone().lerp(this.whiteColor, 0.06);
         pulseColor.push(pc.r, pc.g, pc.b);
         pulsePhase.push(((edge.id * 0.6180339887) % 1 + 1) % 1);
-        pulseSpeed.push(0.09 + 0.13 * clamp(edge.weight, 0, 1) + 0.04 * ((edge.id * 0.37) % 1));
-        pulseSize.push(8 + 5 * clamp(edge.weight, 0, 1));
+        const pulseScale = isCode ? 0.7 : 1;
+        pulseSpeed.push(
+          (0.09 + 0.13 * clamp(edge.weight, 0, 1) + 0.04 * ((edge.id * 0.37) % 1)) *
+            (isCode ? 0.65 : 1),
+        );
+        pulseSize.push((8 + 5 * clamp(edge.weight, 0, 1)) * pulseScale);
       }
-      const segments = 10;
+      const segments = isCode ? 4 : 10;
       let px = ax;
       let py = ay;
       let pz = az;
@@ -1234,8 +1288,9 @@ class BrainEngine {
       return;
     }
     this.selectedChip.style.display = 'flex';
-    this.selectedChipDot.style.background = REGION_COLOR[node.region];
-    this.selectedChipDot.style.boxShadow = `0 0 10px ${REGION_COLOR[node.region]}`;
+    const color = node.color ?? REGION_COLOR[node.region];
+    this.selectedChipDot.style.background = color;
+    this.selectedChipDot.style.boxShadow = `0 0 10px ${color}`;
     this.selectedChipText.textContent = node.title;
   }
 
@@ -1246,9 +1301,13 @@ class BrainEngine {
       return;
     }
     const labels = this.labels;
-    this.tooltipDot.style.background = REGION_COLOR[node.region];
-    this.tooltipDot.style.boxShadow = `0 0 9px ${REGION_COLOR[node.region]}`;
-    this.tooltipMeta.textContent = `${labels.kindName(node.kind)} · ${Math.round(node.confidence * 100)}%`;
+    const color = node.color ?? REGION_COLOR[node.region];
+    this.tooltipDot.style.background = color;
+    this.tooltipDot.style.boxShadow = `0 0 9px ${color}`;
+    this.tooltipMeta.textContent =
+      node.layer === 'code'
+        ? labels.codeMeta(node.lang ?? 'file', node.lines ?? 0, node.symbols ?? 0)
+        : `${labels.kindName(node.kind)} · ${Math.round(node.confidence * 100)}%`;
     this.tooltipTitle.textContent = node.title;
     this.tooltipStatus.textContent = labels.statusName(node.status);
     this.tooltipStatus.style.color = TONE_COLOR[statusTone(node.status)] ?? '#8b94b0';
@@ -1413,9 +1472,10 @@ class BrainEngine {
 
     this.controls.update(dt);
 
-    // Hover raycast (only when the pointer moved).
-    if (this.hoverDirty && !this.dragging) {
+    // Hover raycast (only when the pointer moved, throttled for large graphs).
+    if (this.hoverDirty && !this.dragging && nowMs - this.lastHoverPick >= 50) {
       this.hoverDirty = false;
+      this.lastHoverPick = nowMs;
       const id = this.pickAt(
         this.renderer.domElement.getBoundingClientRect().left + this.pointerClient.x,
         this.renderer.domElement.getBoundingClientRect().top + this.pointerClient.y,
@@ -1456,8 +1516,12 @@ class BrainEngine {
         const base = Math.max(0.05, this.nodeRadius(node) * 2.9);
         const pulse = 1 + 0.06 * Math.sin(this.elapsed * 3.1);
         this.ring.scale.setScalar(base * pulse);
-        const c = this.regionColors.get(node.region);
-        if (c) this.ringMat.color.copy(c).lerp(this.whiteColor, 0.35);
+        if (node.color) this.ringMat.color.set(node.color);
+        else {
+          const c = this.regionColors.get(node.region);
+          if (c) this.ringMat.color.copy(c);
+        }
+        this.ringMat.color.lerp(this.whiteColor, 0.35);
         this.ringMat.opacity = 0.55 + 0.15 * Math.sin(this.elapsed * 3.1);
       } else {
         this.ring.visible = false;
@@ -1639,7 +1703,12 @@ export function BrainScene(props: BrainSceneProps) {
   }, [resetNonce]);
 
   return (
-    <div className="brain-scene">
+    <div
+      id="brain-scene-panel"
+      role="tabpanel"
+      aria-labelledby={props.panelLabelledBy}
+      className="brain-scene"
+    >
       <div ref={mountRef} className="brain-scene-mount" />
       <div className="brain-atmosphere" aria-hidden="true" />
       <div className="brain-vignette" aria-hidden="true" />

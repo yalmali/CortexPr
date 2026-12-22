@@ -1,6 +1,6 @@
 # Integrations
 
-Cortex speaks two universal languages: **MCP (stdio)** and **Agent Skills** (`SKILL.md`), plus `AGENTS.md` as an optional pointer for hosts that read it. OpenCode gets a one-command apply because it is the primary target; Claude Code, Cursor and Codex CLI receive copy-ready commands/snippets.
+Cortex speaks two universal languages: **MCP (stdio)** and **Agent Skills** (`SKILL.md`), plus managed capture-reminder blocks in the project's `AGENTS.md` and `CLAUDE.md` (written by `cortex integrate <host> --apply`). OpenCode is the primary target, and the CLI also supports `--apply`/`--revoke` for Claude Code, Cursor and Codex CLI (preview first with `cortex integrate <host>`); copy-ready commands/snippets remain available as the manual alternative.
 
 > **Version note:** sections above the "Phase 3 — MCP surface changes & Extension Hub" section describe v0.1 (7 tools, 24 Tauri commands, 49 tests). Phase 3 added the dynamic 11-tool catalog, Extension Hub and 79 tests; Phase 4 added `roll` (up to 12 tools), rolling context/CLI/GUI, schema v5, 104 tests and the security gate (13 adversarial security tests). Phase 5 adds the rolling Active Decisions register (`roll decide`, `compact decisions[]`), schema v6, persistent multi-project Brain Map tabs and 109 tests (15 security). Use the Phase 5 section at the end and `ARCHITECTURE.md` for current behaviour.
 
@@ -24,18 +24,18 @@ Host model follows the lazily-loaded `cortex` skill protocol
 
 ## Token footprint in the host
 
-_Historical v0.1 footprint (see the version note above). Current 12-tool figures are in README and gated by `docs_truth`._
+_Current R15 footprint, mirroring the current figures gated by `docs_truth` in README/ARCHITECTURE. The v0.1 baseline had 7 tools and 170-byte `instructions`._
 
 | Item | Size | When paid |
 |---|---|---|
-| MCP `tools/list` (7 tools: `context_pack`, `remember`, `search`, `link`, `checkpoint`, `verify`, `hygiene`) | 4,170 bytes JSON ≈ 950–1,050 tokens depending on tokenizer (952 in o200k per R17) | Directly only if the host exposes full tool schemas. OpenCode Code Mode instead catalogs MCP tools compactly: R17's live OpenCode 2.5.0/2.6.3 measurement showed only ~9 / ~2 marginal tokens per request. |
-| `initialize.instructions` | 170 chars (~45 tokens) | Once per MCP session if the host includes it in the system prompt. |
-| Skill entry in system prefix | `description` ~56 chars/4 tokens (~35–50 in older provider tokenizers) | Always (per installed skill; only when `cortex` skill is allowed/visible). |
-| Skill body `SKILL.md` | 7,844 bytes (~1,951 chars/4 tokens; re-measure provider tokens after the Phase 6 edits) | Only when the agent loads the skill (progressive disclosure). |
+| MCP `tools/list` (14 tools default; 13 with `roll` off, 10 with modules off) | 12,911 bytes JSON ≈ 3,228 tokens (chars/4); 11,258 B with `roll` off; 8,488 B with modules off | Directly only if the host exposes full tool schemas. OpenCode Code Mode instead catalogs MCP tools compactly: R17's live OpenCode 2.5.0/2.6.3 measurement showed only ~9 / ~2 marginal tokens per request. |
+| `initialize.instructions` | 458 chars (~115 tokens at chars/4) | Once per MCP session if the host includes it in the system prompt. |
+| Skill entry in system prefix | `description` 117 chars (~30 tokens at chars/4; 30–50 in provider tokenizers) | Always (per installed skill; only when `cortex` skill is allowed/visible). |
+| Skill body `SKILL.md` | 1,988 bytes (~500 tokens; see `ARCHITECTURE.md` for the gated figure) | Only when the agent loads the skill (progressive disclosure). |
 | `cortex://protocol` resource | same as skill body | Only if a client reads the resource explicitly. |
 | `context_pack` call | 300–8000 tokens, default 1200; typical focused pack 300–800 | Per task start. Replaces broad exploration reads and repeated memory questions. |
 
-Design choices behind the low footprint: 7 tools instead of dozens; terse descriptions and schemas; no per-request rule injection; `status` allowed values documented via actionable validation errors rather than a long schema description; one skill with references only if needed.
+Design choices behind the low footprint: 14 compact tools (7 in the v0.1 baseline) instead of dozens; terse descriptions and schemas; no per-request rule injection; `status` allowed values documented via actionable validation errors rather than a long schema description; one skill with references only if needed.
 
 ## Windows support
 
@@ -45,7 +45,7 @@ Design choices behind the low footprint: 7 tools instead of dozens; terse descri
 - `cortex integrate opencode --apply --revoke` works from PowerShell; use `--plugin` for the pinned OpenCode plugin. New skills/plugin files are written LF so Git `core.autocrlf` checkouts keep the pinned SHA-256.
 - `cortex integrate codex` emits TOML-safe escaped strings, so Windows paths with backslashes and spaces can be pasted into `%USERPROFILE%\.codex\config.toml` without breaking TOML escapes. Claude Code commands/snippets use PowerShell quoting and `New-Item` on Windows.
 - `cortex doctor` reports a Windows WebView2 note instead of Linux WebKitGTK/bwrap guidance on Windows; Windows mtime fast paths re-verify recent or same-tick edits for provenance staleness and code reindexing.
-- The optional OpenCode plugin (v0.3.1) normalizes Windows project paths (case-insensitive, slash/verbatim prefix) so project lookup succeeds regardless of drive-letter casing or separator style.
+- The optional OpenCode plugin (v0.3.4) normalizes Windows project paths (case-insensitive, slash/verbatim prefix) so project lookup succeeds regardless of drive-letter casing or separator style.
 - Extension-hub helpers (`curl`/`tar`/probe) run hidden (`CREATE_NO_WINDOW`) inside a Windows Job Object that kills the whole process tree on timeout or exit, matching Unix process-group cleanup.
 - `cargo test --locked -p cortex-core -p cortex-cli` runs on `windows-latest` in CI in addition to Linux.
 
@@ -56,10 +56,11 @@ Design choices behind the low footprint: 7 tools instead of dozens; terse descri
 ```bash
 cortex integrate opencode            # dry-run preview + diff
 cortex integrate opencode --apply    # writes config + skill, with backup
-cortex integrate opencode --revoke   # removes only the cortex entry + skill
+cortex integrate opencode --revoke   # removes the cortex entry, skill and project instruction block
 ```
 
 What `--apply` does:
+0. Writes the managed `<!-- cortex:instructions:start --> … <!-- cortex:instructions:end -->` capture-reminder block to the bound project's `AGENTS.md` and `CLAUDE.md` (creating them if missing; existing user content is preserved and backed up as `*.bak-cortex-*`; atomic 0644; symlinked, duplicate, reversed or dangling markers abort before any host config is touched; apply/revoke roll back config/skill/instructions on failure). `--revoke` removes the block (or deletes the file when it only held that block). Preview reports pending instruction changes, backups and marker/symlink errors.
 1. Resolves the config path in this order: `$OPENCODE_CONFIG` → project-scoped `<repo>/.opencode/opencode.jsonc|json` or `<repo>/opencode.jsonc|json` (existing file wins; otherwise creates `<repo>/.opencode/opencode.jsonc` with the `$schema` line). Global `$OPENCODE_CONFIG_DIR/opencode.jsonc|json` → `$XDG_CONFIG_HOME/opencode/...` is used only when no project root is bound (e.g. GUI/legacy callers).
 2. Parses JSONC with a CST parser, refuses non-object roots, `mcp` or `mcp.servers` that are not objects.
 3. Sets `mcp.servers.cortex` to:
@@ -107,11 +108,11 @@ and copy `skills/cortex/SKILL.md` (`cortex skill show`) to `<repo>/.opencode/ski
 ### Optional hash-pinned plugin (explicit opt-in, P1-3)
 
 ```bash
-cortex integrate opencode --apply --plugin    # installs config + skill + plugin v0.3.2
+cortex integrate opencode --apply --plugin    # installs config + skill + plugin v0.3.4
 cortex integrate opencode --revoke --plugin   # removes all three
 ```
 
-The plugin is written to `~/.config/opencode/plugins/cortex/` (`index.js` + `manifest.json`, `0600`) only after the embedded source SHA-256 matches the pinned constant. It is fail-open, local-only, read-only against the Cortex SQLite DB (`bun:sqlite`, with a `node:sqlite` fallback for Node harnesses), with **no network and no shell/subprocess**. It resolves the Cortex DB with the same platform rules as `CorePaths` (`CORTEX_HOME`, then `XDG_DATA_HOME/cortex`, Windows `APPDATA\cortex`, macOS `~/Library/Application Support/cortex`, else `~/.local/share/cortex`), and on Windows matches project roots case-insensitively with slash/verbatim-prefix normalization. It maintains a keyed persistent instruction entry `cortex.state` (active decisions + latest checkpoint id, ≤100 chars/4 tokens, updated rarely, re-asserted after compaction), and appends one factual failing-check hint with the latest valid checkpoint id in `execute.after` (30s cooldown, never auto-rollback or block). Requires OpenCode 2.6.x V2 plugin API (`@opencode/plugin`); without the flag nothing changes.
+The plugin is written to `~/.config/opencode/plugins/cortex/` (`index.js` + `manifest.json`, `0600`) only after the embedded source SHA-256 matches the pinned constant. It is fail-open, local-only, read-only against the Cortex SQLite DB (`bun:sqlite`, with a `node:sqlite` fallback for Node harnesses), with **no network and no shell/subprocess**. It resolves the Cortex DB with the same platform rules as `CorePaths` (`CORTEX_HOME`, then `XDG_DATA_HOME/cortex`, Windows `APPDATA\cortex`, macOS `~/Library/Application Support/cortex`, else `~/.local/share/cortex`), and on Windows matches project roots case-insensitively with slash/verbatim-prefix normalization. It maintains a keyed persistent instruction entry `cortex.state` (one-line `remember` reminder + active decisions + latest checkpoint id, ≤100 tokens at chars/4, updated rarely, re-asserted after compaction), and appends one factual failing-check hint with the latest valid checkpoint id in `execute.after` (30s cooldown, never auto-rollback or block). Requires OpenCode 2.6.x V2 plugin API (`@opencode/plugin`); without the flag nothing changes.
 
 ### Troubleshooting OpenCode
 | Symptom | Likely cause / fix |
@@ -122,6 +123,16 @@ The plugin is written to `~/.config/opencode/plugins/cortex/` (`index.js` + `man
 | Database not shared with GUI | Both must use the same `CORTEX_HOME` (or default data dir). Because `cortex integrate` leaves an existing `cortex` entry untouched, run `cortex integrate opencode --revoke` then `cortex integrate opencode --apply` with `CORTEX_HOME` exported, or edit the entry's `environment` manually. |
 | `cortex` command not found | `cargo install --path crates/cli` installs to `~/.cargo/bin`; ensure it is on PATH or set `CORTEX_BIN`. |
 | Config syntax error after manual edit | Restore the `.bak-cortex-*` backup; `--apply` refuses non-object roots and validates the merged result before replacing the file. |
+
+## Capture reminders across hosts (R15)
+
+Cortex repeats one short instruction through every channel an agent actually reads, without adding a tool or telemetry:
+
+- **MCP `initialize` instructions** (server-supplied, host support varies): start with `task`/`context_pack`, record durable findings with `remember` as you work, `capture != belief` (`capture:true` for unverified; verified needs evidence), never store secrets, checkpoint/verify, finish with `task action=finish`.
+- **Bundled skill** (`skills/cortex/SKILL.md`): says to write memories as you go, include `file_path`/evidence, and not wait to be asked.
+- **Project instruction block**: `cortex integrate <host> --apply` (CLI or GUI Connect, bound project) writes the same reminder into `AGENTS.md` and `CLAUDE.md` with idempotent managed markers, a backup when editing existing content, symlink/dangling-marker refusal and `--revoke` cleanup. Files are 0644 atomic; the block costs ~125 tokens.
+- **Claude Code hooks**: `cortex hook session-start` appends a one-line `remember` reminder to the project brief (existing `hook install` / `--scope project`).
+- **OpenCode plugin v0.3.4**: the persistent instruction card (already re-asserted after compaction) always keeps the `Record findings with Cortex remember as you work (capture != belief); finish task.` line and latest checkpoint id while truncating long decisions to the 380-char budget; install with `cortex integrate opencode --apply --plugin`.
 
 ## Claude Code
 
@@ -161,7 +172,7 @@ Configure a local stdio server named `cortex` with command `cortex`, args `["mcp
 
 ## Uninstall / cleanup
 
-1. **OpenCode:** `cortex integrate opencode --revoke` (removes the `mcp.servers.cortex` entry and skill, with a backup). Other hosts: remove the MCP entry/skill manually.
+1. **OpenCode / Claude Code / Cursor / Codex:** `cortex integrate <host> --revoke` (removes the host MCP entry, unmodified bundled skill where applicable, and the project `AGENTS.md`/`CLAUDE.md` managed block, with backups). Preview first with `cortex integrate <host>`.
 2. **Delete local data (optional):** remove the data dir (default `~/.local/share/cortex` on Linux; `$CORTEX_HOME` if set; macOS `~/Library/Application Support/cortex`; Windows `%APPDATA%\cortex`). This erases the database, embeddings, memories, checkpoint blobs and demo workspace.
 3. **Uninstall binaries:** `cargo uninstall cortex-cli`; delete the GUI binary/Tauri bundle.
 4. Nothing is left in your project folders; checkpoints never wrote into your repositories.

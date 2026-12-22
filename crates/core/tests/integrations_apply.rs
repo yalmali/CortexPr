@@ -2,8 +2,9 @@ use std::fs;
 use std::path::Path;
 
 use cortex_core::integrations::{
-    IntegrationPaths, SKILL_MD, integration_apply, integration_infos, integration_preview,
-    integration_revoke, integration_revoke_opencode,
+    INSTRUCTIONS_END, INSTRUCTIONS_START, IntegrationPaths, SKILL_MD, integration_apply,
+    integration_infos, integration_preview, integration_revoke, integration_revoke_opencode,
+    managed_instruction_block, merge_instruction_text, remove_instruction_text,
 };
 use serde_json::Value;
 
@@ -468,4 +469,251 @@ fn opencode_regression_apply_idempotent_revoke() {
             .iter()
             .any(|s| s.contains("user-modified"))
     );
+}
+
+#[test]
+fn instruction_block_merge_is_idempotent_and_preserves_user_content() {
+    let block = managed_instruction_block();
+    let (changed, out) =
+        merge_instruction_text("# Team rules\n\nKeep this line.\n", &block).unwrap();
+    assert!(changed);
+    assert!(out.contains("# Team rules"));
+    assert!(out.contains("Keep this line."));
+    assert!(out.contains(INSTRUCTIONS_START));
+    assert!(out.ends_with(&format!("{INSTRUCTIONS_END}\n")));
+    let (again, out2) = merge_instruction_text(&out, &block).unwrap();
+    assert!(!again, "second merge must be a no-op");
+    assert_eq!(out, out2);
+
+    let block2 = format!("{INSTRUCTIONS_START}\nREPLACED BODY\n{INSTRUCTIONS_END}");
+    let (updated, out3) = merge_instruction_text(&out, &block2).unwrap();
+    assert!(updated);
+    assert!(out3.contains("REPLACED BODY"));
+    assert!(out3.contains("# Team rules"));
+    assert!(!out3.contains("Cortex project memory"));
+
+    let (removed, cleaned) = remove_instruction_text(&out3).unwrap();
+    assert!(removed);
+    assert!(cleaned.contains("# Team rules"));
+    assert!(!cleaned.contains(INSTRUCTIONS_START));
+    let (removed_again, _) = remove_instruction_text(&cleaned).unwrap();
+    assert!(!removed_again);
+
+    assert!(
+        merge_instruction_text("x\n<!-- cortex:instructions:start -->\n", &block).is_err(),
+        "dangling start marker must be refused"
+    );
+    assert!(
+        merge_instruction_text("x\n<!-- cortex:instructions:end -->\n", &block).is_err(),
+        "dangling end marker must be refused"
+    );
+}
+
+#[test]
+fn apply_and_revoke_write_project_instruction_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = test_paths(dir.path());
+    paths.cortex_home_env = Some(dir.path().join("cortex data").display().to_string());
+    fs::create_dir_all(&paths.home).unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    paths.project_root = Some(ws.clone());
+    fs::write(ws.join("AGENTS.md"), "# Team rules\n\nKeep this.\n").unwrap();
+
+    let preview = integration_preview(&paths, "cursor").unwrap();
+    assert!(
+        preview
+            .diff_summary
+            .iter()
+            .any(|s| s.contains("Update Cortex instructions block")),
+        "{:?}",
+        preview.diff_summary
+    );
+
+    let outcome = integration_apply(&paths, "cursor").unwrap();
+    assert!(outcome.changed);
+    let agents = fs::read_to_string(ws.join("AGENTS.md")).unwrap();
+    assert!(agents.contains("# Team rules"));
+    assert!(agents.contains("Keep this."));
+    assert!(agents.contains(INSTRUCTIONS_START));
+    let claude = fs::read_to_string(ws.join("CLAUDE.md")).unwrap();
+    assert!(claude.contains(INSTRUCTIONS_START));
+    assert!(claude.contains("Record durable findings"));
+    let backups = fs::read_dir(&ws)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".bak-cortex-"))
+        .count();
+    assert!(backups >= 1, "existing AGENTS.md must be backed up");
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&ws.join("AGENTS.md")), 0o644);
+        assert_eq!(mode(&ws.join("CLAUDE.md")), 0o644);
+    }
+
+    // Idempotent second apply: no config or instruction rewrites.
+    let before_agents = fs::read_to_string(ws.join("AGENTS.md")).unwrap();
+    let again = integration_apply(&paths, "cursor").unwrap();
+    assert!(!again.changed, "{again:?}");
+    assert_eq!(
+        fs::read_to_string(ws.join("AGENTS.md")).unwrap(),
+        before_agents
+    );
+
+    let revoked = integration_revoke(&paths, "cursor").unwrap();
+    assert!(revoked.changed);
+    let agents = fs::read_to_string(ws.join("AGENTS.md")).unwrap();
+    assert!(agents.contains("# Team rules"));
+    assert!(!agents.contains(INSTRUCTIONS_START));
+    assert!(!ws.join("CLAUDE.md").exists(), "block-only file is removed");
+}
+
+#[cfg(unix)]
+#[test]
+fn instruction_file_symlinks_are_refused_before_config_changes() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = test_paths(dir.path());
+    paths.cortex_home_env = Some(dir.path().join("cortex data").display().to_string());
+    fs::create_dir_all(&paths.home).unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let outside = dir.path().join("outside.md");
+    fs::write(&outside, "do not touch\n").unwrap();
+    symlink(&outside, ws.join("AGENTS.md")).unwrap();
+    paths.project_root = Some(ws);
+    let cfg = paths.cursor_config();
+    let err = integration_apply(&paths, "cursor").unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert!(
+        !cfg.exists(),
+        "config must not be written before preflight passes"
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "do not touch\n");
+}
+
+#[test]
+fn instruction_markers_refuse_duplicates_reversed_and_stray_end() {
+    let block = managed_instruction_block();
+    let duplicate = format!("{block}\n\n{block}\n");
+    assert!(merge_instruction_text(&duplicate, &block).is_err());
+    assert!(remove_instruction_text(&duplicate).is_err());
+    let reversed = format!("{INSTRUCTIONS_END}\ntext\n{INSTRUCTIONS_START}\n");
+    assert!(merge_instruction_text(&reversed, &block).is_err());
+    assert!(remove_instruction_text(&reversed).is_err());
+    let stray = format!("{INSTRUCTIONS_END}\n{block}\n");
+    assert!(merge_instruction_text(&stray, &block).is_err());
+
+    let single = format!("{INSTRUCTIONS_START}\nOLD\n{INSTRUCTIONS_END}");
+    let after_only = format!("{single}\n# after\n");
+    let (changed, cleaned) = remove_instruction_text(&after_only).unwrap();
+    assert!(changed);
+    assert_eq!(cleaned, "# after\n");
+    let both = format!("# before\n\n{single}\n\n# after\n");
+    let (_, cleaned) = remove_instruction_text(&both).unwrap();
+    assert_eq!(cleaned, "# before\n\n# after\n");
+}
+
+#[test]
+fn preview_reports_instruction_changes_and_backups() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = test_paths(dir.path());
+    paths.cortex_home_env = Some(dir.path().join("cortex data").display().to_string());
+    fs::create_dir_all(&paths.home).unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    paths.project_root = Some(ws.clone());
+
+    // First apply writes config + instructions; second preview is a no-op.
+    integration_apply(&paths, "cursor").unwrap();
+    let preview = integration_preview(&paths, "cursor").unwrap();
+    assert!(preview.already_configured);
+    assert!(!preview.backup_will_be_created);
+
+    // Config unchanged, but missing CLAUDE.md is still pending work.
+    fs::remove_file(ws.join("CLAUDE.md")).unwrap();
+    let preview = integration_preview(&paths, "cursor").unwrap();
+    assert!(
+        !preview.already_configured,
+        "preview must not claim already configured while instructions are missing"
+    );
+    assert!(!preview.backup_will_be_created);
+    assert!(
+        preview
+            .diff_summary
+            .iter()
+            .any(|s| s.contains("Install Cortex instructions"))
+    );
+
+    // Existing user content in AGENTS.md will be backed up by apply.
+    let current = fs::read_to_string(ws.join("AGENTS.md")).unwrap();
+    fs::write(ws.join("AGENTS.md"), format!("# Team rules\n\n{current}")).unwrap();
+    let preview = integration_preview(&paths, "cursor").unwrap();
+    assert!(!preview.already_configured);
+    // The existing block already matches; only CLAUDE.md is missing -> no backup.
+    // Edit AGENTS.md's managed block body so apply must rewrite it with a backup.
+    let stale = fs::read_to_string(ws.join("AGENTS.md"))
+        .unwrap()
+        .replace("Cortex project memory", "Cortex project memory (old)");
+    fs::write(ws.join("AGENTS.md"), stale).unwrap();
+    let preview = integration_preview(&paths, "cursor").unwrap();
+    assert!(!preview.already_configured);
+    assert!(preview.backup_will_be_created);
+    assert!(
+        preview
+            .diff_summary
+            .iter()
+            .any(|s| s.contains("Update Cortex instructions block"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_refuses_symlinked_instruction_file() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = test_paths(dir.path());
+    fs::create_dir_all(&paths.home).unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let outside = dir.path().join("outside.md");
+    fs::write(&outside, "keep\n").unwrap();
+    symlink(&outside, ws.join("AGENTS.md")).unwrap();
+    paths.project_root = Some(ws);
+    let err = integration_preview(&paths, "cursor").unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "keep\n");
+}
+
+#[test]
+fn apply_rolls_back_config_and_skill_when_instruction_lock_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = test_paths(dir.path());
+    paths.cortex_home_env = Some(dir.path().join("cortex data").display().to_string());
+    fs::create_dir_all(&paths.home).unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    paths.project_root = Some(ws.clone());
+    let cfg = paths.claude_config();
+    fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    let original = "{\n  \"numStartups\": 7,\n  \"mcpServers\": {\n    \"other\": { \"command\": \"other\", \"args\": [] }\n  }\n}\n";
+    fs::write(&cfg, original).unwrap();
+    // Fresh instruction lock simulates another integrate holding the lock.
+    fs::write(ws.join(".cortex-instructions.lock"), "12345\n").unwrap();
+    let err = integration_apply(&paths, "claude-code").unwrap_err();
+    assert!(
+        err.to_string().contains("another cortex integrate"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&cfg).unwrap(),
+        original,
+        "config must be restored when instruction apply fails"
+    );
+    assert!(
+        !paths.claude_skill_path().exists(),
+        "newly written skill must be removed on rollback"
+    );
+    assert!(!ws.join("AGENTS.md").exists());
+    assert!(!ws.join("CLAUDE.md").exists());
 }

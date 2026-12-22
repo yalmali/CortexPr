@@ -10,7 +10,7 @@ Scenario: OpenCode-style MCP client spawns `cortex mcp` in a temp workspace; cal
 
 | Step | Latency | Result |
 |---|---|---|
-| `initialize` round-trip | **3.4 ms** | serverInfo `cortex 0.1.0`; `instructions` now 170 chars; protocol version negotiation: 2025-11-25 (default), 2025-06-18, 2025-03-26, 2024-11-05; unknown requests fall back to 2025-11-25; `server/discover` returns -32601 so OpenCode falls back to `initialize` in the same process (verified live by R17) |
+| `initialize` round-trip | **3.4 ms** | serverInfo `cortex 0.1.0`; `instructions` 170 chars in this v0.1 run (current R15 value: 458 chars); protocol version negotiation: 2025-11-25 (default), 2025-06-18, 2025-03-26, 2024-11-05; unknown requests fall back to 2025-11-25; `server/discover` returns -32601 so OpenCode falls back to `initialize` in the same process (verified live by R17) |
 | `tools/list` | **0.6 ms**; 4,170 bytes JSON (current compact schemas) | 7 tools; chars/4 ≈ 1,043; independent R17 measured **952 o200k tokens**. Earlier verbose schemas were 6,340 chars (~1,585 est. tokens). In OpenCode 2.5.0/2.6.3 live Code Mode handshake (independent R17) Cortex adds only ~9 / ~2 marginal tokens per request. |
 | `remember` source (first call, initializes SQLite) | 23.1 ms | saved node |
 | `remember` fact verified with source + evidence | 1.6 ms | saved; +2 edges; similar source edge score 0.53 |

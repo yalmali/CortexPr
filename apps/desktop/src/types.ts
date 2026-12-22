@@ -107,6 +107,12 @@ export interface GraphNode {
   createdAt: number;
   updatedAt: number;
   accessCount: number;
+  /** Frontend scene hints for the indexed-file layer (absent on memory nodes). */
+  layer?: 'memory' | 'code';
+  color?: string | null;
+  lang?: string;
+  lines?: number;
+  symbols?: number;
 }
 
 export interface GraphEdge {
@@ -117,11 +123,43 @@ export interface GraphEdge {
   weight: number;
   semantic: boolean;
   note: string | null;
+  layer?: 'memory' | 'code';
+}
+
+export interface CodeGraphFile {
+  id: string;
+  path: string;
+  lang: string;
+  lines: number;
+  tokens: number;
+  symbols: number;
+  degree: number;
+  pos: [number, number, number];
+}
+
+export interface CodeGraphEdge {
+  source: string;
+  target: string;
+  calls: number;
+  imports: number;
+  weight: number;
+}
+
+export interface CodeGraphData {
+  files: CodeGraphFile[];
+  edges: CodeGraphEdge[];
+  totalFiles: number;
+  shownFiles: number;
+  totalSymbols: number;
+  totalEdges: number;
+  shownEdges: number;
+  rawEdges: number;
 }
 
 export interface GraphData {
   nodes: GraphNode[];
   edges: GraphEdge[];
+  code?: CodeGraphData;
   // PERF-3 (perf, pending merge): cap accounting when present.
   shown?: number;
   total?: number;

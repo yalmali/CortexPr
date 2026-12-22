@@ -44,6 +44,7 @@ const TARGET_STYLE: Record<string, { mark: string; from: string; to: string }> =
 };
 
 export function ConnectView({
+  project,
   boot,
   refreshKey,
 }: {
@@ -77,12 +78,15 @@ export function ConnectView({
 
   const seqRef = useRef(0);
   const previewSeq = useRef(0);
+  const projectIdRef = useRef(project?.id);
+  projectIdRef.current = project?.id;
 
   const loadInfos = useCallback(async () => {
     const seq = ++seqRef.current;
+    setLoading(true);
     setError(null);
     try {
-      const res = await api.integrations();
+      const res = await api.integrations(project?.id);
       if (seq !== seqRef.current) return;
       setInfos(res);
       setLoading(false);
@@ -91,7 +95,25 @@ export function ConnectView({
       setError(normalizeError(err));
       setLoading(false);
     }
-  }, []);
+  }, [project?.id]);
+
+  // Switching projects invalidates every preview/outcome from the old project
+  // so Apply can never write to a project the user did not preview.
+  useEffect(() => {
+    previewSeq.current += 1;
+    seqRef.current += 1;
+    setInfos(null);
+    setLoading(true);
+    setError(null);
+    setPreview(null);
+    setPreviewError(null);
+    setPreviewLoading(false);
+    setApplyOpen(false);
+    setApplyError(null);
+    setOutcome(null);
+    setRevokeOpen(false);
+    setRevokeError(null);
+  }, [project?.id]);
 
   useEffect(() => {
     void loadInfos();
@@ -117,17 +139,18 @@ export function ConnectView({
 
   const handlePreview = async () => {
     if (previewLoading) return;
+    const requestedProject = project?.id;
     const seq = ++previewSeq.current;
     setPreviewLoading(true);
     setPreviewError(null);
     setPreview(null);
     try {
-      const res = await api.integrationPreview('opencode');
-      if (seq !== previewSeq.current) return;
+      const res = await api.integrationPreview('opencode', requestedProject);
+      if (seq !== previewSeq.current || projectIdRef.current !== requestedProject) return;
       setPreview(res);
       setPreviewLoading(false);
     } catch (err) {
-      if (seq !== previewSeq.current) return;
+      if (seq !== previewSeq.current || projectIdRef.current !== requestedProject) return;
       setPreviewError(normalizeError(err));
       setPreviewLoading(false);
     }
@@ -135,16 +158,19 @@ export function ConnectView({
 
   const handleApply = async () => {
     if (applying) return;
+    const requestedProject = project?.id;
     setApplying(true);
     setApplyError(null);
     try {
-      const res = await api.integrationApply('opencode');
+      const res = await api.integrationApply('opencode', requestedProject);
+      if (projectIdRef.current !== requestedProject) return;
       setOutcome(res);
       setApplyOpen(false);
       setPreview(null);
       toast('success', t('connect.applied'));
       await loadInfos();
     } catch (err) {
+      if (projectIdRef.current !== requestedProject) return;
       setApplyError(normalizeError(err));
     } finally {
       setApplying(false);
@@ -153,16 +179,19 @@ export function ConnectView({
 
   const handleRevoke = async () => {
     if (revoking) return;
+    const requestedProject = project?.id;
     setRevoking(true);
     setRevokeError(null);
     try {
-      await api.integrationRevoke('opencode');
+      await api.integrationRevoke('opencode', requestedProject);
+      if (projectIdRef.current !== requestedProject) return;
       setRevokeOpen(false);
       setPreview(null);
       setOutcome(null);
       toast('success', t('connect.revoked'));
       await loadInfos();
     } catch (err) {
+      if (projectIdRef.current !== requestedProject) return;
       setRevokeError(normalizeError(err));
     } finally {
       setRevoking(false);
