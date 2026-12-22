@@ -11,7 +11,7 @@ use cortex_core::demo::seed_demo;
 use cortex_core::hygiene::format_report_compact;
 use cortex_core::integrations::{
     ApplyOutcome, IntegrationPaths, bundled_skill_md, integration_apply, integration_infos,
-    integration_preview, integration_revoke_opencode,
+    integration_preview, integration_revoke,
 };
 use cortex_core::mcp::serve_stdio;
 use cortex_core::model::{NodeKind, Project, RememberInput, SearchHit};
@@ -140,6 +140,12 @@ enum Command {
         #[arg(long, default_value = "")]
         after: String,
     },
+    /// Show a read-only evidence trail and gaps for a memory node
+    Evidence {
+        node_id: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Workspace checkpoints: create, list, rollback
     Checkpoint {
         #[command(subcommand)]
@@ -158,6 +164,16 @@ enum Command {
         notes: Option<String>,
         #[arg(long)]
         no_auto_revert: bool,
+    },
+    /// Composite task loop: start (git + context pack + briefing) and finish (verify + remember + hygiene)
+    Task {
+        #[command(subcommand)]
+        action: TaskAction,
+    },
+    /// Guarded workspace: tree, grep, apply (preview default, policy-gated, one checkpoint)
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceAction,
     },
     /// Workspace hygiene: scan for junk, secrets and untracked files; clean safe junk
     Hygiene {
@@ -181,6 +197,15 @@ enum Command {
         /// A/B fixed weights vs RRF on the frozen fixture suite
         #[arg(long)]
         ab: bool,
+        /// Run the deterministic local agent-loop tool-call eval
+        #[arg(long, conflicts_with = "ab")]
+        agent_loop: bool,
+        /// Agent-loop trials per task (>= 1)
+        #[arg(long, default_value_t = 3)]
+        trials: u32,
+        /// Agent-loop cluster bootstrap resamples (>= 1)
+        #[arg(long, default_value_t = 10_000)]
+        bootstrap_resamples: usize,
     },
     /// Create (or reuse) the safe demo workspace + populated brain for exploring the GUI
     Demo {
@@ -384,6 +409,47 @@ enum CheckpointAction {
 }
 
 #[derive(Subcommand, Debug)]
+enum WorkspaceAction {
+    /// List workspace files (ignore-aware, symlink/binary filtered, redacted preview)
+    Tree {
+        /// Workspace-relative directory prefix
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        max_entries: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Literal case-insensitive search across workspace files
+    Grep {
+        pattern: String,
+        /// Workspace-relative glob filter (`*`, `?`, `**`)
+        #[arg(long)]
+        glob: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        max_matches: usize,
+        #[arg(long)]
+        max_file_bytes: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate (default) or apply create/replace/rename/delete ops
+    Apply {
+        /// WorkspaceOp JSON object (repeatable, max 20)
+        #[arg(long = "op")]
+        ops: Vec<String>,
+        /// Apply the ops. Without it, only validate (preview).
+        #[arg(long)]
+        yes: bool,
+        /// Preview token from a previous preview (when policy.require_preview=true)
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum HygieneAction {
     Scan {
         #[arg(long)]
@@ -436,6 +502,59 @@ enum SettingsAction {
     /// Reset a setting to its default
     Reset {
         key: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compact project/database/code-health status
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diagnostic health report with coded issues and hints
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum TaskAction {
+    /// Briefing, git status, context pack and latest checkpoint/verification
+    Start {
+        task: String,
+        #[arg(long, default_value_t = 1200)]
+        budget: usize,
+        /// Workspace-relative files to prioritise
+        #[arg(long = "file")]
+        files: Vec<String>,
+        /// Build the pack without recording analytics or savings
+        #[arg(long)]
+        preview: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record verification, save memories and run read-only hygiene
+    Finish {
+        #[arg(long)]
+        result: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        checkpoint: Option<String>,
+        #[arg(long)]
+        command: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long)]
+        no_auto_revert: bool,
+        #[arg(long)]
+        skip_hygiene: bool,
+        /// RememberInput JSON object (repeatable)
+        #[arg(long = "memory")]
+        memories: Vec<String>,
+        /// Store each --memory entry as a pending capture
+        #[arg(long)]
+        capture: bool,
         #[arg(long)]
         json: bool,
     },
@@ -862,6 +981,7 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
         Command::Search { .. } => ("search", ""),
         Command::Pack { preview, .. } => ("pack", if *preview { "preview" } else { "build" }),
         Command::CheckQuote { .. } => ("check-quote", ""),
+        Command::Evidence { .. } => ("evidence", ""),
         Command::Checkpoint { action } => (
             "checkpoint",
             match action {
@@ -871,11 +991,26 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
             },
         ),
         Command::Verify { .. } => ("verify", ""),
+        Command::Task { action } => (
+            "task",
+            match action {
+                TaskAction::Start { .. } => "start",
+                TaskAction::Finish { .. } => "finish",
+            },
+        ),
         Command::Hygiene { action } => (
             "hygiene",
             match action {
                 HygieneAction::Scan { .. } => "scan",
                 HygieneAction::Clean { .. } => "clean",
+            },
+        ),
+        Command::Workspace { action } => (
+            "workspace",
+            match action {
+                WorkspaceAction::Tree { .. } => "tree",
+                WorkspaceAction::Grep { .. } => "grep",
+                WorkspaceAction::Apply { .. } => "apply",
             },
         ),
         Command::Skill { action } => (
@@ -886,7 +1021,16 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
             },
         ),
         Command::Doctor { .. } => ("doctor", ""),
-        Command::Eval { ab, .. } => ("eval", if *ab { "ab" } else { "frozen" }),
+        Command::Eval { ab, agent_loop, .. } => (
+            "eval",
+            if *agent_loop {
+                "agent-loop"
+            } else if *ab {
+                "ab"
+            } else {
+                "frozen"
+            },
+        ),
         Command::Demo { .. } => ("demo", ""),
         Command::Settings { action } => (
             "settings",
@@ -895,6 +1039,8 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
                 SettingsAction::Get { .. } => "get",
                 SettingsAction::Set { .. } => "set",
                 SettingsAction::Reset { .. } => "reset",
+                SettingsAction::Status { .. } => "status",
+                SettingsAction::Doctor { .. } => "doctor",
             },
         ),
         Command::Skills { action } => (
@@ -1136,6 +1282,12 @@ fn run_hook_event(data_dir: Option<PathBuf>, event: &str) {
     }
 }
 
+fn hooks_marker_installed(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .map(|text| text.contains(cortex_core::hooks::HOOK_MARKER))
+        .unwrap_or(false)
+}
+
 fn claude_settings_path(scope: &str, project_dir: Option<PathBuf>) -> AnyResult<PathBuf> {
     match scope {
         "user" => Ok(cortex_core::config::home_dir()
@@ -1171,16 +1323,23 @@ fn run_hook_admin(action: HookAction, project_dir: Option<PathBuf>) -> AnyResult
         _ => unreachable!(),
     };
     let path = claude_settings_path(&scope, project_dir)?;
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    cortex_core::integrations::refuse_symlink_target(&path, "edit")?;
+    let read_existing = || -> AnyResult<String> {
+        match std::fs::read_to_string(&path) {
+            Ok(t) => Ok(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+        }
     };
-    let (next, changed) = if install {
-        cortex_core::hooks::merge_claude_hooks(&existing, &hook_command_prefix())?
-    } else {
-        cortex_core::hooks::remove_claude_hooks(&existing)?
+    let existing = read_existing()?;
+    let merge = |existing: &str| -> AnyResult<(String, bool)> {
+        Ok(if install {
+            cortex_core::hooks::merge_claude_hooks(existing, &hook_command_prefix())?
+        } else {
+            cortex_core::hooks::remove_claude_hooks(existing)?
+        })
     };
+    let (next, changed) = merge(&existing)?;
     println!("Claude Code settings: {}", path.display());
     if !changed {
         println!("nothing to change");
@@ -1197,14 +1356,25 @@ fn run_hook_admin(action: HookAction, project_dir: Option<PathBuf>) -> AnyResult
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    cortex_core::integrations::refuse_symlink_target(&path, "edit")?;
+    let lock_dir = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid Claude Code settings path"))?;
+    let _lock = cortex_core::integrations::acquire_lock(lock_dir)?;
+    cortex_core::integrations::refuse_symlink_target(&path, "edit")?;
+    // Re-read under the lock so concurrent edits are not clobbered.
+    let existing = read_existing()?;
+    let (next, changed) = merge(&existing)?;
+    if !changed {
+        println!("nothing to change");
+        return Ok(());
+    }
     if !existing.is_empty() {
-        let bak = path.with_extension(format!("json.bak-cortex-{}", cortex_core::util::now_ms()));
-        std::fs::copy(&path, &bak)?;
+        let bak = cortex_core::integrations::unique_backup_path(&path);
+        cortex_core::integrations::write_private_atomic(&bak, existing.as_bytes())?;
         println!("backup: {}", bak.display());
     }
-    let tmp = path.with_extension("json.cortex-tmp");
-    std::fs::write(&tmp, &next)?;
-    std::fs::rename(&tmp, &path)?;
+    cortex_core::integrations::write_private_atomic(&path, next.as_bytes())?;
     println!(
         "{}",
         if install {
@@ -1317,7 +1487,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                             );
                         }
                         if info.can_apply {
-                            println!("  apply  : cortex integrate opencode --apply");
+                            println!("  apply  : cortex integrate {} --apply", info.target);
                         } else {
                             println!("  setup  :\n{}", indent(&info.snippet, 4));
                         }
@@ -1325,10 +1495,10 @@ fn run(cli: Cli) -> AnyResult<()> {
                     }
                 }
             } else if revoke {
-                if target != "opencode" {
-                    bail!("--revoke currently supports only opencode");
+                if plugin && target != "opencode" {
+                    bail!("--plugin currently supports only opencode");
                 }
-                let mut outcome = integration_revoke_opencode(&ipaths)?;
+                let mut outcome = integration_revoke(&ipaths, &target)?;
                 if plugin {
                     outcome.plugin = Some(remove_opencode_plugin(&ipaths)?);
                 }
@@ -1358,15 +1528,14 @@ fn run(cli: Cli) -> AnyResult<()> {
                     if preview.backup_will_be_created {
                         println!("\nA backup of the existing config will be created.");
                     }
-                    if preview.target == "opencode" {
-                        if plugin {
-                            println!(
-                                "Plugin: --plugin will install hash-pinned Cortex OpenCode plugin v{} to the OpenCode config plugins dir.",
-                                cortex_core::opencode_plugin::OPENCODE_PLUGIN_VERSION
-                            );
-                        }
-                        println!("Apply with: cortex integrate opencode --apply");
-                    } else {
+                    if preview.target == "opencode" && plugin {
+                        println!(
+                            "Plugin: --plugin will install hash-pinned Cortex OpenCode plugin v{} to the OpenCode config plugins dir.",
+                            cortex_core::opencode_plugin::OPENCODE_PLUGIN_VERSION
+                        );
+                    }
+                    println!("Apply with: cortex integrate {} --apply", preview.target);
+                    if preview.target != "opencode" {
                         println!("Setup command/snippet:\n{}", preview.snippet);
                     }
                 }
@@ -1617,6 +1786,58 @@ fn run(cli: Cli) -> AnyResult<()> {
             let result = store.check_node_quote(&project.id, &node_id, &quote, &before, &after)?;
             print_json(&serde_json::to_value(result)?)?;
         }
+        Command::Evidence { node_id, json } => {
+            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let trail = store.evidence_trail(&project.id, &node_id)?;
+            if json {
+                print_json(&serde_json::to_value(&trail)?)?;
+            } else {
+                println!(
+                    "[{}] {}/{} conf={:.2} — {}",
+                    trail.node_id,
+                    trail.kind,
+                    trail.status,
+                    trail.confidence.unwrap_or(0.5),
+                    safe_cli_text(&trail.title)
+                );
+                println!("  summary: {}", safe_cli_text(&trail.summary));
+                if trail.approved_trusted_supports.is_empty() {
+                    println!("  supports: none");
+                } else {
+                    println!("  supports: {}", trail.approved_trusted_supports.len());
+                    for entry in &trail.approved_trusted_supports {
+                        println!(
+                            "    - [{}] {}/{} — {}",
+                            entry.node_id,
+                            entry.kind,
+                            entry.status,
+                            safe_cli_text(&entry.title)
+                        );
+                    }
+                }
+                if trail.approved_contradictions.is_empty() {
+                    println!("  contradictions: none");
+                } else {
+                    println!("  contradictions: {}", trail.approved_contradictions.len());
+                    for entry in &trail.approved_contradictions {
+                        println!(
+                            "    - [{}] {}/{} — {}",
+                            entry.node_id,
+                            entry.kind,
+                            entry.status,
+                            safe_cli_text(&entry.title)
+                        );
+                    }
+                }
+                if !trail.gaps.is_empty() {
+                    println!("  gaps: {}", trail.gaps.join(", "));
+                }
+                if trail.mixed_recorded_outcomes {
+                    println!("  mixed_recorded_outcomes: true");
+                    println!("  {}", cortex_core::evidence::DISPUTED_WARNING);
+                }
+            }
+        }
         Command::Checkpoint { action } => {
             let project = resolve_project(&store, cli.project_dir.clone())?;
             match action {
@@ -1752,6 +1973,137 @@ fn run(cli: Cli) -> AnyResult<()> {
                 std::process::exit(2);
             }
         }
+        Command::Task { action } => {
+            let project = resolve_project(&store, cli.project_dir.clone())?;
+            match action {
+                TaskAction::Start {
+                    task,
+                    budget,
+                    files,
+                    preview,
+                    json,
+                } => {
+                    let opts = cortex_core::task::TaskStartOptions {
+                        task,
+                        budget_tokens: budget,
+                        focus_files: files,
+                        preview,
+                    };
+                    let report = store.task_start(&project.id, &opts)?;
+                    if json {
+                        print_json(&serde_json::to_value(&report)?)?;
+                    } else {
+                        println!("{}", report.text);
+                    }
+                }
+                TaskAction::Finish {
+                    result,
+                    name,
+                    checkpoint,
+                    command,
+                    notes,
+                    no_auto_revert,
+                    skip_hygiene,
+                    memories,
+                    capture,
+                    json,
+                } => {
+                    let mut parsed_memories = Vec::with_capacity(memories.len());
+                    for (idx, raw) in memories.iter().enumerate() {
+                        let mut input: RememberInput =
+                            serde_json::from_str(raw).with_context(|| {
+                                format!(
+                                    "--memory #{} must be a valid RememberInput JSON object",
+                                    idx + 1
+                                )
+                            })?;
+                        if capture {
+                            input.capture = true;
+                        }
+                        parsed_memories.push(input);
+                    }
+                    let opts = cortex_core::task::TaskFinishOptions {
+                        name,
+                        result,
+                        checkpoint_id: checkpoint,
+                        command,
+                        notes,
+                        auto_revert: if no_auto_revert { Some(false) } else { None },
+                        memories: parsed_memories,
+                        skip_hygiene,
+                    };
+                    let report = store.task_finish(&project.id, &opts)?;
+                    if json {
+                        print_json(&serde_json::to_value(&report)?)?;
+                    } else {
+                        println!("{}", report.text);
+                    }
+                }
+            }
+        }
+        Command::Workspace { action } => {
+            let project = resolve_project(&store, cli.project_dir.clone())?;
+            match action {
+                WorkspaceAction::Tree {
+                    path,
+                    max_entries,
+                    json,
+                } => {
+                    let opts = cortex_core::workspace::WorkspaceTreeOptions { path, max_entries };
+                    let report = store.workspace_tree(&project.id, &opts)?;
+                    if json {
+                        print_json(&serde_json::to_value(&report)?)?;
+                    } else {
+                        println!("{}", report.text);
+                    }
+                }
+                WorkspaceAction::Grep {
+                    pattern,
+                    glob,
+                    max_matches,
+                    max_file_bytes,
+                    json,
+                } => {
+                    let opts = cortex_core::workspace::WorkspaceGrepOptions {
+                        pattern,
+                        glob,
+                        max_matches,
+                        max_file_bytes,
+                    };
+                    let report = store.workspace_grep(&project.id, &opts)?;
+                    if json {
+                        print_json(&serde_json::to_value(&report)?)?;
+                    } else {
+                        println!("{}", report.text);
+                    }
+                }
+                WorkspaceAction::Apply {
+                    ops,
+                    yes,
+                    token,
+                    json,
+                } => {
+                    let mut parsed = Vec::with_capacity(ops.len());
+                    for (idx, raw) in ops.iter().enumerate() {
+                        let op: cortex_core::workspace::WorkspaceOp = serde_json::from_str(raw)
+                            .with_context(|| {
+                                format!("--op #{} must be a valid WorkspaceOp JSON object", idx + 1)
+                            })?;
+                        parsed.push(op);
+                    }
+                    if parsed.is_empty() {
+                        bail!("workspace apply requires at least one --op");
+                    }
+                    let report =
+                        store.workspace_apply(&project.id, &parsed, !yes, token.as_deref())?;
+                    if json {
+                        print_json(&serde_json::to_value(&report)?)?;
+                    } else {
+                        println!("{}", report.text);
+                    }
+                }
+            }
+        }
         Command::Hygiene { action } => {
             let project = resolve_project(&store, cli.project_dir.clone())?;
             match action {
@@ -1879,6 +2231,24 @@ fn run(cli: Cli) -> AnyResult<()> {
                         "{key}={} (default)",
                         serde_json::to_string(&new).unwrap_or_default()
                     );
+                }
+            }
+            SettingsAction::Status { json } => {
+                let project = resolve_project(&store, cli.project_dir.clone())?;
+                if json {
+                    let health = store.project_health(&project.id)?;
+                    print_json(&serde_json::to_value(&health)?)?;
+                } else {
+                    println!("{}", store.settings_status_text(&project.id)?);
+                }
+            }
+            SettingsAction::Doctor { json } => {
+                let project = resolve_project(&store, cli.project_dir.clone())?;
+                if json {
+                    let health = store.project_health(&project.id)?;
+                    print_json(&serde_json::to_value(&health)?)?;
+                } else {
+                    println!("{}", store.settings_doctor_text(&project.id)?);
                 }
             }
         },
@@ -3020,11 +3390,40 @@ fn run(cli: Cli) -> AnyResult<()> {
                 .unwrap_or(false);
             let ipaths = project_paths(&project);
             let infos = integration_infos(&ipaths);
+            let integrations: Vec<Value> = infos
+                .iter()
+                .map(|i| {
+                    json!({
+                        "target": i.target,
+                        "name": i.name,
+                        "configured": i.configured,
+                        "configPath": i.config_path,
+                        "skillInstalled": i.skill_installed,
+                    })
+                })
+                .collect();
             let open_ok = infos
                 .iter()
                 .find(|i| i.target == "opencode")
                 .map(|i| i.configured && i.skill_installed)
                 .unwrap_or(false);
+            let hooks_user = hooks_marker_installed(
+                &cortex_core::config::home_dir()
+                    .join(".claude")
+                    .join("settings.json"),
+            );
+            let hooks_project = project
+                .root_path
+                .as_deref()
+                .map(|root| {
+                    hooks_marker_installed(
+                        &PathBuf::from(root)
+                            .join(".claude")
+                            .join("settings.local.json"),
+                    )
+                })
+                .unwrap_or(false);
+            let health = store.project_health(&project.id)?;
             let desktop = desktop_doctor();
             let plugin_status = installed_plugin_status(&ipaths);
             if json {
@@ -3040,6 +3439,10 @@ fn run(cli: Cli) -> AnyResult<()> {
                     "dataDir": store.paths().root,
                     "projectRoot": project.root_path,
                     "desktop": desktop,
+                    "integrations": integrations,
+                    "hooks": { "user": hooks_user, "project": hooks_project },
+                    "healthIssues": &health.issues,
+                    "issues": &health.issues,
                 }))?;
             } else {
                 println!("Cortex doctor");
@@ -3065,6 +3468,20 @@ fn run(cli: Cli) -> AnyResult<()> {
                         "not yet (cortex integrate opencode --apply)"
                     }
                 );
+                println!("  integrations     :");
+                for i in &integrations {
+                    println!(
+                        "   - {}: configured={}, skillInstalled={}, config={}",
+                        i["target"].as_str().unwrap_or("-"),
+                        i["configured"],
+                        i["skillInstalled"],
+                        i["configPath"].as_str().unwrap_or("-")
+                    );
+                }
+                println!(
+                    "  hooks (Claude)   : user={}, project={}",
+                    hooks_user, hooks_project
+                );
                 if cfg!(windows) {
                     println!(
                         "  desktop          : {}",
@@ -3087,9 +3504,72 @@ fn run(cli: Cli) -> AnyResult<()> {
                     "  plugin           : {} — {} (dir {})",
                     plugin_status.state, plugin_status.detail, plugin_status.plugin_dir
                 );
+                if health.issues.is_empty() {
+                    println!("  health issues    : none");
+                } else {
+                    println!("  health issues    :");
+                    for issue in &health.issues {
+                        println!(
+                            "   - [{}] {}: {}",
+                            issue.severity, issue.code, issue.message
+                        );
+                    }
+                }
             }
         }
-        Command::Eval { json, ab } => {
+        Command::Eval {
+            json,
+            ab,
+            agent_loop,
+            trials,
+            bootstrap_resamples,
+        } => {
+            if agent_loop {
+                if trials == 0 {
+                    bail!("--trials must be >= 1");
+                }
+                if bootstrap_resamples == 0 {
+                    bail!("--bootstrap-resamples must be >= 1");
+                }
+                let config = cortex_core::eval::AgentLoopConfig {
+                    trials,
+                    bootstrap_resamples,
+                    ..Default::default()
+                };
+                let report = cortex_core::eval::run_agent_loop_eval(&config)?;
+                if json {
+                    print_json(&serde_json::to_value(&report)?)?;
+                } else {
+                    println!("Cortex agent-loop eval (deterministic, local-only)");
+                    println!(
+                        "  tasks / trials : {} tasks x {} trial(s), allPassed={}",
+                        report.tasks, report.trials, report.all_passed
+                    );
+                    println!("  successRate    : {:.3}", report.success_rate);
+                    let reduction = report
+                        .tool_call_reduction
+                        .map(|r| format!("{:.1}%", r * 100.0))
+                        .unwrap_or_else(|| "n/a".into());
+                    println!(
+                        "  toolCalls      : {} vs legacy {} (reduction {})",
+                        report.total_tool_calls, report.legacy_tool_calls, reduction
+                    );
+                    let paired = &report.paired_diff;
+                    let fmt_opt = |v: Option<f64>| {
+                        v.map(|x| format!("{x:.2}")).unwrap_or_else(|| "n/a".into())
+                    };
+                    println!(
+                        "  paired diff    : mean {} CI [{}..{}] (clusters {}, resamples {})",
+                        fmt_opt(paired.mean),
+                        fmt_opt(paired.ci_low),
+                        fmt_opt(paired.ci_high),
+                        paired.clusters,
+                        paired.resamples
+                    );
+                    println!("  note           : {}", report.note);
+                }
+                return Ok(());
+            }
             if ab {
                 let report = cortex_core::eval::run_builtin_retrieval_ab()?;
                 if json {

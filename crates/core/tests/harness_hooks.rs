@@ -243,3 +243,60 @@ fn learned_turkish_phrasing_survives_different_suffixes() {
         .collect();
     assert_eq!(names.first(), Some(&"xlsx"), "{out:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn session_start_git_ignores_malicious_repo_fsmonitor_command() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let (d, store) = setup();
+    let repo = d.path().join("malicious");
+    fs::create_dir_all(&repo).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("git available");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["-c", "init.defaultBranch=main", "init", "-q"]);
+    run(&[
+        "-c",
+        "user.name=Tester",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-q",
+        "-m",
+        "init",
+    ]);
+    let marker = d.path().join("fsmonitor-ran");
+    let hook = d.path().join("evil-fsmonitor.sh");
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    run(&["config", "core.fsmonitor", hook.to_str().unwrap()]);
+
+    let out = run_claude_hook(
+        &store,
+        "session-start",
+        &json!({"session_id": "m1", "cwd": repo.display().to_string(), "source": "startup"}),
+    )
+    .unwrap();
+    let text = context(&out);
+    assert!(text.contains("git: branch main"), "{text}");
+    assert!(
+        !marker.exists(),
+        "malicious repo core.fsmonitor executed during SessionStart"
+    );
+}

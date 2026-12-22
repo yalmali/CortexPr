@@ -1916,7 +1916,7 @@ fn backup_via_vacuum_into_is_integrity_checked_and_restorable() {
         &project.id,
         "checkpoint",
         Some(
-            serde_json::json!({ "action": "rollback", "checkpoint_id": checkpoint.id, "remove_created": false }),
+            serde_json::json!({ "action": "rollback", "checkpoint_id": checkpoint.id, "remove_created": false, "confirm": true }),
         ),
     );
     assert_eq!(mcp["isError"], true, "{mcp}");

@@ -7,7 +7,7 @@ import type { SettingItem } from '../../types';
 import { cx, formatNumber, normalizeError } from '../../utils';
 import { InlineError, Spinner, Switch } from '../ui';
 
-const CATEGORY_ORDER = ['context', 'code', 'skills', 'savings', 'capture', 'tools', 'extensions', 'rolling', 'cache'];
+const CATEGORY_ORDER = ['context', 'code', 'skills', 'savings', 'capture', 'policy', 'tools', 'extensions', 'rolling', 'cache'];
 
 const CATEGORY_KEYS: Record<string, TKey> = {
   context: 'p3.cat.context',
@@ -15,6 +15,7 @@ const CATEGORY_KEYS: Record<string, TKey> = {
   skills: 'p3.cat.skills',
   savings: 'p3.cat.savings',
   capture: 'p3.cat.capture',
+  policy: 'p3.cat.policy',
   tools: 'p3.cat.tools',
   extensions: 'p3.cat.extensions',
   rolling: 'p3.cat.rolling',
@@ -28,6 +29,9 @@ const SETTING_TEXT: Record<string, { label: TKey; desc: TKey }> = {
   'rolling.rebase_after_blocks': { label: 'p3.setting.rolling.rebase_after_blocks.label', desc: 'p3.setting.rolling.rebase_after_blocks.desc' },
   'skills.include_project': { label: 'p3.setting.skills.include_project.label', desc: 'p3.setting.skills.include_project.desc' },
   'capture.review': { label: 'p3.setting.capture.review.label', desc: 'p3.setting.capture.review.desc' },
+  'policy.write_globs': { label: 'p3.setting.policy.write_globs.label', desc: 'p3.setting.policy.write_globs.desc' },
+  'policy.rollback_dry_run': { label: 'p3.setting.policy.rollback_dry_run.label', desc: 'p3.setting.policy.rollback_dry_run.desc' },
+  'policy.require_preview': { label: 'p3.setting.policy.require_preview.label', desc: 'p3.setting.policy.require_preview.desc' },
 };
 
 function dependencyOf(key: string): string | null {
@@ -62,7 +66,7 @@ export function FeaturesPanel() {
   const [items, setItems] = useState<SettingItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [drafts, setDrafts] = useState<Record<string, number>>({});
+  const [drafts, setDrafts] = useState<Record<string, number | string>>({});
 
   const load = useCallback(async () => {
     setError(null);
@@ -175,7 +179,10 @@ export function FeaturesPanel() {
                   depKey !== null && items.find((other) => other.key === depKey)?.value === false;
                 const disabled = busy || depOff;
                 const draft = drafts[item.key];
-                const rangeValue = draft ?? Number(item.value ?? item.defaultInt ?? 0);
+                const numericDraft = typeof draft === 'number' ? draft : undefined;
+                const rangeValue = numericDraft ?? Number(item.value ?? item.defaultInt ?? 0);
+                const stringValue = draft !== undefined ? String(draft) : String(item.value ?? '');
+                const stringChanged = draft !== undefined && stringValue !== String(item.value ?? '');
                 const textKeys = SETTING_TEXT[item.key];
                 const label = textKeys ? t(textKeys.label) : item.label;
                 const description = textKeys ? t(textKeys.desc) : item.description;
@@ -216,12 +223,12 @@ export function FeaturesPanel() {
                             }
                           />
                           <span className="field-output">{formatNumber(rangeValue, lang)}</span>
-                          {draft !== undefined && draft !== Number(item.value) && (
+                          {numericDraft !== undefined && numericDraft !== Number(item.value) && (
                             <button
                               type="button"
                               className="btn btn-primary btn-sm"
                               disabled={disabled}
-                              onClick={() => void commit(item, draft)}
+                              onClick={() => void commit(item, numericDraft)}
                             >
                               <Check size={13} aria-hidden="true" />
                               {t('p3.apply')}
@@ -230,7 +237,31 @@ export function FeaturesPanel() {
                         </div>
                       )}
                       {item.kind === 'string' && (
-                        <span className="field-output">{JSON.stringify(item.value)}</span>
+                        <div className="p3-int-control">
+                          <input
+                            className="input"
+                            type="text"
+                            style={{ width: '220px' }}
+                            value={stringValue}
+                            disabled={disabled}
+                            aria-label={label}
+                            placeholder={String(item.default ?? '')}
+                            onChange={(e) =>
+                              setDrafts((prev) => ({ ...prev, [item.key]: e.target.value }))
+                            }
+                          />
+                          {stringChanged && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={disabled}
+                              onClick={() => void commit(item, stringValue)}
+                            >
+                              <Check size={13} aria-hidden="true" />
+                              {t('p3.apply')}
+                            </button>
+                          )}
+                        </div>
                       )}
                       {!isDefault && (
                         <button

@@ -4,6 +4,7 @@
 //! entry + bundled skill). Claude Code, Cursor and Codex get copy-ready
 //! commands/snippets without touching their configs.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -253,6 +254,56 @@ impl IntegrationPaths {
             .join("skills")
             .join(CORTEX_SKILL_NAME)
             .join("SKILL.md")
+    }
+
+    /// Claude Code user config (`~/.claude.json`).
+    pub fn claude_config(&self) -> PathBuf {
+        self.home.join(".claude.json")
+    }
+
+    /// Claude Code bundled skill path (`~/.claude/skills/cortex/SKILL.md`).
+    pub fn claude_skill_path(&self) -> PathBuf {
+        self.home
+            .join(".claude")
+            .join("skills")
+            .join(CORTEX_SKILL_NAME)
+            .join("SKILL.md")
+    }
+
+    /// Cursor MCP config (`~/.cursor/mcp.json`).
+    pub fn cursor_config(&self) -> PathBuf {
+        self.home.join(".cursor").join("mcp.json")
+    }
+
+    /// Codex CLI config (`~/.codex/config.toml`).
+    pub fn codex_config(&self) -> PathBuf {
+        self.home.join(".codex").join("config.toml")
+    }
+
+    /// Standard stdio MCP entry used by Claude Code and Cursor:
+    /// `{ command, args, env? }`.
+    pub fn stdio_mcp_entry(&self) -> serde_json::Value {
+        let vector = self.mcp_command_vector();
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            "command".into(),
+            serde_json::Value::String(vector.first().cloned().unwrap_or_default()),
+        );
+        entry.insert(
+            "args".into(),
+            serde_json::Value::Array(
+                vector
+                    .iter()
+                    .skip(1)
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+        if let Some(home) = &self.cortex_home_env {
+            entry.insert("env".into(), json!({ "CORTEX_HOME": home }));
+        }
+        serde_json::Value::Object(entry)
     }
 }
 
@@ -536,6 +587,1497 @@ fn read_optional(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
+// ---------------------------------------------------------------------------
+// Dependency-free JSON/JSONC scanner, comment-preserving merge and removal.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum JsoncValue {
+    Object(Vec<JsoncMember>),
+    Array(Vec<JsoncNode>),
+    String(String),
+    Number(String),
+    Bool(bool),
+    Null,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct JsoncMember {
+    key: String,
+    key_start: usize,
+    value: JsoncNode,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct JsoncNode {
+    start: usize,
+    end: usize,
+    value: JsoncValue,
+}
+
+struct JsoncParser<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsoncParser<'a> {
+    fn err(&self, msg: impl Into<String>) -> CortexError {
+        CortexError::Config(format!(
+            "malformed JSONC: {} (at byte {})",
+            msg.into(),
+            self.pos
+        ))
+    }
+
+    fn skip_trivia(&mut self) -> Result<()> {
+        loop {
+            while self.pos < self.bytes.len()
+                && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+            {
+                self.pos += 1;
+            }
+            if self.pos + 1 < self.bytes.len()
+                && self.bytes[self.pos] == b'/'
+                && self.bytes[self.pos + 1] == b'/'
+            {
+                self.pos += 2;
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            if self.pos + 1 < self.bytes.len()
+                && self.bytes[self.pos] == b'/'
+                && self.bytes[self.pos + 1] == b'*'
+            {
+                self.pos += 2;
+                let mut closed = false;
+                while self.pos + 1 < self.bytes.len() {
+                    if self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/' {
+                        self.pos += 2;
+                        closed = true;
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if !closed {
+                    return Err(self.err("unterminated block comment"));
+                }
+                continue;
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn parse_string(&mut self) -> Result<String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err(self.err("expected string"));
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'\\' => {
+                    self.pos += 1;
+                    if self.pos >= self.bytes.len() {
+                        return Err(self.err("unterminated string escape"));
+                    }
+                    self.pos += 1;
+                }
+                b'"' => {
+                    self.pos += 1;
+                    let raw = &self.text[start..self.pos];
+                    let decoded: String = serde_json::from_str(raw)
+                        .map_err(|e| CortexError::Config(format!("malformed JSONC: {e}")))?;
+                    return Ok(decoded);
+                }
+                b'\n' | b'\r' => return Err(self.err("newline in string")),
+                _ => self.pos += 1,
+            }
+        }
+        Err(self.err("unterminated string"))
+    }
+
+    fn parse_literal(&mut self, word: &str) -> Result<()> {
+        if !self.bytes[self.pos..].starts_with(word.as_bytes()) {
+            return Err(self.err(format!("expected '{word}'")));
+        }
+        self.pos += word.len();
+        Ok(())
+    }
+
+    fn parse_value(&mut self) -> Result<JsoncNode> {
+        self.skip_trivia()?;
+        let start = self.pos;
+        let b = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| self.err("unexpected end of input"))?;
+        let value = match b {
+            b'{' => {
+                self.pos += 1;
+                let mut members: Vec<JsoncMember> = Vec::new();
+                self.skip_trivia()?;
+                if self.bytes.get(self.pos) == Some(&b'}') {
+                    self.pos += 1;
+                } else {
+                    loop {
+                        self.skip_trivia()?;
+                        let key_start = self.pos;
+                        let key = self.parse_string()?;
+                        if members.iter().any(|m| m.key == key) {
+                            return Err(CortexError::Config(format!(
+                                "malformed JSONC: duplicate key '{key}'"
+                            )));
+                        }
+                        self.skip_trivia()?;
+                        if self.bytes.get(self.pos) != Some(&b':') {
+                            return Err(self.err("expected ':' after object key"));
+                        }
+                        self.pos += 1;
+                        let value = self.parse_value()?;
+                        members.push(JsoncMember {
+                            key,
+                            key_start,
+                            value,
+                        });
+                        self.skip_trivia()?;
+                        match self.bytes.get(self.pos) {
+                            Some(b',') => {
+                                self.pos += 1;
+                                self.skip_trivia()?;
+                                if self.bytes.get(self.pos) == Some(&b'}') {
+                                    self.pos += 1;
+                                    break;
+                                }
+                            }
+                            Some(b'}') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => return Err(self.err("expected ',' or '}' in object")),
+                        }
+                    }
+                }
+                JsoncValue::Object(members)
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut items: Vec<JsoncNode> = Vec::new();
+                self.skip_trivia()?;
+                if self.bytes.get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                } else {
+                    loop {
+                        let value = self.parse_value()?;
+                        items.push(value);
+                        self.skip_trivia()?;
+                        match self.bytes.get(self.pos) {
+                            Some(b',') => {
+                                self.pos += 1;
+                                self.skip_trivia()?;
+                                if self.bytes.get(self.pos) == Some(&b']') {
+                                    self.pos += 1;
+                                    break;
+                                }
+                            }
+                            Some(b']') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => return Err(self.err("expected ',' or ']' in array")),
+                        }
+                    }
+                }
+                JsoncValue::Array(items)
+            }
+            b'"' => JsoncValue::String(self.parse_string()?),
+            b't' => {
+                self.parse_literal("true")?;
+                JsoncValue::Bool(true)
+            }
+            b'f' => {
+                self.parse_literal("false")?;
+                JsoncValue::Bool(false)
+            }
+            b'n' => {
+                self.parse_literal("null")?;
+                JsoncValue::Null
+            }
+            b'-' | b'0'..=b'9' => {
+                let num_start = self.pos;
+                while self.pos < self.bytes.len() {
+                    let c = self.bytes[self.pos];
+                    if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E') {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let raw = &self.text[num_start..self.pos];
+                serde_json::from_str::<serde_json::Value>(raw).map_err(|e| {
+                    CortexError::Config(format!("malformed JSONC: invalid number '{raw}': {e}"))
+                })?;
+                JsoncValue::Number(raw.to_string())
+            }
+            _ => return Err(self.err(format!("unexpected character '{}'", b as char))),
+        };
+        Ok(JsoncNode {
+            start,
+            end: self.pos,
+            value,
+        })
+    }
+}
+
+fn parse_jsonc_document(text: &str) -> Result<JsoncNode> {
+    let mut parser = JsoncParser {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    parser.skip_trivia()?;
+    if parser.pos >= parser.bytes.len() {
+        return Err(CortexError::Config(
+            "malformed JSONC: config is empty; expected a JSON object".into(),
+        ));
+    }
+    let node = parser.parse_value()?;
+    parser.skip_trivia()?;
+    if parser.pos != parser.bytes.len() {
+        return Err(parser.err("trailing content after JSON value"));
+    }
+    Ok(node)
+}
+
+fn jsonc_to_value(node: &JsoncNode) -> serde_json::Value {
+    match &node.value {
+        JsoncValue::Object(members) => serde_json::Value::Object(
+            members
+                .iter()
+                .map(|m| (m.key.clone(), jsonc_to_value(&m.value)))
+                .collect(),
+        ),
+        JsoncValue::Array(items) => {
+            serde_json::Value::Array(items.iter().map(jsonc_to_value).collect())
+        }
+        JsoncValue::String(s) => serde_json::Value::String(s.clone()),
+        JsoncValue::Number(raw) => serde_json::from_str(raw).unwrap_or(serde_json::Value::Null),
+        JsoncValue::Bool(b) => serde_json::Value::Bool(*b),
+        JsoncValue::Null => serde_json::Value::Null,
+    }
+}
+
+fn line_start_of(text: &str, pos: usize) -> usize {
+    text[..pos.min(text.len())]
+        .rfind('\n')
+        .map(|i| i + 1)
+        .unwrap_or(0)
+}
+
+fn indentation_before(text: &str, pos: usize) -> Option<&str> {
+    let start = line_start_of(text, pos);
+    let prefix = &text[start..pos.min(text.len())];
+    if prefix.chars().all(|c| c == ' ' || c == '\t') {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+fn indent_continuation(text: &str, indent: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+            out.push_str(indent);
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn apply_text_edits(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+    if edits.is_empty() {
+        return text.to_string();
+    }
+    edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in edits {
+        let start = start.min(text.len());
+        let end = end.min(text.len()).max(start);
+        if start < cursor {
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn jsonc_next_significant_in(
+    text: &str,
+    mut pos: usize,
+    limit: usize,
+) -> Result<Option<(usize, u8)>> {
+    let bytes = text.as_bytes();
+    let limit = limit.min(bytes.len());
+    loop {
+        while pos < limit && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r') {
+            pos += 1;
+        }
+        if pos + 1 < limit && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+            pos += 2;
+            while pos < limit && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if pos + 1 < limit && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+            pos += 2;
+            let mut closed = false;
+            while pos + 1 < limit {
+                if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    pos += 2;
+                    closed = true;
+                    break;
+                }
+                pos += 1;
+            }
+            if !closed {
+                return Err(CortexError::Config(
+                    "malformed JSONC: unterminated block comment".into(),
+                ));
+            }
+            continue;
+        }
+        return Ok(if pos < limit {
+            Some((pos, bytes[pos]))
+        } else {
+            None
+        });
+    }
+}
+
+fn jsonc_insert_object_property(
+    text: &str,
+    obj: &JsoncNode,
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<String> {
+    let JsoncValue::Object(members) = &obj.value else {
+        return Err(CortexError::Config(
+            "internal error: JSONC insertion target is not an object".into(),
+        ));
+    };
+    let closing_brace = obj
+        .end
+        .checked_sub(1)
+        .ok_or_else(|| CortexError::Config("internal error: invalid object span".into()))?;
+    let closing_line_start = line_start_of(text, closing_brace);
+    let closing_prefix = &text[closing_line_start..closing_brace];
+    let closing_own_line =
+        closing_line_start > obj.start && closing_prefix.chars().all(|c| c == ' ' || c == '\t');
+    let closing_indent = if closing_own_line {
+        closing_prefix.to_string()
+    } else {
+        indentation_before(text, obj.start)
+            .map(str::to_string)
+            .unwrap_or_default()
+    };
+    let prop_indent = members
+        .first()
+        .and_then(|m| indentation_before(text, m.key_start))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{closing_indent}  "));
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    if let Some(last) = members.last() {
+        let next = jsonc_next_significant_in(text, last.value.end, closing_brace)?;
+        let has_comma = matches!(next, Some((_, b',')));
+        if !has_comma {
+            edits.push((last.value.end, last.value.end, ",".to_string()));
+        }
+    }
+
+    let pretty = serde_json::to_string_pretty(value)?;
+    let rendered_value = indent_continuation(&pretty, &prop_indent);
+    let rendered_key = serde_json::to_string(key)?;
+    let prop_line = format!("{prop_indent}{rendered_key}: {rendered_value}");
+    let insertion = if closing_own_line {
+        edits.push((
+            closing_line_start,
+            closing_line_start,
+            format!("{prop_line}\n"),
+        ));
+        String::new()
+    } else {
+        format!("\n{prop_line}\n{closing_indent}")
+    };
+    if !insertion.is_empty() {
+        edits.push((closing_brace, closing_brace, insertion));
+    }
+    Ok(apply_text_edits(text, edits))
+}
+
+fn jsonc_find_member<'a>(obj: &'a JsoncNode, key: &str) -> Option<&'a JsoncMember> {
+    match &obj.value {
+        JsoncValue::Object(members) => members.iter().find(|m| m.key == key),
+        _ => None,
+    }
+}
+
+fn jsonc_mcp_entry_value(
+    existing: &str,
+    container_key: &str,
+    server_name: &str,
+    label: &str,
+) -> Result<Option<serde_json::Value>> {
+    let root = parse_jsonc_document(existing)
+        .map_err(|e| CortexError::Config(format!("cannot parse {label} config as JSONC: {e}")))?;
+    if !matches!(root.value, JsoncValue::Object(_)) {
+        return Err(CortexError::Config(format!(
+            "{label} config root must be a JSON object; refusing to read it"
+        )));
+    }
+    let Some(container_member) = jsonc_find_member(&root, container_key) else {
+        return Ok(None);
+    };
+    let JsoncValue::Object(_) = &container_member.value.value else {
+        return Err(CortexError::Config(format!(
+            "'{container_key}' in {label} config is not an object; fix it manually"
+        )));
+    };
+    let Some(entry) = jsonc_find_member(&container_member.value, server_name) else {
+        return Ok(None);
+    };
+    Ok(Some(jsonc_to_value(&entry.value)))
+}
+
+fn merge_jsonc_mcp_entry(
+    existing: &str,
+    container_key: &str,
+    server_name: &str,
+    entry: &serde_json::Value,
+    label: &str,
+) -> Result<(String, bool)> {
+    let root = parse_jsonc_document(existing)
+        .map_err(|e| CortexError::Config(format!("cannot parse {label} config as JSONC: {e}")))?;
+    if !matches!(root.value, JsoncValue::Object(_)) {
+        return Err(CortexError::Config(format!(
+            "{label} config root must be a JSON object; refusing to overwrite it"
+        )));
+    }
+    if let Some(container_member) = jsonc_find_member(&root, container_key) {
+        let JsoncValue::Object(container_members) = &container_member.value.value else {
+            return Err(CortexError::Config(format!(
+                "'{container_key}' in {label} config is not an object; fix it manually"
+            )));
+        };
+        if let Some(existing_entry) = container_members.iter().find(|m| m.key == server_name) {
+            if jsonc_to_value(&existing_entry.value) == *entry {
+                return Ok((existing.to_string(), false));
+            }
+            let indent = indentation_before(existing, existing_entry.key_start).unwrap_or_default();
+            let pretty = serde_json::to_string_pretty(entry)?;
+            let replacement = indent_continuation(&pretty, indent);
+            let out = apply_text_edits(
+                existing,
+                vec![(
+                    existing_entry.value.start,
+                    existing_entry.value.end,
+                    replacement,
+                )],
+            );
+            let check = jsonc_mcp_entry_value(&out, container_key, server_name, label)?
+                .ok_or_else(|| {
+                    CortexError::Config(format!(
+                        "internal error: merged config is missing {container_key}.{server_name}"
+                    ))
+                })?;
+            if check != *entry {
+                return Err(CortexError::Config(format!(
+                    "internal error: merged {container_key}.{server_name} does not match"
+                )));
+            }
+            return Ok((out, true));
+        }
+        let out =
+            jsonc_insert_object_property(existing, &container_member.value, server_name, entry)?;
+        let check =
+            jsonc_mcp_entry_value(&out, container_key, server_name, label)?.ok_or_else(|| {
+                CortexError::Config(format!(
+                    "internal error: merged config is missing {container_key}.{server_name}"
+                ))
+            })?;
+        if check != *entry {
+            return Err(CortexError::Config(format!(
+                "internal error: merged {container_key}.{server_name} does not match"
+            )));
+        }
+        return Ok((out, true));
+    }
+    let mut inner = serde_json::Map::new();
+    inner.insert(server_name.to_string(), entry.clone());
+    let container_value = serde_json::Value::Object(inner);
+    let out = jsonc_insert_object_property(existing, &root, container_key, &container_value)?;
+    let check =
+        jsonc_mcp_entry_value(&out, container_key, server_name, label)?.ok_or_else(|| {
+            CortexError::Config(format!(
+                "internal error: merged config is missing {container_key}.{server_name}"
+            ))
+        })?;
+    if check != *entry {
+        return Err(CortexError::Config(format!(
+            "internal error: merged {container_key}.{server_name} does not match"
+        )));
+    }
+    Ok((out, true))
+}
+
+fn remove_jsonc_object_member(
+    text: &str,
+    obj: &JsoncNode,
+    members: &[JsoncMember],
+    idx: usize,
+) -> Result<String> {
+    let member = &members[idx];
+    let closing_brace = obj
+        .end
+        .checked_sub(1)
+        .ok_or_else(|| CortexError::Config("internal error: invalid object span".into()))?;
+    let next = jsonc_next_significant_in(text, member.value.end, closing_brace)?;
+    let comma_pos = match next {
+        Some((pos, b',')) => Some(pos),
+        _ => None,
+    };
+    let key_line_start = line_start_of(text, member.key_start);
+    let key_line_prefix = &text[key_line_start..member.key_start];
+    let key_on_own_line = key_line_prefix.chars().all(|c| c == ' ' || c == '\t');
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    if let Some(comma) = comma_pos {
+        let prop_start = if key_on_own_line {
+            key_line_start
+        } else {
+            member.key_start
+        };
+        let mut prop_end = comma + 1;
+        if key_on_own_line {
+            let rest_start = prop_end;
+            let line_end = text[rest_start..]
+                .find('\n')
+                .map(|i| rest_start + i)
+                .unwrap_or(text.len());
+            if text[rest_start..line_end].trim().is_empty() {
+                prop_end = if line_end < text.len() {
+                    line_end + 1
+                } else {
+                    line_end
+                };
+            }
+        }
+        edits.push((prop_start, prop_end, String::new()));
+    } else {
+        if idx > 0 {
+            let prev = &members[idx - 1];
+            let prev_next = jsonc_next_significant_in(text, prev.value.end, member.key_start)?;
+            if let Some((comma, b',')) = prev_next {
+                edits.push((comma, comma + 1, String::new()));
+            }
+        }
+        let value_line_end = text[member.value.end..]
+            .find('\n')
+            .map(|i| member.value.end + i)
+            .unwrap_or(text.len());
+        let rest_ws = text[member.value.end..value_line_end].trim().is_empty();
+        if key_on_own_line && rest_ws {
+            let prop_end = if value_line_end < text.len() {
+                value_line_end + 1
+            } else {
+                value_line_end
+            };
+            edits.push((key_line_start, prop_end, String::new()));
+        } else {
+            edits.push((member.key_start, member.value.end, String::new()));
+        }
+    }
+    Ok(apply_text_edits(text, edits))
+}
+
+fn remove_jsonc_mcp_entry(
+    existing: &str,
+    container_key: &str,
+    server_name: &str,
+    label: &str,
+) -> Result<(String, bool)> {
+    let root = parse_jsonc_document(existing)
+        .map_err(|e| CortexError::Config(format!("cannot parse {label} config as JSONC: {e}")))?;
+    if !matches!(root.value, JsoncValue::Object(_)) {
+        return Err(CortexError::Config(format!(
+            "{label} config root must be a JSON object; refusing to edit it"
+        )));
+    }
+    let Some(container_member) = jsonc_find_member(&root, container_key) else {
+        return Ok((existing.to_string(), false));
+    };
+    let JsoncValue::Object(container_members) = &container_member.value.value else {
+        return Err(CortexError::Config(format!(
+            "'{container_key}' in {label} config is not an object; fix it manually"
+        )));
+    };
+    let Some(idx) = container_members.iter().position(|m| m.key == server_name) else {
+        return Ok((existing.to_string(), false));
+    };
+    let out =
+        remove_jsonc_object_member(existing, &container_member.value, container_members, idx)?;
+    // Remove an empty container skeleton if it contains no comments, then leave
+    // a clean empty object when nothing else remains.
+    let mut out = out;
+    let reparsed = parse_jsonc_document(&out)?;
+    if let Some(cm) = jsonc_find_member(&reparsed, container_key)
+        && let JsoncValue::Object(inner) = &cm.value.value
+        && inner.is_empty()
+    {
+        let inside = &out[cm.value.start + 1..cm.value.end - 1];
+        if !inside.contains("//")
+            && !inside.contains("/*")
+            && let JsoncValue::Object(root_members) = &reparsed.value
+        {
+            let idx = root_members
+                .iter()
+                .position(|m| m.key == container_key)
+                .unwrap_or(0);
+            out = remove_jsonc_object_member(&out, &reparsed, root_members, idx)?;
+        }
+    }
+    let reparsed = parse_jsonc_document(&out)?;
+    if let JsoncValue::Object(members) = &reparsed.value
+        && members.is_empty()
+    {
+        let inside = &out[reparsed.start + 1..reparsed.end - 1];
+        if !inside.contains("//") && !inside.contains("/*") && inside.trim().is_empty() {
+            let trailing = if out.ends_with('\n') { "\n" } else { "" };
+            out = format!("{{}}{trailing}");
+        }
+    }
+    if jsonc_mcp_entry_value(&out, container_key, server_name, label)?.is_some() {
+        return Err(CortexError::Config(format!(
+            "internal error: {container_key}.{server_name} still present after removal"
+        )));
+    }
+    Ok((out, true))
+}
+
+// ---------------------------------------------------------------------------
+// Dependency-free TOML parser/validator and Codex config merge/removal.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum TomlValue {
+    String(String),
+    Array(Vec<TomlValue>),
+    InlineTable(BTreeMap<String, TomlValue>),
+    Bool(bool),
+    Number(String),
+    Other(String),
+}
+
+#[derive(Debug, Clone)]
+enum TomlStmtKind {
+    Table {
+        path: Vec<String>,
+        array: bool,
+    },
+    KeyVal {
+        table: Vec<String>,
+        key: Vec<String>,
+        value: TomlValue,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct TomlStmt {
+    line_start: usize,
+    stmt_end: usize,
+    kind: TomlStmtKind,
+}
+
+struct TomlParser<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> TomlParser<'a> {
+    fn err(&self, msg: impl Into<String>) -> CortexError {
+        CortexError::Config(format!(
+            "malformed TOML: {} (at byte {})",
+            msg.into(),
+            self.pos
+        ))
+    }
+
+    fn skip_inline_ws(&mut self) {
+        while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b' ' | b'\t') {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_comment_to_eol(&mut self) {
+        if self.bytes.get(self.pos) == Some(&b'#') {
+            while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn skip_trivia_all(&mut self) -> Result<()> {
+        loop {
+            while self.pos < self.bytes.len()
+                && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+            {
+                self.pos += 1;
+            }
+            if self.bytes.get(self.pos) == Some(&b'#') {
+                self.skip_comment_to_eol();
+                continue;
+            }
+            if self.pos + 1 < self.bytes.len()
+                && self.bytes[self.pos] == b'/'
+                && self.bytes[self.pos + 1] == b'/'
+            {
+                return Err(self.err("comments must start with '#'"));
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn parse_key_path(&mut self) -> Result<Vec<String>> {
+        let mut parts = Vec::new();
+        loop {
+            self.skip_inline_ws();
+            let b = *self
+                .bytes
+                .get(self.pos)
+                .ok_or_else(|| self.err("expected key"))?;
+            let part = match b {
+                b'"' => self.parse_basic_string(false)?,
+                b'\'' => self.parse_literal_string(false)?,
+                _ => {
+                    let start = self.pos;
+                    while self.pos < self.bytes.len()
+                        && (self.bytes[self.pos].is_ascii_alphanumeric()
+                            || self.bytes[self.pos] == b'_'
+                            || self.bytes[self.pos] == b'-')
+                    {
+                        self.pos += 1;
+                    }
+                    if self.pos == start {
+                        return Err(self.err("invalid key"));
+                    }
+                    self.text[start..self.pos].to_string()
+                }
+            };
+            parts.push(part);
+            let save = self.pos;
+            self.skip_inline_ws();
+            if self.bytes.get(self.pos) == Some(&b'.') {
+                self.pos += 1;
+                continue;
+            }
+            self.pos = save;
+            break;
+        }
+        Ok(parts)
+    }
+
+    fn parse_basic_string(&mut self, multiline: bool) -> Result<String> {
+        if multiline {
+            self.pos += 3;
+            if self.bytes.get(self.pos) == Some(&b'\r') {
+                self.pos += 1;
+            }
+            if self.bytes.get(self.pos) == Some(&b'\n') {
+                self.pos += 1;
+            }
+        } else {
+            self.pos += 1;
+        }
+        let mut out = String::new();
+        loop {
+            if self.pos >= self.bytes.len() {
+                return Err(self.err("unterminated string"));
+            }
+            if multiline && self.bytes[self.pos..].starts_with(b"\"\"\"") {
+                self.pos += 3;
+                return Ok(out);
+            }
+            let b = self.bytes[self.pos];
+            if !multiline && b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if !multiline && (b == b'\n' || b == b'\r') {
+                return Err(self.err("newline in single-line string"));
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let Some(&esc) = self.bytes.get(self.pos) else {
+                    return Err(self.err("unterminated escape"));
+                };
+                if multiline && matches!(esc, b' ' | b'\t' | b'\r' | b'\n') {
+                    while self.pos < self.bytes.len()
+                        && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+                    {
+                        self.pos += 1;
+                    }
+                    continue;
+                }
+                match esc {
+                    b'b' => {
+                        out.push('\u{0008}');
+                        self.pos += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        self.pos += 1;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        self.pos += 1;
+                    }
+                    b'f' => {
+                        out.push('\u{000c}');
+                        self.pos += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        self.pos += 1;
+                    }
+                    b'"' => {
+                        out.push('"');
+                        self.pos += 1;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        self.pos += 1;
+                    }
+                    b'u' | b'U' => {
+                        let n = if esc == b'u' { 4 } else { 8 };
+                        self.pos += 1;
+                        if self.pos + n > self.bytes.len() {
+                            return Err(self.err("truncated unicode escape"));
+                        }
+                        let hex = &self.text[self.pos..self.pos + n];
+                        let code = u32::from_str_radix(hex, 16)
+                            .map_err(|_| self.err("invalid unicode escape"))?;
+                        let ch = char::from_u32(code)
+                            .ok_or_else(|| self.err("invalid unicode scalar"))?;
+                        out.push(ch);
+                        self.pos += n;
+                    }
+                    _ => return Err(self.err("invalid escape sequence")),
+                }
+                continue;
+            }
+            if b < 0x80 {
+                if b < 0x20 && b != b'\t' {
+                    return Err(self.err("control character in string"));
+                }
+                out.push(b as char);
+                self.pos += 1;
+            } else {
+                let ch = self.text[self.pos..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| self.err("invalid UTF-8"))?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+    }
+
+    fn parse_literal_string(&mut self, multiline: bool) -> Result<String> {
+        if multiline {
+            self.pos += 3;
+            if self.bytes.get(self.pos) == Some(&b'\r') {
+                self.pos += 1;
+            }
+            if self.bytes.get(self.pos) == Some(&b'\n') {
+                self.pos += 1;
+            }
+        } else {
+            self.pos += 1;
+        }
+        let start = self.pos;
+        loop {
+            if self.pos >= self.bytes.len() {
+                return Err(self.err("unterminated literal string"));
+            }
+            if multiline && self.bytes[self.pos..].starts_with(b"'''") {
+                let out = self.text[start..self.pos].to_string();
+                self.pos += 3;
+                return Ok(out);
+            }
+            let b = self.bytes[self.pos];
+            if !multiline && b == b'\'' {
+                let out = self.text[start..self.pos].to_string();
+                self.pos += 1;
+                return Ok(out);
+            }
+            if !multiline && (b == b'\n' || b == b'\r') {
+                return Err(self.err("newline in single-line literal string"));
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<TomlValue> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        loop {
+            self.skip_trivia_all()?;
+            if self.pos >= self.bytes.len() {
+                return Err(self.err("unterminated array"));
+            }
+            if self.bytes[self.pos] == b']' {
+                self.pos += 1;
+                return Ok(TomlValue::Array(items));
+            }
+            let value = self.parse_value()?;
+            items.push(value);
+            self.skip_trivia_all()?;
+            match self.bytes.get(self.pos) {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(TomlValue::Array(items));
+                }
+                _ => return Err(self.err("expected ',' or ']' in array")),
+            }
+        }
+    }
+
+    fn parse_inline_table(&mut self) -> Result<TomlValue> {
+        self.pos += 1;
+        let mut map = BTreeMap::new();
+        loop {
+            self.skip_trivia_all()?;
+            if self.pos >= self.bytes.len() {
+                return Err(self.err("unterminated inline table"));
+            }
+            if self.bytes[self.pos] == b'}' {
+                self.pos += 1;
+                return Ok(TomlValue::InlineTable(map));
+            }
+            let key = self.parse_key_path()?;
+            self.skip_inline_ws();
+            if self.bytes.get(self.pos) != Some(&b'=') {
+                return Err(self.err("expected '=' in inline table"));
+            }
+            self.pos += 1;
+            let value = self.parse_value()?;
+            let joined = key.join(".");
+            if map.insert(joined.clone(), value).is_some() {
+                return Err(self.err(format!("duplicate key '{joined}' in inline table")));
+            }
+            self.skip_trivia_all()?;
+            match self.bytes.get(self.pos) {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(TomlValue::InlineTable(map));
+                }
+                _ => return Err(self.err("expected ',' or '}' in inline table")),
+            }
+        }
+    }
+
+    fn expect_word(&mut self, word: &str) -> Result<()> {
+        if !self.bytes[self.pos..].starts_with(word.as_bytes()) {
+            return Err(self.err(format!("expected '{word}'")));
+        }
+        let after = self.pos + word.len();
+        if after < self.bytes.len() {
+            let c = self.bytes[after];
+            if !(c.is_ascii_whitespace() || matches!(c, b',' | b']' | b'}' | b'#')) {
+                return Err(self.err(format!("invalid literal starting with '{word}'")));
+            }
+        }
+        self.pos = after;
+        Ok(())
+    }
+
+    fn parse_number_or_date(&mut self) -> Result<TomlValue> {
+        let start = self.pos;
+        while self.pos < self.bytes.len()
+            && !matches!(
+                self.bytes[self.pos],
+                b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}' | b'#'
+            )
+        {
+            self.pos += 1;
+        }
+        let token = &self.text[start..self.pos];
+        if token.is_empty() {
+            return Err(self.err("expected value"));
+        }
+        let cleaned = token.replace('_', "");
+        if matches!(
+            cleaned.as_str(),
+            "inf" | "+inf" | "-inf" | "nan" | "+nan" | "-nan"
+        ) {
+            return Ok(TomlValue::Other(token.to_string()));
+        }
+        if let Some(rest) = cleaned
+            .strip_prefix("0x")
+            .or_else(|| cleaned.strip_prefix("0X"))
+        {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Ok(TomlValue::Number(cleaned));
+            }
+            return Err(self.err(format!("invalid hex number '{token}'")));
+        }
+        if let Some(rest) = cleaned
+            .strip_prefix("0o")
+            .or_else(|| cleaned.strip_prefix("0O"))
+        {
+            if !rest.is_empty() && rest.chars().all(|c| matches!(c, '0'..='7')) {
+                return Ok(TomlValue::Number(cleaned));
+            }
+            return Err(self.err(format!("invalid octal number '{token}'")));
+        }
+        if let Some(rest) = cleaned
+            .strip_prefix("0b")
+            .or_else(|| cleaned.strip_prefix("0B"))
+        {
+            if !rest.is_empty() && rest.chars().all(|c| c == '0' || c == '1') {
+                return Ok(TomlValue::Number(cleaned));
+            }
+            return Err(self.err(format!("invalid binary number '{token}'")));
+        }
+        let looks_float = cleaned.contains('.') || cleaned.contains('e') || cleaned.contains('E');
+        if looks_float {
+            if cleaned.parse::<f64>().is_ok() {
+                return Ok(TomlValue::Number(cleaned));
+            }
+            return Err(self.err(format!("invalid float '{token}'")));
+        }
+        if cleaned.parse::<i64>().is_ok() || cleaned.parse::<u64>().is_ok() {
+            return Ok(TomlValue::Number(cleaned));
+        }
+        if token.chars().all(|c| {
+            c.is_ascii_digit() || matches!(c, '-' | ':' | '.' | 'T' | 't' | 'Z' | 'z' | '+')
+        }) && token.chars().any(|c| c.is_ascii_digit())
+            && (token.contains('-') || token.contains(':'))
+        {
+            return Ok(TomlValue::Other(token.to_string()));
+        }
+        Err(self.err(format!("invalid value '{token}'")))
+    }
+
+    fn parse_value(&mut self) -> Result<TomlValue> {
+        self.skip_inline_ws();
+        let b = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| self.err("expected value"))?;
+        match b {
+            b'"' => {
+                if self.bytes[self.pos..].starts_with(b"\"\"\"") {
+                    Ok(TomlValue::String(self.parse_basic_string(true)?))
+                } else {
+                    Ok(TomlValue::String(self.parse_basic_string(false)?))
+                }
+            }
+            b'\'' => {
+                if self.bytes[self.pos..].starts_with(b"'''") {
+                    Ok(TomlValue::String(self.parse_literal_string(true)?))
+                } else {
+                    Ok(TomlValue::String(self.parse_literal_string(false)?))
+                }
+            }
+            b'[' => self.parse_array(),
+            b'{' => self.parse_inline_table(),
+            b't' => {
+                self.expect_word("true")?;
+                Ok(TomlValue::Bool(true))
+            }
+            b'f' => {
+                self.expect_word("false")?;
+                Ok(TomlValue::Bool(false))
+            }
+            _ if b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'i' | b'n') => {
+                self.parse_number_or_date()
+            }
+            _ => Err(self.err(format!("unexpected value starting with '{}'", b as char))),
+        }
+    }
+}
+
+fn parse_toml_document(text: &str) -> Result<Vec<TomlStmt>> {
+    let mut parser = TomlParser {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let mut stmts = Vec::new();
+    let mut current_table: Vec<String> = Vec::new();
+    let mut current_table_id = String::new();
+    let mut seen_tables: BTreeMap<String, bool> = BTreeMap::new();
+    let mut array_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen_keys: BTreeMap<(String, String), bool> = BTreeMap::new();
+    loop {
+        parser.skip_trivia_all()?;
+        if parser.pos >= parser.bytes.len() {
+            break;
+        }
+        let line_start = line_start_of(text, parser.pos);
+        if parser.bytes[parser.pos] == b'[' {
+            let array = parser.pos + 1 < parser.bytes.len() && parser.bytes[parser.pos + 1] == b'[';
+            parser.pos += if array { 2 } else { 1 };
+            parser.skip_inline_ws();
+            let path = parser.parse_key_path()?;
+            parser.skip_inline_ws();
+            if array {
+                if parser.bytes.get(parser.pos) != Some(&b']')
+                    || parser.bytes.get(parser.pos + 1) != Some(&b']')
+                {
+                    return Err(parser.err("expected ']]' to close array-of-tables header"));
+                }
+                parser.pos += 2;
+            } else {
+                if parser.bytes.get(parser.pos) != Some(&b']') {
+                    return Err(parser.err("expected ']' to close table header"));
+                }
+                parser.pos += 1;
+            }
+            parser.skip_inline_ws();
+            parser.skip_comment_to_eol();
+            if parser.bytes.get(parser.pos) == Some(&b'\r') {
+                parser.pos += 1;
+            }
+            let end = if parser.pos < parser.bytes.len() {
+                if parser.bytes[parser.pos] == b'\n' {
+                    parser.pos += 1;
+                    parser.pos
+                } else {
+                    return Err(parser.err("unexpected characters after table header"));
+                }
+            } else {
+                parser.pos
+            };
+            if !array {
+                let key = path.join("\u{1}");
+                if seen_tables.contains_key(&key) {
+                    return Err(CortexError::Config(format!(
+                        "malformed TOML: table '{}' is defined more than once",
+                        path.join(".")
+                    )));
+                }
+                seen_tables.insert(key, true);
+            }
+            if array {
+                let base = path.join("\u{1}");
+                let count = array_counts.entry(base.clone()).or_insert(0);
+                *count += 1;
+                current_table_id = format!("{base}\u{1}#{count}");
+            } else {
+                current_table_id = path.join("\u{1}");
+            }
+            current_table = path.clone();
+            stmts.push(TomlStmt {
+                line_start,
+                stmt_end: end,
+                kind: TomlStmtKind::Table { path, array },
+            });
+        } else {
+            let key = parser.parse_key_path()?;
+            parser.skip_inline_ws();
+            if parser.bytes.get(parser.pos) != Some(&b'=') {
+                return Err(parser.err("expected '=' after key"));
+            }
+            parser.pos += 1;
+            parser.skip_inline_ws();
+            let value = parser.parse_value()?;
+            parser.skip_inline_ws();
+            parser.skip_comment_to_eol();
+            if parser.bytes.get(parser.pos) == Some(&b'\r') {
+                parser.pos += 1;
+            }
+            let end = if parser.pos < parser.bytes.len() {
+                if parser.bytes[parser.pos] == b'\n' {
+                    parser.pos += 1;
+                    parser.pos
+                } else {
+                    return Err(parser.err("unexpected characters after value"));
+                }
+            } else {
+                parser.pos
+            };
+            let key_id = key.join(".");
+            if seen_keys
+                .insert((current_table_id.clone(), key_id.clone()), true)
+                .is_some()
+            {
+                return Err(CortexError::Config(format!(
+                    "malformed TOML: duplicate key '{key_id}'"
+                )));
+            }
+            stmts.push(TomlStmt {
+                line_start,
+                stmt_end: end,
+                kind: TomlStmtKind::KeyVal {
+                    table: current_table.clone(),
+                    key,
+                    value,
+                },
+            });
+        }
+    }
+    Ok(stmts)
+}
+
+fn desired_codex_values(paths: &IntegrationPaths) -> BTreeMap<String, TomlValue> {
+    let vector = paths.mcp_command_vector();
+    let mut map = BTreeMap::new();
+    map.insert(
+        "command".into(),
+        TomlValue::String(vector.first().cloned().unwrap_or_default()),
+    );
+    map.insert(
+        "args".into(),
+        TomlValue::Array(
+            vector
+                .iter()
+                .skip(1)
+                .cloned()
+                .map(TomlValue::String)
+                .collect(),
+        ),
+    );
+    if let Some(home) = &paths.cortex_home_env {
+        let mut env = BTreeMap::new();
+        env.insert("CORTEX_HOME".into(), TomlValue::String(home.clone()));
+        map.insert("env".into(), TomlValue::InlineTable(env));
+    }
+    map
+}
+
+fn validate_codex_conflicts(stmts: &[TomlStmt]) -> Result<()> {
+    for stmt in stmts {
+        match &stmt.kind {
+            TomlStmtKind::Table { path, array } => {
+                if *array
+                    && path.first().map(|s| s == "mcp_servers").unwrap_or(false)
+                    && (path.len() == 1 || path.get(1).map(|s| s == "cortex").unwrap_or(false))
+                {
+                    return Err(CortexError::Config(
+                        "Codex config defines 'mcp_servers' as an array of tables; refusing to merge [mcp_servers.cortex] — fix it manually".into(),
+                    ));
+                }
+            }
+            TomlStmtKind::KeyVal { table, key, .. } => {
+                if table.is_empty() && key.first().map(|s| s == "mcp_servers").unwrap_or(false) {
+                    return Err(CortexError::Config(
+                        "'mcp_servers' in Codex config must be a table, not a key; fix it manually before applying Cortex"
+                            .into(),
+                    ));
+                }
+                if table.len() == 1
+                    && table[0] == "mcp_servers"
+                    && key.first().map(|s| s == "cortex").unwrap_or(false)
+                {
+                    return Err(CortexError::Config(
+                        "'mcp_servers.cortex' in Codex config is defined as a key under [mcp_servers]; remove it (or use a [mcp_servers.cortex] table) before applying Cortex"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_codex_cortex_table(path: &[String]) -> bool {
+    path.len() >= 2 && path[0] == "mcp_servers" && path[1] == "cortex"
+}
+
+fn codex_cortex_exists(stmts: &[TomlStmt]) -> bool {
+    stmts
+        .iter()
+        .any(|s| matches!(&s.kind, TomlStmtKind::Table { path, .. } if is_codex_cortex_table(path)))
+}
+
+fn codex_existing_matches(stmts: &[TomlStmt], expected: &BTreeMap<String, TomlValue>) -> bool {
+    let mut values = BTreeMap::new();
+    let mut main_header = false;
+    let mut subtables = false;
+    for stmt in stmts {
+        match &stmt.kind {
+            TomlStmtKind::Table { path, array } => {
+                if path.len() == 2 && path[0] == "mcp_servers" && path[1] == "cortex" && !*array {
+                    main_header = true;
+                } else if path.len() > 2 && is_codex_cortex_table(path) {
+                    subtables = true;
+                }
+            }
+            TomlStmtKind::KeyVal {
+                table, key, value, ..
+            } => {
+                if table.len() == 2 && table[0] == "mcp_servers" && table[1] == "cortex" {
+                    let joined = key.join(".");
+                    if values.insert(joined, value.clone()).is_some() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    main_header && !subtables && values == *expected
+}
+
+fn render_codex_cortex_block(paths: &IntegrationPaths) -> String {
+    let vector = paths.mcp_command_vector();
+    let mut out = String::new();
+    out.push_str("[mcp_servers.cortex]\n");
+    out.push_str(&format!(
+        "command = {}\n",
+        toml_basic_string(vector.first().map(String::as_str).unwrap_or("cortex"))
+    ));
+    let args = vector
+        .iter()
+        .skip(1)
+        .map(|a| toml_basic_string(a))
+        .collect::<Vec<_>>()
+        .join(", ");
+    out.push_str(&format!("args = [{args}]\n"));
+    if let Some(home) = &paths.cortex_home_env {
+        out.push_str(&format!(
+            "env = {{ CORTEX_HOME = {} }}\n",
+            toml_basic_string(home)
+        ));
+    }
+    out
+}
+
+fn merge_codex_config(existing: &str, paths: &IntegrationPaths) -> Result<(String, bool)> {
+    let stmts = parse_toml_document(existing)
+        .map_err(|e| CortexError::Config(format!("cannot parse Codex config as TOML: {e}")))?;
+    validate_codex_conflicts(&stmts)?;
+    let expected = desired_codex_values(paths);
+    let has_cortex = codex_cortex_exists(&stmts);
+    if has_cortex && codex_existing_matches(&stmts, &expected) {
+        return Ok((existing.to_string(), false));
+    }
+    let block = render_codex_cortex_block(paths);
+    let out = if !has_cortex {
+        if existing.trim().is_empty() {
+            block
+        } else {
+            let mut s = existing.to_string();
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            if !s.ends_with("\n\n") {
+                s.push('\n');
+            }
+            s.push_str(&block);
+            s
+        }
+    } else {
+        let mut sections: Vec<(usize, usize)> = Vec::new();
+        for (i, stmt) in stmts.iter().enumerate() {
+            if let TomlStmtKind::Table { path, .. } = &stmt.kind
+                && is_codex_cortex_table(path)
+            {
+                let start = stmt.line_start;
+                let mut end = stmt.stmt_end;
+                for later in &stmts[i + 1..] {
+                    match &later.kind {
+                        TomlStmtKind::Table { .. } => break,
+                        TomlStmtKind::KeyVal { .. } => end = later.stmt_end,
+                    }
+                }
+                sections.push((start, end));
+            }
+        }
+        sections.sort_by_key(|s| s.0);
+        let mut edits = Vec::new();
+        for (idx, (start, end)) in sections.iter().enumerate() {
+            let replacement = if idx == 0 {
+                block.clone()
+            } else {
+                String::new()
+            };
+            edits.push((*start, *end, replacement));
+        }
+        apply_text_edits(existing, edits)
+    };
+    let check = parse_toml_document(&out)?;
+    validate_codex_conflicts(&check)?;
+    if !codex_existing_matches(&check, &expected) {
+        return Err(CortexError::Config(
+            "internal error: merged Codex config is missing [mcp_servers.cortex]".into(),
+        ));
+    }
+    Ok((out, true))
+}
+
+fn remove_codex_cortex(existing: &str) -> Result<(String, bool)> {
+    let stmts = parse_toml_document(existing)
+        .map_err(|e| CortexError::Config(format!("cannot parse Codex config as TOML: {e}")))?;
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for (i, stmt) in stmts.iter().enumerate() {
+        if let TomlStmtKind::Table { path, .. } = &stmt.kind
+            && is_codex_cortex_table(path)
+        {
+            let start = stmt.line_start;
+            let mut end = stmt.stmt_end;
+            for later in &stmts[i + 1..] {
+                match &later.kind {
+                    TomlStmtKind::Table { .. } => break,
+                    TomlStmtKind::KeyVal { .. } => end = later.stmt_end,
+                }
+            }
+            edits.push((start, end, String::new()));
+        }
+    }
+    if edits.is_empty() {
+        return Ok((existing.to_string(), false));
+    }
+    let out = apply_text_edits(existing, edits);
+    let out = if out.trim().is_empty() {
+        String::new()
+    } else {
+        out
+    };
+    if !out.trim().is_empty() {
+        parse_toml_document(&out)?;
+    }
+    Ok((out, true))
+}
+
+fn codex_configured(text: &str, paths: &IntegrationPaths) -> bool {
+    let Ok(stmts) = parse_toml_document(text) else {
+        return false;
+    };
+    if validate_codex_conflicts(&stmts).is_err() {
+        return false;
+    }
+    codex_existing_matches(&stmts, &desired_codex_values(paths))
+}
+
 fn opencode_status(paths: &IntegrationPaths) -> (IntegrationInfo, Option<String>) {
     let config_path = paths.opencode_config();
     let exists = config_path.exists();
@@ -678,60 +2220,17 @@ fn powershell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
+fn build_claude_commands(paths: &IntegrationPaths) -> (String, String) {
     let command = paths.command.as_str();
     let command_vector = paths.mcp_command_vector();
-    let args_rest: Vec<String> = command_vector.iter().skip(1).cloned().collect();
     let cli_invocation = shell_join(&command_vector);
     let env_prefix = paths
         .cortex_home_env
         .as_deref()
         .map(|h| format!("CORTEX_HOME={h} "))
         .unwrap_or_default();
-
-    // Claude Code
-    let claude_cfg = paths.home.join(".claude.json");
-    let claude_dir = paths.home.join(".claude");
-    let claude_skill = claude_dir
-        .join("skills")
-        .join(CORTEX_SKILL_NAME)
-        .join("SKILL.md");
-    let claude_configured = read_optional(&claude_cfg)
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .map(|v| v.pointer("/mcpServers/cortex").is_some())
-        .unwrap_or(false);
-
-    // Cursor
-    let cursor_cfg = paths.home.join(".cursor").join("mcp.json");
-    let cursor_configured = read_optional(&cursor_cfg)
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .map(|v| v.pointer("/mcpServers/cortex").is_some())
-        .unwrap_or(false);
-
-    // Codex
-    let codex_cfg = paths.home.join(".codex").join("config.toml");
-    let codex_dir = paths.home.join(".codex");
-    let codex_configured = read_optional(&codex_cfg)
-        .map(|t| t.contains("[mcp_servers.cortex]"))
-        .unwrap_or(false);
-
-    let claude_snippet = serde_json::to_string_pretty(&json!({
-        "mcpServers": {
-            "cortex": { "command": command, "args": args_rest }
-        }
-    }))
-    .unwrap_or_default();
-    let cursor_snippet = claude_snippet.clone();
-    let codex_args = args_rest
-        .iter()
-        .map(|a| toml_basic_string(a))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let codex_snippet = format!(
-        "[mcp_servers.cortex]\ncommand = {}\nargs = [{codex_args}]\n",
-        toml_basic_string(command)
-    );
-    let (claude_cmd, claude_skill_cmd) = if cfg!(windows) {
+    let claude_skill = paths.claude_skill_path();
+    if cfg!(windows) {
         let env_prefix = paths
             .cortex_home_env
             .as_deref()
@@ -767,7 +2266,68 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
                 .unwrap_or_default()
         );
         (claude_cmd, claude_skill_cmd)
+    }
+}
+
+fn json_mcp_snippet(paths: &IntegrationPaths) -> String {
+    serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "cortex": paths.stdio_mcp_entry()
+        }
+    }))
+    .unwrap_or_default()
+}
+
+fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
+    // Claude Code
+    let claude_cfg = paths.claude_config();
+    let claude_dir = paths.home.join(".claude");
+    let claude_skill = paths.claude_skill_path();
+    let claude_entry = paths.stdio_mcp_entry();
+    let claude_configured = if claude_cfg.exists() {
+        read_optional(&claude_cfg)
+            .map(|t| {
+                merge_jsonc_mcp_entry(
+                    &t,
+                    "mcpServers",
+                    MCP_SERVER_NAME,
+                    &claude_entry,
+                    "Claude Code",
+                )
+                .map(|(_, changed)| !changed)
+                .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    } else {
+        false
     };
+
+    // Cursor
+    let cursor_cfg = paths.cursor_config();
+    let cursor_entry = paths.stdio_mcp_entry();
+    let cursor_configured = if cursor_cfg.exists() {
+        read_optional(&cursor_cfg)
+            .map(|t| {
+                merge_jsonc_mcp_entry(&t, "mcpServers", MCP_SERVER_NAME, &cursor_entry, "Cursor")
+                    .map(|(_, changed)| !changed)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    // Codex
+    let codex_cfg = paths.codex_config();
+    let codex_dir = paths.home.join(".codex");
+    let codex_configured = read_optional(&codex_cfg)
+        .map(|t| codex_configured(&t, paths))
+        .unwrap_or(false);
+
+    let claude_snippet = json_mcp_snippet(paths);
+    let cursor_snippet = claude_snippet.clone();
+    let codex_snippet = render_codex_cortex_block(paths);
+    let (claude_cmd, claude_skill_cmd) = build_claude_commands(paths);
 
     vec![
         IntegrationInfo {
@@ -779,9 +2339,11 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
             configured: claude_configured,
             skill_path: Some(claude_skill.display().to_string()),
             skill_installed: claude_skill.exists(),
-            can_apply: false,
+            can_apply: true,
             instructions: format!(
-                "Run the command below, then install the skill if you want the Cortex protocol: {claude_skill_cmd}"
+                "One-click apply writes mcpServers.cortex to {} and installs the bundled skill at {}. Manual alternative: run the command below, then create the skill directory if desired: {claude_skill_cmd}",
+                claude_cfg.display(),
+                claude_skill.display()
             ),
             snippet: claude_cmd.clone(),
             preview: Some("Command (global scope):".into()),
@@ -799,14 +2361,17 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
             configured: cursor_configured,
             skill_path: None,
             skill_installed: false,
-            can_apply: false,
+            can_apply: true,
             instructions: format!(
-                "Add the `cortex` entry under mcpServers in {} (or merge the snippet). Cursor will start `cortex mcp` in the project workspace.",
+                "One-click apply merges the `cortex` entry under mcpServers in {}. Cursor will start `cortex mcp` in the project workspace.",
                 cursor_cfg.display()
             ),
             snippet: cursor_snippet,
             preview: Some("MCP config:".into()),
-            apply_hint: None,
+            apply_hint: Some(format!(
+                "One-click apply writes mcpServers.cortex to {} with a backup.",
+                cursor_cfg.display()
+            )),
         },
         IntegrationInfo {
             target: "codex".into(),
@@ -817,14 +2382,17 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
             configured: codex_configured,
             skill_path: None,
             skill_installed: false,
-            can_apply: false,
+            can_apply: true,
             instructions: format!(
-                "Append the TOML snippet to {} (Codex supports stdio MCP servers).",
+                "One-click apply merges [mcp_servers.cortex] into {} (Codex supports stdio MCP servers).",
                 codex_cfg.display()
             ),
             snippet: codex_snippet,
             preview: Some("TOML config:".into()),
-            apply_hint: None,
+            apply_hint: Some(format!(
+                "One-click apply writes [mcp_servers.cortex] to {} with a backup.",
+                codex_cfg.display()
+            )),
         },
     ]
 }
@@ -840,6 +2408,7 @@ pub fn integration_preview(paths: &IntegrationPaths, target: &str) -> Result<Int
     match normalize_target(target)?.as_str() {
         "opencode" => {
             let config_path = paths.opencode_config();
+            refuse_symlink_path(&config_path, "read")?;
             let exists = config_path.exists();
             let before = if exists {
                 fs::read_to_string(&config_path).map_err(|e| {
@@ -905,26 +2474,10 @@ pub fn integration_preview(paths: &IntegrationPaths, target: &str) -> Result<Int
                 backup_will_be_created: exists && changed,
             })
         }
-        other => {
-            let infos = integration_infos(paths);
-            let info = infos
-                .into_iter()
-                .find(|i| i.target == other)
-                .ok_or_else(|| CortexError::NotFound(format!("integration {other}")))?;
-            Ok(IntegrationPreview {
-                target: info.target,
-                config_path: info.config_path,
-                config_exists: info.config_exists,
-                already_configured: info.configured,
-                skill_path: info.skill_path,
-                skill_installed: info.skill_installed,
-                snippet: info.snippet,
-                diff_summary: vec![info.instructions],
-                resulting_config: None,
-                diff_preview: info.apply_hint,
-                backup_will_be_created: false,
-            })
-        }
+        "claude-code" => preview_json_host_target(paths, "claude-code", "Claude Code"),
+        "cursor" => preview_json_host_target(paths, "cursor", "Cursor"),
+        "codex" => preview_codex_target(paths),
+        other => Err(CortexError::NotFound(format!("integration {other}"))),
     }
 }
 
@@ -940,7 +2493,7 @@ fn normalize_target(target: &str) -> Result<String> {
     }
 }
 
-pub(crate) struct DirLock {
+pub struct DirLock {
     path: PathBuf,
 }
 
@@ -950,7 +2503,7 @@ impl Drop for DirLock {
     }
 }
 
-pub(crate) fn acquire_lock(dir: &Path) -> Result<DirLock> {
+pub fn acquire_lock(dir: &Path) -> Result<DirLock> {
     fs::create_dir_all(dir)?;
     let path = dir.join(".cortex-integrate.lock");
     for attempt in 0..2 {
@@ -989,7 +2542,7 @@ pub(crate) fn acquire_lock(dir: &Path) -> Result<DirLock> {
     Err(CortexError::Config("could not acquire config lock".into()))
 }
 
-pub(crate) fn refuse_symlink_target(path: &Path, action: &str) -> Result<()> {
+pub fn refuse_symlink_target(path: &Path, action: &str) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
@@ -1003,7 +2556,7 @@ pub(crate) fn refuse_symlink_target(path: &Path, action: &str) -> Result<()> {
 
 /// Write a file atomically with 0600 permissions on Unix (from the first byte,
 /// so there is no world-readable window on the temp file).
-pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| CortexError::Config("invalid target path".into()))?;
@@ -1011,7 +2564,7 @@ pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     crate::config::atomic_replace(path, contents, Some(0o600))
 }
 
-pub(crate) fn unique_backup_path(config_path: &Path) -> PathBuf {
+pub fn unique_backup_path(config_path: &Path) -> PathBuf {
     let stamp = now_iso().replace([':', '-', 'T', 'Z'], "").replace('.', "");
     let stamp = &stamp[..stamp.len().min(14)];
     let ext = config_path
@@ -1174,41 +2727,482 @@ pub fn run_mcp_self_test(paths: &IntegrationPaths) -> SelfTestReport {
     }
 }
 
-/// Apply an integration. Currently auto-apply is implemented for OpenCode:
-/// writes a timestamped backup when the config changes, updates only
-/// `mcp.servers.cortex` via CST (never overwriting an existing cortex entry),
-/// refuses symlink targets and installs the bundled skill atomically.
-/// Other targets return instructions only.
+fn refuse_symlink_path(path: &Path, action: &str) -> Result<()> {
+    refuse_symlink_target(path, action)?;
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                return Err(CortexError::security(format!(
+                    "refusing to {action} path through symlinked directory: {}",
+                    dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                break;
+            }
+        }
+        current = dir.parent();
+    }
+    Ok(())
+}
+
+fn write_host_config_update(
+    config_path: &Path,
+    before: &str,
+    after: &str,
+    exists: bool,
+    config_changed: bool,
+) -> Result<Option<PathBuf>> {
+    let mut backup = None;
+    if exists && config_changed {
+        let bak = unique_backup_path(config_path);
+        write_private_atomic(&bak, before.as_bytes())?;
+        backup = Some(bak);
+    }
+    if config_changed {
+        write_private_atomic(config_path, after.as_bytes())?;
+    }
+    Ok(backup)
+}
+
+fn apply_bundled_skill_if_needed(skill_path: &Path) -> Result<bool> {
+    refuse_symlink_path(skill_path, "write")?;
+    let current = read_optional(skill_path)
+        .map(|s| s == SKILL_MD)
+        .unwrap_or(false);
+    if current {
+        return Ok(false);
+    }
+    write_private_atomic(skill_path, SKILL_MD.as_bytes())?;
+    Ok(true)
+}
+
+fn revoke_bundled_skill(skill_path: &Path) -> Result<(bool, bool)> {
+    refuse_symlink_path(skill_path, "remove")?;
+    if !skill_path.exists() {
+        return Ok((false, false));
+    }
+    match fs::read_to_string(skill_path) {
+        Ok(content) if content == SKILL_MD => {
+            fs::remove_file(skill_path)?;
+            Ok((true, false))
+        }
+        _ => Ok((false, true)),
+    }
+}
+
+fn host_json_merge(before: &str, label: &str, entry: &serde_json::Value) -> Result<(String, bool)> {
+    merge_jsonc_mcp_entry(before, "mcpServers", MCP_SERVER_NAME, entry, label)
+}
+
+fn host_json_entry_existed(before: &str, label: &str) -> Result<bool> {
+    Ok(jsonc_mcp_entry_value(before, "mcpServers", MCP_SERVER_NAME, label)?.is_some())
+}
+
+fn preview_json_host_target(
+    paths: &IntegrationPaths,
+    target: &str,
+    label: &str,
+) -> Result<IntegrationPreview> {
+    let config_path = match target {
+        "claude-code" => paths.claude_config(),
+        "cursor" => paths.cursor_config(),
+        _ => {
+            return Err(CortexError::invalid(format!(
+                "not a JSON host target: {target}"
+            )));
+        }
+    };
+    refuse_symlink_path(&config_path, "read")?;
+    let exists = config_path.exists();
+    let before = if exists {
+        fs::read_to_string(&config_path).map_err(|e| {
+            CortexError::Config(format!("cannot read {}: {e}", config_path.display()))
+        })?
+    } else {
+        "{\n}\n".to_string()
+    };
+    let entry = paths.stdio_mcp_entry();
+    let existed_entry = if exists {
+        host_json_entry_existed(&before, label)?
+    } else {
+        false
+    };
+    let (after, changed) = host_json_merge(&before, label, &entry)?;
+    let already_configured = exists && !changed;
+    let skill_path = match target {
+        "claude-code" => Some(paths.claude_skill_path()),
+        _ => None,
+    };
+    let skill_installed = skill_path.as_ref().map(|p| p.exists()).unwrap_or(false);
+    let skill_current = skill_path
+        .as_ref()
+        .and_then(|p| read_optional(p))
+        .map(|s| s == SKILL_MD)
+        .unwrap_or(false);
+    let mut diff_summary = Vec::new();
+    if let Some(root) = &paths.project_root {
+        diff_summary.push(format!(
+            "Bind MCP server to project {} with --project-dir (absolute binary {})",
+            root.display(),
+            paths.command
+        ));
+    }
+    diff_summary.extend(integration_warnings(paths));
+    if !exists {
+        diff_summary.push(format!("Create {}", config_path.display()));
+    }
+    if changed {
+        if exists && existed_entry {
+            diff_summary.push(format!(
+                "Update mcpServers.cortex in {}",
+                config_path.display()
+            ));
+        } else {
+            diff_summary.push(format!(
+                "Add mcpServers.cortex to {}",
+                config_path.display()
+            ));
+        }
+    } else {
+        diff_summary.push(format!(
+            "mcpServers.cortex already present and up to date in {} (left untouched)",
+            config_path.display()
+        ));
+    }
+    if let Some(sp) = &skill_path {
+        if skill_current {
+            diff_summary.push(format!(
+                "cortex skill already up to date at {}",
+                sp.display()
+            ));
+        } else if skill_installed {
+            diff_summary.push(format!("Refresh cortex skill at {}", sp.display()));
+        } else {
+            diff_summary.push(format!("Install cortex skill at {}", sp.display()));
+        }
+    }
+    let diff_preview = if exists {
+        Some(make_diff_preview(&before, &after, 60))
+    } else {
+        Some(format!("+ {}", after.replace('\n', "\n+ ")))
+    };
+    let snippet = match target {
+        "claude-code" => build_claude_commands(paths).0,
+        _ => json_mcp_snippet(paths),
+    };
+    Ok(IntegrationPreview {
+        target: target.into(),
+        config_path: config_path.display().to_string(),
+        config_exists: exists,
+        already_configured,
+        skill_path: skill_path.as_ref().map(|p| p.display().to_string()),
+        skill_installed,
+        snippet,
+        diff_summary,
+        resulting_config: None,
+        diff_preview,
+        backup_will_be_created: exists && changed,
+    })
+}
+
+fn preview_codex_target(paths: &IntegrationPaths) -> Result<IntegrationPreview> {
+    let config_path = paths.codex_config();
+    refuse_symlink_path(&config_path, "read")?;
+    let exists = config_path.exists();
+    let before = if exists {
+        fs::read_to_string(&config_path).map_err(|e| {
+            CortexError::Config(format!("cannot read {}: {e}", config_path.display()))
+        })?
+    } else {
+        String::new()
+    };
+    let existed_entry = if exists {
+        parse_toml_document(&before)
+            .map(|stmts| codex_cortex_exists(&stmts))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let (after, changed) = merge_codex_config(&before, paths)?;
+    let already_configured = exists && !changed;
+    let mut diff_summary = Vec::new();
+    if let Some(root) = &paths.project_root {
+        diff_summary.push(format!(
+            "Bind MCP server to project {} with --project-dir (absolute binary {})",
+            root.display(),
+            paths.command
+        ));
+    }
+    diff_summary.extend(integration_warnings(paths));
+    if !exists {
+        diff_summary.push(format!("Create {}", config_path.display()));
+    }
+    if changed {
+        if exists && existed_entry {
+            diff_summary.push(format!(
+                "Update [mcp_servers.cortex] in {}",
+                config_path.display()
+            ));
+        } else {
+            diff_summary.push(format!(
+                "Add [mcp_servers.cortex] to {}",
+                config_path.display()
+            ));
+        }
+    } else {
+        diff_summary.push(format!(
+            "[mcp_servers.cortex] already present and up to date in {} (left untouched)",
+            config_path.display()
+        ));
+    }
+    let diff_preview = if exists {
+        Some(make_diff_preview(&before, &after, 60))
+    } else {
+        Some(format!("+ {}", after.replace('\n', "\n+ ")))
+    };
+    Ok(IntegrationPreview {
+        target: "codex".into(),
+        config_path: config_path.display().to_string(),
+        config_exists: exists,
+        already_configured,
+        skill_path: None,
+        skill_installed: false,
+        snippet: render_codex_cortex_block(paths),
+        diff_summary,
+        resulting_config: None,
+        diff_preview,
+        backup_will_be_created: exists && changed,
+    })
+}
+
+fn apply_json_host_target(
+    paths: &IntegrationPaths,
+    target: &str,
+    label: &str,
+) -> Result<ApplyOutcome> {
+    let config_path = match target {
+        "claude-code" => paths.claude_config(),
+        "cursor" => paths.cursor_config(),
+        _ => {
+            return Err(CortexError::invalid(format!(
+                "not a JSON host target: {target}"
+            )));
+        }
+    };
+    let skill_path = match target {
+        "claude-code" => Some(paths.claude_skill_path()),
+        _ => None,
+    };
+    refuse_symlink_path(&config_path, "edit")?;
+    if let Some(sp) = &skill_path {
+        refuse_symlink_path(sp, "write")?;
+    }
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
+    fs::create_dir_all(parent)?;
+    let _lock = acquire_lock(parent)?;
+
+    let exists = config_path.exists();
+    let before = if exists {
+        fs::read_to_string(&config_path).map_err(|e| {
+            CortexError::Config(format!("cannot read {}: {e}", config_path.display()))
+        })?
+    } else {
+        "{\n}\n".to_string()
+    };
+    let entry = paths.stdio_mcp_entry();
+    let existed_entry = if exists {
+        host_json_entry_existed(&before, label)?
+    } else {
+        false
+    };
+    let (after, merge_changed) = host_json_merge(&before, label, &entry)?;
+    let config_changed = merge_changed || !exists;
+    let backup_path =
+        write_host_config_update(&config_path, &before, &after, exists, config_changed)?;
+
+    let mut skill_written = false;
+    if let Some(sp) = &skill_path {
+        skill_written = apply_bundled_skill_if_needed(sp)?;
+    }
+
+    let mut diff_summary = Vec::new();
+    if let Some(root) = &paths.project_root {
+        diff_summary.push(format!(
+            "Bound MCP server to project {} via --project-dir",
+            root.display()
+        ));
+    }
+    diff_summary.extend(integration_warnings(paths));
+    diff_summary.push(if !exists {
+        format!("Created {}", config_path.display())
+    } else if config_changed {
+        if existed_entry {
+            format!("Updated mcpServers.cortex in {}", config_path.display())
+        } else {
+            format!("Added mcpServers.cortex to {}", config_path.display())
+        }
+    } else {
+        format!(
+            "No MCP config changes needed in {} (existing entry already up to date)",
+            config_path.display()
+        )
+    });
+    if let Some(sp) = &skill_path {
+        diff_summary.push(if skill_written {
+            format!("Skill written to {}", sp.display())
+        } else {
+            format!("Skill already up to date at {}", sp.display())
+        });
+    }
+    let self_test = run_mcp_self_test(paths);
+    diff_summary.push(if self_test.ok {
+        format!(
+            "MCP self-test ok: initialize + tools/list returned {} tool(s) using {}",
+            self_test.tools,
+            self_test.command.join(" ")
+        )
+    } else {
+        format!(
+            "warning: MCP self-test failed: {}",
+            self_test.error.as_deref().unwrap_or("unknown error")
+        )
+    });
+    let any_change = config_changed || skill_written;
+    let restart_hint = if target == "claude-code" {
+        "Restart Claude Code or start a new session to load the MCP server and skill."
+    } else {
+        "Restart Cursor or reload the MCP server to pick up the change."
+    };
+    Ok(ApplyOutcome {
+        target: target.into(),
+        applied: true,
+        config_path: config_path.display().to_string(),
+        backup_path: backup_path.map(|p| p.display().to_string()),
+        skill_path: skill_path.as_ref().map(|p| p.display().to_string()),
+        message: if any_change {
+            format!("{label} connected to Cortex. {restart_hint}")
+        } else {
+            format!("{label} is already connected to Cortex; no changes were needed.")
+        },
+        changed: any_change,
+        diff_summary,
+        self_test: Some(self_test),
+        plugin: None,
+    })
+}
+
+fn apply_codex_host_target(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
+    let config_path = paths.codex_config();
+    refuse_symlink_path(&config_path, "edit")?;
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
+    fs::create_dir_all(parent)?;
+    let _lock = acquire_lock(parent)?;
+
+    let exists = config_path.exists();
+    let before = if exists {
+        fs::read_to_string(&config_path).map_err(|e| {
+            CortexError::Config(format!("cannot read {}: {e}", config_path.display()))
+        })?
+    } else {
+        String::new()
+    };
+    let existed_entry = if exists {
+        parse_toml_document(&before)
+            .map(|stmts| codex_cortex_exists(&stmts))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let (after, merge_changed) = merge_codex_config(&before, paths)?;
+    let config_changed = merge_changed || !exists;
+    let backup_path =
+        write_host_config_update(&config_path, &before, &after, exists, config_changed)?;
+
+    let mut diff_summary = Vec::new();
+    if let Some(root) = &paths.project_root {
+        diff_summary.push(format!(
+            "Bound MCP server to project {} via --project-dir",
+            root.display()
+        ));
+    }
+    diff_summary.extend(integration_warnings(paths));
+    diff_summary.push(if !exists {
+        format!("Created {}", config_path.display())
+    } else if config_changed {
+        if existed_entry {
+            format!("Updated [mcp_servers.cortex] in {}", config_path.display())
+        } else {
+            format!("Added [mcp_servers.cortex] to {}", config_path.display())
+        }
+    } else {
+        format!(
+            "No MCP config changes needed in {} (existing entry already up to date)",
+            config_path.display()
+        )
+    });
+    let self_test = run_mcp_self_test(paths);
+    diff_summary.push(if self_test.ok {
+        format!(
+            "MCP self-test ok: initialize + tools/list returned {} tool(s) using {}",
+            self_test.tools,
+            self_test.command.join(" ")
+        )
+    } else {
+        format!(
+            "warning: MCP self-test failed: {}",
+            self_test.error.as_deref().unwrap_or("unknown error")
+        )
+    });
+    Ok(ApplyOutcome {
+        target: "codex".into(),
+        applied: true,
+        config_path: config_path.display().to_string(),
+        backup_path: backup_path.map(|p| p.display().to_string()),
+        skill_path: None,
+        message: if config_changed {
+            "Codex connected to Cortex. Restart Codex or start a new session to load the MCP server.".into()
+        } else {
+            "Codex is already connected to Cortex; no changes were needed.".into()
+        },
+        changed: config_changed,
+        diff_summary,
+        self_test: Some(self_test),
+        plugin: None,
+    })
+}
+
+/// Apply an integration. Auto-apply is implemented for OpenCode, Claude Code,
+/// Cursor and Codex: writes a timestamped backup when the config changes,
+/// updates only the Cortex entry/table while preserving comments and unrelated
+/// content, refuses symlink targets and installs the bundled skill where the
+/// host supports it.
 pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<ApplyOutcome> {
     if let Some(err) = &paths.command_error {
         // Never persist an MCP command that failed validation.
         return Err(CortexError::security(err.clone()));
     }
     let target_norm = normalize_target(target)?;
-    if target_norm != "opencode" {
-        let preview = integration_preview(paths, &target_norm)?;
-        return Ok(ApplyOutcome {
-            target: target_norm,
-            applied: false,
-            config_path: preview.config_path,
-            backup_path: None,
-            skill_path: preview.skill_path,
-            message: format!(
-                "Auto-apply is only implemented for OpenCode. Follow the shown snippet/command:\n{}",
-                preview.snippet
-            ),
-            changed: false,
-            diff_summary: vec![preview.diff_summary.join("; ")],
-            self_test: None,
-            plugin: None,
-        });
+    match target_norm.as_str() {
+        "claude-code" => return apply_json_host_target(paths, "claude-code", "Claude Code"),
+        "cursor" => return apply_json_host_target(paths, "cursor", "Cursor"),
+        "codex" => return apply_codex_host_target(paths),
+        _ => {}
     }
 
     let config_path = paths.opencode_config();
     let exists = config_path.exists();
-    refuse_symlink_target(&config_path, "edit")?;
+    refuse_symlink_path(&config_path, "edit")?;
     let skill_path = paths.opencode_skill_path();
-    refuse_symlink_target(&skill_path, "write")?;
+    refuse_symlink_path(&skill_path, "write")?;
     let parent = config_path
         .parent()
         .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
@@ -1308,9 +3302,9 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
 /// Remove the Cortex MCP entry + skill from OpenCode config (used by uninstall / tests).
 pub fn integration_revoke_opencode(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
     let config_path = paths.opencode_config();
-    refuse_symlink_target(&config_path, "edit")?;
+    refuse_symlink_path(&config_path, "edit")?;
     let skill_path = paths.opencode_skill_path();
-    refuse_symlink_target(&skill_path, "remove")?;
+    refuse_symlink_path(&skill_path, "remove")?;
     let mut changed = false;
     let mut backup: Option<PathBuf> = None;
     if config_path.exists() {
@@ -1343,25 +3337,185 @@ pub fn integration_revoke_opencode(paths: &IntegrationPaths) -> Result<ApplyOutc
             backup = Some(bak);
         }
     }
-    let mut skill_removed = false;
-    if skill_path.exists() {
-        fs::remove_file(&skill_path)?;
-        skill_removed = true;
+    let (skill_removed, skill_left) = revoke_bundled_skill(&skill_path)?;
+    let mut diff_summary = vec![format!(
+        "config changed: {changed}, skill removed: {skill_removed}"
+    )];
+    if skill_left {
+        diff_summary.push(format!(
+            "kept user-modified skill at {}",
+            skill_path.display()
+        ));
     }
+    let any_change = changed || skill_removed;
+    let message = if any_change {
+        if skill_left {
+            format!(
+                "Removed Cortex MCP entry from OpenCode (kept user-modified skill at {}).",
+                skill_path.display()
+            )
+        } else {
+            "Removed Cortex MCP entry and skill from OpenCode.".into()
+        }
+    } else if skill_left {
+        format!(
+            "Cortex is not configured in OpenCode (kept user-modified skill at {}).",
+            skill_path.display()
+        )
+    } else {
+        "Cortex is not configured in OpenCode; nothing was removed.".into()
+    };
     Ok(ApplyOutcome {
         target: "opencode".into(),
         applied: true,
         config_path: config_path.display().to_string(),
         backup_path: backup.map(|p| p.display().to_string()),
         skill_path: Some(skill_path.display().to_string()),
-        message: "Removed Cortex MCP entry and skill from OpenCode.".into(),
-        changed: changed || skill_removed,
-        diff_summary: vec![format!(
-            "config changed: {changed}, skill removed: {skill_removed}"
-        )],
+        message,
+        changed: any_change,
+        diff_summary,
         self_test: None,
         plugin: None,
     })
+}
+
+fn revoke_json_host_target(
+    paths: &IntegrationPaths,
+    target: &str,
+    label: &str,
+) -> Result<ApplyOutcome> {
+    let config_path = match target {
+        "claude-code" => paths.claude_config(),
+        "cursor" => paths.cursor_config(),
+        _ => {
+            return Err(CortexError::invalid(format!(
+                "not a JSON host target: {target}"
+            )));
+        }
+    };
+    let skill_path = match target {
+        "claude-code" => Some(paths.claude_skill_path()),
+        _ => None,
+    };
+    refuse_symlink_path(&config_path, "edit")?;
+    if let Some(sp) = &skill_path {
+        refuse_symlink_path(sp, "remove")?;
+    }
+    let mut changed = false;
+    let mut backup: Option<PathBuf> = None;
+    if config_path.exists() {
+        let parent = config_path
+            .parent()
+            .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
+        let _lock = acquire_lock(parent)?;
+        let before = fs::read_to_string(&config_path).map_err(|e| {
+            CortexError::Config(format!("cannot read {}: {e}", config_path.display()))
+        })?;
+        let (after, config_changed) =
+            remove_jsonc_mcp_entry(&before, "mcpServers", MCP_SERVER_NAME, label)?;
+        if config_changed {
+            let bak = unique_backup_path(&config_path);
+            write_private_atomic(&bak, before.as_bytes())?;
+            write_private_atomic(&config_path, after.as_bytes())?;
+            backup = Some(bak);
+            changed = true;
+        }
+    }
+    let mut skill_removed = false;
+    let mut skill_left = false;
+    if let Some(sp) = &skill_path {
+        let (removed, left) = revoke_bundled_skill(sp)?;
+        skill_removed = removed;
+        skill_left = left;
+    }
+    let mut diff_summary = vec![format!(
+        "config changed: {changed}, skill removed: {skill_removed}"
+    )];
+    if skill_left && let Some(sp) = &skill_path {
+        diff_summary.push(format!("kept user-modified skill at {}", sp.display()));
+    }
+    let any_change = changed || skill_removed;
+    let message = if any_change {
+        if skill_left && let Some(sp) = &skill_path {
+            format!(
+                "Removed Cortex MCP entry from {label} (kept user-modified skill at {}).",
+                sp.display()
+            )
+        } else {
+            format!("Removed Cortex MCP entry from {label}.")
+        }
+    } else if skill_left && let Some(sp) = &skill_path {
+        format!(
+            "Cortex is not configured in {label} (kept user-modified skill at {}).",
+            sp.display()
+        )
+    } else {
+        format!("Cortex is not configured in {label}; nothing was removed.")
+    };
+    Ok(ApplyOutcome {
+        target: target.into(),
+        applied: true,
+        config_path: config_path.display().to_string(),
+        backup_path: backup.map(|p| p.display().to_string()),
+        skill_path: skill_path.as_ref().map(|p| p.display().to_string()),
+        message,
+        changed: any_change,
+        diff_summary,
+        self_test: None,
+        plugin: None,
+    })
+}
+
+fn revoke_codex_host_target(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
+    let config_path = paths.codex_config();
+    refuse_symlink_path(&config_path, "edit")?;
+    let mut changed = false;
+    let mut backup: Option<PathBuf> = None;
+    if config_path.exists() {
+        let parent = config_path
+            .parent()
+            .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
+        let _lock = acquire_lock(parent)?;
+        let before = fs::read_to_string(&config_path).map_err(|e| {
+            CortexError::Config(format!("cannot read {}: {e}", config_path.display()))
+        })?;
+        let (after, config_changed) = remove_codex_cortex(&before)?;
+        if config_changed {
+            let bak = unique_backup_path(&config_path);
+            write_private_atomic(&bak, before.as_bytes())?;
+            write_private_atomic(&config_path, after.as_bytes())?;
+            backup = Some(bak);
+            changed = true;
+        }
+    }
+    Ok(ApplyOutcome {
+        target: "codex".into(),
+        applied: true,
+        config_path: config_path.display().to_string(),
+        backup_path: backup.map(|p| p.display().to_string()),
+        skill_path: None,
+        message: if changed {
+            "Removed Cortex MCP server from Codex CLI.".into()
+        } else {
+            "Cortex is not configured in Codex CLI; nothing was removed.".into()
+        },
+        changed,
+        diff_summary: vec![format!("config changed: {changed}")],
+        self_test: None,
+        plugin: None,
+    })
+}
+
+/// Revoke Cortex from a host integration, preserving unrelated config and
+/// comments. Removes the bundled skill only when it is still unmodified.
+pub fn integration_revoke(paths: &IntegrationPaths, target: &str) -> Result<ApplyOutcome> {
+    match normalize_target(target)?.as_str() {
+        "opencode" => integration_revoke_opencode(paths),
+        "claude-code" => revoke_json_host_target(paths, "claude-code", "Claude Code"),
+        "cursor" => revoke_json_host_target(paths, "cursor", "Cursor"),
+        "codex" => revoke_codex_host_target(paths),
+        other => Err(CortexError::NotFound(format!("integration {other}"))),
+    }
 }
 
 /// Export the bundled skill text for manual installation.

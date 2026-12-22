@@ -139,40 +139,62 @@ fn heldout_baseline_metrics_are_reproducible() {
         topic_of.insert(node.id, *t);
     }
 
-    let mut recall_sum = 0.0f64;
-    let mut mrr_sum = 0.0f64;
-    let mut off_topic_total = 0usize;
-    for (t, query) in &corpus.queries {
-        let hits = store.hybrid_search(&pid, query, None, 5).unwrap();
-        let relevant_total = NODES_PER_TOPIC.min(5) as f64;
-        let mut found = 0usize;
-        let mut first_rank = None;
-        for (rank, hit) in hits.iter().enumerate() {
-            if topic_of.get(&hit.node.id) == Some(t) {
-                found += 1;
-                first_rank.get_or_insert(rank + 1);
-            } else {
-                off_topic_total += 1;
+    let mut baseline_metrics = (0.0f64, 0.0f64);
+    for trigram in [false, true] {
+        store
+            .set_setting_str("retrieval.trigram", if trigram { "true" } else { "false" })
+            .unwrap();
+        let mut recall_sum = 0.0f64;
+        let mut mrr_sum = 0.0f64;
+        let mut off_topic_total = 0usize;
+        for (t, query) in &corpus.queries {
+            let hits = store.hybrid_search(&pid, query, None, 5).unwrap();
+            let relevant_total = NODES_PER_TOPIC.min(5) as f64;
+            let mut found = 0usize;
+            let mut first_rank = None;
+            for (rank, hit) in hits.iter().enumerate() {
+                if topic_of.get(&hit.node.id) == Some(t) {
+                    found += 1;
+                    first_rank.get_or_insert(rank + 1);
+                } else {
+                    off_topic_total += 1;
+                }
             }
+            recall_sum += found as f64 / relevant_total;
+            mrr_sum += first_rank.map(|r| 1.0 / r as f64).unwrap_or(0.0);
         }
-        recall_sum += found as f64 / relevant_total;
-        mrr_sum += first_rank.map(|r| 1.0 / r as f64).unwrap_or(0.0);
+        let recall5 = recall_sum / QUERIES as f64;
+        let mrr = mrr_sum / QUERIES as f64;
+        let off_topic = off_topic_total as f64 / QUERIES as f64;
+        println!(
+            "heldout-v1 trigram={trigram} Recall@5={recall5:.4} MRR={mrr:.4} off_topic_per_query={off_topic:.3}"
+        );
+        // Baseline guard at the measured v1 value (Recall@5 0.824); CORE-1 may
+        // raise it but must not lower it.
+        // Regression floors at measured baseline minus registered tolerance:
+        // Recall@5 0.824 - 0.02 -> 0.80 (guard is baseline-0.024 vs 0.02 tolerance);
+        // MRR 0.970 - 0.01 -> 0.96. Off-topic is a hard upper bound of 5 slots/query.
+        assert!(recall5 >= 0.80, "held-out Recall@5 regressed: {recall5:.4}");
+        assert!(mrr >= 0.96, "held-out MRR regressed: {mrr:.4}");
+        assert!(
+            off_topic <= 1.0,
+            "held-out off-topic/query regressed: {off_topic:.3}"
+        );
+        if !trigram {
+            baseline_metrics = (recall5, mrr);
+        } else {
+            assert!(
+                recall5 + 1e-9 >= baseline_metrics.0,
+                "trigram regressed held-out Recall@5: {recall5:.4} < {:.4}",
+                baseline_metrics.0
+            );
+            assert!(
+                mrr + 1e-9 >= baseline_metrics.1,
+                "trigram regressed held-out MRR: {mrr:.4} < {:.4}",
+                baseline_metrics.1
+            );
+        }
     }
-    let recall5 = recall_sum / QUERIES as f64;
-    let mrr = mrr_sum / QUERIES as f64;
-    let off_topic = off_topic_total as f64 / QUERIES as f64;
-    println!("heldout-v1 Recall@5={recall5:.4} MRR={mrr:.4} off_topic_per_query={off_topic:.3}");
-    // Baseline guard at the measured v1 value (Recall@5 0.824); CORE-1 may
-    // raise it but must not lower it.
-    // Regression floors at measured baseline minus registered tolerance:
-    // Recall@5 0.824 - 0.02 -> 0.80 (guard is baseline-0.024 vs 0.02 tolerance);
-    // MRR 0.970 - 0.01 -> 0.96. Off-topic is a hard upper bound of 5 slots/query.
-    assert!(recall5 >= 0.80, "held-out Recall@5 regressed: {recall5:.4}");
-    assert!(mrr >= 0.96, "held-out MRR regressed: {mrr:.4}");
-    assert!(
-        off_topic <= 1.0,
-        "held-out off-topic/query regressed: {off_topic:.3}"
-    );
 }
 
 #[test]

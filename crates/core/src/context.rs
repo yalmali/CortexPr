@@ -354,7 +354,7 @@ impl Store {
         let rrf_enabled = self.setting_bool("retrieval.rrf");
         let rrf_k = self.setting_int("retrieval.rrf_k").clamp(1, 1000) as f32;
         let qvec = embed_text(&query);
-        let fts_ids = self.fts_candidates(project_id, &query, 250);
+        let fts_ids = self.lexical_candidates(project_id, &query);
         let fts_len = fts_ids.len();
         let mut lexical: HashMap<String, f32> = HashMap::new();
         let mut lex_ranks: HashMap<String, usize> = HashMap::new();
@@ -600,7 +600,17 @@ impl Store {
             let display_status = display_status_for_node(self, project_id, &node);
             let idx = section_index(node.kind, &display_status);
             let spec = &SECTIONS[idx];
-            let line = render_item_line(&node, &display_status, spec.max_chars, stale);
+            let disputed = self
+                .node_has_approved_trusted_contradiction(project_id, &node.id)
+                .unwrap_or(false);
+            let line = render_item_line(
+                &node,
+                &display_status,
+                spec.max_chars,
+                stale,
+                disputed,
+                &query,
+            );
             let tokens = estimate_tokens(&line) + 1;
             candidates.push(Candidate {
                 node,
@@ -736,6 +746,18 @@ impl Store {
                 return Err(CortexError::validation("context header exceeds budget"));
             }
         };
+        let mut text = text;
+        let omitted_count = candidates.len().saturating_sub(chosen.len());
+        if omitted_count > 0 {
+            let guidance = format!(
+                "\n{omitted_count} item(s) omitted to fit the budget; narrow with search or focus_files.\n"
+            );
+            let mut with_guidance = text.clone();
+            with_guidance.push_str(&guidance);
+            if estimate_tokens(&with_guidance) <= budget {
+                text = with_guidance;
+            }
+        }
         let mut sections = Vec::new();
         for (idx, spec) in SECTIONS.iter().enumerate() {
             let mut items = Vec::new();
@@ -746,7 +768,7 @@ impl Store {
                     continue;
                 }
                 section_tokens += c.tokens;
-                let (content, _) = sanitize_untrusted(&collapse_ws(&c.node.content));
+                let snippet = item_snippet(&c.node.content, &query, spec.max_chars).0;
                 items.push(ContextItem {
                     node_id: c.node.id.clone(),
                     kind: c.node.kind.as_str().into(),
@@ -755,7 +777,7 @@ impl Store {
                     confidence: c.node.confidence.unwrap_or(0.5),
                     score: c.score,
                     tokens_est: c.tokens,
-                    snippet: truncate_words(&content, spec.max_chars),
+                    snippet,
                     source_url: c.node.source_url.clone(),
                     file_path: c.node.file_path.clone(),
                     provenance: c.node.provenance.clone(),
@@ -822,7 +844,7 @@ impl Store {
             tokens_est,
             naive_tokens_est: baseline,
             items_count: chosen.len(),
-            omitted_count: candidates.len() - chosen.len(),
+            omitted_count,
             text,
             sections,
             created_at,
@@ -1028,10 +1050,23 @@ pub(crate) fn display_status_for_node(store: &Store, project_id: &str, node: &No
     }
 }
 
-fn render_item_line(node: &Node, display_status: &str, max_chars: usize, stale: bool) -> String {
-    let (safe_content, content_flagged) = sanitize_untrusted(&collapse_ws(&node.content));
+fn item_snippet(raw_content: &str, query: &str, max_chars: usize) -> (String, bool) {
+    let (safe_content, flagged) = sanitize_untrusted(raw_content);
+    let picked = crate::snippet::select_snippet(&safe_content, query, max_chars);
+    let flat = collapse_ws(&picked);
+    (truncate_words(&flat, max_chars), flagged)
+}
+
+fn render_item_line(
+    node: &Node,
+    display_status: &str,
+    max_chars: usize,
+    stale: bool,
+    disputed: bool,
+    query: &str,
+) -> String {
+    let (snippet, content_flagged) = item_snippet(&node.content, query, max_chars);
     let (safe_title, title_flagged) = sanitize_untrusted(&collapse_ws(&node.title));
-    let snippet = truncate_words(&safe_content, max_chars);
     let conf = node.confidence.unwrap_or(0.5);
     let state = match display_status {
         "unverified" => "UNVERIFIED",
@@ -1054,6 +1089,10 @@ fn render_item_line(node: &Node, display_status: &str, max_chars: usize, stale: 
     }
     if stale {
         line.push_str(" | STALE — linked file changed since saved");
+    }
+    if disputed {
+        line.push_str(" | ");
+        line.push_str(crate::evidence::DISPUTED_WARNING);
     }
     if let Some(prov) = &node.provenance
         && prov.grade == "unverifiable"

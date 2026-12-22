@@ -1,6 +1,6 @@
 //! Minimal, dependency-free MCP stdio server (JSON-RPC 2.0, newline-delimited).
 //!
-//! Exposes up to twelve tools plus the Cortex protocol as an MCP resource.
+//! Exposes up to thirteen tools plus the Cortex protocol as an MCP resource.
 //! Tool descriptions are deliberately terse because every tool schema is paid
 //! for in the host's context when it is not using Code Mode.
 
@@ -27,7 +27,7 @@ pub const SERVER_NAME: &str = "cortex";
 /// individually bounded by the core, so legitimate requests are far smaller.
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-const SERVER_INSTRUCTIONS: &str = "Cortex MCP: start tasks with context_pack; remember findings; verified needs evidence; checkpoint before risky edits and verify after checks (failed steps auto-rollback).";
+const SERVER_INSTRUCTIONS: &str = "Cortex MCP: start tasks with task action=start (or context_pack); remember findings; verified needs evidence; checkpoint before risky edits and verify after checks (failed steps auto-rollback); finish tasks with task action=finish; use workspace for guarded tree/grep/apply (preview first).";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,7 +185,38 @@ impl RememberArgs {
 /// Most extra queries one batched `search` / `code` call may carry.
 const MAX_BATCH_QUERIES: usize = 5;
 
-fn format_memory_hits(store: &Store, project_id: &str, hits: &[crate::model::SearchHit]) -> String {
+fn memory_excerpt(node: &crate::model::Node, query: &str, max_chars: usize) -> (String, bool) {
+    let (safe_content, content_flagged) = sanitize_untrusted(&node.content);
+    if let Some(summary) = node.summary.as_deref()
+        && !summary.trim().is_empty()
+    {
+        let (safe_summary, summary_flagged) = sanitize_untrusted(summary);
+        let summary_score = crate::snippet::query_match_score(&safe_summary, query);
+        let content_score = crate::snippet::query_match_score(&safe_content, query);
+        let (source, flagged) = if content_score > summary_score {
+            (safe_content.as_str(), content_flagged)
+        } else {
+            (safe_summary.as_str(), summary_flagged)
+        };
+        let picked = crate::snippet::select_snippet(source, query, max_chars);
+        return (
+            truncate_words(&crate::util::collapse_ws(&picked), max_chars),
+            flagged,
+        );
+    }
+    let picked = crate::snippet::select_snippet(&safe_content, query, max_chars);
+    (
+        truncate_words(&crate::util::collapse_ws(&picked), max_chars),
+        content_flagged,
+    )
+}
+
+fn format_memory_hits(
+    store: &Store,
+    project_id: &str,
+    hits: &[crate::model::SearchHit],
+    query: &str,
+) -> String {
     let mut out = String::new();
     for (idx, hit) in hits.iter().enumerate() {
         let n = &hit.node;
@@ -193,8 +224,7 @@ fn format_memory_hits(store: &Store, project_id: &str, hits: &[crate::model::Sea
             out.push('\n');
         }
         let (safe_title, title_flagged) = sanitize_untrusted(&n.title);
-        let (safe_text, content_flagged) =
-            sanitize_untrusted(n.summary.as_deref().unwrap_or(&n.content));
+        let (excerpt, content_flagged) = memory_excerpt(n, query, 160);
         if title_flagged || content_flagged {
             out.push_str("⚠ ");
         }
@@ -205,7 +235,6 @@ fn format_memory_hits(store: &Store, project_id: &str, hits: &[crate::model::Sea
             crate::context::display_status_for_node(store, project_id, n),
             hit.score,
         ));
-        let excerpt = truncate_words(&safe_text, 160);
         crate::util::append_distinct_title(&mut out, &truncate_words(&safe_title, 90), &excerpt);
         out.push_str(&excerpt);
         if let Some(fp) = &n.file_path {
@@ -280,6 +309,81 @@ struct CheckpointArgs {
     limit: Option<u32>,
     #[serde(default)]
     remove_created: Option<bool>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    confirm: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskArgs {
+    action: String,
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    budget_tokens: Option<u32>,
+    #[serde(default)]
+    focus_files: Vec<String>,
+    #[serde(default)]
+    preview: bool,
+    #[serde(default)]
+    capture: bool,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default)]
+    checkpoint_id: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    auto_revert: Option<bool>,
+    #[serde(default)]
+    items: Vec<RememberItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceArgs {
+    action: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    max_entries: Option<u32>,
+    #[serde(default)]
+    pattern: Option<String>,
+    #[serde(default)]
+    glob: Option<String>,
+    #[serde(default)]
+    max_matches: Option<u32>,
+    #[serde(default)]
+    max_file_bytes: Option<u32>,
+    #[serde(default)]
+    ops: Vec<WorkspaceOpArg>,
+    #[serde(default)]
+    preview: Option<bool>,
+    #[serde(default)]
+    confirm: Option<bool>,
+    #[serde(default)]
+    preview_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceOpArg {
+    action: String,
+    path: String,
+    #[serde(default)]
+    old_text: Option<String>,
+    #[serde(default)]
+    new_text: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    new_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,6 +441,17 @@ struct CodeArgs {
     new_text: Option<String>,
     #[serde(default)]
     edits: Vec<CodeEditArg>,
+    /// Plan target file paths.
+    #[serde(default)]
+    files: Vec<String>,
+    /// Optional task text used for related-memory matching in plan.
+    #[serde(default)]
+    task: Option<String>,
+    /// Edit preview: validate without writing and return a token.
+    #[serde(default)]
+    preview: bool,
+    #[serde(default)]
+    preview_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -436,238 +551,334 @@ struct RollArgs {
     decisions: Vec<crate::rolling::RollDecisionInput>,
 }
 
+/// Compact item schema shared by `remember` and `task` batch inputs (fields
+/// are validated by `RememberItem` at call time; keeping the schema shallow
+/// avoids duplicating tool-catalog bytes).
+fn remember_item_schema() -> Value {
+    json!({ "type": "object" })
+}
+
 /// Every tool the server can expose. `tool_definitions_for` filters this by
 /// feature flags; descriptions and schemas stay terse because every byte is
 /// paid for in the host's context when Code Mode is not used.
 ///
-/// `destructiveHint` stays explicit on every tool and `readOnlyHint: true` on
-/// read-only tools; `readOnlyHint: false` is the MCP default for mutating tools
-/// and is omitted.
+/// `destructiveHint` stays explicit on every tool, `openWorldHint: false` on
+/// every closed-world local tool, and `readOnlyHint`/`idempotentHint` are only
+/// set when truthful (`readOnlyHint: false` is the MCP default).
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "context_pack",
+            "title": "Context Pack",
             "description": "Budgeted context pack. Start here.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "task": { "type": "string" },
-                    "budget_tokens": { "type": "integer", "minimum": 300, "maximum": 8000, "default": 1200 },
-                    "focus_files": { "type": "array", "items": { "type": "string" } },
-                    "preview": { "type": "boolean", "default": false }
+                    "task": { "type": "string", "description": "Task or question." },
+                    "budget_tokens": { "type": "integer", "minimum": 300, "maximum": 8000, "default": 1200, "description": "Max tokens (300-8000)." },
+                    "focus_files": { "type": "array", "items": { "type": "string" }, "description": "Workspace paths to boost." },
+                    "preview": { "type": "boolean", "default": false, "description": "true = no analytics/ledger writes." }
                 },
                 "required": ["task"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "tokensEst": { "type": "integer" },
+                    "budgetTokens": { "type": "integer" },
+                    "itemsCount": { "type": "integer" },
+                    "omittedCount": { "type": "integer" },
+                    "abstainReason": { "type": ["string", "null"] },
+                    "items": { "type": "array", "items": { "type": "object", "properties": { "nodeId": { "type": "string" }, "kind": { "type": "string" }, "title": { "type": "string" }, "status": { "type": "string" }, "tokensEst": { "type": "integer" } } } }
+                }
+            },
+            "annotations": { "title": "Context Pack", "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
         }),
         json!({
             "name": "remember",
-            "description": "Save memory/items[]; kind+content required. verified/derived needs evidence. capture=true hides a pending candidate until human review.",
+            "title": "Remember",
+            "description": "Save memory/items[]; kind+content or items[]. verified/derived needs evidence. capture=true pending review.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["fact","decision","dead_end","file","symbol","source","claim","idea","task","note"] },
+                    "kind": { "type": "string", "enum": ["fact","decision","dead_end","file","symbol","source","claim","idea","task","note"], "description": "Required unless items[]." },
                     "title": { "type": "string" },
-                    "content": { "type": "string" },
+                    "content": { "type": "string"},
                     "summary": { "type": "string" },
-                    "status": { "type": "string" },
+                    "status": { "type": "string", "description": "verified fact/claim needs evidence." },
                     "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
-                    "source_url": { "type": "string" },
-                    "file_path": { "type": "string" },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "evidence_ids": { "type": "array", "items": { "type": "string" } },
+                    "source_url": { "type": "string"},
+                    "file_path": { "type": "string"},
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "'secret' hides from auto recall." },
+                    "evidence_ids": { "type": "array", "items": { "type": "string" }},
                     "contradicts_ids": { "type": "array", "items": { "type": "string" } },
                     "meta": { "type": "object" },
-                    "capture": { "type": "boolean" },
-                    "items": { "type": "array", "maxItems": 50, "items": { "type": "object" } }
+                    "capture": { "type": "boolean", "description": "true = pending review (hidden)." },
+                    "items": { "type": "array", "maxItems": 50, "items": remember_item_schema() }
                 },
                 "additionalProperties": false
             },
-            "annotations": { "destructiveHint": false }
+            "annotations": { "title": "Remember", "destructiveHint": false, "openWorldHint": false }
         }),
         json!({
             "name": "search",
+            "title": "Search Memory",
             "description": "Hybrid memory search with IDs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string" },
-                    "queries": { "type": "array", "maxItems": 5 },
-                    "kind": { "type": "string", "enum": ["fact","decision","dead_end","file","symbol","source","claim","idea","task","note"] },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 8 }
+                    "query": { "type": "string", "description": "Search text." },
+                    "queries": { "type": "array", "maxItems": 5, "description": "Extra queries (max 5)." },
+                    "kind": { "type": "string", "enum": ["fact","decision","dead_end","file","symbol","source","claim","idea","task","note"]},
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 8}
                 },
                 "required": ["query"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "hits": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "kind": { "type": "string" }, "title": { "type": "string" }, "status": { "type": "string" }, "score": { "type": "number" }, "stale": { "type": "boolean" } } } }
+                }
+            },
+            "annotations": { "title": "Search Memory", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "link",
+            "title": "Link Memories",
             "description": "Link memory nodes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "from_id": { "type": "string" },
-                    "to_id": { "type": "string" },
+                    "from_id": { "type": "string"},
+                    "to_id": { "type": "string"},
                     "relation": { "type": "string", "enum": ["supports","contradicts","derived_from","supersedes","references","relates_to","part_of","blocks","fixes","dead_end_for","touches","similar_to"] },
                     "note": { "type": "string" }
                 },
                 "required": ["from_id", "to_id", "relation"],
                 "additionalProperties": false
             },
-            "annotations": { "destructiveHint": false }
+            "annotations": { "title": "Link Memories", "destructiveHint": false, "openWorldHint": false }
         }),
         json!({
             "name": "checkpoint",
-            "description": "Checkpoint create/list/rollback; restores files.",
+            "title": "Checkpoint",
+            "description": "Checkpoint create/list/rollback.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["create","list","rollback"] },
+                    "action": { "type": "string", "enum": ["create","list","rollback"]},
                     "label": { "type": "string" },
-                    "checkpoint_id": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
-                    "remove_created": { "type": "boolean", "default": true }
+                    "checkpoint_id": { "type": "string"},
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+                    "remove_created": { "type": "boolean", "default": true, "description": "Rollback removes created files." },
+                    "dry_run": { "type": "boolean", "description": "true = preview rollback without changes." },
+                    "confirm": { "type": "boolean", "description": "true applies rollback even when policy.rollback_dry_run=true." }
                 },
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": { "destructiveHint": true }
+            "annotations": { "title": "Checkpoint", "destructiveHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "verify",
+            "title": "Verify",
             "description": "Record check; fail/error+checkpoint_id auto-rolls back.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
                     "result": { "type": "string", "enum": ["pass","fail","error"] },
-                    "checkpoint_id": { "type": "string" },
+                    "checkpoint_id": { "type": "string", "description": "Rollback target on fail/error." },
                     "command": { "type": "string" },
                     "notes": { "type": "string" },
-                    "auto_revert": { "type": "boolean", "default": true }
+                    "auto_revert": { "type": "boolean", "default": true, "description": "false disables rollback." }
                 },
                 "required": ["name", "result"],
                 "additionalProperties": false
             },
-            "annotations": { "destructiveHint": true }
+            "annotations": { "title": "Verify", "destructiveHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "task",
+            "title": "Task Loop",
+            "description": "Task start/finish: git+pack+checkpoint+review; finish verify+remember+hygiene.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start","finish"] },
+                    "task": { "type": "string", "description": "Task text for start." },
+                    "budget_tokens": { "type": "integer", "minimum": 300, "maximum": 8000, "default": 1200 },
+                    "focus_files": { "type": "array", "items": { "type": "string" } },
+                    "preview": { "type": "boolean", "default": false, "description": "start: no analytics/ledger writes." },
+                    "capture": { "type": "boolean", "default": false, "description": "finish: memories stored pending review." },
+                    "name": { "type": "string" },
+                    "result": { "type": "string", "enum": ["pass","fail","error"] },
+                    "checkpoint_id": { "type": "string" },
+                    "command": { "type": "string" },
+                    "notes": { "type": "string" },
+                    "auto_revert": { "type": "boolean", "default": true },
+                    "items": { "type": "array", "maxItems": 20, "items": remember_item_schema() }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            },
+            "annotations": { "title": "Task Loop", "destructiveHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "workspace",
+            "title": "Workspace",
+            "description": "Guarded workspace: tree, grep, apply (preview default, policy-gated, one checkpoint).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["tree","grep","apply"] },
+                    "path": { "type": "string", "description": "tree: subdir prefix; apply: workspace-relative path." },
+                    "max_entries": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 },
+                    "pattern": { "type": "string", "description": "grep: literal case-insensitive text." },
+                    "glob": { "type": "string", "description": "grep: workspace-relative glob filter." },
+                    "max_matches": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+                    "max_file_bytes": { "type": "integer", "minimum": 1024, "maximum": 4194304 },
+                    "ops": { "type": "array", "maxItems": 20,
+                        "items": { "type": "object", "properties": { "action": { "type": "string", "enum": ["create","replace","rename","delete"] }, "path": { "type": "string" }, "old_text": { "type": "string" }, "new_text": { "type": "string" }, "content": { "type": "string" }, "new_path": { "type": "string" } }, "required": ["action","path"], "additionalProperties": false }
+                    },
+                    "preview": { "type": "boolean", "default": true, "description": "apply: true = validate only (default)." },
+                    "confirm": { "type": "boolean", "description": "apply: true = write after preview/policy gates." },
+                    "preview_token": { "type": "string", "description": "apply: token from preview when policy.require_preview=true." }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            },
+            "annotations": { "title": "Workspace", "destructiveHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "hygiene",
+            "title": "Hygiene Scan",
             "description": "Scan junk/secrets. Cleanup CLI/GUI only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["scan"] }
+                    "action": { "type": "string", "enum": ["scan"], "description": "scan only." }
                 },
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+            "annotations": { "title": "Hygiene Scan", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "code",
-            "description": "Indexed code; SHA-guarded edits[] (id or file+range+sha + new_text).",
+            "title": "Code Brain",
+            "description": "Indexed code; SHA-guarded edits[]; read-only plan=callers/tests/memory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["index","stats","search","read","outline","refs","edit"] },
-                    "query": { "type": "string" },
-                    "queries": { "type": "array", "maxItems": 5 },
+                    "action": { "type": "string", "enum": ["index","stats","search","read","outline","refs","edit","plan"]},
+                    "query": { "type": "string"},
+                    "queries": { "type": "array", "maxItems": 5},
                     "reads": { "type": "array", "maxItems": 8, "description": "[{id}|{file,start_line,end_line}]" },
-                    "id": { "type": "string" },
-                    "file": { "type": "string" },
-                    "start_line": { "type": "integer", "minimum": 1 },
-                    "end_line": { "type": "integer", "minimum": 1 },
-                    "sha": { "type": "string" },
-                    "kind": { "type": "string" },
-                    "path": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 30, "default": 8 },
-                    "max_chars": { "type": "integer", "minimum": 200, "maximum": 20000, "default": 6000 },
-                    "new_text": { "type": "string" },
+                    "id": { "type": "string", "description": "Symbol id (s_...)." },
+                    "file": { "type": "string", "description": "Workspace-relative path." },
+                    "files": { "type": "array", "maxItems": 30, "items": { "type": "string" }, "description": "Plan file targets." },
+                    "task": { "type": "string", "description": "Task text for plan memory matching." },
+                    "start_line": { "type": "integer", "minimum": 1},
+                    "end_line": { "type": "integer", "minimum": 1},
+                    "sha": { "type": "string", "description": "Expected 8+ hex sha prefix for edits." },
+                    "kind": { "type": "string"},
+                    "path": { "type": "string"},
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 30, "default": 8},
+                    "max_chars": { "type": "integer", "minimum": 200, "maximum": 20000, "default": 6000, "description": "Max read chars." },
+                    "new_text": { "type": "string"},
                     "edits": { "type": "array", "maxItems": 12,
                         "items": { "type": "object", "properties": { "id": { "type": "string" }, "file": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" }, "sha": { "type": "string" }, "new_text": { "type": "string" } }, "required": ["new_text"], "additionalProperties": false }
-                    }
+                    },
+                    "preview": { "type": "boolean", "default": false, "description": "edit: validate and return preview_token without writing." },
+                    "preview_token": { "type": "string", "description": "edit: token from preview when policy.require_preview=true." }
                 },
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": { "destructiveHint": true }
+            "annotations": { "title": "Code Brain", "destructiveHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "skill",
+            "title": "Skill Router",
             "description": "Skill cards; load bodies on demand.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["route","search","tree","list","load","stats","sync"] },
-                    "query": { "type": "string" },
-                    "category": { "type": "string" },
-                    "id": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 },
-                    "verify": { "type": "boolean" }
+                    "action": { "type": "string", "enum": ["route","search","tree","list","load","stats","sync"]},
+                    "query": { "type": "string"},
+                    "category": { "type": "string"},
+                    "id": { "type": "string", "description": "Skill id/name for load." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8},
+                    "verify": { "type": "boolean"}
                 },
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": { "destructiveHint": false }
+            "annotations": { "title": "Skill Router", "destructiveHint": false, "openWorldHint": false }
         }),
         json!({
             "name": "settings",
-            "description": "Read settings.",
+            "title": "Read Settings",
+            "description": "Read settings/health status.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list","get"] },
-                    "key": { "type": "string" },
-                    "category": { "type": "string" }
+                    "action": { "type": "string", "enum": ["list","get","status","doctor"]},
+                    "key": { "type": "string", "description": "Setting key for get." },
+                    "category": { "type": "string"}
                 },
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+            "annotations": { "title": "Read Settings", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "ext",
+            "title": "Extensions",
             "description": "List extensions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list","describe"] },
-                    "id": { "type": "string" }
+                    "action": { "type": "string", "enum": ["list","describe"]},
+                    "id": { "type": "string", "description": "Extension id." }
                 },
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": true, "destructiveHint": false }
+            "annotations": { "title": "Extensions", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "roll",
-            "description": "Rolling context; compact raw tail only. Expand with generation and cursor.",
+            "title": "Rolling Context",
+            "description": "Rolling context; compact raw tail; expand via generation/cursor.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["append","compact","render","status","rebase","list","expand","decide"] },
-                    "stream": { "type": "string" },
+                    "action": { "type": "string", "enum": ["append","compact","render","status","rebase","list","expand","decide"]},
+                    "stream": { "type": "string", "description": "Stream name (default 'default')." },
                     "chunks": { "type": "array", "maxItems": 100, "items": { "type": "object", "properties": { "kind": { "type": "string" }, "text": { "type": "string" } }, "required": ["text"], "additionalProperties": false } },
                     "text": { "type": "string" },
                     "kind": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "keep_recent_tokens": { "type": "integer", "minimum": 0, "maximum": 32000 },
-                    "block_seq": { "type": "integer", "minimum": 1 },
-                    "generation": { "type": "string" },
-                    "budget_tokens": { "type": "integer" },
-                    "after_chunk": { "type": "integer" },
-                    "key": { "type": "string" },
-                    "supersedes": { "type": "array", "items": { "type": "string" } },
-                    "expected_active": { "type": "string" },
-                    "decisions": { "type": "array", "maxItems": 20, "items": { "type": "object", "properties": { "key": { "type": "string" }, "text": { "type": "string" }, "supersedes": { "type": "array", "items": { "type": "string" } }, "expected_active": { "type": "string" } }, "required": ["text"], "additionalProperties": false } }
+                    "summary": { "type": "string"},
+                    "keep_recent_tokens": { "type": "integer", "minimum": 0, "maximum": 32000, "description": "Tail tokens left raw." },
+                    "block_seq": { "type": "integer", "minimum": 1, "description": "Block number for expand." },
+                    "generation": { "type": "string", "description": "Archive page generation." },
+                    "budget_tokens": { "type": "integer"},
+                    "after_chunk": { "type": "integer", "description": "Archive page cursor (chunk seq)." },
+                    "key": { "type": "string"},
+                    "supersedes": { "type": "array", "items": { "type": "string" }, "description": "Decision ids superseded." },
+                    "expected_active": { "type": "string", "description": "Expected active decision id." },
+                    "decisions": { "type": "array", "maxItems": 20, "description": "Decisions recorded on compact.", "items": { "type": "object", "properties": { "key": { "type": "string" }, "text": { "type": "string" }, "supersedes": { "type": "array", "items": { "type": "string" } }, "expected_active": { "type": "string" } }, "required": ["text"], "additionalProperties": false } }
                 },
                 "required": ["action"],
                 "additionalProperties": false
             },
-            "annotations": { "destructiveHint": false }
+            "annotations": { "title": "Rolling Context", "destructiveHint": false, "openWorldHint": false }
         }),
     ]
 }
@@ -696,7 +907,7 @@ pub fn tool_definitions_for(store: &Store) -> Vec<Value> {
 
 /// Number of tools when every feature module is enabled.
 pub fn all_tool_count() -> usize {
-    12
+    14
 }
 
 /// Token estimate of the full catalog (all feature modules).
@@ -714,6 +925,47 @@ pub fn tool_list_tokens_for(store: &Store) -> usize {
 /// Token estimate of the full tools/list payload (all modules enabled).
 pub fn tool_list_tokens() -> usize {
     all_tool_list_tokens()
+}
+
+fn context_pack_structured(pack: &crate::context::ContextPack) -> Value {
+    let items: Vec<Value> = pack
+        .sections
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .map(|item| {
+            json!({
+                "nodeId": item.node_id,
+                "kind": item.kind,
+                "title": sanitize_untrusted(&item.title).0,
+                "status": item.status,
+                "tokensEst": item.tokens_est
+            })
+        })
+        .collect();
+    json!({
+        "id": pack.id,
+        "tokensEst": pack.tokens_est,
+        "budgetTokens": pack.budget_tokens,
+        "itemsCount": pack.items_count,
+        "omittedCount": pack.omitted_count,
+        "abstainReason": pack.abstain_reason,
+        "items": items
+    })
+}
+
+fn search_hit_structured(store: &Store, project_id: &str, hit: &crate::model::SearchHit) -> Value {
+    let n = &hit.node;
+    let mut value = json!({
+        "id": n.id,
+        "kind": n.kind.as_str(),
+        "title": sanitize_untrusted(&n.title).0,
+        "status": crate::context::display_status_for_node(store, project_id, n),
+        "score": hit.score
+    });
+    if hit.stale == Some(true) {
+        value["stale"] = json!(true);
+    }
+    value
 }
 
 fn tool_result(text: String, is_error: bool) -> Value {
@@ -743,10 +995,12 @@ fn structured_for_error(msg: &str, err: &CortexError) -> Value {
         CortexError::Security(_) | CortexError::PathEscape(_) => "security_error",
         _ => "tool_error",
     };
-    let mut structured = json!({ "code": code, "hint": msg });
+    let retryable = matches!(code, "conflict" | "validation_error" | "invalid_arguments");
+    let mut structured = json!({ "code": code, "hint": msg, "retryable": retryable });
     if let Some((_, allowed)) = msg.split_once("; allowed: ") {
         let values: Vec<&str> = allowed.split(',').map(str::trim).collect();
         structured["code"] = json!("invalid_status");
+        structured["retryable"] = json!(true);
         structured["allowed"] = json!(values);
     }
     structured
@@ -758,7 +1012,7 @@ fn tool_error_ex(msg: &str, structured: Value) -> Value {
 
 fn tool_error(msg: impl AsRef<str>) -> Value {
     let msg = msg.as_ref();
-    let structured = json!({ "code": "tool_error", "hint": msg });
+    let structured = json!({ "code": "tool_error", "hint": msg, "retryable": false });
     tool_error_ex(msg, structured)
 }
 
@@ -803,10 +1057,12 @@ fn diag_action_for(name: &str, args: Option<&Value>) -> String {
             "checkpoint" => &["create", "list", "rollback"],
             "hygiene" => &["scan", "clean"],
             "code" => &[
-                "index", "stats", "search", "read", "outline", "refs", "edit",
+                "index", "stats", "search", "read", "outline", "refs", "edit", "plan",
             ],
             "skill" => &["route", "search", "tree", "list", "load", "stats", "sync"],
-            "settings" => &["list", "get"],
+            "settings" => &["list", "get", "status", "doctor"],
+            "task" => &["start", "finish"],
+            "workspace" => &["tree", "grep", "apply"],
             "ext" => &["list", "describe"],
             "roll" => &[
                 "append", "compact", "decide", "rebase", "render", "status", "list", "expand",
@@ -842,6 +1098,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
     let started = std::time::Instant::now();
     let diag_action = diag_action_for(name, args.as_ref());
     let mut outcome_label: Option<&'static str> = None;
+    let mut success_structured: Option<Value> = None;
     let result: std::result::Result<String, CortexError> = match name {
         "context_pack" => parse_args::<ContextPackArgs>(args)
             .map_err(CortexError::invalid)
@@ -872,6 +1129,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     Some(_) => "abstain_other",
                     None => "ok",
                 });
+                success_structured = Some(context_pack_structured(&pack));
                 Ok(pack.text)
             }),
         "remember" => parse_args::<RememberArgs>(args)
@@ -993,16 +1251,26 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                 if a.queries.is_empty() {
                     let limit = a.limit.map(|l| l as usize).unwrap_or(8);
                     let hits = store.hybrid_search(project_id, &a.query, kind, limit)?;
+                    let structured_hits: Vec<Value> = hits
+                        .iter()
+                        .map(|h| search_hit_structured(store, project_id, h))
+                        .collect();
+                    success_structured = Some(json!({
+                        "query": &a.query,
+                        "hits": structured_hits
+                    }));
                     if hits.is_empty() {
                         outcome_label = Some("empty");
                         return Ok("no matches".to_string());
                     }
-                    return Ok(format_memory_hits(store, project_id, &hits));
+                    return Ok(format_memory_hits(store, project_id, &hits, &a.query));
                 }
                 // Batch: one section per query; a node already shown is
                 // referenced by id only, so overlapping queries cost little.
                 let limit = a.limit.map(|l| l as usize).unwrap_or(5);
                 let mut shown = std::collections::HashSet::new();
+                let mut structured_seen = std::collections::HashSet::new();
+                let mut structured_hits: Vec<Value> = Vec::new();
                 let mut out = String::new();
                 let mut any_hits = false;
                 for q in std::iter::once(a.query.as_str()).chain(a.queries.iter().map(String::as_str)) {
@@ -1014,6 +1282,11 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     }
                     out.push_str(&format!("## {}\n", truncate_words(&sanitize_untrusted(q).0, 80)));
                     let hits = store.hybrid_search(project_id, q, kind, limit)?;
+                    for h in &hits {
+                        if structured_seen.insert(h.node.id.clone()) {
+                            structured_hits.push(search_hit_structured(store, project_id, h));
+                        }
+                    }
                     let (fresh, repeat): (Vec<_>, Vec<_>) =
                         hits.into_iter().partition(|h| shown.insert(h.node.id.clone()));
                     if fresh.is_empty() && repeat.is_empty() {
@@ -1022,7 +1295,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                     }
                     any_hits = true;
                     if !fresh.is_empty() {
-                        out.push_str(&format_memory_hits(store, project_id, &fresh));
+                        out.push_str(&format_memory_hits(store, project_id, &fresh, q));
                     }
                     if !repeat.is_empty() {
                         let ids: Vec<String> = repeat.iter().map(|h| h.node.id.clone()).collect();
@@ -1035,6 +1308,10 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                 if !any_hits {
                     outcome_label = Some("empty");
                 }
+                success_structured = Some(json!({
+                    "query": &a.query,
+                    "hits": structured_hits
+                }));
                 Ok(out)
             }),
         "link" => parse_args::<LinkArgs>(args)
@@ -1089,6 +1366,49 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                 }
                 "rollback" => {
                     let cid = require_checkpoint_id(&a).map_err(CortexError::invalid)?;
+                    let preview_only = a.dry_run == Some(true)
+                        || a.confirm == Some(false)
+                        || (a.confirm != Some(true) && store.policy_rollback_dry_run());
+                    if preview_only {
+                        let preview = store.preview_rollback(project_id, &cid)?;
+                        let mut out = format!(
+                            "rollback preview for [{}] (no changes): would restore {} file(s), would remove {} new file(s), retained {} file(s)",
+                            preview.checkpoint_id,
+                            preview.would_restore.len(),
+                            preview.would_remove.len(),
+                            preview.retained.len()
+                        );
+                        for p in preview.would_restore.iter().take(8) {
+                            out.push_str(&format!("\nrestore: {p}"));
+                        }
+                        if preview.would_restore.len() > 8 {
+                            out.push_str(&format!(
+                                "\nrestore: … and {} more",
+                                preview.would_restore.len() - 8
+                            ));
+                        }
+                        for p in preview.would_remove.iter().take(8) {
+                            out.push_str(&format!("\nremove: {p}"));
+                        }
+                        if preview.would_remove.len() > 8 {
+                            out.push_str(&format!(
+                                "\nremove: … and {} more",
+                                preview.would_remove.len() - 8
+                            ));
+                        }
+                        for r in preview.retained.iter().take(8) {
+                            out.push_str(&format!("\nretained: {}", truncate_chars(r, 160)));
+                        }
+                        if preview.retained.len() > 8 {
+                            out.push_str(&format!(
+                                "\nretained: … and {} more",
+                                preview.retained.len() - 8
+                            ));
+                        }
+                        out.push_str("\nno changes; re-run with confirm=true to apply");
+                        outcome_label = Some("rollback_preview");
+                        return Ok(out);
+                    }
                     let remove_created = a.remove_created.unwrap_or(true);
                     let outcome = store.rollback_checkpoint(project_id, &cid, remove_created)?;
                     use crate::checkpoint::RollbackStatus;
@@ -1367,6 +1687,8 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         store.code_references(project_id, ident, a.limit.unwrap_or(30) as usize)
                     }
                     "edit" => {
+                        let preview = a.preview;
+                        let preview_token = a.preview_token;
                         let mut edits: Vec<crate::code_index::CodeEditInput> =
                             a.edits.into_iter().map(CodeEditArg::into_input).collect();
                         if edits.is_empty()
@@ -1385,7 +1707,51 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                                 "provide edits[] or new_text with id (or file+start_line+end_line+sha)",
                             ));
                         }
-                        let rep = store.edit_code(project_id, &edits)?;
+                        if preview {
+                            let rep = store.edit_code_checked(
+                                project_id,
+                                &edits,
+                                true,
+                                preview_token.as_deref(),
+                            )?;
+                            let files: std::collections::BTreeSet<&str> =
+                                rep.changes.iter().map(|c| c.path.as_str()).collect();
+                            let mut out = format!(
+                                "edit preview: {} hunk(s) across {} file(s) — no files changed; apply with preview=false + preview_token",
+                                rep.changes.len(),
+                                files.len()
+                            );
+                            if let Some(token) = &rep.preview_token {
+                                out.push_str(&format!("\npreview_token: {token}"));
+                            }
+                            for c in rep.changes.iter().take(20) {
+                                out.push_str(&format!(
+                                    "\n- {}:{}-{} +{} chars -{} chars",
+                                    c.path,
+                                    c.start_line,
+                                    c.end_line,
+                                    c.chars_added,
+                                    c.chars_removed
+                                ));
+                            }
+                            if rep.changes.len() > 20 {
+                                out.push_str(&format!(
+                                    "\n- … and {} more change(s)",
+                                    rep.changes.len() - 20
+                                ));
+                            }
+                            out.push_str(
+                                "\nno files changed; apply with preview=false + preview_token",
+                            );
+                            outcome_label = Some("preview");
+                            return Ok(out);
+                        }
+                        let rep = store.edit_code_checked(
+                            project_id,
+                            &edits,
+                            false,
+                            preview_token.as_deref(),
+                        )?;
                         let mut out = format!("edited {} file(s), reindexed={}", rep.edited_files.len(), rep.reindexed);
                         if let Some(cp) = &rep.checkpoint_id {
                             out.push_str(&format!(", checkpoint [{cp}] (rollback via checkpoint tool if verify fails)"));
@@ -1401,8 +1767,22 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         out.push_str("\nNext: run tests/build, then call verify with result=pass (or fail + checkpoint_id to auto-rollback).");
                         Ok(out)
                     }
+                    "plan" => {
+                        let target = crate::code_index::CodePlanTarget {
+                            id: a.id.clone(),
+                            query: a.query.clone(),
+                            file: a.file.clone(),
+                            files: a.files.clone(),
+                        };
+                        store.code_change_plan(
+                            project_id,
+                            target,
+                            a.task.as_deref(),
+                            a.limit.unwrap_or(8) as usize,
+                        )
+                    }
                     other => Err(CortexError::invalid(format!(
-                        "unknown code action '{}'; use index, stats, search, read, outline, refs or edit",
+                        "unknown code action '{}'; use index, stats, search, read, outline, refs, edit or plan",
                         safe_echo(other, 60)
                     ))),
                 }
@@ -1536,8 +1916,131 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
                         def.description
                     ))
                 }
+                "status" => store.settings_status_text(project_id),
+                "doctor" => store.settings_doctor_text(project_id),
                 other => Err(CortexError::invalid(format!(
-                    "unknown settings action '{other}'; settings tool is read-only (use list or get)"
+                    "unknown settings action '{other}'; settings tool is read-only (use list, get, status or doctor)"
+                ))),
+            }),
+        "task" => parse_args::<TaskArgs>(args)
+            .map_err(CortexError::invalid)
+            .and_then(|a| match a.action.trim().to_ascii_lowercase().as_str() {
+                "start" => {
+                    if a.focus_files.len() > 50 {
+                        return Err(CortexError::invalid("focus_files is limited to 50 paths"));
+                    }
+                    if a.focus_files.iter().any(|f| f.chars().count() > 512 || f.contains('\0')) {
+                        return Err(CortexError::invalid(
+                            "each focus_files entry must be at most 512 chars and contain no NUL",
+                        ));
+                    }
+                    let opts = crate::task::TaskStartOptions {
+                        task: a.task.unwrap_or_default(),
+                        budget_tokens: a.budget_tokens.map(|b| b as usize).unwrap_or(0),
+                        focus_files: a.focus_files,
+                        preview: a.preview,
+                    };
+                    let report = store.task_start(project_id, &opts)?;
+                    outcome_label = Some(if report.sections_failed.is_empty() {
+                        "ok"
+                    } else {
+                        "partial"
+                    });
+                    Ok(report.text)
+                }
+                "finish" => {
+                    if a.items.len() > 20 {
+                        return Err(CortexError::invalid("items is limited to 20 entries per call"));
+                    }
+                    let capture = a.capture;
+                    let memories = a
+                        .items
+                        .into_iter()
+                        .map(|item| item.into_input(capture))
+                        .collect();
+                    let opts = crate::task::TaskFinishOptions {
+                        name: a.name,
+                        result: a.result,
+                        checkpoint_id: a.checkpoint_id,
+                        command: a.command,
+                        notes: a.notes,
+                        auto_revert: Some(a.auto_revert.unwrap_or(true)),
+                        memories,
+                        skip_hygiene: false,
+                    };
+                    let report = store.task_finish(project_id, &opts)?;
+                    outcome_label = Some(if report.sections_failed.is_empty() {
+                        "ok"
+                    } else {
+                        "partial"
+                    });
+                    Ok(report.text)
+                }
+                other => Err(CortexError::invalid(format!(
+                    "unknown task action '{}'; use start or finish",
+                    safe_echo(other, 60)
+                ))),
+            }),
+        "workspace" => parse_args::<WorkspaceArgs>(args)
+            .map_err(CortexError::invalid)
+            .and_then(|a| match a.action.trim().to_ascii_lowercase().as_str() {
+                "tree" => {
+                    let opts = crate::workspace::WorkspaceTreeOptions {
+                        path: a.path,
+                        max_entries: a
+                            .max_entries
+                            .map(|v| v as usize)
+                            .unwrap_or(crate::workspace::WORKSPACE_TREE_DEFAULT_ENTRIES),
+                    };
+                    let report = store.workspace_tree(project_id, &opts)?;
+                    outcome_label = Some(if report.truncated { "partial" } else { "ok" });
+                    success_structured = Some(serde_json::to_value(&report).unwrap_or_default());
+                    Ok(report.text)
+                }
+                "grep" => {
+                    let opts = crate::workspace::WorkspaceGrepOptions {
+                        pattern: a.pattern.unwrap_or_default(),
+                        glob: a.glob,
+                        max_matches: a
+                            .max_matches
+                            .map(|v| v as usize)
+                            .unwrap_or(crate::workspace::WORKSPACE_GREP_DEFAULT_MATCHES),
+                        max_file_bytes: a.max_file_bytes.map(|v| v as usize),
+                    };
+                    let report = store.workspace_grep(project_id, &opts)?;
+                    outcome_label = Some(if report.truncated { "partial" } else { "ok" });
+                    success_structured = Some(serde_json::to_value(&report).unwrap_or_default());
+                    Ok(report.text)
+                }
+                "apply" => {
+                    if a.ops.is_empty() {
+                        return Err(CortexError::invalid("ops must not be empty for apply"));
+                    }
+                    let ops: Vec<crate::workspace::WorkspaceOp> = a
+                        .ops
+                        .into_iter()
+                        .map(|o| crate::workspace::WorkspaceOp {
+                            action: o.action,
+                            path: o.path,
+                            old_text: o.old_text,
+                            new_text: o.new_text,
+                            content: o.content,
+                            new_path: o.new_path,
+                        })
+                        .collect();
+                    let preview = match a.confirm {
+                        Some(true) => false,
+                        _ => a.preview.unwrap_or(true),
+                    };
+                    let report =
+                        store.workspace_apply(project_id, &ops, preview, a.preview_token.as_deref())?;
+                    outcome_label = Some(if report.preview { "preview" } else { "ok" });
+                    success_structured = Some(serde_json::to_value(&report).unwrap_or_default());
+                    Ok(report.text)
+                }
+                other => Err(CortexError::invalid(format!(
+                    "unknown workspace action '{}'; use tree, grep or apply",
+                    safe_echo(other, 60)
                 ))),
             }),
         "ext" => parse_args::<ExtArgs>(args)
@@ -1830,6 +2333,8 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
         "link",
         "checkpoint",
         "verify",
+        "task",
+        "workspace",
         "hygiene",
         "code",
         "skill",
@@ -1849,7 +2354,10 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
         );
     }
     match result {
-        Ok(text) => tool_result(text, incomplete_rollback),
+        Ok(text) => match success_structured {
+            Some(structured) => tool_result_structured(text, incomplete_rollback, structured),
+            None => tool_result(text, incomplete_rollback),
+        },
         Err(CortexError::Conflict(conflict)) => tool_result_structured(
             serde_json::to_string(&json!({
                 "error": "conflict",
@@ -2254,10 +2762,10 @@ mod tests {
     }
 
     #[test]
-    fn tool_list_is_compact_twelve_tools() {
+    fn tool_list_is_compact_fourteen_tools() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 12);
-        assert_eq!(all_tool_count(), 12);
+        assert_eq!(tools.len(), 14);
+        assert_eq!(all_tool_count(), 14);
         for t in &tools {
             let desc = t["description"].as_str().unwrap();
             assert!(desc.len() < 220, "tool description too long: {desc}");
@@ -2265,12 +2773,13 @@ mod tests {
         let payload = json!({ "tools": tool_definitions() }).to_string();
         eprintln!("FLOW-5 tools/list payload: {} bytes", payload.len());
         assert!(
-            payload.len() <= 7_000,
+            payload.len() <= 13_500,
             "tools/list payload too heavy: {} bytes",
             payload.len()
         );
         let tokens = tool_list_tokens();
-        assert!(tokens <= 1_750, "tools/list is too heavy: {tokens} tokens");
+        eprintln!("FLOW-5 tools/list tokens: {tokens}");
+        assert!(tokens <= 3_400, "tools/list is too heavy: {tokens} tokens");
     }
 
     #[test]
@@ -2350,7 +2859,7 @@ mod tests {
         let first: Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(first["id"], 1);
         let second: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(second["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(second["result"]["tools"].as_array().unwrap().len(), 14);
     }
 
     #[test]
@@ -2532,6 +3041,165 @@ mod tests {
     }
 
     #[test]
+    fn tool_metadata_titles_closed_world_and_idempotent_hints_are_truthful() {
+        let tools = tool_definitions();
+        let expected_idempotent = ["search", "hygiene", "settings", "ext"];
+        for t in &tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(
+                t["title"].as_str().is_some_and(|s| !s.is_empty()),
+                "{name} missing top-level title"
+            );
+            let ann = t["annotations"].as_object().expect("annotations");
+            assert!(
+                ann.get("title")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()),
+                "{name} missing annotations.title"
+            );
+            assert_eq!(
+                ann.get("openWorldHint"),
+                Some(&json!(false)),
+                "{name} must be closed-world"
+            );
+            let idem = ann
+                .get("idempotentHint")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            assert_eq!(
+                idem,
+                expected_idempotent.contains(&name),
+                "{name} idempotentHint is not truthful"
+            );
+        }
+        let code = tools.iter().find(|t| t["name"] == "code").unwrap();
+        let enum_vals = code["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(enum_vals.contains(&json!("plan")));
+        assert!(
+            code["inputSchema"]["properties"]["files"]["description"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            code["inputSchema"]["properties"]["task"]["description"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        let cp = tools.iter().find(|t| t["name"] == "context_pack").unwrap();
+        assert!(cp["outputSchema"]["properties"]["omittedCount"].is_object());
+        let search = tools.iter().find(|t| t["name"] == "search").unwrap();
+        assert!(search["outputSchema"]["properties"]["hits"].is_object());
+        let task = tools.iter().find(|t| t["name"] == "task").unwrap();
+        assert_eq!(task["title"], "Task Loop");
+        assert_eq!(task["annotations"]["destructiveHint"], true);
+        assert_eq!(task["annotations"]["openWorldHint"], false);
+        assert!(
+            task["annotations"].get("idempotentHint").is_none(),
+            "task is not idempotent"
+        );
+        let task_actions = task["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(task_actions, &vec![json!("start"), json!("finish")]);
+        let cp_schema = tools.iter().find(|t| t["name"] == "checkpoint").unwrap();
+        assert!(
+            cp_schema["inputSchema"]["properties"]["dry_run"]["description"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            cp_schema["inputSchema"]["properties"]["confirm"]["description"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        let code_schema = tools.iter().find(|t| t["name"] == "code").unwrap();
+        assert!(code_schema["inputSchema"]["properties"]["preview"].is_object());
+        assert!(code_schema["inputSchema"]["properties"]["preview_token"].is_object());
+        let settings_schema = tools.iter().find(|t| t["name"] == "settings").unwrap();
+        let settings_actions = settings_schema["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(settings_actions.contains(&json!("status")));
+        assert!(settings_actions.contains(&json!("doctor")));
+    }
+
+    #[test]
+    fn context_pack_and_search_return_structured_content_and_guidance() {
+        let (_dir, store, pid) = test_store();
+        for i in 0..24 {
+            store
+                .remember(
+                    &pid,
+                    RememberInput {
+                        kind: Some("fact".into()),
+                        title: format!("SQLite WAL fact {i}"),
+                        content: format!(
+                            "SQLite WAL mode keeps readers unblocked during writes, detail {i}."
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let resp = handle_rpc(
+            &store,
+            &pid,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"context_pack","arguments":{"task":"SQLite WAL concurrency","budget_tokens":400,"preview":true}}}),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(sc["budgetTokens"], 400);
+        let items = sc["items"].as_array().unwrap();
+        assert_eq!(sc["itemsCount"].as_u64().unwrap() as usize, items.len());
+        assert!(sc["omittedCount"].as_u64().unwrap() > 0, "{sc}");
+        assert!(
+            sc["tokensEst"].as_u64().unwrap() <= 400,
+            "budget violated: {sc}"
+        );
+        assert!(sc["abstainReason"].is_null() || sc["abstainReason"].is_string());
+        for item in items {
+            assert!(item["nodeId"].as_str().is_some_and(|s| s.starts_with("n_")));
+            assert!(item["kind"].is_string() && item["title"].is_string());
+            assert!(item["status"].is_string() && item["tokensEst"].is_number());
+        }
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("item(s) omitted")
+                && text.contains("search")
+                && text.contains("focus_files"),
+            "truncation guidance missing: {text}"
+        );
+        assert!(estimate_tokens(text) <= 400, "text exceeds budget");
+
+        let search = handle_rpc(
+            &store,
+            &pid,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{"query":"SQLite WAL","limit":3}}}),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(search["result"]["isError"], false, "{search}");
+        let ssc = &search["result"]["structuredContent"];
+        assert_eq!(ssc["query"], "SQLite WAL");
+        let hits = ssc["hits"].as_array().unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits.len() <= 3);
+        assert!(hits[0]["id"].as_str().is_some_and(|s| s.starts_with("n_")));
+        assert!(hits[0]["kind"].is_string() && hits[0]["title"].is_string());
+        assert!(hits[0]["status"].is_string() && hits[0]["score"].is_number());
+
+        // Errors keep their structured code/hint companion.
+        let bad = call_tool(&store, &pid, "search", Some(json!({})));
+        assert_eq!(bad["isError"], true);
+        assert_eq!(bad["structuredContent"]["code"], "invalid_arguments");
+        assert!(bad["structuredContent"]["hint"].is_string());
+    }
+
+    #[test]
     fn err1_validation_error_has_structured_allowed_list() {
         let (_dir, store, pid) = test_store();
         let resp = handle_rpc(
@@ -2546,6 +3214,7 @@ mod tests {
         assert!(text.contains("invalid status 'bogus'"), "{text}");
         let sc = &resp["result"]["structuredContent"];
         assert_eq!(sc["code"], "invalid_status", "{sc}");
+        assert_eq!(sc["retryable"], json!(true), "{sc}");
         assert_eq!(sc["allowed"], json!(["proposed", "accepted", "superseded"]));
         assert!(sc["hint"].as_str().unwrap().contains("bogus"));
     }

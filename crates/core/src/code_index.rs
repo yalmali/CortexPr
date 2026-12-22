@@ -5,7 +5,7 @@
 //! The index is intentionally local and deterministic: tree-sitter grammars
 //! for Rust, TypeScript/TSX, JavaScript and Python, stored in SQLite.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -19,8 +19,9 @@ use tree_sitter::{Node, Parser};
 use crate::checkpoint::{list_workspace_files_excluding, path_has_symlink, project_root};
 use crate::error::{CortexError, Result};
 use crate::ids::{full_hash, short_hash};
+use crate::redact::sanitize_untrusted;
 use crate::store::{Store, normalize_file_path};
-use crate::util::{collapse_ws, estimate_tokens, now_ms, truncate_chars};
+use crate::util::{collapse_ws, estimate_tokens, iso_from_ms, now_ms, truncate_chars};
 
 pub const CODE_MAX_FILES: usize = 5000;
 pub const CODE_MAX_BLOCK_LINES: usize = 300;
@@ -121,11 +122,219 @@ pub struct EditedFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CodePreviewChange {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub chars_added: usize,
+    pub chars_removed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CodeEditReport {
     pub edited_files: Vec<EditedFile>,
     pub checkpoint_id: Option<String>,
     pub reindexed: bool,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub preview: bool,
+    #[serde(default)]
+    pub preview_token: Option<String>,
+    #[serde(default)]
+    pub changes: Vec<CodePreviewChange>,
+}
+
+/// Target selector for a read-only `code plan` call. Any of `id`, `query`,
+/// `file` or `files[]` may be supplied; at least one non-empty value is
+/// required. `From<&str>` infers symbol id / file path / query heuristically.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodePlanTarget {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+fn target_from_str(raw: &str) -> CodePlanTarget {
+    let t = raw.trim();
+    if t.starts_with("s_") {
+        CodePlanTarget {
+            id: Some(t.to_string()),
+            ..Default::default()
+        }
+    } else if t.contains('/') || t.contains('\\') || Path::new(t).extension().is_some() {
+        CodePlanTarget {
+            file: Some(t.to_string()),
+            ..Default::default()
+        }
+    } else {
+        CodePlanTarget {
+            query: Some(t.to_string()),
+            ..Default::default()
+        }
+    }
+}
+
+impl From<&str> for CodePlanTarget {
+    fn from(raw: &str) -> Self {
+        target_from_str(raw)
+    }
+}
+
+impl From<String> for CodePlanTarget {
+    fn from(raw: String) -> Self {
+        target_from_str(&raw)
+    }
+}
+
+impl From<&String> for CodePlanTarget {
+    fn from(raw: &String) -> Self {
+        target_from_str(raw)
+    }
+}
+
+impl From<Option<&str>> for CodePlanTarget {
+    fn from(raw: Option<&str>) -> Self {
+        raw.map(target_from_str).unwrap_or_default()
+    }
+}
+
+impl From<&CodePlanTarget> for CodePlanTarget {
+    fn from(raw: &CodePlanTarget) -> Self {
+        raw.clone()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PlanFileInfo {
+    path: String,
+    lang: String,
+    sha: String,
+    indexed_at: i64,
+    symbols_count: i64,
+}
+
+#[derive(Debug, Clone)]
+struct PlanCaller {
+    relation: String,
+    file_path: String,
+    from_symbol: String,
+    from_kind: Option<String>,
+    from_name: Option<String>,
+    line: Option<u32>,
+    sha: String,
+    to_name: String,
+}
+
+#[derive(Debug, Clone)]
+struct PlanTestCandidate {
+    id: String,
+    file_path: String,
+    name: String,
+    kind: String,
+    start_line: u32,
+    direct: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RawPlanMemory {
+    id: String,
+    kind: String,
+    title: String,
+    content: String,
+    summary: Option<String>,
+    status: String,
+    file_path: Option<String>,
+    tags: String,
+    file_fingerprint: Option<String>,
+    updated_at: i64,
+    file_match: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PlanMemory {
+    id: String,
+    kind: String,
+    status: String,
+    title: String,
+    excerpt: String,
+    file_path: Option<String>,
+    stale: bool,
+    file_match: bool,
+    updated_at: i64,
+}
+
+fn is_test_path(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or("");
+    let stem = file.split('.').next().unwrap_or(file);
+    lower
+        .split('/')
+        .any(|seg| matches!(seg, "test" | "tests" | "__tests__" | "spec" | "specs"))
+        || matches!(stem, "test" | "tests" | "spec" | "specs")
+        || file.starts_with("test_")
+        || file.starts_with("spec_")
+        || file.contains("_test.")
+        || file.contains(".test.")
+        || file.contains("-test.")
+        || file.contains("_spec.")
+        || file.contains(".spec.")
+}
+
+fn is_test_symbol(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("test_")
+        || lower.starts_with("spec_")
+        || lower == "test"
+        || lower.ends_with("_test")
+        || lower.ends_with("_spec")
+}
+
+fn file_stem_lower(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn memory_kind_rank(kind: &str) -> u8 {
+    match kind {
+        "dead_end" => 0,
+        "decision" => 1,
+        "fact" => 2,
+        _ => 3,
+    }
+}
+
+fn plan_section(
+    lines: &mut Vec<String>,
+    title: &str,
+    entries: &[String],
+    empty_line: &str,
+    limit: usize,
+) {
+    lines.push(title.to_string());
+    if entries.is_empty() {
+        lines.push(empty_line.to_string());
+        return;
+    }
+    let take = limit.min(entries.len());
+    for entry in entries.iter().take(take) {
+        lines.push(entry.clone());
+    }
+    if entries.len() > take {
+        let extra = entries.len() - take;
+        lines.push(format!(
+            "- … and {extra} more (limit={limit}); narrow target or raise limit"
+        ));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1536,10 +1745,725 @@ impl Store {
         Ok(out)
     }
 
+    fn plan_symbol_by_id(&self, project_id: &str, id: &str) -> Result<Option<CodeSymbol>> {
+        self.conn
+            .query_row(
+                "SELECT id, file_path, name, kind, parent, start_line, end_line, signature, tokens, snippet_hash
+                 FROM code_symbols WHERE project_id = ?1 AND id = ?2",
+                params![project_id, id],
+                |r| {
+                    Ok(CodeSymbol {
+                        id: r.get(0)?,
+                        file_path: r.get(1)?,
+                        name: r.get(2)?,
+                        kind: r.get(3)?,
+                        parent: r.get(4)?,
+                        start_line: r.get::<_, i64>(5)? as u32,
+                        end_line: r.get::<_, i64>(6)? as u32,
+                        signature: r.get(7)?,
+                        tokens: r.get(8)?,
+                        snippet_hash: r.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn plan_symbols_by_name(&self, project_id: &str, name: &str) -> Result<Vec<CodeSymbol>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, file_path, name, kind, parent, start_line, end_line, signature, tokens, snippet_hash
+             FROM code_symbols WHERE project_id = ?1 AND name = ?2
+             ORDER BY file_path, start_line, id LIMIT 8",
+        )?;
+        let rows = stmt.query_map(params![project_id, name], |r| {
+            Ok(CodeSymbol {
+                id: r.get(0)?,
+                file_path: r.get(1)?,
+                name: r.get(2)?,
+                kind: r.get(3)?,
+                parent: r.get(4)?,
+                start_line: r.get::<_, i64>(5)? as u32,
+                end_line: r.get::<_, i64>(6)? as u32,
+                signature: r.get(7)?,
+                tokens: r.get(8)?,
+                snippet_hash: r.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn plan_file_info(&self, project_id: &str, path: &str) -> Result<Option<PlanFileInfo>> {
+        self.conn
+            .query_row(
+                "SELECT path, lang, sha, indexed_at, symbols_count
+                 FROM code_files WHERE project_id = ?1 AND path = ?2",
+                params![project_id, path],
+                |r| {
+                    Ok(PlanFileInfo {
+                        path: r.get(0)?,
+                        lang: r.get(1)?,
+                        sha: r.get(2)?,
+                        indexed_at: r.get(3)?,
+                        symbols_count: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn plan_symbol_refs_in_file(
+        &self,
+        project_id: &str,
+        path: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name FROM code_symbols
+             WHERE project_id = ?1 AND file_path = ?2
+             ORDER BY start_line, id LIMIT 61",
+        )?;
+        let rows = stmt.query_map(params![project_id, path], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn plan_memory_rows(
+        &self,
+        project_id: &str,
+        pattern: &str,
+        file_match: bool,
+    ) -> Result<Vec<RawPlanMemory>> {
+        let now = now_ms();
+        let mut stmt = self.conn.prepare(
+            "SELECT n.id, n.kind, n.title, n.content, n.summary, n.status, n.file_path,
+                    n.tags, n.file_fingerprint, n.updated_at
+             FROM nodes n
+             WHERE n.project_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = n.id AND ri.state <> 'approved')
+               AND n.valid_from <= ?2 AND (n.valid_to IS NULL OR n.valid_to > ?2)
+               AND (lower(COALESCE(n.file_path, '')) LIKE ?3 ESCAPE '\\'
+                 OR lower(n.content) LIKE ?3 ESCAPE '\\'
+                 OR lower(n.title) LIKE ?3 ESCAPE '\\'
+                 OR lower(COALESCE(n.summary, '')) LIKE ?3 ESCAPE '\\')
+             ORDER BY n.updated_at DESC, n.id",
+        )?;
+        let rows = stmt.query_map(params![project_id, now, pattern], |r| {
+            Ok(RawPlanMemory {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                title: r.get(2)?,
+                content: r.get(3)?,
+                summary: r.get(4)?,
+                status: r.get(5)?,
+                file_path: r.get(6)?,
+                tags: r.get(7)?,
+                file_fingerprint: r.get(8)?,
+                updated_at: r.get(9)?,
+                file_match,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Read-only change plan for a symbol or file target. Resolves the indexed
+    /// target, reverse lexical call/import edges, heuristic test candidates and
+    /// approved non-secret related memories. Never edits files, writes the DB
+    /// or auto-indexes.
+    pub fn code_change_plan(
+        &self,
+        project_id: &str,
+        target: impl Into<CodePlanTarget>,
+        task: Option<&str>,
+        limit: usize,
+    ) -> Result<String> {
+        if !self.setting_bool("code.enabled") {
+            return Err(CortexError::validation(
+                "code brain is disabled in settings (code.enabled=false)",
+            ));
+        }
+        let project = self.require_project(project_id)?;
+        let target = target.into();
+        let limit = limit.clamp(1, 30);
+        let mut primary_symbols: Vec<CodeSymbol> = Vec::new();
+        let mut target_files: Vec<PlanFileInfo> = Vec::new();
+        let mut requested_files: Vec<String> = Vec::new();
+        let mut unresolved_files: Vec<String> = Vec::new();
+        let mut gaps: Vec<String> = Vec::new();
+        let mut input_seen = false;
+
+        if let Some(raw_id) = target
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            input_seen = true;
+            match self.plan_symbol_by_id(project_id, raw_id)? {
+                Some(symbol) => primary_symbols.push(symbol),
+                None => gaps.push(format!(
+                    "target id '{}' not indexed (run code action=index)",
+                    truncate_chars(raw_id, 80)
+                )),
+            }
+        }
+        if let Some(raw_query) = target
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            input_seen = true;
+            let mut matches = self.plan_symbols_by_name(project_id, raw_query)?;
+            if matches.is_empty() {
+                matches = self
+                    .search_code(project_id, raw_query, None, None, 3)?
+                    .into_iter()
+                    .map(|h| h.symbol)
+                    .collect();
+            }
+            match matches.len() {
+                0 => gaps.push(format!(
+                    "target query '{}' matched no indexed symbol (run code action=index or use id/file)",
+                    truncate_chars(raw_query, 80)
+                )),
+                1 => primary_symbols.push(matches.remove(0)),
+                _ => {
+                    let chosen = matches.remove(0);
+                    gaps.push(format!(
+                        "target query '{}' matched multiple symbols; using [{}] {} (pass id to disambiguate)",
+                        truncate_chars(raw_query, 80),
+                        chosen.id,
+                        chosen.name
+                    ));
+                    primary_symbols.push(chosen);
+                }
+            }
+        }
+        let mut raw_files: Vec<String> = Vec::new();
+        if let Some(file) = target
+            .file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            raw_files.push(file.to_string());
+        }
+        for file in &target.files {
+            let trimmed = file.trim();
+            if !trimmed.is_empty() {
+                raw_files.push(trimmed.to_string());
+            }
+        }
+        for raw in raw_files {
+            input_seen = true;
+            let mut path = raw
+                .replace('\\', "/")
+                .trim()
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_string();
+            while path.contains("//") {
+                path = path.replace("//", "/");
+            }
+            if path.is_empty() {
+                continue;
+            }
+            if !requested_files.contains(&path) {
+                requested_files.push(path.clone());
+            }
+            match self.plan_file_info(project_id, &path)? {
+                Some(info) => {
+                    if !target_files.iter().any(|f| f.path == info.path) {
+                        target_files.push(info);
+                    }
+                }
+                None => {
+                    if !unresolved_files.contains(&path) {
+                        unresolved_files.push(path.clone());
+                    }
+                    if ext_lang(Path::new(&path)).is_some() {
+                        gaps.push(format!(
+                            "target file '{path}' not indexed (run code action=index)"
+                        ));
+                    } else {
+                        gaps.push(format!(
+                            "target file '{path}' not indexed (unsupported language or ignored)"
+                        ));
+                    }
+                }
+            }
+        }
+        if !input_seen {
+            return Err(CortexError::invalid(
+                "code plan requires id, query, file or files",
+            ));
+        }
+
+        let mut all_files: BTreeMap<String, PlanFileInfo> = BTreeMap::new();
+        for file in &target_files {
+            all_files.insert(file.path.clone(), file.clone());
+        }
+        for symbol in &primary_symbols {
+            if !requested_files.contains(&symbol.file_path) {
+                requested_files.push(symbol.file_path.clone());
+            }
+            if !all_files.contains_key(&symbol.file_path)
+                && let Some(info) = self.plan_file_info(project_id, &symbol.file_path)?
+            {
+                all_files.insert(info.path.clone(), info);
+            }
+        }
+        let workspace_root = project_root(&project).ok();
+        if workspace_root.is_none() && !all_files.is_empty() {
+            gaps.push("cannot verify index freshness: workspace root unavailable".to_string());
+        }
+        let mut file_rows: Vec<(PlanFileInfo, bool)> = Vec::new();
+        for info in all_files.values() {
+            let stale = match workspace_root.as_deref() {
+                Some(root) => match read_workspace_text(root, &info.path, &self.paths.root) {
+                    Ok(text) => full_hash(text.as_bytes()) != info.sha,
+                    Err(_) => true,
+                },
+                None => false,
+            };
+            file_rows.push((info.clone(), stale));
+        }
+
+        // --- Reverse lexical edges (callers/importers) ---------------------
+        let mut graph_targets: Vec<(String, String)> = Vec::new();
+        let mut graph_target_ids: HashSet<String> = HashSet::new();
+        for symbol in &primary_symbols {
+            if graph_target_ids.insert(symbol.id.clone()) {
+                graph_targets.push((symbol.id.clone(), symbol.name.clone()));
+            }
+        }
+        for file in &target_files {
+            let refs = self.plan_symbol_refs_in_file(project_id, &file.path)?;
+            if refs.len() > 60 {
+                gaps.push(format!(
+                    "target file '{}' has more than 60 symbols; callers limited to the first 60",
+                    file.path
+                ));
+            }
+            for (id, name) in refs.into_iter().take(60) {
+                if graph_target_ids.insert(id.clone()) {
+                    graph_targets.push((id, name));
+                }
+            }
+        }
+        let mut callers: Vec<PlanCaller> = Vec::new();
+        let mut caller_keys: HashSet<(String, String, String, String)> = HashSet::new();
+        let mut caller_capped = false;
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT e.relation, e.file_path, e.from_symbol, s.kind, s.name, s.start_line, f.sha, e.to_name
+                 FROM code_edges e
+                 JOIN code_files f ON f.project_id = e.project_id AND f.path = e.file_path
+                 LEFT JOIN code_symbols s ON s.project_id = e.project_id AND s.id = e.from_symbol
+                 WHERE e.project_id = ?1 AND (e.to_symbol = ?2 OR e.to_name = ?3)
+                   AND (e.from_symbol IS NULL OR e.from_symbol = '' OR e.from_symbol != ?2)
+                 ORDER BY e.file_path, COALESCE(s.start_line, 0), e.from_symbol, e.relation, e.to_name
+                 LIMIT 501",
+            )?;
+            for (target_id, target_name) in &graph_targets {
+                let rows = stmt.query_map(params![project_id, target_id, target_name], |r| {
+                    Ok(PlanCaller {
+                        relation: r.get(0)?,
+                        file_path: r.get(1)?,
+                        from_symbol: r.get(2)?,
+                        from_kind: r.get(3)?,
+                        from_name: r.get(4)?,
+                        line: r.get::<_, Option<i64>>(5)?.map(|v| v as u32),
+                        sha: r.get(6)?,
+                        to_name: r.get(7)?,
+                    })
+                })?;
+                for row in rows {
+                    let caller = row?;
+                    let key = (
+                        caller.relation.clone(),
+                        caller.file_path.clone(),
+                        caller.from_symbol.clone(),
+                        caller.to_name.clone(),
+                    );
+                    if caller_keys.insert(key) {
+                        callers.push(caller);
+                        if callers.len() > 500 {
+                            caller_capped = true;
+                            break;
+                        }
+                    }
+                }
+                if caller_capped {
+                    break;
+                }
+            }
+        }
+        if caller_capped {
+            callers.truncate(500);
+            gaps.push("caller scan capped at 500 lexical edges".to_string());
+        }
+        callers.sort_by(|a, b| {
+            a.file_path
+                .cmp(&b.file_path)
+                .then_with(|| a.line.unwrap_or(0).cmp(&b.line.unwrap_or(0)))
+                .then_with(|| a.from_symbol.cmp(&b.from_symbol))
+                .then_with(|| a.relation.cmp(&b.relation))
+                .then_with(|| a.to_name.cmp(&b.to_name))
+        });
+        if callers.is_empty() {
+            gaps.push("no callers/importers found in lexical code graph".to_string());
+        }
+
+        // --- Heuristic test candidates (never a coverage claim) ------------
+        let target_sym_ids: HashSet<String> = graph_target_ids;
+        let caller_from_ids: HashSet<String> = callers
+            .iter()
+            .filter(|c| !c.from_symbol.is_empty())
+            .map(|c| c.from_symbol.clone())
+            .collect();
+        let mut target_terms: Vec<String> = Vec::new();
+        for symbol in &primary_symbols {
+            let name = symbol.name.to_ascii_lowercase();
+            if !name.is_empty() && !target_terms.contains(&name) {
+                target_terms.push(name);
+            }
+        }
+        for path in all_files.keys() {
+            let stem = file_stem_lower(path);
+            if stem.chars().count() >= 2 && !target_terms.contains(&stem) {
+                target_terms.push(stem);
+            }
+        }
+        for (_, name) in &graph_targets {
+            let name = name.to_ascii_lowercase();
+            if name.chars().count() >= 2 && !target_terms.contains(&name) {
+                target_terms.push(name);
+            }
+        }
+        let mut test_candidates: Vec<PlanTestCandidate> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, file_path, name, kind, start_line FROM code_symbols
+                 WHERE project_id = ?1 ORDER BY file_path, start_line, id LIMIT 5001",
+            )?;
+            let rows = stmt.query_map(params![project_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)? as u32,
+                ))
+            })?;
+            let mut scanned = 0usize;
+            for row in rows {
+                scanned += 1;
+                if scanned > 5000 {
+                    gaps.push(
+                        "symbol scan capped at 5000; test candidates may be incomplete".to_string(),
+                    );
+                    break;
+                }
+                let (id, file_path, name, kind, start_line) = row?;
+                if target_sym_ids.contains(&id) {
+                    continue;
+                }
+                let test_location = is_test_path(&file_path) || is_test_symbol(&name);
+                if !test_location {
+                    continue;
+                }
+                let direct = caller_from_ids.contains(&id);
+                let name_l = name.to_ascii_lowercase();
+                let file_l = file_path.to_ascii_lowercase();
+                let related = direct
+                    || target_terms
+                        .iter()
+                        .any(|term| name_l.contains(term) || file_l.contains(term));
+                if !related {
+                    continue;
+                }
+                test_candidates.push(PlanTestCandidate {
+                    id,
+                    file_path,
+                    name,
+                    kind,
+                    start_line,
+                    direct,
+                });
+            }
+        }
+        test_candidates.sort_by(|a, b| {
+            b.direct
+                .cmp(&a.direct)
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.start_line.cmp(&b.start_line))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if test_candidates.is_empty() {
+            gaps.push("no test candidate found (heuristic only)".to_string());
+        }
+
+        // --- Related approved non-secret memories --------------------------
+        let mut memory_paths: Vec<String> = Vec::new();
+        for path in requested_files
+            .iter()
+            .chain(all_files.keys())
+            .map(|p| p.replace('\\', "/").trim_start_matches("./").to_string())
+        {
+            if !path.is_empty() && !memory_paths.contains(&path) {
+                memory_paths.push(path);
+            }
+        }
+        let mut raw_memories: HashMap<String, RawPlanMemory> = HashMap::new();
+        for path in &memory_paths {
+            let pattern = format!("%{}%", escape_like(&path.to_lowercase()));
+            for row in self.plan_memory_rows(project_id, &pattern, true)? {
+                let entry = raw_memories.entry(row.id.clone()).or_insert(row);
+                entry.file_match = true;
+            }
+        }
+        if let Some(task) = task.map(str::trim).filter(|s| !s.is_empty()) {
+            let tokens: Vec<String> = crate::store::query_tokens(task)
+                .into_iter()
+                .map(|t| t.to_ascii_lowercase())
+                .filter(|t| t.chars().count() >= 3)
+                .take(8)
+                .collect();
+            for token in tokens {
+                let pattern = format!("%{}%", escape_like(&token));
+                for row in self.plan_memory_rows(project_id, &pattern, false)? {
+                    raw_memories.entry(row.id.clone()).or_insert(row);
+                }
+            }
+        }
+        let mut memories: Vec<PlanMemory> = Vec::new();
+        for raw in raw_memories.into_values() {
+            let tags: Vec<String> = serde_json::from_str(&raw.tags).unwrap_or_default();
+            if crate::model::tags_mark_secret(&tags) || crate::model::status_is_invalid(&raw.status)
+            {
+                continue;
+            }
+            let stale = match (raw.file_path.as_deref(), raw.file_fingerprint.as_deref()) {
+                (Some(path), Some(stored)) => {
+                    crate::provenance::file_changed(project.root_path.as_deref(), path, stored)
+                }
+                _ => false,
+            };
+            let (safe_title, _) = sanitize_untrusted(&raw.title);
+            let title = truncate_chars(&collapse_ws(&safe_title), 90);
+            let raw_excerpt = if raw.content.trim().is_empty() {
+                raw.summary.as_deref().unwrap_or("")
+            } else {
+                raw.content.as_str()
+            };
+            let (safe_excerpt, _) = sanitize_untrusted(raw_excerpt);
+            let excerpt = truncate_chars(&collapse_ws(&safe_excerpt), 140);
+            memories.push(PlanMemory {
+                id: raw.id,
+                kind: raw.kind,
+                status: raw.status,
+                title,
+                excerpt,
+                file_path: raw.file_path,
+                stale,
+                file_match: raw.file_match,
+                updated_at: raw.updated_at,
+            });
+        }
+        memories.sort_by(|a, b| {
+            memory_kind_rank(&a.kind)
+                .cmp(&memory_kind_rank(&b.kind))
+                .then_with(|| b.file_match.cmp(&a.file_match))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        // --- Render bounded, deterministic text -----------------------------
+        let mut lines: Vec<String> = Vec::new();
+        lines.push("change plan (read-only; no files or index modified)".to_string());
+        if primary_symbols.is_empty() && target_files.is_empty() {
+            lines.push("target: not indexed (see gaps)".to_string());
+        }
+        for symbol in &primary_symbols {
+            lines.push(format!(
+                "target: [{}] {} {} in {}:{}-{}",
+                symbol.id,
+                symbol.kind,
+                qualified(symbol.parent.as_deref(), &symbol.name),
+                symbol.file_path,
+                symbol.start_line,
+                symbol.end_line
+            ));
+        }
+        for file in &target_files {
+            lines.push(format!(
+                "target: file {} [{}] {} symbols",
+                file.path, file.lang, file.symbols_count
+            ));
+        }
+        for (info, stale) in &file_rows {
+            lines.push(format!(
+                "file: {} [{}] sha {} indexed {}",
+                info.path,
+                info.lang,
+                info.sha,
+                iso_from_ms(info.indexed_at)
+            ));
+            if *stale {
+                lines.push(format!(
+                    "stale-index warning: {} changed or missing since indexing (indexed sha {}); run code action=index before edits.",
+                    info.path,
+                    &info.sha[..8.min(info.sha.len())]
+                ));
+            }
+        }
+
+        let caller_entries: Vec<String> = callers
+            .iter()
+            .map(|c| {
+                let sha8 = &c.sha[..8.min(c.sha.len())];
+                match (&c.from_kind, &c.from_name, c.line) {
+                    (Some(kind), Some(name), Some(line)) => format!(
+                        "- lexical {} from {} {} [{}] {}:{} (sha {}) -> {}",
+                        c.relation, kind, name, c.from_symbol, c.file_path, line, sha8, c.to_name
+                    ),
+                    _ if c.from_symbol.is_empty() => format!(
+                        "- lexical {} file-level in {} (sha {}) -> {}",
+                        c.relation, c.file_path, sha8, c.to_name
+                    ),
+                    _ => format!(
+                        "- lexical {} from [{}] {}:{} (sha {}) -> {}",
+                        c.relation,
+                        c.from_symbol,
+                        c.file_path,
+                        c.line.unwrap_or(0),
+                        sha8,
+                        c.to_name
+                    ),
+                }
+            })
+            .collect();
+        plan_section(
+            &mut lines,
+            "Callers/importers (lexical code graph; not exhaustive):",
+            &caller_entries,
+            "- none found in lexical graph",
+            limit,
+        );
+
+        let test_entries: Vec<String> = test_candidates
+            .iter()
+            .map(|t| {
+                format!(
+                    "- test? [{}] {}:{} {} {}",
+                    t.id, t.file_path, t.start_line, t.kind, t.name
+                )
+            })
+            .collect();
+        plan_section(
+            &mut lines,
+            "Test candidates (heuristic; test? = may be incomplete):",
+            &test_entries,
+            "- none found (heuristic)",
+            limit,
+        );
+
+        let memory_entries: Vec<String> = memories
+            .iter()
+            .map(|m| {
+                let mut line = format!("- [{}] {}/{}: {}", m.id, m.kind, m.status, m.title);
+                if !m.excerpt.is_empty() && m.excerpt != m.title {
+                    line.push_str(&format!(" — {}", m.excerpt));
+                }
+                if let Some(path) = &m.file_path {
+                    line.push_str(&format!(" (file: {})", truncate_chars(path, 60)));
+                }
+                if m.stale {
+                    line.push_str(" (STALE: linked file changed since saved)");
+                }
+                line
+            })
+            .collect();
+        plan_section(
+            &mut lines,
+            "Related memory (approved non-secret; file path/inline reference):",
+            &memory_entries,
+            "- none found",
+            limit,
+        );
+
+        let mut unique_gaps: Vec<String> = Vec::new();
+        for gap in gaps {
+            if !unique_gaps.contains(&gap) {
+                unique_gaps.push(gap);
+            }
+        }
+        if !unique_gaps.is_empty() {
+            lines.push("Gaps:".to_string());
+            for gap in unique_gaps {
+                lines.push(format!("- {gap}"));
+            }
+        }
+
+        const PLAN_MAX_CHARS: usize = 4000;
+        const NOTICE_RESERVE: usize = 180;
+        let budget = PLAN_MAX_CHARS.saturating_sub(NOTICE_RESERVE);
+        let mut out = String::new();
+        let mut used = 0usize;
+        let mut truncated_remaining: Option<usize> = None;
+        for (idx, line) in lines.iter().enumerate() {
+            let need = line.chars().count() + 1;
+            if used + need > budget && used > 0 {
+                truncated_remaining = Some(lines.len() - idx);
+                break;
+            }
+            out.push_str(line);
+            out.push('\n');
+            used += need;
+        }
+        if let Some(remaining) = truncated_remaining {
+            out.push_str(&format!(
+                "\n... output truncated: {remaining} line(s) omitted (limit={limit}); narrow target or raise limit.\n"
+            ));
+        }
+        Ok(out.trim_end().to_string())
+    }
+
     /// Apply exact, hash-guarded, batched code edits. A checkpoint is created
     /// first when `code.auto_checkpoint` is enabled; edits are all-or-nothing
     /// across files as far as the in-memory validation is concerned.
     pub fn edit_code(&self, project_id: &str, edits: &[CodeEditInput]) -> Result<CodeEditReport> {
+        self.edit_code_checked(project_id, edits, false, None)
+    }
+
+    /// Apply code edits, or validate them without writing when `preview` is
+    /// true. Preview returns changed hunk summaries and a deterministic token
+    /// computed from the project, canonical resolved edits and current file
+    /// shas; it creates no checkpoint, writes no files, refreshes no index and
+    /// mutates no database rows. When `policy.require_preview` is on, apply
+    /// requires the matching token from a preview.
+    pub fn edit_code_checked(
+        &self,
+        project_id: &str,
+        edits: &[CodeEditInput],
+        preview: bool,
+        preview_token: Option<&str>,
+    ) -> Result<CodeEditReport> {
         if !self.setting_bool("code.enabled") {
             return Err(CortexError::validation("code brain is disabled"));
         }
@@ -1556,15 +2480,17 @@ impl Store {
         let root = project_root(&project)?;
         let root_str = root.to_string_lossy().to_string();
 
-        // Each resolved edit: (file, start, end, new_text) where empty range means insertion.
+        // Each resolved edit: (file, start, end, new_text) where end == 0
+        // means insertion before start; end_line is the reported range end.
         struct ResolvedEdit {
             file: String,
             start: u32,
             end: u32, // 0 means insert before start
+            end_line: u32,
             new_text: String,
         }
         let mut resolved: Vec<ResolvedEdit> = Vec::new();
-        let mut original_texts: HashMap<String, String> = HashMap::new();
+        let mut original_texts: BTreeMap<String, String> = BTreeMap::new();
 
         for (idx, e) in edits.iter().enumerate() {
             if e.new_text.chars().count() > CODE_MAX_EDIT_CHARS {
@@ -1591,6 +2517,11 @@ impl Store {
                 let Some((file, start, end, sha)) = row else {
                     return Err(CortexError::NotFound(format!("code symbol {id}")));
                 };
+                if !self.policy_path_allowed(&file) {
+                    return Err(CortexError::validation(format!(
+                        "edit #{idx}: path '{file}' is not allowed by setting policy.write_globs"
+                    )));
+                }
                 (file, start as u32, end as u32, sha)
             } else {
                 let file = e
@@ -1602,6 +2533,11 @@ impl Store {
                         CortexError::invalid(format!("edit #{idx}: provide id or file"))
                     })?;
                 let rel = normalize_file_path(file, Some(&root_str))?;
+                if !self.policy_path_allowed(&rel) {
+                    return Err(CortexError::validation(format!(
+                        "edit #{idx}: path '{rel}' is not allowed by setting policy.write_globs"
+                    )));
+                }
                 let start = e.start_line.ok_or_else(|| {
                     CortexError::invalid(format!(
                         "edit #{idx}: start_line is required for line edits"
@@ -1649,6 +2585,7 @@ impl Store {
                 file,
                 start,
                 end: if insert_only { 0 } else { end },
+                end_line: if insert_only { start } else { end },
                 new_text: e.new_text.clone(),
             });
         }
@@ -1704,6 +2641,81 @@ impl Store {
 
         if new_texts.is_empty() {
             return Err(CortexError::invalid("no edits resolved"));
+        }
+
+        // Canonical change summaries, independent of input edit order.
+        let mut canonical: Vec<&ResolvedEdit> = resolved.iter().collect();
+        canonical.sort_by(|a, b| {
+            a.file
+                .cmp(&b.file)
+                .then_with(|| a.start.cmp(&b.start))
+                .then_with(|| a.end.cmp(&b.end))
+                .then_with(|| a.new_text.cmp(&b.new_text))
+        });
+        let mut changes = Vec::with_capacity(canonical.len());
+        for e in &canonical {
+            let removed_chars = if e.end == 0 {
+                0
+            } else {
+                original_texts
+                    .get(&e.file)
+                    .and_then(|orig| slice_lines(orig, e.start, e.end).ok())
+                    .map(|text| text.chars().count())
+                    .unwrap_or(0)
+            };
+            changes.push(CodePreviewChange {
+                path: e.file.clone(),
+                start_line: e.start,
+                end_line: e.end_line,
+                chars_added: e.new_text.chars().count(),
+                chars_removed: removed_chars,
+            });
+        }
+
+        // Deterministic preview token from project id + canonical resolved
+        // edits + current file shas (no DB state involved).
+        let mut token_payload: Vec<u8> = Vec::new();
+        fn push_field(buf: &mut Vec<u8>, bytes: &[u8]) {
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        push_field(&mut token_payload, b"cortex-code-edit-preview-v1");
+        push_field(&mut token_payload, project_id.as_bytes());
+        for e in &canonical {
+            push_field(&mut token_payload, e.file.as_bytes());
+            push_field(&mut token_payload, &e.start.to_le_bytes());
+            push_field(&mut token_payload, &e.end.to_le_bytes());
+            push_field(&mut token_payload, e.new_text.as_bytes());
+        }
+        for (file, orig) in &original_texts {
+            push_field(&mut token_payload, file.as_bytes());
+            push_field(&mut token_payload, full_hash(orig.as_bytes()).as_bytes());
+        }
+        let preview_token_value = full_hash(&token_payload);
+
+        if preview {
+            return Ok(CodeEditReport {
+                edited_files: Vec::new(),
+                checkpoint_id: None,
+                reindexed: false,
+                duration_ms: started.elapsed().as_millis() as u64,
+                preview: true,
+                preview_token: Some(preview_token_value),
+                changes,
+            });
+        }
+
+        if self.policy_require_preview() {
+            let Some(provided) = preview_token.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(CortexError::validation(
+                    "setting policy.require_preview requires a preview token; run code action=edit preview=true first",
+                ));
+            };
+            if provided != preview_token_value {
+                return Err(CortexError::validation(
+                    "preview token mismatch (edits or files changed); run code action=edit preview=true first",
+                ));
+            }
         }
 
         // Auto safety snapshot before touching disk.
@@ -1771,6 +2783,9 @@ impl Store {
             checkpoint_id,
             reindexed,
             duration_ms: started.elapsed().as_millis() as u64,
+            preview: false,
+            preview_token: None,
+            changes,
         })
     }
 }

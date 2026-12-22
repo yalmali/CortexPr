@@ -56,7 +56,7 @@ fn tools_list_is_snapshotted_at_initialize_and_survives_setting_flips() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
     );
     let names1 = tool_names(&list1);
-    assert_eq!(names1.len(), 12, "{names1:?}");
+    assert_eq!(names1.len(), 14, "{names1:?}");
     let hash1 = tool_catalog_hash(list1["result"]["tools"].as_array().unwrap());
     assert_eq!(
         session.catalog_hash().as_deref(),
@@ -97,8 +97,12 @@ fn tools_list_is_snapshotted_at_initialize_and_survives_setting_flips() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
     );
     let names3 = tool_names(&list3);
-    assert_eq!(names3.len(), 8, "{names3:?}");
+    assert_eq!(names3.len(), 10, "{names3:?}");
     assert!(!names3.contains(&"code".to_string()));
+    assert!(
+        names3.contains(&"task".to_string()),
+        "task is always visible"
+    );
     let hash3 = tool_catalog_hash(list3["result"]["tools"].as_array().unwrap());
     assert_ne!(hash3, hash1);
     assert_eq!(next.catalog_hash().as_deref(), Some(hash3.as_str()));
@@ -133,7 +137,7 @@ fn tools_list_is_snapshotted_at_initialize_and_survives_setting_flips() {
 }
 
 #[test]
-fn catalog_hash_is_deterministic_and_all_twelve_tools_are_snapshotted_when_enabled() {
+fn catalog_hash_is_deterministic_and_all_fourteen_tools_are_snapshotted_when_enabled() {
     let f = fixture();
     let defs = tool_definitions();
     let h1 = tool_catalog_hash(&defs);
@@ -155,7 +159,7 @@ fn catalog_hash_is_deterministic_and_all_twelve_tools_are_snapshotted_when_enabl
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
     );
     let names = tool_names(&list);
-    assert_eq!(names.len(), 12);
+    assert_eq!(names.len(), 14);
     for expected in [
         "context_pack",
         "remember",
@@ -163,6 +167,8 @@ fn catalog_hash_is_deterministic_and_all_twelve_tools_are_snapshotted_when_enabl
         "link",
         "checkpoint",
         "verify",
+        "task",
+        "workspace",
         "hygiene",
         "code",
         "skill",

@@ -244,6 +244,10 @@ pub struct Edge {
     pub weight: f64,
     pub note: Option<String>,
     pub created_at: i64,
+    /// Content digest of the evidence/counter node captured when a
+    /// supports/contradicts edge was created (NULL on legacy edges).
+    #[serde(default)]
+    pub pinned_hash: Option<String>,
 }
 
 pub const EXPLICIT_RELATIONS: &[&str] = &[

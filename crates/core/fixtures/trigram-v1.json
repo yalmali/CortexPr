@@ -1,0 +1,671 @@
+{
+  "version": 1,
+  "description": "Frozen trigram retrieval experiment fixture (pre-registered before ranking changes). Synthetic memories with exact controls, typo, Turkish suffix/fold, substring/identifier and negative queries. Do not tune ranking and fixtures in the same change.",
+  "nodes": [
+    {
+      "key": "wal",
+      "kind": "fact",
+      "title": "SQLite WAL concurrent readers",
+      "content": "Write-ahead logging keeps readers active while one writer commits frames; busy_timeout retries SQLITE_BUSY locks without failing the request. See src/db.rs for pragma defaults.",
+      "file_path": "src/db.rs"
+    },
+    {
+      "key": "checkpoint_tuning",
+      "kind": "fact",
+      "title": "SQLite checkpoint tuning",
+      "content": "WAL checkpoints flush frames back into the main database; synchronous NORMAL and cache_size trade durability against memory and disk writes.",
+      "file_path": "src/db.rs"
+    },
+    {
+      "key": "busy_timeout",
+      "kind": "fact",
+      "title": "busy_timeout retry policy",
+      "content": "The busy_timeout pragma retries locked writers for a bounded interval before returning a structured database busy error.",
+      "file_path": "src/db.rs"
+    },
+    {
+      "key": "vacuum_backup",
+      "kind": "fact",
+      "title": "VACUUM INTO online backup",
+      "content": "VACUUM INTO writes a compact consistent backup copy while the live database remains open for readers; verify integrity after the copy.",
+      "file_path": "src/backup.rs"
+    },
+    {
+      "key": "migration_v16",
+      "kind": "fact",
+      "title": "migration_v16 trigram backfill",
+      "content": "Schema version sixteen creates the contentless node_fts_tri index and backfills every existing node inside the migration transaction.",
+      "file_path": "src/store.rs"
+    },
+    {
+      "key": "trigram_index",
+      "kind": "fact",
+      "title": "FTS5 trigram tokenizer",
+      "content": "The trigram tokenizer indexes three character substrings so prefix fragments, identifiers and small typos resolve without exact word boundaries.",
+      "file_path": "src/store.rs"
+    },
+    {
+      "key": "roll_append",
+      "kind": "fact",
+      "title": "Rolling stream append chunks",
+      "content": "append stores sanitized raw chunks into the append-only rolling stream and enforces chunk token and stream quotas.",
+      "file_path": "src/rolling.rs"
+    },
+    {
+      "key": "roll_compact",
+      "kind": "fact",
+      "title": "roll_compact immutable blocks",
+      "content": "roll_compact compresses only the new tail into an immutable block while earlier prefix blocks stay byte identical for prompt cache reuse.",
+      "file_path": "src/rolling.rs"
+    },
+    {
+      "key": "roll_expand",
+      "kind": "fact",
+      "title": "Rolling archive expand",
+      "content": "expand restores archived raw chunks by stream sequence after compaction so operators can inspect the original detail.",
+      "file_path": "src/rolling.rs"
+    },
+    {
+      "key": "roll_rebase",
+      "kind": "fact",
+      "title": "Explicit rolling rebase",
+      "content": "rebase rewrites the block chain once into a merged block and records retired ranges so old references fail closed.",
+      "file_path": "src/rolling.rs"
+    },
+    {
+      "key": "roll_decisions",
+      "kind": "fact",
+      "title": "Rolling active decisions register",
+      "content": "Active decisions carry a topic key or explicit supersedes ids; superseded entries remain history and render between blocks and tail.",
+      "file_path": "src/rolling.rs"
+    },
+    {
+      "key": "roll_archive_limit",
+      "kind": "fact",
+      "title": "Rolling archive quotas",
+      "content": "Archive retention limits text bytes per project, maximum chunks per append and maximum blocks per stream before prompts fail validation.",
+      "file_path": "src/rolling.rs"
+    },
+    {
+      "key": "workspace_tree",
+      "kind": "fact",
+      "title": "workspace tree listing",
+      "content": "workspace tree prints an ignore-aware bounded file listing with sizes and truncation flags before edits begin.",
+      "file_path": "src/workspace.rs"
+    },
+    {
+      "key": "workspace_grep",
+      "kind": "fact",
+      "title": "workspace grep matches",
+      "content": "workspace grep searches bounded workspace files with glob filters, match limits and byte caps without invoking shell tools.",
+      "file_path": "src/workspace.rs"
+    },
+    {
+      "key": "workspace_apply",
+      "kind": "fact",
+      "title": "workspace_apply preview token",
+      "content": "workspace_apply previews create, replace, rename and delete operations and requires the preview_token before committing one checkpoint.",
+      "file_path": "src/workspace.rs"
+    },
+    {
+      "key": "workspace_preview",
+      "kind": "fact",
+      "title": "Workspace edit preview",
+      "content": "Preview mode lists every file operation and change digest without touching disk; applying requires explicit confirmation.",
+      "file_path": "src/workspace.rs"
+    },
+    {
+      "key": "workspace_ops_journal",
+      "kind": "fact",
+      "title": "workspace_ops journal",
+      "content": "Each applied workspace operation writes a content-free journal row with path, action and timestamp for audit and undo context.",
+      "file_path": "src/workspace.rs"
+    },
+    {
+      "key": "workspace_checkpoint",
+      "kind": "fact",
+      "title": "Checkpoint before workspace apply",
+      "content": "workspace_apply creates one recovery checkpoint before writing so rollback can restore the prior workspace state atomically.",
+      "file_path": "src/workspace.rs"
+    },
+    {
+      "key": "review_queue",
+      "kind": "fact",
+      "title": "Review queue capture gate",
+      "content": "Captured memories enter review_queue as pending; only approved items appear in search and context packs.",
+      "file_path": "src/review.rs"
+    },
+    {
+      "key": "review_pin",
+      "kind": "fact",
+      "title": "Digest pinned review approval",
+      "content": "Approval records a content digest pin so later edits make the stored review stale rather than silently trusted.",
+      "file_path": "src/review.rs"
+    },
+    {
+      "key": "evidence_link",
+      "kind": "fact",
+      "title": "Evidence links with pinned hashes",
+      "content": "Verified nodes link to evidence nodes with pinned_hash digests; stale pins block approval and surface a warning.",
+      "file_path": "src/evidence.rs"
+    },
+    {
+      "key": "evidence_snippet_ref",
+      "kind": "fact",
+      "title": "evidence_snippet_ref compact excerpts",
+      "content": "evidence_snippet_ref returns bounded source excerpts around a match without dumping whole files into context.",
+      "file_path": "src/evidence.rs"
+    },
+    {
+      "key": "review_reject",
+      "kind": "fact",
+      "title": "Rejected capture retention",
+      "content": "Rejected review items stay out of retrieval while their audit event records the reason category.",
+      "file_path": "src/review.rs"
+    },
+    {
+      "key": "review_stale_pin",
+      "kind": "fact",
+      "title": "Stale pin rejection",
+      "content": "When the referenced digest no longer matches, the review item is marked stale and cannot be approved until refreshed.",
+      "file_path": "src/review.rs"
+    },
+    {
+      "key": "task_start",
+      "kind": "fact",
+      "title": "Task start lease",
+      "content": "task_start records an objective, focus files and policy while returning a task id and active checkpoint context.",
+      "file_path": "src/task.rs"
+    },
+    {
+      "key": "task_finish",
+      "kind": "fact",
+      "title": "Task finish receipt",
+      "content": "task_finish closes the task with outcome, verification evidence and optional follow-up notes without claiming unproven savings.",
+      "file_path": "src/task.rs"
+    },
+    {
+      "key": "policy_read_only",
+      "kind": "fact",
+      "title": "Read-only policy gate",
+      "content": "Read-only policy denies mutating workspace and code edit actions while still allowing search, tree, grep and context packs.",
+      "file_path": "src/settings.rs"
+    },
+    {
+      "key": "policy_edit",
+      "kind": "fact",
+      "title": "Edit policy approval bounds",
+      "content": "Edit policy allows code edits only when change plans pass digest checks and remain inside the project root.",
+      "file_path": "src/settings.rs"
+    },
+    {
+      "key": "change_plan",
+      "kind": "fact",
+      "title": "Deterministic change plan",
+      "content": "change_plan returns a deterministic preview and preview_token before code mutation; approvals expire when inputs change.",
+      "file_path": "src/code_index.rs"
+    },
+    {
+      "key": "edit_code_checked",
+      "kind": "fact",
+      "title": "edit_code_checked guarded edit",
+      "content": "edit_code_checked applies a planned edit with digest verification and an automatic recovery checkpoint.",
+      "file_path": "src/code_index.rs"
+    },
+    {
+      "key": "brain_map",
+      "kind": "fact",
+      "title": "Brain map lazy graph tabs",
+      "content": "BrainMap lazy-loads graph rendering and keeps multiple project graphs as persistent tabs without leaking selection state.",
+      "file_path": "apps/desktop/src/BrainMap.tsx"
+    },
+    {
+      "key": "settings_panel",
+      "kind": "fact",
+      "title": "Desktop settings panel",
+      "content": "The settings panel lists typed feature flags such as retrieval_trigram and validates integer ranges before saving.",
+      "file_path": "apps/desktop/src/Settings.tsx"
+    },
+    {
+      "key": "diagnostics_export",
+      "kind": "fact",
+      "title": "Local diagnostics export file",
+      "content": "diagnostics export writes a content-free JSON bundle with aggregate counters, categorical labels and a random install id.",
+      "file_path": "src/diag.rs"
+    },
+    {
+      "key": "rolling_tab",
+      "kind": "fact",
+      "title": "Rolling context desktop tab",
+      "content": "Rolling tab renders blocks, archived chips and active decisions for the selected project stream.",
+      "file_path": "apps/desktop/src/Rolling.tsx"
+    },
+    {
+      "key": "review_tab",
+      "kind": "fact",
+      "title": "Review queue desktop tab",
+      "content": "Review tab displays pending captures with approve and reject actions while showing stale digest warnings.",
+      "file_path": "apps/desktop/src/Review.tsx"
+    },
+    {
+      "key": "tauri_command",
+      "kind": "fact",
+      "title": "Tauri command allowlist",
+      "content": "Every desktop command is enumerated in the AppManifest allowlist and checked by the release gate before packaging.",
+      "file_path": "crates/gui/src/lib.rs"
+    },
+    {
+      "key": "fts_contentless",
+      "kind": "fact",
+      "title": "Contentless FTS5 node index",
+      "content": "node_fts stores no duplicated text columns; rowids match stable nodes.seq and contentless_delete keeps updates and deletes efficient.",
+      "file_path": "src/store.rs"
+    },
+    {
+      "key": "hybrid_search",
+      "kind": "fact",
+      "title": "hybrid_search fusion",
+      "content": "hybrid_search combines lexical BM25 candidates with raw embedding blobs and kind priors before truncating final hits.",
+      "file_path": "src/store.rs"
+    },
+    {
+      "key": "rrf_fusion",
+      "kind": "fact",
+      "title": "Reciprocal rank fusion option",
+      "content": "rrf_fusion blends lexical and semantic ranks with smoothing k while remaining behind an opt-in experiment flag.",
+      "file_path": "src/store.rs"
+    },
+    {
+      "key": "turkish_fold",
+      "kind": "fact",
+      "title": "turkish_fold harf katlama",
+      "content": "turkish_fold: Kullanıcıların tercihleri ve Türkçe arayüz ayarlarında büyük İ ile küçük ı aynı harfe katlanır; arama kullanıcıların komutlarını eşleştirir.",
+      "file_path": "src/store.rs"
+    },
+    {
+      "key": "query_tokens",
+      "kind": "fact",
+      "title": "Query tokenization rules",
+      "content": "query_tokens folds Turkish letters, removes language stopwords, deduplicates tokens and caps the query token list.",
+      "file_path": "src/store.rs"
+    },
+    {
+      "key": "snippet_window",
+      "kind": "fact",
+      "title": "Snippet window around matches",
+      "content": "snippet_window extracts a bounded excerpt centered on the matching line and preserves fenced code block boundaries.",
+      "file_path": "src/snippet.rs"
+    },
+    {
+      "key": "turkish_ayarlar",
+      "kind": "fact",
+      "title": "Ayarlarında saklanan tercihler",
+      "content": "Uygulama ayarlarında dil, klavye ve tema seçimleri yerel veritabanında tutulur; ayarlarında değişiklik yapan kullanıcı bildirim alır.",
+      "file_path": "apps/desktop/src/Settings.tsx"
+    },
+    {
+      "key": "istanbul_tarife",
+      "kind": "fact",
+      "title": "İSTANBUL vapur tarifelerinde",
+      "content": "Şehir içi vapur ve feribot tarifelerinde güncel saatler ve hat bilgileri yerel not defterinde saklanır.",
+      "file_path": "research/istanbul.md"
+    },
+    {
+      "key": "tr_dogrulama",
+      "kind": "fact",
+      "title": "Doğrulamalarında kanıt",
+      "content": "Doğrulamalarında başarısız olan öneriler geri alınır ve denetim kaydına kapalı kategori ile yazılır.",
+      "file_path": "src/review.rs"
+    },
+    {
+      "key": "tr_onbellek",
+      "kind": "fact",
+      "title": "Önbelleklerinde sıcak sayfa",
+      "content": "SQLite önbelleklerinde sıcak sayfalar tutulur ve büyük veritabanlarında ağır toplamalar atlanır.",
+      "file_path": "src/store.rs"
+    },
+    {
+      "key": "ci_locked",
+      "kind": "fact",
+      "title": "CI locked dependency builds",
+      "content": "Continuous integration builds with the locked manifest, runs workspace tests and checks formatting and clippy warnings.",
+      "file_path": "ci.yml"
+    },
+    {
+      "key": "cargo_deny",
+      "kind": "fact",
+      "title": "cargo deny license gate",
+      "content": "The dependency gate rejects banned licenses such as BUSL engine code and checks advisories before release.",
+      "file_path": "deny.toml"
+    },
+    {
+      "key": "security_script",
+      "kind": "fact",
+      "title": "Security gate script",
+      "content": "security-check.sh verifies zero egress symbols, secret redaction shapes and destructive action guards.",
+      "file_path": "scripts/security-check.sh"
+    },
+    {
+      "key": "desktop_release",
+      "kind": "fact",
+      "title": "Desktop release build gate",
+      "content": "Release packaging verifies the frozen prototype, command allowlist and separate development CSP before producing binaries.",
+      "file_path": "scripts/release.sh"
+    },
+    {
+      "key": "windows_job",
+      "kind": "fact",
+      "title": "Windows job object timeout",
+      "content": "Windows command execution places child processes in a job object with a bounded timeout and hidden console window.",
+      "file_path": "src/util.rs"
+    },
+    {
+      "key": "golden_migrations",
+      "kind": "fact",
+      "title": "Golden migration database fixtures",
+      "content": "Golden v1 through v7 database fixtures run migration, backup, integrity and post-migration write checks on every test run.",
+      "file_path": "crates/core/tests/migrations_golden.rs"
+    },
+    {
+      "key": "checkpoint_rollback",
+      "kind": "fact",
+      "title": "checkpoint_rollback restores workspace",
+      "content": "The checkpoint_rollback operation restores files created after a snapshot and refuses paths outside the workspace root.",
+      "file_path": "src/checkpoint.rs"
+    },
+    {
+      "key": "long_tail",
+      "kind": "fact",
+      "title": "Uzun bellek notu sonda hedef",
+      "content": "Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir.  Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir.  Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir.  Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir.  Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir.  Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Sentetik arka plan notu: bu paragraf uzun bellek kaydinin ortasinda yer alir ve arama terimlerinden bagimsizdir. Kritik sonda hedefi: sonda_hedefi_42 yalnizca kaydin en sonunda geçer; snippet penceresi bu hedefi bulmalidir.",
+      "file_path": "research/long.md"
+    }
+  ],
+  "queries": [
+    {
+      "id": "exact-wal",
+      "query": "sqlite wal checkpoint",
+      "language": "en",
+      "kind": "exact",
+      "expected_key": "wal"
+    },
+    {
+      "id": "exact-roll-compact",
+      "query": "roll_compact immutable block",
+      "language": "en",
+      "kind": "exact",
+      "expected_key": "roll_compact"
+    },
+    {
+      "id": "exact-workspace-apply",
+      "query": "workspace_apply preview token",
+      "language": "en",
+      "kind": "exact",
+      "expected_key": "workspace_apply"
+    },
+    {
+      "id": "exact-diagnostics-export",
+      "query": "diagnostics export local file",
+      "language": "en",
+      "kind": "exact",
+      "expected_key": "diagnostics_export"
+    },
+    {
+      "id": "typo-busy-timeout",
+      "query": "busy_timout retry",
+      "language": "en",
+      "kind": "typo",
+      "expected_key": "busy_timeout"
+    },
+    {
+      "id": "typo-checkpoint",
+      "query": "checkpiont flush frames",
+      "language": "en",
+      "kind": "typo",
+      "expected_key": "checkpoint_tuning"
+    },
+    {
+      "id": "typo-roll-compact",
+      "query": "roll_compcat immutable",
+      "language": "en",
+      "kind": "typo",
+      "expected_key": "roll_compact"
+    },
+    {
+      "id": "typo-turkish-fold",
+      "query": "turkish_fodl letters",
+      "language": "en",
+      "kind": "typo",
+      "expected_key": "turkish_fold"
+    },
+    {
+      "id": "typo-snippet",
+      "query": "snipet window excerpt",
+      "language": "en",
+      "kind": "typo",
+      "expected_key": "snippet_window"
+    },
+    {
+      "id": "typo-migration",
+      "query": "migratoin backfill trigram",
+      "language": "en",
+      "kind": "typo",
+      "expected_key": "migration_v16"
+    },
+    {
+      "id": "typo-workspace-apply",
+      "query": "worksapce_apply preview",
+      "language": "en",
+      "kind": "typo",
+      "expected_key": "workspace_apply"
+    },
+    {
+      "id": "tr-kullanici",
+      "query": "kullanici tercihleri",
+      "language": "tr",
+      "kind": "turkish",
+      "expected_key": "turkish_fold"
+    },
+    {
+      "id": "tr-ayarlar",
+      "query": "ayarlar tercih",
+      "language": "tr",
+      "kind": "turkish",
+      "expected_key": "turkish_ayarlar"
+    },
+    {
+      "id": "tr-tarife",
+      "query": "tarifeler vapur",
+      "language": "tr",
+      "kind": "turkish",
+      "expected_key": "istanbul_tarife"
+    },
+    {
+      "id": "tr-dogrulama",
+      "query": "dogrulama kanit",
+      "language": "tr",
+      "kind": "turkish",
+      "expected_key": "tr_dogrulama"
+    },
+    {
+      "id": "tr-onbellek",
+      "query": "onbellek sicak sayfa",
+      "language": "tr",
+      "kind": "turkish",
+      "expected_key": "tr_onbellek"
+    },
+    {
+      "id": "sub-roll-comp",
+      "query": "roll_comp block",
+      "language": "en",
+      "kind": "substring",
+      "expected_key": "roll_compact"
+    },
+    {
+      "id": "sub-workspace-gr",
+      "query": "workspace_gr glob",
+      "language": "en",
+      "kind": "substring",
+      "expected_key": "workspace_grep"
+    },
+    {
+      "id": "sub-evidence-snip",
+      "query": "evidence_snip source",
+      "language": "en",
+      "kind": "substring",
+      "expected_key": "evidence_snippet_ref"
+    },
+    {
+      "id": "sub-migration-v1",
+      "query": "migration_v1 backfill",
+      "language": "en",
+      "kind": "substring",
+      "expected_key": "migration_v16"
+    },
+    {
+      "id": "sub-snippet-win",
+      "query": "snippet_win fenced",
+      "language": "en",
+      "kind": "substring",
+      "expected_key": "snippet_window"
+    },
+    {
+      "id": "sub-query-tok",
+      "query": "query_tok stopwords",
+      "language": "en",
+      "kind": "substring",
+      "expected_key": "query_tokens"
+    },
+    {
+      "id": "partial-busy",
+      "query": "busy_time lock",
+      "language": "en",
+      "kind": "partial",
+      "expected_key": "busy_timeout"
+    },
+    {
+      "id": "partial-review-queu",
+      "query": "review_queu capture",
+      "language": "en",
+      "kind": "partial",
+      "expected_key": "review_queue"
+    },
+    {
+      "id": "partial-policy-ed",
+      "query": "policy_ed change plan",
+      "language": "en",
+      "kind": "partial",
+      "expected_key": "policy_edit"
+    },
+    {
+      "id": "partial-workspace-chec",
+      "query": "workspace_chec recovery",
+      "language": "en",
+      "kind": "partial",
+      "expected_key": "workspace_checkpoint"
+    },
+    {
+      "id": "neg-kubernetes",
+      "query": "kubernetes helm chart deployment",
+      "language": "en",
+      "kind": "negative",
+      "expected_key": null,
+      "must_not_include": [
+        "wal",
+        "migration_v16"
+      ]
+    },
+    {
+      "id": "neg-photosynthesis",
+      "query": "photosynthesis chlorophyll sunlight",
+      "language": "en",
+      "kind": "negative",
+      "expected_key": null,
+      "must_not_include": [
+        "snippet_window"
+      ]
+    },
+    {
+      "id": "neg-sourdough",
+      "query": "sourdough starter hydration schedule",
+      "language": "en",
+      "kind": "negative",
+      "expected_key": null,
+      "must_not_include": [
+        "roll_compact"
+      ]
+    },
+    {
+      "id": "neg-orchestra",
+      "query": "symphony orchestra violin tempo",
+      "language": "en",
+      "kind": "negative",
+      "expected_key": null,
+      "must_not_include": [
+        "workspace_apply"
+      ]
+    },
+    {
+      "id": "neg-marathon",
+      "query": "marathon runner sprint medal",
+      "language": "en",
+      "kind": "negative",
+      "expected_key": null,
+      "must_not_include": [
+        "review_queue"
+      ]
+    },
+    {
+      "id": "neg-quantum",
+      "query": "quantum entanglement photon lattice",
+      "language": "en",
+      "kind": "negative",
+      "expected_key": null,
+      "must_not_include": [
+        "hybrid_search"
+      ]
+    },
+    {
+      "id": "exact-checkpoint-rollback",
+      "query": "checkpoint_rollback restore",
+      "language": "en",
+      "kind": "exact",
+      "expected_key": "checkpoint_rollback"
+    },
+    {
+      "id": "sub-checkpoint-roll",
+      "query": "checkpoint_roll snapshot",
+      "language": "en",
+      "kind": "substring",
+      "expected_key": "checkpoint_rollback"
+    },
+    {
+      "id": "id-src-db-rs",
+      "query": "src/db.rs",
+      "language": "en",
+      "kind": "identifier",
+      "expected_key": "wal"
+    },
+    {
+      "id": "short-db-src",
+      "query": "db src",
+      "language": "en",
+      "kind": "short-token",
+      "expected_key": "wal"
+    },
+    {
+      "id": "tr-kullanici-diacritic",
+      "query": "kullanıcı tercih",
+      "language": "tr",
+      "kind": "turkish",
+      "expected_key": "turkish_fold"
+    },
+    {
+      "id": "tail-sonda-hedef",
+      "query": "sonda hedefi",
+      "language": "tr",
+      "kind": "tail",
+      "expected_key": "long_tail"
+    }
+  ]
+}
