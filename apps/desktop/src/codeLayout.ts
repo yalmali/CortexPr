@@ -348,14 +348,50 @@ function indexLinks(
   return [...rows.values()].map(([a, b, w]) => [a, b, Math.log1p(w) / scale]);
 }
 
+/** Inscribed brain volume: every Code-layer point stays inside this ellipsoid.
+ *  Its convex-hull support sits ≈0.04 world units inside the procedural brain
+ *  cloud silhouette (≈15 px at the home camera), leaving room for neuron halos
+ *  so modules, files and ego neighbours never drift outside the brain. */
+export const BRAIN_ENVELOPE = {
+  center: [0, 0.17, -0.02] as Vec3,
+  radii: [0.72, 0.5, 0.8] as Vec3,
+};
+
+/** True when `point` lies inside (or on) the Code-layer brain envelope. */
+export function insideBrainEnvelope(point: Vec3, tolerance = 1e-4): boolean {
+  const { center, radii } = BRAIN_ENVELOPE;
+  const r = Math.hypot(
+    (point[0] - center[0]) / radii[0],
+    (point[1] - center[1]) / radii[1],
+    (point[2] - center[2]) / radii[2],
+  );
+  return Number.isFinite(r) && r <= 1 + tolerance;
+}
+
+/** Scale a point radially into the brain envelope without changing its angle. */
+function clampToBrain(point: Vec3): Vec3 {
+  const { center, radii } = BRAIN_ENVELOPE;
+  const x = point[0] - center[0];
+  const y = point[1] - center[1];
+  const z = point[2] - center[2];
+  const r = Math.hypot(x / radii[0], y / radii[1], z / radii[2]);
+  if (r > 1) {
+    point[0] = center[0] + x / r;
+    point[1] = center[1] + y / r;
+    point[2] = center[2] + z / r;
+  }
+  return point;
+}
+
 /** Code layer overview: folders as a 3D cloud, with linked folders closer. */
 export function moduleOverviewLayout(
   modules: readonly CodeModule[],
   links: readonly ModuleLink[],
 ): Map<string, Vec3> {
   const n = modules.length;
-  if (n === 1) return new Map([[modules[0].key, [0.14, -0.06, 0.06] as Vec3]]);
-  const radii: Vec3 = n > 12 ? [0.76, 0.66, 0.5] : [0.66, 0.56, 0.5];
+  if (n === 1) return new Map([[modules[0].key, [0.14, 0.13, 0.04] as Vec3]]);
+  const radii = BRAIN_ENVELOPE.radii;
+  const center = BRAIN_ENVELOPE.center;
   const points = modules.map((_, i): Vec3 => {
     const [sx, sy, sz] = goldenSphere(i, n);
     const depth = 0.72 + 0.28 * radialJitter(i);
@@ -363,7 +399,11 @@ export function moduleOverviewLayout(
   });
   relax(points, indexLinks(modules.map((m) => m.key), links), { radii, gap: [0.36, 0.2] });
   return new Map(
-    modules.map((m, i) => [m.key, [0.16 + points[i][0], -0.06 + points[i][1], 0.06 + points[i][2]]]),
+    modules.map((m, i) => {
+      const p: Vec3 = [center[0] + points[i][0], center[1] + points[i][1], center[2] + points[i][2]];
+      clampToBrain(p);
+      return [m.key, p];
+    }),
   );
 }
 
@@ -388,8 +428,9 @@ export function moduleFilesLayout(
 ): Map<string, Vec3> {
   const n = files.length;
   if (n === 0) return new Map();
-  if (n === 1) return new Map([[files[0].id, [0.16, -0.1, 0.08] as Vec3]]);
-  const radii: Vec3 = [0.66, 0.56, 0.52];
+  if (n === 1) return new Map([[files[0].id, [0.14, 0.13, 0.06] as Vec3]]);
+  const radii = BRAIN_ENVELOPE.radii;
+  const center = BRAIN_ENVELOPE.center;
   const points = files.map((_, i): Vec3 => {
     const [sx, sy, sz] = goldenSphere(i, n);
     const depth = 0.68 + 0.32 * radialJitter(i);
@@ -398,7 +439,11 @@ export function moduleFilesLayout(
   const gap: [number, number] = n <= 40 ? [0.2, 0.13] : [0.1, 0.08];
   relax(points, indexLinks(files.map((f) => f.id), edges), { radii, gap });
   return new Map(
-    files.map((f, i) => [f.id, [0.16 + points[i][0], -0.1 + points[i][1], 0.06 + points[i][2]]]),
+    files.map((f, i) => {
+      const p: Vec3 = [center[0] + points[i][0], center[1] + points[i][1], center[2] + points[i][2]];
+      clampToBrain(p);
+      return [f.id, p];
+    }),
   );
 }
 
@@ -409,13 +454,13 @@ export function egoLayout(
   neighbors: readonly CodeNeighbor[],
   memoryIds: readonly string[] = [],
 ): Map<string, Vec3> {
-  const center: Vec3 = [-0.12, -0.16, 0.1];
+  const center: Vec3 = [0, 0.13, 0.08];
   const out = new Map<string, Vec3>([[selectedId, center]]);
   const sides = [
     { sign: -1, rows: neighbors.filter((n) => n.incoming > n.outgoing) },
     { sign: 1, rows: neighbors.filter((n) => n.incoming <= n.outgoing) },
   ];
-  const radii: Vec3 = [0.5, 0.6, 0.42];
+  const radii: Vec3 = [0.52, 0.3, 0.44];
   for (const { sign, rows } of sides) {
     const n = rows.length;
     const points = rows.map((_, i): Vec3 => {
@@ -435,21 +480,28 @@ export function egoLayout(
       gap: n <= 20 ? [0.24, 0.13] : [0.12, 0.08],
       constrain: (p) => {
         if (p[0] * sign < 0.17) p[0] = 0.17 * sign;
-        if (memoryIds.length > 0 && p[1] > 0.38) p[1] = 0.38;
+        if (memoryIds.length > 0 && p[1] > 0.34) p[1] = 0.34;
+        const global: Vec3 = [center[0] + p[0], center[1] + p[1], center[2] + p[2]];
+        clampToBrain(global);
+        p[0] = global[0] - center[0];
+        p[1] = global[1] - center[1];
+        p[2] = global[2] - center[2];
       },
     });
     rows.forEach((row, i) => {
       const p = points[i];
-      out.set(row.file.id, [center[0] + p[0], center[1] + p[1], center[2] + p[2]]);
+      const global: Vec3 = [center[0] + p[0], center[1] + p[1], center[2] + p[2]];
+      out.set(row.file.id, clampToBrain(global));
     });
   }
   memoryIds.forEach((id, i) => {
     const offset = i - (memoryIds.length - 1) / 2;
-    out.set(id, [
-      center[0] + offset * 0.24,
-      center[1] + 0.6 + (i % 2) * 0.1,
+    const satellite: Vec3 = [
+      center[0] + offset * 0.22,
+      center[1] + 0.36 + (i % 2) * 0.06,
       center[2] + 0.08 - Math.abs(offset) * 0.08,
-    ]);
+    ];
+    out.set(id, clampToBrain(satellite));
   });
   return out;
 }

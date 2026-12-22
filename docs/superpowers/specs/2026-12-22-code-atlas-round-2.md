@@ -30,4 +30,4 @@ Follows `2026-12-22-code-atlas-usability-design.md`. Written for whoever continu
 
 ## Tests
 
-`apps/desktop/tests/atlas.spec.ts` (grouping, layout, hover, memories, stable filter, narrow 1024×768/800×700 panel clearance, panel and zoom) and five new cases in `crates/core/tests/code_graph.rs` (including Python `.pyi` stubs and test paths sharing the index's rules). Playwright 20/20, `code_graph` 10/10, full workspace 406 passed / 0 failed / 1 ignored.
+`apps/desktop/tests/atlas.spec.ts` (grouping, layout, hover, memories, stable filter, narrow 1024×768/800×700 panel clearance, panel and zoom) and five new cases in `crates/core/tests/code_graph.rs` (including Python `.pyi` stubs and test paths sharing the index's rules). Playwright 21/21 (adds brain-envelope containment for module, folder-file and ego layouts), `code_graph` 10/10, full workspace 406 passed / 0 failed / 1 ignored.

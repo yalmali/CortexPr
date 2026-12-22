@@ -1,10 +1,13 @@
 import { expect, test, type Page } from '@playwright/test';
 import {
+  BRAIN_ENVELOPE,
   CODE_MODULE_TARGET,
   EGO_NEIGHBOR_LIMIT,
   buildCodeModules,
   codeNeighbors,
   egoLayout,
+  insideBrainEnvelope,
+  moduleFilesLayout,
   moduleLinks,
   moduleOverviewLayout,
   partitionCodeFiles,
@@ -70,6 +73,59 @@ test('atlas layout: deterministic, finite and linked folders end up closer', () 
   };
   const others = ['b', 'c', 'd', 'e'].map((k) => dist('a', k));
   expect(dist('a', 'f')).toBeLessThan(others.reduce((s, d) => s + d, 0) / others.length);
+});
+
+test('atlas containment: module, file and ego layouts stay inside the brain envelope', () => {
+  const files: CodeGraphFile[] = [];
+  for (let d = 0; d < 24; d++) {
+    for (let f = 0; f < 5; f++) files.push(file(`packages/p${d}/src/f${f}.rs`));
+  }
+  const modules = buildCodeModules(files);
+  const overview = moduleOverviewLayout(modules, []);
+  expect([...overview.values()].every((p) => insideBrainEnvelope(p))).toBe(true);
+
+  const bigFolder = Array.from({ length: 60 }, (_, i) => file(`wide/f${i}.rs`));
+  const lobe = moduleFilesLayout(bigFolder, []);
+  expect([...lobe.values()].every((p) => insideBrainEnvelope(p))).toBe(true);
+
+  const hub = file('hub.rs');
+  const egoFiles = [hub];
+  const edges: CodeGraphEdge[] = [];
+  for (let i = 0; i < 60; i++) {
+    egoFiles.push(file(`user${i}.rs`));
+    edges.push(link(`user${i}.rs`, 'hub.rs', 60 - i));
+  }
+  egoFiles.push(file('dep.rs'));
+  edges.push(link('hub.rs', 'dep.rs', 1));
+  const byId = new Map(egoFiles.map((f) => [f.id, f]));
+  const ego = egoLayout(
+    'code:hub.rs',
+    strongestNeighbors(codeNeighbors('code:hub.rs', edges, byId)),
+    ['m0', 'm1', 'm2', 'm3', 'm4', 'm5'],
+  );
+  expect([...ego.values()].every((p) => insideBrainEnvelope(p))).toBe(true);
+
+  // All mode can exceed the 160-node relaxation cap; containment still holds
+  // and callers keep their left side.
+  const wideFiles = [hub];
+  const wideEdges: CodeGraphEdge[] = [];
+  for (let i = 0; i < 200; i++) {
+    wideFiles.push(file(`wide-user${i}.rs`));
+    wideEdges.push(link(`wide-user${i}.rs`, 'hub.rs', 1));
+  }
+  const wideById = new Map(wideFiles.map((f) => [f.id, f]));
+  const wideEgo = egoLayout(
+    'code:hub.rs',
+    codeNeighbors('code:hub.rs', wideEdges, wideById),
+    ['m0'],
+  );
+  expect([...wideEgo.values()].every((p) => insideBrainEnvelope(p))).toBe(true);
+  expect(wideEgo.get('code:wide-user0.rs')![0]).toBeLessThan(wideEgo.get('code:hub.rs')![0]);
+
+  const oneModule = buildCodeModules([file('only/x.rs')]);
+  expect(insideBrainEnvelope(moduleOverviewLayout(oneModule, []).get('only')!)).toBe(true);
+  expect(insideBrainEnvelope(moduleFilesLayout([file('only/x.rs')]).get('code:only/x.rs')!)).toBe(true);
+  expect(BRAIN_ENVELOPE.radii.every((v) => Number.isFinite(v) && v > 0)).toBe(true);
 });
 
 test('atlas lens: users on the left, dependencies on the right, hubs keep both', () => {
