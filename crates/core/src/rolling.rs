@@ -665,8 +665,8 @@ fn roll_tx(conn: &rusqlite::Connection) -> Result<rusqlite::Transaction<'_>> {
 impl Store {
     fn rolling_enabled(&self) -> Result<()> {
         if !self.setting_bool("rolling.enabled") {
-            return Err(CortexError::validation(
-                "rolling context is disabled in settings (rolling.enabled=false)",
+            return Err(CortexError::Unavailable(
+                "rolling context is disabled in settings (rolling.enabled=false)".into(),
             ));
         }
         Ok(())
@@ -1346,7 +1346,8 @@ impl Store {
             "context_roll",
             source_tokens.max(0) as usize,
             summary_tokens,
-            0,
+            // The agent wrote the raw text out once more to append it.
+            source_tokens.max(0) as usize,
             crate::savings::LABEL_POTENTIAL,
             &detail,
         ) {

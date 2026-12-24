@@ -11,8 +11,9 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{
-    ensure_not_data_root, ensure_safe_workspace_root, list_workspace_files_excluding,
-    path_has_symlink, project_root, validate_rel_path,
+    ensure_not_data_root, ensure_safe_workspace_root, file_mode, is_agent_config,
+    list_workspace_files_excluding, path_has_symlink, project_root, refuse_vcs_internal,
+    validate_rel_path,
 };
 use crate::config::{atomic_replace, canonicalize_path};
 use crate::error::{CortexError, Result};
@@ -162,7 +163,7 @@ pub struct WorkspaceApplyReport {
 
 /// Resolve the longest existing prefix of `path` and append missing
 /// components, so symlinked ancestors are resolved even for new files.
-fn resolve_with_missing(path: &Path) -> PathBuf {
+pub(crate) fn resolve_with_missing(path: &Path) -> PathBuf {
     let mut existing = path.to_path_buf();
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     while !existing.exists() {
@@ -201,6 +202,7 @@ fn refuse_data_root(full: &Path, data_root: &Path) -> Result<()> {
 fn validate_abs_path(root: &Path, data_root: &Path, raw: &str) -> Result<(String, PathBuf)> {
     let rel = validate_rel_path(raw)?;
     let rel_slash = path_to_slash(&rel);
+    refuse_vcs_internal(&rel_slash)?;
     let full = root.join(&rel);
     if path_has_symlink(root, &full) {
         return Err(CortexError::security(format!(
@@ -209,19 +211,6 @@ fn validate_abs_path(root: &Path, data_root: &Path, raw: &str) -> Result<(String
     }
     refuse_data_root(&full, data_root)?;
     Ok((rel_slash, full))
-}
-
-fn file_mode(meta: &fs::Metadata) -> Option<i64> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        Some((meta.permissions().mode() & 0o777) as i64)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        None
-    }
 }
 
 fn current_mode(path: &Path) -> Option<i64> {
@@ -945,23 +934,39 @@ impl Store {
             });
         }
 
-        // 6) Require-preview policy gate before any mutation/checkpoint.
-        if self.policy_require_preview() {
-            let Some(provided) = preview_token.map(str::trim).filter(|s| !s.is_empty()) else {
-                return Err(CortexError::validation(
-                    "setting policy.require_preview requires a preview token; run workspace action=apply preview=true first",
-                ));
-            };
-            if provided != token {
+        // 6) Preview gate before any mutation/checkpoint. A supplied token is
+        // always checked; the policy and agent config files make it mandatory.
+        match preview_token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(provided) if provided != token => {
                 return Err(CortexError::validation(
                     "preview token mismatch (ops or files changed); run workspace action=apply preview=true first",
                 ));
             }
+            Some(_) => {}
+            None if self.policy_require_preview() => {
+                return Err(CortexError::validation(
+                    "setting policy.require_preview requires a preview token; run workspace action=apply preview=true first",
+                ));
+            }
+            None => {
+                if let Some(path) = current_state.keys().find(|rel| is_agent_config(rel)) {
+                    return Err(CortexError::validation(format!(
+                        "'{path}' can make an agent or editor run commands and requires a preview token; run workspace action=apply preview=true first"
+                    )));
+                }
+            }
         }
 
-        // 7) Exactly one checkpoint before touching disk.
+        // 7) Exactly one checkpoint before touching disk. Every touched file
+        // is captured, even git-ignored or large ones.
+        let touched_paths: Vec<String> = current_state.keys().cloned().collect();
         let cp = self
-            .create_checkpoint(project_id, Some("workspace apply"), "workspace")
+            .create_checkpoint_for(
+                project_id,
+                Some("workspace apply"),
+                "workspace",
+                &touched_paths,
+            )
             .map_err(|e| {
                 CortexError::validation(format!(
                     "workspace checkpoint failed; refusing to apply workspace ops ({e})"

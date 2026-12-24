@@ -75,6 +75,9 @@ pub struct CodeHit {
     pub score: f32,
     pub file_sha: String,
     pub file_tokens: i64,
+    /// The file changed after it was indexed, so the lines may have moved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -584,7 +587,6 @@ fn visit_node(
                         &qualified_name,
                         st.row as u32 + 1,
                     );
-                    let signature = body_text.lines().next().unwrap_or(&name).trim();
                     out.push(ExtractedSymbol {
                         id,
                         name: name.clone(),
@@ -594,7 +596,7 @@ fn visit_node(
                         end_line: (en.row as u32 + 1).max(st.row as u32 + 1),
                         start_col: st.column as u32,
                         end_col: en.column as u32,
-                        signature: truncate_chars(&collapse_ws(signature), 160),
+                        signature: signature_of(body_text, &name),
                         preview: truncate_chars(&collapse_ws(body_text), 400),
                         snippet_hash: full_hash(body_text.as_bytes()),
                         tokens: estimate_tokens(body_text) as i64,
@@ -673,6 +675,29 @@ fn push_symbol_from_node(
     );
 }
 
+/// First words of the comment right above a definition: often the only place
+/// that says in plain words what it does.
+fn doc_comment(node: Node<'_>, src: &[u8]) -> String {
+    let mut lines = Vec::new();
+    let mut at = node;
+    while let Some(prev) = at.prev_sibling() {
+        let kind = prev.kind();
+        if kind.contains("comment") {
+            if prev.end_position().row + 1 < at.start_position().row {
+                break;
+            }
+            lines.push(node_text(prev, src));
+        } else if kind != "attribute_item" && kind != "decorator" {
+            break;
+        }
+        at = prev;
+    }
+    lines.reverse();
+    let text = lines.join(" ");
+    let text = text.replace(['/', '*', '!'], " ");
+    truncate_chars(&collapse_ws(&text), 300)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_fields(
     node: Node<'_>,
@@ -691,10 +716,6 @@ fn push_fields(
     let end_line = (en.row as u32 + 1).max(start_line);
     let qualified_name = qualified(parent, name);
     let id = symbol_id(project_id, rel_path, def_kind, &qualified_name, start_line);
-    let first_line = body_text
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or(name);
     out.push(ExtractedSymbol {
         id,
         name: name.to_string(),
@@ -704,8 +725,12 @@ fn push_fields(
         end_line,
         start_col: st.column as u32,
         end_col: en.column as u32,
-        signature: truncate_chars(&collapse_ws(first_line), 160),
-        preview: truncate_chars(&collapse_ws(body_text), 400),
+        signature: signature_of(body_text, name),
+        preview: format!(
+            "{} {}",
+            doc_comment(node, src),
+            truncate_chars(&collapse_ws(body_text), 400)
+        ),
         snippet_hash: full_hash(body_text.as_bytes()),
         tokens: estimate_tokens(body_text) as i64,
         calls: extract_calls(body_text, name),
@@ -841,8 +866,8 @@ impl Store {
     /// files (size+mtime) are skipped; removed files are pruned.
     pub fn index_code(&self, project_id: &str) -> Result<CodeIndexReport> {
         if !self.setting_bool("code.enabled") {
-            return Err(CortexError::validation(
-                "code brain is disabled in settings (code.enabled=false)",
+            return Err(CortexError::Unavailable(
+                "code brain is disabled in settings (code.enabled=false)".into(),
             ));
         }
         let started = Instant::now();
@@ -1169,8 +1194,8 @@ impl Store {
 
     pub fn code_stats(&self, project_id: &str) -> Result<CodeIndexStats> {
         if !self.setting_bool("code.enabled") {
-            return Err(CortexError::validation(
-                "code brain is disabled in settings (code.enabled=false)",
+            return Err(CortexError::Unavailable(
+                "code brain is disabled in settings (code.enabled=false)".into(),
             ));
         }
         self.require_project(project_id)?;
@@ -1226,8 +1251,8 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<CodeHit>> {
         if !self.setting_bool("code.enabled") {
-            return Err(CortexError::validation(
-                "code brain is disabled in settings (code.enabled=false)",
+            return Err(CortexError::Unavailable(
+                "code brain is disabled in settings (code.enabled=false)".into(),
             ));
         }
         self.require_project(project_id)?;
@@ -1240,62 +1265,86 @@ impl Store {
         }
         let limit = limit.clamp(1, 30);
         let tokens = crate::store::query_tokens_code(q);
+        let words = crate::code_names::PromptWords::new(q).filter(|w| w.len() >= 2);
+        let named = crate::code_names::identifiers(q);
+        let wants_tests = q.to_lowercase().contains("test");
         let mut raw_hits: Vec<(CodeSymbol, f32, String, i64)> = Vec::new();
         let kind_filter = kind.map(str::trim).filter(|s| !s.is_empty());
         let path_norm =
             path_prefix.map(|p| p.trim().trim_start_matches("./").trim_end_matches('/'));
 
         if !tokens.is_empty() {
-            let match_expr = tokens
-                .iter()
-                .map(|t| format!("\"{}\"", t.replace('"', "")))
-                .collect::<Vec<_>>()
-                .join(" OR ");
+            // A question is matched by its words, stems and translations; words
+            // like "where" and "is" only drown them. A single name stays as typed.
+            let match_expr = match &words {
+                Some(words) => {
+                    let mut terms = words.fts_terms();
+                    terms.extend(named.iter().map(|n| format!("\"{n}\"")));
+                    terms
+                }
+                None => tokens
+                    .iter()
+                    .map(|t| format!("\"{}\"", t.replace('"', "")))
+                    .collect(),
+            }
+            .join(" OR ");
             let sql = "SELECT s.id, s.file_path, s.name, s.kind, s.parent, s.start_line, s.end_line, s.signature, s.tokens, s.snippet_hash,
                               f.sha, f.tokens, bm25(code_fts)
                        FROM code_fts JOIN code_symbols s ON s.rowid = code_fts.rowid
                        JOIN code_files f ON f.project_id = s.project_id AND f.path = s.file_path
                        WHERE code_fts MATCH ?1 AND s.project_id = ?2
-                       ORDER BY bm25(code_fts) LIMIT 80";
+                         AND (?3 IS NULL OR s.kind = ?3)
+                         AND (?4 IS NULL OR s.file_path = ?4 OR substr(s.file_path, 1, length(?4) + 1) = ?4 || '/')
+                       ORDER BY bm25(code_fts, 0.0, 4.0, 2.0, 1.0, 1.0) LIMIT 80";
             let mut stmt = self.conn.prepare(sql)?;
-            let rows = stmt.query_map(params![match_expr, project_id], |r| {
-                Ok((
-                    CodeSymbol {
-                        id: r.get(0)?,
-                        file_path: r.get(1)?,
-                        name: r.get(2)?,
-                        kind: r.get(3)?,
-                        parent: r.get(4)?,
-                        start_line: r.get::<_, i64>(5)? as u32,
-                        end_line: r.get::<_, i64>(6)? as u32,
-                        signature: r.get(7)?,
-                        tokens: r.get(8)?,
-                        snippet_hash: r.get(9)?,
-                    },
-                    r.get::<_, String>(10)?,
-                    r.get::<_, i64>(11)?,
-                    r.get::<_, f64>(12)?,
-                ))
-            })?;
+            let rows = stmt.query_map(
+                params![match_expr, project_id, kind_filter, path_norm],
+                |r| {
+                    Ok((
+                        CodeSymbol {
+                            id: r.get(0)?,
+                            file_path: r.get(1)?,
+                            name: r.get(2)?,
+                            kind: r.get(3)?,
+                            parent: r.get(4)?,
+                            start_line: r.get::<_, i64>(5)? as u32,
+                            end_line: r.get::<_, i64>(6)? as u32,
+                            signature: r.get(7)?,
+                            tokens: r.get(8)?,
+                            snippet_hash: r.get(9)?,
+                        },
+                        r.get::<_, String>(10)?,
+                        r.get::<_, i64>(11)?,
+                        r.get::<_, f64>(12)?,
+                    ))
+                },
+            )?;
             let q_low = q.to_lowercase();
             for (idx, row) in rows.enumerate() {
                 let (sym, sha, ftok, _rank) = row?;
-                if let Some(k) = kind_filter
-                    && sym.kind != k
-                {
-                    continue;
-                }
-                if let Some(pp) = path_norm
-                    && !(sym.file_path == pp || sym.file_path.starts_with(&format!("{pp}/")))
-                {
-                    continue;
-                }
                 let mut score = 1.0 - (idx as f32 / 80.0) * 0.45;
                 let name_l = sym.name.to_lowercase();
                 if name_l == q_low {
                     score += 0.6;
                 } else if name_l.contains(&q_low) || q_low.contains(&name_l) {
                     score += 0.25;
+                }
+                if named.contains(&sym.name.as_str()) {
+                    // Written out in the middle of a sentence.
+                    score += 2.0;
+                }
+                if let Some(words) = &words {
+                    // The name says what a symbol is for; a long body or a test
+                    // that mentions the words does not.
+                    let parts = crate::code_names::segments(&sym.name);
+                    let found = words.used_in(&parts).len().min(4) as f32;
+                    score += 0.3 * found + 0.2 * found / parts.len().max(1) as f32;
+                    let in_tests = sym.parent.as_deref() == Some("tests")
+                        || sym.file_path.contains("benches/")
+                        || is_test_path(&sym.file_path);
+                    if !wants_tests && in_tests {
+                        score -= 0.5;
+                    }
                 }
                 raw_hits.push((sym, score, sha, ftok));
             }
@@ -1358,21 +1407,72 @@ impl Store {
                 .then_with(|| a.0.start_line.cmp(&b.0.start_line))
         });
         let mut seen = HashSet::new();
+        let mut same_name: HashMap<String, usize> = HashMap::new();
         let mut out = Vec::new();
         for (sym, score, sha, ftok) in raw_hits {
+            // Eight `error` functions answer a question no better than two.
+            let count = same_name.entry(sym.name.clone()).or_default();
+            *count += 1;
+            if words.is_some() && *count > 2 {
+                continue;
+            }
             if seen.insert(sym.id.clone()) {
                 out.push(CodeHit {
                     symbol: sym,
                     score,
                     file_sha: sha,
                     file_tokens: ftok,
+                    changed: false,
                 });
             }
             if out.len() >= limit {
                 break;
             }
         }
+        if out.is_empty() && kind_filter.is_none() && path_norm.is_none() {
+            // The words of a question in another language, in the names.
+            for named in self.names_in_prompt(project_id, q, limit)? {
+                out.extend(self.search_code(
+                    project_id,
+                    &named.name,
+                    None,
+                    Some(&named.file_path),
+                    1,
+                )?);
+            }
+        }
+        self.mark_changed_files(project_id, &mut out)?;
         Ok(out)
+    }
+
+    /// Mark hits whose file on disk is not the indexed one. One look per file.
+    fn mark_changed_files(&self, project_id: &str, hits: &mut [CodeHit]) -> Result<()> {
+        let project = self.require_project(project_id)?;
+        let Some(root) = project.root_path.as_deref() else {
+            return Ok(());
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT size, mtime FROM code_files WHERE project_id = ?1 AND path = ?2",
+        )?;
+        let mut seen: HashMap<String, bool> = HashMap::new();
+        for hit in hits {
+            let path = &hit.symbol.file_path;
+            hit.changed = match seen.get(path) {
+                Some(changed) => *changed,
+                None => {
+                    let indexed: Option<(i64, i64)> = stmt
+                        .query_row(params![project_id, path], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?;
+                    let on_disk = fs::symlink_metadata(Path::new(root).join(path))
+                        .ok()
+                        .map(|m| (m.len() as i64, file_mtime_ms(&m)));
+                    let changed = indexed != on_disk;
+                    seen.insert(path.clone(), changed);
+                    changed
+                }
+            };
+        }
+        Ok(())
     }
 
     /// Resolve a symbol identifier: accepts an exact id (`s_...`) or a unique
@@ -1471,6 +1571,25 @@ impl Store {
         let text = read_workspace_text(&root, &file_path, &self.paths.root)?;
         let current_sha = full_hash(text.as_bytes());
         if current_sha != file_sha {
+            // The file moved on; the same definition may still be there once.
+            let mut same = extract_symbols(project_id, &file_path, &lang, &text)
+                .into_iter()
+                .filter(|s| s.name == name && s.kind == kind);
+            if let (Some(s), None) = (same.next(), same.next()) {
+                return Ok(CodeBlock {
+                    id: String::new(),
+                    body: slice_lines(&text, s.start_line, s.end_line)?,
+                    file_path,
+                    lang,
+                    name,
+                    kind,
+                    start_line: s.start_line,
+                    end_line: s.end_line,
+                    signature: s.signature,
+                    file_sha: current_sha,
+                    file_tokens: file_tokens.max(0) as usize,
+                });
+            }
             return Err(CortexError::validation(format!(
                 "file changed since the code index was built ({file_path}); run code action=search/outline again"
             )));
@@ -1589,6 +1708,7 @@ impl Store {
                     snippet_hash: r.get(9)?,
                 },
                 score: 1.0,
+                changed: false,
                 file_sha: r.get(10)?,
                 file_tokens: r.get(11)?,
             })
@@ -1612,13 +1732,19 @@ impl Store {
         let pp = path_prefix.map(|p| p.trim().trim_start_matches("./").trim_end_matches('/'));
         let mut out = String::new();
         if let Some(prefix) = pp {
-            let mut stmt = self.conn.prepare(
-                "SELECT s.kind, s.name, s.parent, s.start_line, s.end_line, s.signature
-                 FROM code_symbols s JOIN code_files f ON f.project_id = s.project_id AND f.path = s.file_path
-                 WHERE s.project_id = ?1 AND (s.file_path = ?2 OR s.file_path LIKE ?3 ESCAPE '\\')
-                 ORDER BY s.file_path, s.start_line LIMIT ?4",
-            )?;
             let like = format!("{}/%", escape_like(prefix));
+            let total: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM code_symbols
+                 WHERE project_id = ?1 AND (file_path = ?2 OR file_path LIKE ?3 ESCAPE '\\')",
+                params![project_id, prefix, like],
+                |r| r.get(0),
+            )?;
+            let mut stmt = self.conn.prepare(
+                "SELECT kind, name, parent, start_line, end_line, signature, file_path
+                 FROM code_symbols
+                 WHERE project_id = ?1 AND (file_path = ?2 OR file_path LIKE ?3 ESCAPE '\\')
+                 ORDER BY file_path, start_line LIMIT ?4",
+            )?;
             let rows = stmt.query_map(params![project_id, prefix, like, limit as i64], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1627,18 +1753,32 @@ impl Store {
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             })?;
+            let mut shown = 0;
+            let mut file = String::new();
             for row in rows {
-                let (kind, name, parent, s, e, sig) = row?;
-                let q = qualified(parent.as_deref(), &name);
-                out.push_str(&format!(
-                    "{kind} {q} :{s}-{e} — {}\n",
-                    truncate_chars(&sig, 100)
-                ));
-                if out.lines().count() >= limit {
-                    break;
+                let (kind, name, parent, s, e, sig, path) = row?;
+                if path != file {
+                    out.push_str(&format!("{path}\n"));
+                    file = path;
                 }
+                let sig = truncate_chars(&sig, 100);
+                // A signature already says the kind and the name.
+                let what = if sig.contains(&name) {
+                    parent.map_or(sig.clone(), |p| format!("{p}: {sig}"))
+                } else {
+                    format!("{kind} {} — {sig}", qualified(parent.as_deref(), &name))
+                };
+                out.push_str(&format!("{s}-{e} {what}\n"));
+                shown += 1;
+            }
+            if total > shown {
+                out.push_str(&format!(
+                    "… {} more symbol(s); raise limit (max 200) or narrow path\n",
+                    total - shown
+                ));
             }
             if out.is_empty() {
                 out.push_str(
@@ -1719,6 +1859,10 @@ impl Store {
             },
         )?;
         let mut out = format!("references to [{target_id}] {target_name}:\n");
+        out.push_str(&format!(
+            "evidence: {}\n",
+            self.name_evidence(project_id, &target_name)?
+        ));
         let mut count = 0;
         for row in rows {
             let (relation, file, from_sym, kind, name, line, sha) = row?;
@@ -1743,6 +1887,49 @@ impl Store {
             out.push_str("no callers/importers found in the lexical graph");
         }
         Ok(out)
+    }
+
+    /// References are matched by name. How much that proves depends on how many
+    /// definitions share the name.
+    fn name_evidence(&self, project_id: &str, name: &str) -> Result<String> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT file_path, start_line FROM code_symbols
+             WHERE project_id = ?1 AND name = ?2 ORDER BY file_path, start_line",
+        )?;
+        let places = stmt
+            .query_map(params![project_id, name], |r| {
+                Ok(format!(
+                    "{}:{}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if places.len() < 2 {
+            return Ok("resolved: one definition with this name".into());
+        }
+        let more = if places.len() > 4 { ", …" } else { "" };
+        Ok(format!(
+            "ambiguous: {} definitions share this name ({}{more}); open a caller to see which one it means",
+            places.len(),
+            places[..places.len().min(4)].join(", ")
+        ))
+    }
+
+    /// One line for a function: signature, first sentence of its comment and
+    /// where it is.
+    pub(crate) fn signature_line(&self, root: Option<&str>, s: &CodeSymbol) -> String {
+        let doc = root
+            .and_then(|r| read_workspace_text(Path::new(r), &s.file_path, &self.paths.root).ok())
+            .and_then(|text| doc_sentence(&text, s.start_line as usize))
+            .map(|d| format!(" - {}", sanitize_untrusted(&d).0))
+            .unwrap_or_default();
+        format!(
+            "- {}{doc} ({}:{})\n",
+            sanitize_untrusted(s.signature.trim_end_matches(['{', ' '])).0,
+            s.file_path,
+            s.start_line
+        )
     }
 
     fn plan_symbol_by_id(&self, project_id: &str, id: &str) -> Result<Option<CodeSymbol>> {
@@ -1891,8 +2078,8 @@ impl Store {
         limit: usize,
     ) -> Result<String> {
         if !self.setting_bool("code.enabled") {
-            return Err(CortexError::validation(
-                "code brain is disabled in settings (code.enabled=false)",
+            return Err(CortexError::Unavailable(
+                "code brain is disabled in settings (code.enabled=false)".into(),
             ));
         }
         let project = self.require_project(project_id)?;
@@ -2125,6 +2312,12 @@ impl Store {
                 .then_with(|| a.relation.cmp(&b.relation))
                 .then_with(|| a.to_name.cmp(&b.to_name))
         });
+        for symbol in &primary_symbols {
+            let evidence = self.name_evidence(project_id, &symbol.name)?;
+            if evidence.starts_with("ambiguous") {
+                gaps.push(format!("callers of {}: {evidence}", symbol.name));
+            }
+        }
         if callers.is_empty() {
             gaps.push("no callers/importers found in lexical code graph".to_string());
         }
@@ -2230,27 +2423,30 @@ impl Store {
             }
         }
         let mut raw_memories: HashMap<String, RawPlanMemory> = HashMap::new();
-        for path in &memory_paths {
-            let pattern = format!("%{}%", escape_like(&path.to_lowercase()));
-            for row in self.plan_memory_rows(project_id, &pattern, true)? {
-                let entry = raw_memories.entry(row.id.clone()).or_insert(row);
-                entry.file_match = true;
-            }
-        }
-        if let Some(task) = task.map(str::trim).filter(|s| !s.is_empty()) {
-            let tokens: Vec<String> = crate::store::query_tokens(task)
-                .into_iter()
-                .map(|t| t.to_ascii_lowercase())
-                .filter(|t| t.chars().count() >= 3)
-                .take(8)
-                .collect();
-            for token in tokens {
-                let pattern = format!("%{}%", escape_like(&token));
-                for row in self.plan_memory_rows(project_id, &pattern, false)? {
-                    raw_memories.entry(row.id.clone()).or_insert(row);
+        self.with_shared_memory(project_id, |memory_pid| {
+            for path in &memory_paths {
+                let pattern = format!("%{}%", escape_like(&path.to_lowercase()));
+                for row in self.plan_memory_rows(memory_pid, &pattern, true)? {
+                    let entry = raw_memories.entry(row.id.clone()).or_insert(row);
+                    entry.file_match = true;
                 }
             }
-        }
+            if let Some(task) = task.map(str::trim).filter(|s| !s.is_empty()) {
+                let tokens: Vec<String> = crate::store::query_tokens(task)
+                    .into_iter()
+                    .map(|t| t.to_ascii_lowercase())
+                    .filter(|t| t.chars().count() >= 3)
+                    .take(8)
+                    .collect();
+                for token in tokens {
+                    let pattern = format!("%{}%", escape_like(&token));
+                    for row in self.plan_memory_rows(memory_pid, &pattern, false)? {
+                        raw_memories.entry(row.id.clone()).or_insert(row);
+                    }
+                }
+            }
+            Ok(())
+        })?;
         let mut memories: Vec<PlanMemory> = Vec::new();
         for raw in raw_memories.into_values() {
             let tags: Vec<String> = serde_json::from_str(&raw.tags).unwrap_or_default();
@@ -2407,6 +2603,54 @@ impl Store {
             limit,
         );
 
+        let mut together: Vec<String> = Vec::new();
+        if let Some(root) = workspace_root.as_deref() {
+            for path in all_files.keys() {
+                for partner in self.changed_together(project_id, root, path) {
+                    let line = format!(
+                        "- {} with {path}",
+                        sanitize_untrusted(&partner.to_string()).0
+                    );
+                    together.push(line);
+                }
+            }
+        }
+        let reasons: Vec<String> = workspace_root
+            .as_deref()
+            .map(|root| {
+                all_files
+                    .keys()
+                    .flat_map(|path| self.reasons_in_file(root, path))
+                    .map(|r| {
+                        format!(
+                            "- {}:{} {}",
+                            r.file_path,
+                            r.line,
+                            sanitize_untrusted(&r.text).0
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !reasons.is_empty() {
+            plan_section(
+                &mut lines,
+                "Reasons written in the code:",
+                &reasons,
+                "",
+                limit,
+            );
+        }
+        if !together.is_empty() {
+            plan_section(
+                &mut lines,
+                "Often changed together (git history):",
+                &together,
+                "",
+                limit.min(5),
+            );
+        }
+
         let mut unique_gaps: Vec<String> = Vec::new();
         for gap in gaps {
             if !unique_gaps.contains(&gap) {
@@ -2557,6 +2801,7 @@ impl Store {
                 (rel, start, end, sha.to_string())
             };
 
+            crate::checkpoint::refuse_vcs_internal(&file)?;
             if !original_texts.contains_key(&file) {
                 let text = read_workspace_text(&root, &file, &self.paths.root)?;
                 original_texts.insert(file.clone(), text);
@@ -2705,22 +2950,41 @@ impl Store {
             });
         }
 
-        if self.policy_require_preview() {
-            let Some(provided) = preview_token.map(str::trim).filter(|s| !s.is_empty()) else {
-                return Err(CortexError::validation(
-                    "setting policy.require_preview requires a preview token; run code action=edit preview=true first",
-                ));
-            };
-            if provided != preview_token_value {
+        // A supplied token is always checked; the policy and agent config
+        // files make it mandatory.
+        match preview_token.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(provided) if provided != preview_token_value => {
                 return Err(CortexError::validation(
                     "preview token mismatch (edits or files changed); run code action=edit preview=true first",
                 ));
+            }
+            Some(_) => {}
+            None if self.policy_require_preview() => {
+                return Err(CortexError::validation(
+                    "setting policy.require_preview requires a preview token; run code action=edit preview=true first",
+                ));
+            }
+            None => {
+                if let Some(path) = new_texts
+                    .keys()
+                    .find(|rel| crate::checkpoint::is_agent_config(rel))
+                {
+                    return Err(CortexError::validation(format!(
+                        "'{path}' can make an agent or editor run commands and requires a preview token; run code action=edit preview=true first"
+                    )));
+                }
             }
         }
 
         // Auto safety snapshot before touching disk.
         let checkpoint_id = if self.setting_bool("code.auto_checkpoint") {
-            match self.create_checkpoint(project_id, Some("auto: code edit"), "auto-code-edit") {
+            let touched: Vec<String> = new_texts.keys().cloned().collect();
+            match self.create_checkpoint_for(
+                project_id,
+                Some("auto: code edit"),
+                "auto-code-edit",
+                &touched,
+            ) {
                 Ok(cp) => Some(cp.id),
                 Err(e) => {
                     return Err(CortexError::validation(format!(
@@ -2820,29 +3084,56 @@ fn extract_symbols(
     out
 }
 
-/// Canonicalise the longest existing prefix of `path` and append missing
-/// components, so symlinked ancestors are resolved even for new files.
-fn resolve_with_missing(path: &Path) -> PathBuf {
-    let mut existing = path.to_path_buf();
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
-            break;
-        };
-        suffix.push(name);
-        let Some(parent) = existing.parent() else {
-            break;
-        };
-        if parent == existing {
+/// First sentence of the comment right above line `start` (1-based), or of a
+/// Python docstring right below it.
+pub(crate) fn doc_sentence(text: &str, start: usize) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut doc: Vec<&str> = Vec::new();
+    for line in lines.get(..start.checked_sub(1)?)?.iter().rev().take(40) {
+        let t = line.trim();
+        if t.starts_with("#[") || t.starts_with('@') {
+            continue; // attribute or decorator
+        }
+        if !(t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") || t.starts_with('#'))
+        {
             break;
         }
-        existing = parent.to_path_buf();
+        doc.push(
+            t.trim_start_matches(['/', '*', '#', '!'])
+                .trim_end_matches("*/")
+                .trim(),
+        );
     }
-    let mut resolved = crate::config::canonicalize_path(&existing).unwrap_or(existing);
-    for part in suffix.into_iter().rev() {
-        resolved.push(part);
+    doc.reverse();
+    let mut joined = collapse_ws(&doc.join(" "));
+    if joined.is_empty() {
+        let below = lines.get(start)?.trim();
+        joined = below
+            .strip_prefix("\"\"\"")
+            .map(|d| collapse_ws(d.trim_end_matches('"')))?;
     }
-    resolved
+    let sentence = joined
+        .split_once(". ")
+        .map_or(joined.as_str(), |(first, _)| first);
+    (!sentence.is_empty()).then(|| truncate_chars(sentence, 110))
+}
+
+/// Every definition in `text` as (name, parent, body), in source order.
+/// Trailing whitespace is ignored so a formatter touching line ends changes
+/// nothing.
+pub(crate) fn symbol_bodies(rel_path: &str, text: &str) -> Vec<(String, Option<String>, String)> {
+    let Some(lang) = ext_lang(std::path::Path::new(rel_path)) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    extract_symbols("", rel_path, lang, text)
+        .into_iter()
+        .filter_map(|s| {
+            let start = (s.start_line as usize).checked_sub(1)?;
+            let body = lines.get(start..(s.end_line as usize).min(lines.len()))?;
+            Some((s.name, s.parent, body.join("\n")))
+        })
+        .collect()
 }
 
 /// Refuse code-brain access to the Cortex data root (which may sit inside a
@@ -2851,9 +3142,9 @@ fn resolve_with_missing(path: &Path) -> PathBuf {
 /// writable through code read/edit.
 fn refuse_data_root(root: &Path, rel: &str, data_root: &Path) -> Result<()> {
     let full = root.join(rel);
-    let resolved = resolve_with_missing(&full);
-    let resolved_data = resolve_with_missing(data_root);
-    let resolved_root = resolve_with_missing(root);
+    let resolved = crate::workspace::resolve_with_missing(&full);
+    let resolved_data = crate::workspace::resolve_with_missing(data_root);
+    let resolved_root = crate::workspace::resolve_with_missing(root);
     // The bundled demo workspace intentionally lives inside CORTEX_HOME
     // (`CORTEX_HOME/demo-workspace`). Allow only files that stay inside that
     // demo subtree; the DB, blobs, vault and every other data-root path remain
@@ -2876,7 +3167,7 @@ fn refuse_data_root(root: &Path, rel: &str, data_root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_workspace_text(root: &Path, rel: &str, data_root: &Path) -> Result<String> {
+pub(crate) fn read_workspace_text(root: &Path, rel: &str, data_root: &Path) -> Result<String> {
     let rel_path = crate::checkpoint::validate_rel_path(rel)?;
     refuse_data_root(root, rel, data_root)?;
     let full = root.join(&rel_path);
@@ -2980,6 +3271,27 @@ fn replace_if_current(
     crate::config::atomic_replace(&path, next.as_bytes(), mode)
 }
 
+/// First line of a definition without its decorators, or all lines up to the
+/// end of its parameters.
+fn signature_of(body: &str, name: &str) -> String {
+    let mut open = 0i32;
+    let mut out = String::new();
+    let code = |l: &&str| {
+        let l = l.trim();
+        !l.is_empty() && !(l.starts_with('@') || l.starts_with("#["))
+    };
+    for line in body.lines().filter(code).take(12) {
+        out.push_str(line.trim());
+        out.push(' ');
+        open += line.matches('(').count() as i32 - line.matches(')').count() as i32;
+        if open <= 0 {
+            break;
+        }
+    }
+    let out = if out.is_empty() { name } else { &out };
+    truncate_chars(&collapse_ws(out), 160)
+}
+
 /// Compact one-line rendering of a code symbol hit, including the 8-char file
 /// sha prefix needed by `code action=edit`.
 pub fn format_code_hit_line(hit: &CodeHit) -> String {
@@ -3002,14 +3314,25 @@ fn append_code_hit(out: &mut String, hit: &CodeHit, continuation: bool) {
         )
         .unwrap();
     }
-    write!(
-        out,
-        " {} {} — {}",
-        s.kind,
-        qualified(s.parent.as_deref(), &s.name),
-        truncate_chars(&s.signature, 90)
-    )
+    let signature = truncate_chars(s.signature.trim_end_matches(['{', ' ']), 120);
+    if signature.contains(&s.name) {
+        // It already says the kind and the name.
+        match s.parent.as_deref() {
+            Some(parent) => write!(out, " {parent}: {signature}"),
+            None => write!(out, " {signature}"),
+        }
+    } else {
+        write!(
+            out,
+            " {} {} — {signature}",
+            s.kind,
+            qualified(s.parent.as_deref(), &s.name)
+        )
+    }
     .unwrap();
+    if hit.changed && !continuation {
+        out.push_str(" (file changed since indexing; lines may have moved)");
+    }
 }
 
 /// Preserve the full first hit (including its clickable location) and rank
@@ -3032,7 +3355,15 @@ pub(crate) fn format_code_hits(hits: &[CodeHit]) -> String {
 /// Render a block for an AI tool result (compact code fence).
 pub fn format_code_block(block: &CodeBlock, max_chars: usize) -> String {
     let sha8 = &block.file_sha[..8.min(block.file_sha.len())];
-    let body = truncate_chars(&block.body, max_chars);
+    let mut body = truncate_chars(&block.body, max_chars);
+    if body.len() < block.body.len() {
+        // Say where to go on, or the reader takes the part for the whole.
+        let next = block.start_line as usize + body.lines().count().saturating_sub(1);
+        body.push_str(&format!(
+            "\n[cut; go on with file={} start_line={next} end_line={}]",
+            block.file_path, block.end_line
+        ));
+    }
     if block.id.is_empty() {
         format!(
             "--- {}:{}-{} (sha {})\n{}\n",
@@ -3076,6 +3407,7 @@ mod tests {
             file_sha: sha.into(),
             score: 1.0,
             file_tokens: 50,
+            changed: false,
         };
         let hits = [
             hit("read", "src/cache.rs", "deadbeef01", 1),
@@ -3094,7 +3426,7 @@ mod tests {
         assert_eq!(text.matches("(sha deadbeef)").count(), 4);
         assert_eq!(text.matches("src/cache.rs").count(), 3);
         assert!(text.starts_with(&format_code_hit_line(&hits[0])));
-        assert!(text.contains("[s_save] :4-5 function save — fn save()"));
+        assert!(text.contains("[s_save] :4-5 fn save()"));
         assert!(text.ends_with(&format_code_hit_line(&hits[4])));
         let mut remaining = text.as_str();
         for hit in &hits {
@@ -3392,9 +3724,12 @@ mod tests {
         assert!(err.to_string().contains("overlaps"), "{err}");
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
 
-        // Symbol read detects a file changed after indexing instead of
-        // returning a stale range/hash pair.
+        // A file changed after indexing gives its current lines and hash, never
+        // the stale pair; a definition that is gone is an error.
         fs::write(&path, format!("{original}\n// changed after index\n")).unwrap();
+        let moved = store.read_code_symbol(&pid, &hit.symbol.id).unwrap();
+        assert_ne!(moved.file_sha, hit.file_sha);
+        fs::write(&path, "// all gone\n").unwrap();
         let stale = store.read_code_symbol(&pid, &hit.symbol.id).unwrap_err();
         assert!(stale.to_string().contains("changed since"), "{stale}");
     }

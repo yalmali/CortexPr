@@ -291,7 +291,7 @@ fn code_tool_index_search_read_edit_and_context_snippets() {
     let search_text = text_of(&search);
     let first = search_text.lines().next().unwrap();
     assert!(first.contains("src/lib.rs"), "{search_text}");
-    assert!(first.contains("function estimate_tokens"), "{search_text}");
+    assert!(first.contains("fn estimate_tokens"), "{search_text}");
     // Extract symbol id from `[s_...]`.
     let id = first
         .split('[')
@@ -314,7 +314,7 @@ fn code_tool_index_search_read_edit_and_context_snippets() {
         "code",
         json!({"action":"outline","path":"src/lib.rs"}),
     ));
-    assert!(outline.contains("function estimate_tokens"), "{outline}");
+    assert!(outline.contains("fn estimate_tokens"), "{outline}");
     assert!(
         outline.contains("method Brain.think") || outline.contains("think"),
         "{outline}"
@@ -378,14 +378,10 @@ fn code_tool_index_search_read_edit_and_context_snippets() {
     assert!(
         s.by_category
             .iter()
-            .any(|c| c.category == "code_search" && c.net_saved_tokens > 0)
+            .any(|c| c.category == "code_search" && c.label == "potential")
     );
-    assert!(
-        s.recent
-            .iter()
-            .any(|e| e.category == "context_pack"
-                && e.counterfactual == "selected_items_full_content")
-    );
+    // The pack held code but no memory, so it has nothing to claim.
+    assert!(s.recent.iter().all(|e| e.category != "context_pack"));
 }
 
 #[test]

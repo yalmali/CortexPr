@@ -52,6 +52,15 @@ fn text_of(resp: &Value) -> String {
         .to_string()
 }
 
+/// The approval token as an agent reads it from the answer.
+fn token_of(resp: &Value) -> String {
+    text_of(resp)
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .find(|w| w.len() == 64)
+        .expect("preview token in the answer")
+        .to_string()
+}
+
 #[test]
 fn workspace_tool_metadata_schema_and_caps_are_truthful() {
     let tools = tool_definitions();
@@ -163,9 +172,8 @@ fn workspace_tree_lists_ignores_ignored_and_redacts_secret_preview() {
         !text.contains("ignored.txt"),
         "ignored must be hidden: {text}"
     );
-    let sc = &tree["structuredContent"];
-    assert_eq!(sc["truncated"], false);
-    assert!(sc["files"].as_array().is_some());
+    assert!(!text.contains("truncated"), "{text}");
+    assert!(tree.get("structuredContent").is_none(), "{tree}");
 
     let sub = call(
         &f.store,
@@ -186,7 +194,6 @@ fn workspace_tree_lists_ignores_ignored_and_redacts_secret_preview() {
         "workspace",
         json!({"action": "tree", "max_entries": 1}),
     );
-    assert_eq!(small["structuredContent"]["truncated"], true);
     assert!(text_of(&small).contains("truncated"));
 }
 
@@ -265,43 +272,53 @@ fn workspace_apply_preview_default_then_confirm_and_rollback() {
         original,
         "preview must not change disk"
     );
-    let token = preview["structuredContent"]["previewToken"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let token = token_of(&preview);
     assert_eq!(token.len(), 64);
-    assert_eq!(preview["structuredContent"]["preview"], true);
-    assert_eq!(preview["structuredContent"]["opsApplied"], 0);
 
     // Confirm with token applies, creates one checkpoint and records journal.
+    let ops = json!([
+        {
+            "action": "replace",
+            "path": "src/lib.rs",
+            "old_text": "println!(\"hi\")",
+            "new_text": "println!(\"hello\")"
+        },
+        {
+            "action": "create",
+            "path": "src/new.rs",
+            "content": "pub fn added() {}\n"
+        }
+    ]);
+    // The token above covers one op; it cannot approve a different batch.
+    let refused = call(
+        &f.store,
+        &f.pid,
+        "workspace",
+        json!({"action": "apply", "confirm": true, "preview_token": token, "ops": ops}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(!f.ws.join("src/new.rs").exists());
+    let preview = call(
+        &f.store,
+        &f.pid,
+        "workspace",
+        json!({"action": "apply", "ops": ops}),
+    );
+    let token = token_of(&preview);
     let applied = call(
         &f.store,
         &f.pid,
         "workspace",
-        json!({
-            "action": "apply",
-            "confirm": true,
-            "preview_token": token,
-            "ops": [
-                {
-                    "action": "replace",
-                    "path": "src/lib.rs",
-                    "old_text": "println!(\"hi\")",
-                    "new_text": "println!(\"hello\")"
-                },
-                {
-                    "action": "create",
-                    "path": "src/new.rs",
-                    "content": "pub fn added() {}\n"
-                }
-            ]
-        }),
+        json!({"action": "apply", "confirm": true, "preview_token": token, "ops": ops}),
     );
     assert_eq!(applied["isError"], false, "{applied}");
-    let sc = &applied["structuredContent"];
-    assert_eq!(sc["preview"], false);
-    assert_eq!(sc["opsApplied"], 2);
-    let checkpoint = sc["checkpointId"].as_str().unwrap().to_string();
+    let applied_text = text_of(&applied);
+    assert!(!applied_text.contains("preview only"), "{applied_text}");
+    let checkpoint = applied_text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|w| w.starts_with("c_") && w.len() == 18)
+        .expect("checkpoint id in the answer")
+        .to_string();
     assert!(
         fs::read_to_string(f.ws.join("src/lib.rs"))
             .unwrap()
@@ -385,10 +402,7 @@ fn workspace_apply_require_preview_gate_and_policy_write_globs() {
         }),
     );
     assert_eq!(preview["isError"], false, "{preview}");
-    let token = preview["structuredContent"]["previewToken"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let token = token_of(&preview);
 
     // Stale/mismatched token is rejected.
     let mismatch = call(

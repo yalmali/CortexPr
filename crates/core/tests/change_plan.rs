@@ -154,7 +154,8 @@ fn change_plan_reports_callers_tests_memory_and_staleness_without_writes() {
     let original = fs::read_to_string(&lib_path).unwrap();
     fs::write(
         &lib_path,
-        format!("{original}\npub fn edited_after_index() -> usize {{ 2 }}\n"),
+        // Inside `target_fn`, which the linked memories name.
+        original.replacen("target_fn(", "target_fn(/* edited */", 1),
     )
     .unwrap();
     let modified = fs::read_to_string(&lib_path).unwrap();
@@ -361,6 +362,6 @@ fn change_plan_mcp_action_is_wired_and_bounded() {
         "code",
         Some(json!({"action":"plan","query":"target_fn"})),
     );
-    assert_eq!(disabled["isError"], true, "{disabled}");
+    assert_eq!(disabled["isError"], false, "{disabled}");
     assert!(mcp_text(&disabled).contains("disabled"));
 }

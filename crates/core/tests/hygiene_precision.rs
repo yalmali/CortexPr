@@ -206,3 +206,35 @@ fn own_repo_has_zero_secret_findings_with_suppressed_counter() {
         "test/fixture allowlist and cortex:allow suppressions should be counted"
     );
 }
+
+#[test]
+fn settings_and_expressions_are_not_secrets() {
+    let f = fixture();
+    fs::write(f.ws.join(".npmrc"), "package-lock=false\n").unwrap();
+    fs::write(
+        f.ws.join("app.py"),
+        "secret_key = ConfigAttribute[t.Union[str, bytes]](\"SECRET_KEY\")\n",
+    )
+    .unwrap();
+    let report = f.store.hygiene_scan(&f.pid).unwrap();
+    assert!(report.issues.is_empty(), "{:?}", report.issues);
+
+    fs::write(
+        f.ws.join(".npmrc"),
+        "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n",
+    )
+    .unwrap();
+    let report = f.store.hygiene_scan(&f.pid).unwrap();
+    assert!(report.issues.is_empty(), "{:?}", report.issues);
+    fs::write(
+        f.ws.join(".npmrc"),
+        "//registry.example.com/:_password=c29tZXRoaW5n\n",
+    )
+    .unwrap();
+    let report = f.store.hygiene_scan(&f.pid).unwrap();
+    assert!(
+        report.issues.iter().any(|i| i.kind == "sensitive_file"),
+        "{:?}",
+        report.issues
+    );
+}

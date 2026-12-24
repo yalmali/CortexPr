@@ -384,7 +384,7 @@ fn mcp_initialize_tools_and_hooks_record_categorical_activity() {
         "user-prompt-submit",
         &json!({ "prompt": "/help", "session_id": "s1" }),
     );
-    assert!(run_claude_hook(&f.store, "pre-tool-use", &json!({})).is_err());
+    assert!(run_claude_hook(&f.store, "notification", &json!({})).is_err());
     let _ = run_claude_hook(
         &f.store,
         "session-start",

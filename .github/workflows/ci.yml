@@ -21,13 +21,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Install ripgrep (the source scans need it)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep
       - name: Run quick security checks (frontend sinks, Tauri CSP/capabilities, secret scan)
         run: bash scripts/security-check.sh quick
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - name: OpenCode plugin unit tests (path matrix, fail-open, no dead hooks)
-        run: node --test plugins/opencode/cortex/index.test.mjs
+      - name: OpenCode and Pi plugin unit tests (path matrix, fail-open, no dead hooks)
+        run: node --test plugins/opencode/cortex/index.test.mjs plugins/pi/cortex.test.mjs
 
   core:
     name: Core (fmt, clippy, tests)
@@ -47,7 +51,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked -p cortex-core -p cortex-cli --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --locked -p cortex-core -p cortex-cli
+        run: cargo test --locked --no-fail-fast -p cortex-core -p cortex-cli
 
   windows:
     name: Windows (core + CLI tests)
@@ -62,12 +66,12 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Tests
-        run: cargo test --locked -p cortex-core -p cortex-cli
+        run: cargo test --locked --no-fail-fast -p cortex-core -p cortex-cli
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - name: OpenCode plugin unit tests
-        run: node --test plugins/opencode/cortex/index.test.mjs
+      - name: OpenCode and Pi plugin unit tests
+        run: node --test plugins/opencode/cortex/index.test.mjs plugins/pi/cortex.test.mjs
 
   desktop:
     name: Desktop GUI build

@@ -126,3 +126,38 @@ fn usage_cli_reads_opencode_db_read_only_with_builtin_prices_and_json() {
     assert!(!included.to_string().contains("private-"));
     assert_eq!(fs::read(&db).unwrap(), before);
 }
+
+#[test]
+fn usage_cli_reads_claude_code_transcripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("claude/projects/-work/s1.jsonl");
+    fs::create_dir_all(session.parent().unwrap()).unwrap();
+    let line = serde_json::json!({
+        "type": "assistant", "sessionId": "s1", "cwd": "/tmp/work",
+        "message": {"id": "m1", "model": "claude-opus-5-6",
+                    "usage": {"input_tokens": 1_000_000, "output_tokens": 0}}
+    });
+    fs::write(&session, format!("{line}\n")).unwrap();
+    let run = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_cortex"))
+            .env("CLAUDE_CONFIG_DIR", dir.path().join("claude"))
+            .arg("--data-dir")
+            .arg(dir.path().join("cortex-data"))
+            .args(["usage", "--claude"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let report: Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    assert_eq!(report["totals"]["computedCostUsd"], 4.0);
+    let text = run(&[]);
+    assert!(text.contains("list-price estimate"), "{text}");
+    assert!(!text.contains("observed billed"), "{text}");
+    assert!(!text.contains("reconcile"), "{text}");
+}

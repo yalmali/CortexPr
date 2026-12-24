@@ -19,6 +19,9 @@ struct Patterns {
     url_password: Regex,
     env_assign: Regex,
     generic_assign: Regex,
+    /// Other places a password stands right after a known word.
+    spelled_out: Regex,
+    webhook: Regex,
     basic_auth: Regex,
     basic_token: Regex,
     injection: Regex,
@@ -35,7 +38,7 @@ fn patterns() -> &'static Patterns {
         half_private_key: Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*")
             .expect("valid regex"),
         provider_tokens: Regex::new(
-            r"\b(?:sk-[A-Za-z0-9_\-]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|gsk_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_\-]{16,}|dop_v1_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9]{20,}|AGE-SECRET-KEY-1[A-Z0-9]{10,})\b",
+            r"\b(?:sk-[A-Za-z0-9_\-]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|gsk_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_\-]{16,}|dop_v1_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9]{20,}|AGE-SECRET-KEY-1[A-Z0-9]{10,}|hvs\.[A-Za-z0-9_\-]{20,}|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}|\d{8,10}:AA[A-Za-z0-9_\-]{30,})\b",
         )
         .expect("valid regex"),
         github_pat: Regex::new(
@@ -53,7 +56,15 @@ fn patterns() -> &'static Patterns {
         env_assign: Regex::new(r#"\b([A-Z][A-Z0-9_]{2,})\s*=\s*(["']?)([^\s"'#;]{6,})"#)
             .expect("valid regex"),
         generic_assign: Regex::new(
-            r#"(?i)\b([A-Za-z0-9_\-]*(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|account[_-]?key|shared[_-]?access[_-]?key|sharedaccesskey|sas[_-]?token|connection[_-]?string|password|passwd|secret|token|credential)[A-Za-z0-9_\-]*)\b(\s*[:=]\s*)(["']?)([A-Za-z0-9_\-/+.=$!@%^&*]{6,})(?:[^A-Za-z0-9_\-/+.=$!@%^&*:=]|$)"#,
+            r#"(?i)\b([A-Za-z0-9_\-]*(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|account[_-]?key|shared[_-]?access[_-]?key|sharedaccesskey|sas[_-]?token|connection[_-]?string|password|passwd|secret|token|credential)[A-Za-z0-9_\-]*)\b(["']?\s*[:=]\s*)(["']?)([A-Za-z0-9_\-/+.=$!@%^&*]{6,})(?:[^A-Za-z0-9_\-/+.=$!@%^&*:=]|$)"#,
+        )
+        .expect("valid regex"),
+        spelled_out: Regex::new(
+            r#"(?i)((?:\b(?:parola|şifre|sifre)\w*["']?\s*[:=]\s*|--?(?:password|passwd|token|secret|api-?key)[ =]|\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ =]?["']?[^\s:"']+:|\b(?:set-)?cookie:\s*[^=\s;]+=|\blogin\s+\S+\s+password\s+)["']?)([^\s"';,]{6,})"#,
+        )
+        .expect("valid regex"),
+        webhook: Regex::new(
+            r"(https://(?:discord(?:app)?\.com/api/webhooks/\d+/|hooks\.slack\.com/services/))[A-Za-z0-9_\-/]{16,}",
         )
         .expect("valid regex"),
         basic_auth: Regex::new(
@@ -117,7 +128,7 @@ fn is_word_placeholder(value: &str, lower: &str) -> bool {
     })
 }
 
-fn is_code_like(value: &str) -> bool {
+pub(crate) fn is_code_like(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     [
         "get_", "set_", "generate", "create_", "load_", "read_", "fetch_", "parse_", "std::",
@@ -125,6 +136,27 @@ fn is_code_like(value: &str) -> bool {
     ]
     .iter()
     .any(|p| lower.starts_with(p))
+}
+
+/// `self.password = password`, `token: Token[Ctx]`, `password = value.encode(`:
+/// source code, which an agent must see as it is before it edits it.
+fn is_expression(sep: &str, value: &str, next: &str) -> bool {
+    let name = value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'));
+    if !name {
+        return false;
+    }
+    if matches!(next, "(" | "[") {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    let same_word = ["password", "passwd", "token", "secret", "credential", "key"]
+        .iter()
+        .any(|w| lower.contains(w));
+    !value.chars().any(|c| c.is_ascii_digit())
+        && (same_word || (sep.contains(' ') && value.contains(['.', '_'])))
 }
 
 fn is_sensitive_env_key(key: &str) -> bool {
@@ -213,6 +245,25 @@ pub fn redact_secrets(text: &str) -> (String, bool) {
         changed = true;
     }
 
+    apply!(&p.webhook, "${1}[REDACTED]");
+    let before = std::mem::take(&mut out);
+    out = p
+        .spelled_out
+        .replace_all(&before, |caps: &Captures| {
+            let value = &caps[2];
+            // "parola: zorunlu" is a sentence; a secret has a digit or is long.
+            let plain = value.chars().all(char::is_alphabetic) && value.chars().count() < 16;
+            if plain || is_placeholder(value) || is_code_like(value) || value.starts_with('[') {
+                caps[0].to_string()
+            } else {
+                format!("{}[REDACTED]", &caps[1])
+            }
+        })
+        .into_owned();
+    if out != before {
+        changed = true;
+    }
+
     // Basic auth credentials (Authorization: Basic ... / bare Basic <b64>).
     let before = std::mem::take(&mut out);
     out = p
@@ -285,7 +336,10 @@ pub fn redact_secrets(text: &str) -> (String, bool) {
                 })
                 .map(|c| c.to_string())
                 .unwrap_or_default();
-            if is_placeholder(value) || is_code_like(value) {
+            if is_placeholder(value)
+                || is_code_like(value)
+                || (quote.is_empty() && is_expression(sep, value, &tail))
+            {
                 caps[0].to_string()
             } else {
                 format!("{key}{sep}{quote}[REDACTED]{tail}")
@@ -417,6 +471,59 @@ mod tests {
         let (clean, changed) = redact_secrets("client_secret=dummyProdKey0123456"); // cortex:allow: redaction test fixture
         assert!(changed, "'dummy' glued to more chars is not a placeholder");
         assert!(!clean.contains("dummyProdKey0123456")); // cortex:allow: redaction test fixture
+    }
+
+    #[test]
+    fn redacts_the_shapes_people_paste() {
+        for text in [
+            r#"{"password": "Kedi12345x"}"#, // cortex:allow: redaction test fixture
+            r#""apiKey": "Kedi12345xQ1w2E3r4""#, // cortex:allow: redaction test fixture
+            "parola: Kedi12345x",            // cortex:allow: redaction test fixture
+            "veritabanı şifresi = Kedi12345x", // cortex:allow: redaction test fixture
+            "mysql -p --password Kedi12345x", // cortex:allow: redaction test fixture
+            "curl -s -u admin:Kedi12345x https://example.com", // cortex:allow: redaction test fixture
+            "Cookie: session=Kedi12345xabcdef", // cortex:allow: redaction test fixture
+            "machine h login u password Kedi12345x", // cortex:allow: redaction test fixture
+            "https://discord.com/api/webhooks/123456789/Kedi12345xabcDEFghiJKL", // cortex:allow: redaction test fixture
+            "hvs.Kedi12345xCAESIJ1234567890", // cortex:allow: redaction test fixture
+            "SG.Kedi12345xaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbb", // cortex:allow: redaction test fixture
+        ] {
+            let (clean, changed) = redact_secrets(text);
+            assert!(changed && !clean.contains("Kedi12345x"), "{clean}");
+        }
+        for text in [
+            "parola: zorunlu alan",
+            "the --token flag is optional",
+            r#"{"tokens": 1200, "passwordless": true}"#,
+            "curl -u kullanici https://example.com",
+            "Set-Cookie: header is missing",
+        ] {
+            assert_eq!(redact_secrets(text), (text.to_string(), false));
+        }
+    }
+
+    #[test]
+    fn source_code_stays_readable() {
+        for code in [
+            "self.password = password",
+            "self._cv_token: ContextVar[AppContext] | None = None",
+            "password = password.encode(\"latin1\")",
+            "password = request.form['password']",
+            "data={'username': username, 'password': password}",
+            "tokens = header.split(\";\")",
+            "    tokens: Tokens,",
+            "password: z.string().min(8),",
+            "connect(password=proxy_password, user=user)",
+        ] {
+            assert_eq!(redact_secrets(code), (code.to_string(), false));
+        }
+        for text in [
+            "password: kediseven",       // cortex:allow: redaction test fixture
+            "password = 'proxy_pass_w'", // cortex:allow: redaction test fixture
+            "db_password=my_private_pw", // cortex:allow: redaction test fixture
+        ] {
+            assert!(redact_secrets(text).1, "{text}");
+        }
     }
 
     #[test]

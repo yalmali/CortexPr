@@ -29,6 +29,11 @@ pub const INSTRUCTIONS_END: &str = "<!-- cortex:instructions:end -->";
 pub const PROJECT_INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 pub const INSTRUCTION_BLOCK_BODY: &str = "## Cortex project memory\n\nStart with Cortex `task` action=start or `context_pack`. Record durable findings as you work with `remember` (decisions, facts, dead ends, tasks; include `file_path` and evidence) - do not wait to be asked. Capture is not belief: unverified candidates use `capture:true`; verified needs evidence; never store secrets. Checkpoint before risky edits and verify after checks; finish with `task` action=finish.";
 
+/// Whether an instruction file already carries the managed block.
+pub(crate) fn has_instruction_block(path: &Path) -> bool {
+    crate::imports::read(path).is_some_and(|text| text.contains(INSTRUCTIONS_START))
+}
+
 pub fn managed_instruction_block() -> String {
     format!("{INSTRUCTIONS_START}\n{INSTRUCTION_BLOCK_BODY}\n{INSTRUCTIONS_END}")
 }
@@ -365,10 +370,37 @@ impl IntegrationPaths {
         self.home.join(".codex").join("config.toml")
     }
 
+    /// Command written into a host's user-wide config. Claude Code starts the
+    /// server in the folder it was opened in, so one entry serves every
+    /// project; naming a project there would answer about it everywhere.
+    fn host_command_vector(&self, target: &str) -> Vec<String> {
+        let mut vector = self.mcp_command_vector();
+        if target == "claude-code" {
+            vector.truncate(2);
+        }
+        vector
+    }
+
+    /// What the written entry means for the user's other projects.
+    fn binding_note(&self, target: &str) -> Option<String> {
+        let root = self.project_root.as_ref()?.display();
+        Some(if target == "claude-code" {
+            format!(
+                "Cortex follows the folder Claude Code is opened in (binary {})",
+                self.command
+            )
+        } else {
+            format!(
+                "Bind MCP server to project {root} with --project-dir (binary {}). This config is user-wide: in other projects the tools still answer about {root}; run the command again there",
+                self.command
+            )
+        })
+    }
+
     /// Standard stdio MCP entry used by Claude Code and Cursor:
     /// `{ command, args, env? }`.
-    pub fn stdio_mcp_entry(&self) -> serde_json::Value {
-        let vector = self.mcp_command_vector();
+    pub fn stdio_mcp_entry(&self, target: &str) -> serde_json::Value {
+        let vector = self.host_command_vector(target);
         let mut entry = serde_json::Map::new();
         entry.insert(
             "command".into(),
@@ -2307,7 +2339,7 @@ fn powershell_quote(value: &str) -> String {
 
 fn build_claude_commands(paths: &IntegrationPaths) -> (String, String) {
     let command = paths.command.as_str();
-    let command_vector = paths.mcp_command_vector();
+    let command_vector = paths.host_command_vector("claude-code");
     let cli_invocation = shell_join(&command_vector);
     let env_prefix = paths
         .cortex_home_env
@@ -2354,10 +2386,10 @@ fn build_claude_commands(paths: &IntegrationPaths) -> (String, String) {
     }
 }
 
-fn json_mcp_snippet(paths: &IntegrationPaths) -> String {
+fn json_mcp_snippet(paths: &IntegrationPaths, target: &str) -> String {
     serde_json::to_string_pretty(&json!({
         "mcpServers": {
-            "cortex": paths.stdio_mcp_entry()
+            "cortex": paths.stdio_mcp_entry(target)
         }
     }))
     .unwrap_or_default()
@@ -2368,7 +2400,7 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
     let claude_cfg = paths.claude_config();
     let claude_dir = paths.home.join(".claude");
     let claude_skill = paths.claude_skill_path();
-    let claude_entry = paths.stdio_mcp_entry();
+    let claude_entry = paths.stdio_mcp_entry("claude-code");
     let claude_configured = if claude_cfg.exists() {
         read_optional(&claude_cfg)
             .map(|t| {
@@ -2389,7 +2421,7 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
 
     // Cursor
     let cursor_cfg = paths.cursor_config();
-    let cursor_entry = paths.stdio_mcp_entry();
+    let cursor_entry = paths.stdio_mcp_entry("cursor");
     let cursor_configured = if cursor_cfg.exists() {
         read_optional(&cursor_cfg)
             .map(|t| {
@@ -2409,8 +2441,7 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
         .map(|t| codex_configured(&t, paths))
         .unwrap_or(false);
 
-    let claude_snippet = json_mcp_snippet(paths);
-    let cursor_snippet = claude_snippet.clone();
+    let cursor_snippet = json_mcp_snippet(paths, "cursor");
     let codex_snippet = render_codex_cortex_block(paths);
     let (claude_cmd, claude_skill_cmd) = build_claude_commands(paths);
 
@@ -2433,8 +2464,9 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
             snippet: claude_cmd.clone(),
             preview: Some("Command (global scope):".into()),
             apply_hint: Some(format!(
-                "Or add this JSON to {} under mcpServers:\n{claude_snippet}",
-                claude_cfg.display()
+                "Or add this JSON to {} under mcpServers:\n{}",
+                claude_cfg.display(),
+                json_mcp_snippet(paths, "claude-code")
             )),
         },
         IntegrationInfo {
@@ -3141,7 +3173,7 @@ pub fn run_mcp_self_test(paths: &IntegrationPaths) -> SelfTestReport {
     }
 }
 
-fn refuse_symlink_path(path: &Path, action: &str) -> Result<()> {
+pub(crate) fn refuse_symlink_path(path: &Path, action: &str) -> Result<()> {
     refuse_symlink_target(path, action)?;
     let mut current = path.parent();
     while let Some(dir) = current {
@@ -3209,12 +3241,24 @@ fn revoke_bundled_skill(skill_path: &Path) -> Result<(bool, bool)> {
     }
 }
 
-fn host_json_merge(before: &str, label: &str, entry: &serde_json::Value) -> Result<(String, bool)> {
+pub(crate) fn host_json_merge(
+    before: &str,
+    label: &str,
+    entry: &serde_json::Value,
+) -> Result<(String, bool)> {
     merge_jsonc_mcp_entry(before, "mcpServers", MCP_SERVER_NAME, entry, label)
 }
 
+pub(crate) fn host_json_remove(before: &str, label: &str) -> Result<(String, bool)> {
+    remove_jsonc_mcp_entry(before, "mcpServers", MCP_SERVER_NAME, label)
+}
+
+pub(crate) fn host_json_entry(before: &str, label: &str) -> Result<Option<serde_json::Value>> {
+    jsonc_mcp_entry_value(before, "mcpServers", MCP_SERVER_NAME, label)
+}
+
 fn host_json_entry_existed(before: &str, label: &str) -> Result<bool> {
-    Ok(jsonc_mcp_entry_value(before, "mcpServers", MCP_SERVER_NAME, label)?.is_some())
+    Ok(host_json_entry(before, label)?.is_some())
 }
 
 fn preview_json_host_target(
@@ -3240,7 +3284,7 @@ fn preview_json_host_target(
     } else {
         "{\n}\n".to_string()
     };
-    let entry = paths.stdio_mcp_entry();
+    let entry = paths.stdio_mcp_entry(target);
     let existed_entry = if exists {
         host_json_entry_existed(&before, label)?
     } else {
@@ -3258,13 +3302,7 @@ fn preview_json_host_target(
         .map(|s| s == SKILL_MD)
         .unwrap_or(false);
     let mut diff_summary = Vec::new();
-    if let Some(root) = &paths.project_root {
-        diff_summary.push(format!(
-            "Bind MCP server to project {} with --project-dir (absolute binary {})",
-            root.display(),
-            paths.command
-        ));
-    }
+    diff_summary.extend(paths.binding_note(target));
     diff_summary.extend(integration_warnings(paths));
     if !exists {
         diff_summary.push(format!("Create {}", config_path.display()));
@@ -3308,7 +3346,7 @@ fn preview_json_host_target(
     };
     let snippet = match target {
         "claude-code" => build_claude_commands(paths).0,
-        _ => json_mcp_snippet(paths),
+        _ => json_mcp_snippet(paths, target),
     };
     Ok(IntegrationPreview {
         target: target.into(),
@@ -3345,13 +3383,7 @@ fn preview_codex_target(paths: &IntegrationPaths) -> Result<IntegrationPreview> 
     };
     let (after, changed) = merge_codex_config(&before, paths)?;
     let mut diff_summary = Vec::new();
-    if let Some(root) = &paths.project_root {
-        diff_summary.push(format!(
-            "Bind MCP server to project {} with --project-dir (absolute binary {})",
-            root.display(),
-            paths.command
-        ));
-    }
+    diff_summary.extend(paths.binding_note("codex"));
     diff_summary.extend(integration_warnings(paths));
     if !exists {
         diff_summary.push(format!("Create {}", config_path.display()));
@@ -3432,7 +3464,7 @@ fn apply_json_host_target(
     } else {
         "{\n}\n".to_string()
     };
-    let entry = paths.stdio_mcp_entry();
+    let entry = paths.stdio_mcp_entry(target);
     let existed_entry = if exists {
         host_json_entry_existed(&before, label)?
     } else {
@@ -3456,12 +3488,7 @@ fn apply_json_host_target(
     let (instructions_changed, instruction_notes) = apply_instruction_files(paths)?;
 
     let mut diff_summary = Vec::new();
-    if let Some(root) = &paths.project_root {
-        diff_summary.push(format!(
-            "Bound MCP server to project {} via --project-dir",
-            root.display()
-        ));
-    }
+    diff_summary.extend(paths.binding_note(target));
     diff_summary.extend(integration_warnings(paths));
     diff_summary.push(if !exists {
         format!("Created {}", config_path.display())
@@ -3557,12 +3584,7 @@ fn apply_codex_host_target(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
     let (instructions_changed, instruction_notes) = apply_instruction_files(paths)?;
 
     let mut diff_summary = Vec::new();
-    if let Some(root) = &paths.project_root {
-        diff_summary.push(format!(
-            "Bound MCP server to project {} via --project-dir",
-            root.display()
-        ));
-    }
+    diff_summary.extend(paths.binding_note("codex"));
     diff_summary.extend(integration_warnings(paths));
     diff_summary.push(if !exists {
         format!("Created {}", config_path.display())

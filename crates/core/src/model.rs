@@ -309,6 +309,9 @@ pub struct RememberInput {
     /// Store as a pending capture (hidden from recall until reviewed).
     #[serde(default)]
     pub capture: bool,
+    /// The caller is an agent: it may not overwrite what a person edited.
+    #[serde(skip)]
+    pub by_agent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,6 +325,9 @@ pub struct RememberOutcome {
     /// `approved` or `pending` (capture queue state; rejected nodes never
     /// reach this outcome).
     pub review_state: String,
+    /// A person edited this memory, so the agent's change was only proposed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

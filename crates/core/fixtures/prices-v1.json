@@ -1,7 +1,7 @@
 {
-  "version": 1,
-  "as_of": "2026-12-20",
-  "source": "Local snapshot from the OpenCode model catalog (`models` output on 2026-12-20); USD per million tokens; unknown models remain unpriced",
+  "version": 2,
+  "as_of": "2026-12-24",
+  "source": "Local snapshot: OpenCode model catalog (`models` output on 2026-12-20) and the Claude API price page (2026-12-24); USD per million tokens; `-fast` rows are Claude fast mode; US-only inference and tool fees are not included; unknown models remain unpriced",
   "entries": [
     {
       "provider": "opencode-go",
@@ -42,6 +42,244 @@
       "output_per_million": 1.98,
       "cache_read_per_million": 0.022,
       "cache_write_per_million": 0.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-fable-5-2",
+      "input_per_million": 8.0,
+      "output_per_million": 40.0,
+      "cache_read_per_million": 0.2,
+      "cache_write_per_million": 10.0,
+      "cache_write_1h_per_million": 16.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-mythos-5-2",
+      "input_per_million": 8.0,
+      "output_per_million": 40.0,
+      "cache_read_per_million": 0.2,
+      "cache_write_per_million": 10.0,
+      "cache_write_1h_per_million": 16.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-fable-5-1",
+      "input_per_million": 10.0,
+      "output_per_million": 50.0,
+      "cache_read_per_million": 0.25,
+      "cache_write_per_million": 12.5,
+      "cache_write_1h_per_million": 20.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-mythos-5-1",
+      "input_per_million": 10.0,
+      "output_per_million": 50.0,
+      "cache_read_per_million": 0.25,
+      "cache_write_per_million": 12.5,
+      "cache_write_1h_per_million": 20.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-fable-5",
+      "input_per_million": 10.0,
+      "output_per_million": 50.0,
+      "cache_read_per_million": 1.0,
+      "cache_write_per_million": 12.5,
+      "cache_write_1h_per_million": 20.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-mythos-5",
+      "input_per_million": 10.0,
+      "output_per_million": 50.0,
+      "cache_read_per_million": 1.0,
+      "cache_write_per_million": 12.5,
+      "cache_write_1h_per_million": 20.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-6",
+      "input_per_million": 4.0,
+      "output_per_million": 20.0,
+      "cache_read_per_million": 0.2,
+      "cache_write_per_million": 5.0,
+      "cache_write_1h_per_million": 8.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "input_per_million": 4.0,
+      "output_per_million": 20.0,
+      "cache_read_per_million": 0.2,
+      "cache_write_per_million": 5.0,
+      "cache_write_1h_per_million": 8.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5",
+      "input_per_million": 5.0,
+      "output_per_million": 25.0,
+      "cache_read_per_million": 0.5,
+      "cache_write_per_million": 6.25,
+      "cache_write_1h_per_million": 10.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-4-8",
+      "input_per_million": 5.0,
+      "output_per_million": 25.0,
+      "cache_read_per_million": 0.5,
+      "cache_write_per_million": 6.25,
+      "cache_write_1h_per_million": 10.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-4-7",
+      "input_per_million": 5.0,
+      "output_per_million": 25.0,
+      "cache_read_per_million": 0.5,
+      "cache_write_per_million": 6.25,
+      "cache_write_1h_per_million": 10.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-4-6",
+      "input_per_million": 5.0,
+      "output_per_million": 25.0,
+      "cache_read_per_million": 0.5,
+      "cache_write_per_million": 6.25,
+      "cache_write_1h_per_million": 10.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-4-5",
+      "input_per_million": 5.0,
+      "output_per_million": 25.0,
+      "cache_read_per_million": 0.5,
+      "cache_write_per_million": 6.25,
+      "cache_write_1h_per_million": 10.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-4-1",
+      "input_per_million": 15.0,
+      "output_per_million": 75.0,
+      "cache_read_per_million": 1.5,
+      "cache_write_per_million": 18.75,
+      "cache_write_1h_per_million": 30.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-6",
+      "input_per_million": 2.0,
+      "output_per_million": 10.0,
+      "cache_read_per_million": 0.1,
+      "cache_write_per_million": 2.5,
+      "cache_write_1h_per_million": 4.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "input_per_million": 2.0,
+      "output_per_million": 10.0,
+      "cache_read_per_million": 0.1,
+      "cache_write_per_million": 2.5,
+      "cache_write_1h_per_million": 4.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5",
+      "input_per_million": 2.0,
+      "output_per_million": 10.0,
+      "cache_read_per_million": 0.2,
+      "cache_write_per_million": 2.5,
+      "cache_write_1h_per_million": 4.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "input_per_million": 3.0,
+      "output_per_million": 15.0,
+      "cache_read_per_million": 0.3,
+      "cache_write_per_million": 3.75,
+      "cache_write_1h_per_million": 6.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "input_per_million": 3.0,
+      "output_per_million": 15.0,
+      "cache_read_per_million": 0.3,
+      "cache_write_per_million": 3.75,
+      "cache_write_1h_per_million": 6.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "input_per_million": 0.1,
+      "output_per_million": 0.5,
+      "cache_read_per_million": 0.01,
+      "cache_write_per_million": 0.125,
+      "cache_write_1h_per_million": 0.2,
+      "long_prompt": {
+        "over_tokens": 100000,
+        "multiplier": 5.0
+      }
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-haiku-4-5",
+      "input_per_million": 1.0,
+      "output_per_million": 5.0,
+      "cache_read_per_million": 0.1,
+      "cache_write_per_million": 1.25,
+      "cache_write_1h_per_million": 2.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-fable-5-2-fast",
+      "input_per_million": 16.0,
+      "output_per_million": 80.0,
+      "cache_read_per_million": 0.4,
+      "cache_write_per_million": 20.0,
+      "cache_write_1h_per_million": 32.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-mythos-5-2-fast",
+      "input_per_million": 16.0,
+      "output_per_million": 80.0,
+      "cache_read_per_million": 0.4,
+      "cache_write_per_million": 20.0,
+      "cache_write_1h_per_million": 32.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-6-fast",
+      "input_per_million": 8.0,
+      "output_per_million": 40.0,
+      "cache_read_per_million": 0.4,
+      "cache_write_per_million": 10.0,
+      "cache_write_1h_per_million": 16.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5-fast",
+      "input_per_million": 8.0,
+      "output_per_million": 40.0,
+      "cache_read_per_million": 0.4,
+      "cache_write_per_million": 10.0,
+      "cache_write_1h_per_million": 16.0
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-fast",
+      "input_per_million": 10.0,
+      "output_per_million": 50.0,
+      "cache_read_per_million": 1.0,
+      "cache_write_per_million": 12.5,
+      "cache_write_1h_per_million": 20.0
     }
   ]
 }

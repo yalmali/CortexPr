@@ -401,10 +401,17 @@ fn preview_token_invalidates_when_file_changes_and_optional_when_policy_off() {
         .unwrap();
     assert_ne!(token1, token2);
 
-    // With require_preview off, an old/arbitrary token is ignored.
+    // With require_preview off a token is optional, but a wrong one is
+    // refused: the caller believed it was applying what it previewed.
     let changed = fs::read_to_string(&src_path).unwrap();
+    let err = f
+        .store
+        .edit_code_checked(&f.pid, std::slice::from_ref(&by_id2), false, Some(&token1))
+        .unwrap_err();
+    assert!(err.to_string().contains("preview token mismatch"), "{err}");
+    assert_eq!(fs::read_to_string(&src_path).unwrap(), changed);
     f.store
-        .edit_code_checked(&f.pid, &[by_id2], false, Some(&token1))
+        .edit_code_checked(&f.pid, &[by_id2], false, None)
         .unwrap();
     assert!(fs::read_to_string(&src_path).unwrap().contains("ok {name}"));
     assert_ne!(fs::read_to_string(&src_path).unwrap(), changed);

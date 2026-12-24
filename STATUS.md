@@ -1,11 +1,102 @@
 # Cortex — Çalışma Durumu / Done-Doing-Next
 
-**Son güncelleme:** 22 Aralık 2026 (R10–R13 + trigram deneyi + R15 Brain Map kod katmanı + R16 Kod Atlası 3B kullanılabilirlik)
+**Son güncelleme:** 24 Aralık 2026 (R19 denetimi, güncel iş listesi)
 **Depo:** `cortex/` · **Plan ve ölçümler:** `docs/`
 
 Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir şeyin kanıtı test/komut/rapor satırıyla aynı dosyada veya bağlantılı dosyada bulunur.
 
-**Faz 6 planı:** `docs/PHASE6-PLAN.md` **v4** — v3'ün bağımsız karşıt denetimi (R34) ve R35 takip kontrolleri sonrası kanıta dayalı yol haritası. **P0 ve P1 tamamlandı (19–20 Ara 2026); P2'den yalnız doğrulanmış tetikleyicilerle açılan `usage.v2` ve retrieval precision düzeltmesi tamamlandı; diğer P2 kapıları kapalı.** Dayanaklar: Phase 6 ölçümleri, denetimler ve R30–R33/R34–R35 sentezleri. Yol haritası: `docs/ROADMAP.md` üstündeki “Next — Phase 6 Plan v4” bölümü.
+**Faz 6 planı:** `docs/PHASE6-PLAN.md` **v4** — v3'ün bağımsız karşıt denetimi (R34) ve R35 takip kontrolleri sonrası kanıta dayalı yol haritası. **P0 ve P1 tamamlandı (19–20 Ara 2026); P2'den yalnız doğrulanmış tetikleyicilerle açılan `usage.v2` ve retrieval precision düzeltmesi tamamlandı; diğer P2 kapıları kapalı.** Dayanaklar: Phase 6 ölçümleri, denetimler ve R30–R33/R34–R35 sentezleri. Güncel yol haritası: `docs/ROADMAP.md` başı; Faz 6 planı orada “Phase 6 Plan v4” bölümünde.
+
+## Şu anki durum ve sıradaki işler (24 Ara 2026)
+
+R17, R18 ve R19 kodda hazır, henüz commit edilmedi. Bu bölüm güncel listedir; aşağıdaki eski bölümler o turların kaydıdır. Aynı listenin ayrıntısı: `docs/ROADMAP.md`.
+
+### Son üç turda ne yapıldı ve neden
+
+| Tur | Neden | Ne yapıldı |
+|---|---|---|
+| R17 | İncelemede dosya kaybettiren geri alma ve bayat not hataları bulundu. | Geri alma tamamlandı, `.git` yazımı kapandı, notlar fonksiyona bağlandı, worktree'ler ortak hafıza kullanıyor, sıkıştırma sonrası özet geldi. |
+| R18 | Kabuk komutuyla silinen dosya geri gelmiyordu, "testler geçti" sözü kanıtsız kabul ediliyordu ve ajan var olan kodu yeniden yazabiliyordu. | `cortex undo`, gerçek çıktıyı okuyan doğrulama, kısa düzenleme notları, hafıza bakımı, yayın öncesi tarama, Pi eklentisi. |
+| R19 | Token azaltmak için eklenen bir özellik tüketimi artırıyorsa bu bir hatadır. Her özellik kendi amacına göre ölçüldü, testler de bilerek bozulan kodla sınandı. | Araç yanıtları Claude Code'a metin olarak ulaşıyor, bağlantı açılan projeyi izliyor, tasarruf defteri tahmini ölçüm saymıyor, kod araması daha çok buluyor. İki güvenlik zayıflığı kapandı. |
+
+### Yayına almadan önce
+
+1. `.github/workflows/ci.yml` değişikliği uygulanmalı: `git apply target/ci-yml.patch`.
+2. Commit ve push yapılmalı, sonra Windows CI sonucuna bakılmalı.
+3. Yeniden derlemeden sonra `cortex hook install --yes`, Claude Code için `cortex integrate claude-code --apply` çalıştırılmalı.
+
+### Karar bekleyenler
+
+- **`roll` varsayılan olarak kapansın mı?** Ajan metni araca yeniden yazmak zorunda. Kendi sıkıştırması olan ajanlarda bu, token tüketimini artırıyor. Öneri: kapatmak.
+- **Önbellek ölçümü yapılsın mı?** Cortex'in ajana eklediği metnin çağrıdan çağrıya bayt bayt aynı kalması ölçülür. Metin değişirse sağlayıcının istem önbelleği boşa gider.
+- **Gerçek modelle A/B ölçümü yapılsın mı?** Faturaya ve iş başarısına etkiyi yalnız bu gösterir. Ücretlidir.
+
+### Sıradaki işler (önem sırasıyla)
+
+1. Cursor ve Codex bağlantısını tek projeye sabit olmaktan çıkarmak. Önce bu programların sunucuyu hangi klasörde başlattığı doğrulanmalı.
+2. Kod aramasını geliştirmek: ayrılmış 30 sorunun 8'inde doğru dosya ilk sekizde yok.
+3. Skill yönlendirmeyi geliştirmek: ayrılmış 18 istemin 4'ünde doğru skill listede yok.
+4. `cortex undo` kapsamını genişletmek: `dd of=`, `python -c` ile silme, `npm run clean`, `make clean`, `ln -sf`, `patch`, `git apply`.
+5. OpenCode için komut geri alma. Eklenti bilerek kabuk başlatmıyor.
+6. `cargo clippy | tail` gibi kısaltılan çıktıdaki hatayı kaydetmek. Bugün hiçbir şey yazılmıyor.
+7. Konu dışı soruda hafıza göstermemek: 8 sorudan 2'sinde ilgisiz not geliyor.
+8. Eski checkpoint'leri ve bloblarını silen komut.
+9. Küçük israflar: `code plan` 64 karakterlik özeti tam yazıyor; `hygiene` belgelerdeki örnek anahtarları işaretliyor.
+10. Bakımı bırakılmış Rust paketleri ile `glib` ve `tao` uyarılarını Tauri güncellemesiyle birlikte ele almak.
+
+### Henüz denenmeyenler
+
+- Ücretli gerçek model. Claude Code denemesi sahte modelle yapıldı; canlı OpenCode oturumu denenmedi.
+- Windows'ta R17–R19 ve R19'un derlenmiş masaüstü uygulaması.
+- Ayrıca ölçülmeyen, yalnız testlerinden geçen parçalar: eklenti merkezi, yedekleme, OpenCode ve Pi eklentileri, eski mesajlarda arama, worktree hafızası.
+
+## R19 — Her özellik kendi amacına göre ölçüldü (24 Ara 2026, şema v16, yeni MCP aracı/Tauri komutu yok)
+
+| İş | Durum | Kanıt |
+|---|---|---|
+| Araç yanıtları ajana ulaşıyor | **Bitti** | Claude Code `search` ve `context_pack` yanıtlarında yalnız başlıkları gösteriyordu; şimdi içerik geliyor. Gerçek Claude Code 2.1.358 ve sahte modelle görüldü. Testler: `r13_workspace_mcp`, `mcp` birim testleri. |
+| Claude Code doğru projede çalışıyor | **Bitti** | Kullanıcı genelindeki ayar tek projeye bağlıydı; diğer projelerde de o projenin hafızası ve kodu geliyordu. Eski ayar için `cortex integrate claude-code --apply` yeniden çalıştırılmalı. Cursor ve Codex hâlâ tek projeye bağlı, komut bunu söylüyor. Testler: `integrations_apply`, `onboarding`. |
+| Tasarruf defteri | **Bitti** | Kod araması ve okuması artık "olası"; "ölçülmüş" sayılmıyor. Test: `ledger`. |
+| Kod araması | **Bitti** | Ayrılmış 30 soruda ilk 8'de bulunan 12'den 22'ye çıktı. Test: `question_kinds`. |
+| Düzenleme notu, iş sonu ve oturum özeti | **Bitti** | Gereksiz tekrarlar kalktı. Testler: `edit_notes`, `harness_hooks`, `session_brief`. |
+| Bağlantılı dosyayla bellek doldurma | **Bitti** | `/dev/zero` bağlantısı okunmuyor. Test: `harness_hooks`. |
+| Gizli bilgi maskeleme | **Bitti** | On bir yeni biçim maskeleniyor, kaynak kod bozulmuyor. Test: `redact` birim testleri. |
+| Kaynak kullanımı | **Ölçüldü** | Kancalar 7–43 ms, MCP sunucusu en çok 24 MB. Ayrıntı: `docs/MEASUREMENTS.md` R19. |
+
+**Doğrulama (R19, 24 Ara 2026, Linux bulut kabı):** fmt, clippy `-D warnings` (GUI hariç), `cargo test --workspace --exclude cortex-gui` (**523 geçti**, 0 başarısız, 1 ignored), `scripts/security-check.sh quick` PASS (zizmor kurulu değildi), `cargo deny check` geçti, `npm audit` 0 açık, tsc, `npm run build`, 67 komut eşliği, Playwright **21/21**, OpenCode ve Pi eklenti testleri **17/17**. **Açık:** GUI crate'i bu turda derlenmedi, Windows sonucu, gerçek modelle A/B ölçümü. **Karar bekliyor:** kendi sıkıştırması olan ajanlarda `roll` varsayılan olarak kapansın mı?
+
+## R18 — Dürüst doğrulama, komut geri alma ve sade yardımlar (24 Ara 2026, şema v16, yeni MCP aracı/Tauri komutu yok)
+
+| İş | Durum | Kanıt |
+|---|---|---|
+| Yıkıcı komutu geri alma | **Bitti** | `rm`, `git reset --hard` gibi komutlardan önce yedek alınıyor; `cortex undo` yalnız o komutu geri alıyor. Kendi başına dosya silen bir betik tanınmaz. Test: `command_undo`. |
+| Dürüst doğrulama | **Bitti** | Test, derleme ve lint çıktısı okunuyor; hiç test çalışmadıysa "kanıt yok" yazılıyor. Test: `honest_checks`. |
+| Düzenleme notları | **Bitti** | Uydurma paket, zayıflayan test, kopya fonksiyon, birlikte değişen dosyalar; ajan başına en çok beş not. Test: `edit_notes`. |
+| Türkçe istemden kod adı ve soru türü | **Bitti** | Testler: `edit_notes`, `question_kinds`. |
+| Oturum özeti ve sade dille iş özeti | **Bitti** | Çalışan komutlar, değişen fonksiyonlar, yeni proje haritası (2,9 sn'den 0,1 sn'ye indi). Test: `session_brief`. |
+| Hafıza bakımı | **Bitti** | Kişinin düzenlediği not korunuyor; `cortex lint`, `cortex code reasons`, eski mesajlarda arama. Test: `memory_care`. |
+| Yayın öncesi tarama | **Bitti** | Herkese açık tablolar ve kendiliğinden çalışan ayarlar. Test: `launch_checks`. |
+| Paket rehberleri ve skill testleri | **Bitti** | Yalnız npm ve yalnız izin verilen paketler. Testler: `edit_notes`, `skill_self_test`. |
+| Pi eklentisi | **Bitti** | Gerçek Pi 1.11.0 ve sahte bir modelle denendi. Test: `plugins/pi/cortex.test.mjs`. |
+| Kaynak kullanımı | **Ölçüldü** | Bellek en çok 27 MB (release). Kabuk komutu ve istem kancaları 4–13 ms, dosya düzenleme sonrası ve oturum başı yaklaşık 100 ms. |
+
+**Doğrulama (R18, 24 Ara 2026, Linux):** fmt, clippy `-D warnings` (GUI dahil), `cargo test --workspace` (**508 geçti**, 0 başarısız, 1 ignored), `scripts/security-check.sh` PASS (zizmor kurulu değildi), tsc, `npm run build`, 67 komut eşliği, Playwright **21/21**, OpenCode ve Pi eklenti testleri **17/17**. **Açık:** Windows sonucu (push sonrası CI), canlı Claude Code ve OpenCode oturumu, gerçek modelle A/B ölçümü, OpenCode için komut geri alma. **Etkinleştirme:** yeniden derledikten sonra `cortex hook install --yes`.
+
+## R17 — Hata düzeltmeleri ve ajan yardımcıları (24 Ara 2026, şema v16, yeni araç/Tauri komutu yok)
+
+| İş | Durum | Kanıt |
+|---|---|---|
+| Geri alma dosya kaybetmiyor | **Bitti** | Yok sayılan ve 2 MiB üstü dosyalar değiştirilmeden önce yedekleniyor (64 MiB üstü reddediliyor); eski bir checkpoint'e dönüş de bunları kapsıyor. Testler: `workspace_tool`. |
+| `.git` yazımı ve ajan ayarları | **Bitti** | `.git`/`.hg`/`.svn` içine yazma reddediliyor; ajan, editör ve kabuk ayar dosyaları önizleme anahtarı istiyor. Testler: `workspace_tool`, `policy`. |
+| Güvenilmeyen depoda git çağrıları | **Bitti** | Oturum özeti ve `task start`, deponun kendi git ayarında adı geçen programları çalıştırmıyor. Test: `security`. Geliştirme ortamındaki git sarmalayıcısı bu programları zaten engellediği için eski kodda çalıştığı orada gösterilemedi. |
+| Nota bağlı fonksiyon | **Bitti** | Not, adını andığı fonksiyon veya tip değişince bayat sayılıyor. Testler: `provenance`, `pack_truth`. |
+| Worktree ortak hafızası | **Bitti** | Bir deponun bütün worktree'leri aynı notları kullanıyor; checkpoint ve kod dizini ayrı. Test: `worktree_memory`. |
+| Sıkıştırma ve eski oturum | **Bitti** | `PreCompact` kancası, sıkıştırma sonrası özet, maliyet uyarısı. Etkin olması için `cortex hook install` yeniden çalıştırılmalı. Test: `harness_hooks`. |
+| `cortex usage --claude` | **Bitti** | Claude Code kayıtlarından token ve liste fiyatı tahmini. Gerçek bir kayıtla henüz denenmedi. Test: `claude_usage`. |
+| MCP 2026-07-28 | **Bitti** | `server/discover` ve istek başına `_meta`; eski sürümler aynı. Canlı bir istemciyle henüz denenmedi. Test: `mcp_modern`. |
+| Arama ve Brain Map | **Bitti** | Türkçe/İngilizce sözlükle arama; crate'ler arası Rust bağlantıları. Testler: `retrieval_precision`, `code_graph`. |
+
+**Doğrulama (R17, 24 Ara 2026, Linux):** fmt, clippy `-D warnings` (GUI dahil), `cargo test --locked --workspace` (**441 geçti**, 0 başarısız, 1 ignored), `scripts/security-check.sh` PASS (zizmor kurulu değildi), tsc, `npm run build`, 67 komut eşliği, Playwright **21/21**, plugin **12/12**. **Açık:** Windows sonucu ancak GitHub'a push sonrası CI'da görülür; gerçek modelle A/B ölçümü yapılmadı.
 
 ## R16 — Brain Map Kod Atlası 3B kullanılabilirlik (22 Ara 2026, şema v16, yeni araç/komut yok)
 
@@ -227,7 +318,7 @@ Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir �
 - **Faz 5 sınırları:** karar supersession yalnız yapılandırılmış kayıtlarla; serbest özetten otomatik karar çıkarımı yok. Grafik sekmeleri tek aktif proje bağlamını paylaşır; birleşik çoklu-proje grafiği ve sekme-başına görünüm durumu yok. MCP sunucusu tasarımı gereği proje başına çalışır (`--project-dir`/cwd); aynı anda birden fazla proje için birden fazla host MCP oturumu/CLI çağrısı gerekir.
 - **Faz 4 ertelenen yol haritası:** OpenCode host hook/plugin + sağlayıcı faturalı A/B; MCP 2026-07-28 stateless dual-stack (`server/discover`, `ttlMs`/`cacheScope`); bellek vektörleri için ANN/ön-filtre (O(N) tarama); maliyet-farkındalıklı rebase önerisi; rolling arşiv arama; analitik retention; Windows Job Object süreç-ağacı timeout; native Tauri navigasyon allowlist; rolling stream sync/export; R23 kalanları; gövde anahtar kelimeli skill yönlendirme + 40 görev KPI; >200 skill sayfalama; toast yığılması; GUI/CLI otomatik testlerin CI'a eklenmesi.
 
-### Sıradaki adımlar
+### Sıradaki adımlar (Faz 3 kaydı; güncel liste dosyanın başında)
 1. (Tamamlandı) A1/A2/A3 Faz 3 bağımsız denetimleri + kapanış doğrulamaları: A2 açık bulgu yok, A3 koşullu READY, A1 koşullu geçti ve doküman artıkları düzeltildi.
 2. İsteğe bağlı sonraki iyileştirmeler: Faz 5 karar kaydının ajan akışında yaygın kullanımı (SKILL + MCP) ve gerekirse sekme-başına görünüm durumu; OpenCode host hook/plugin + sağlayıcı faturalı A/B cache ölçümü, MCP 2026-07-28 dual-stack, ANN/ön-filtre, gövde anahtar kelimeleriyle skill yönlendirme + 40 görevlik KPI seti, R23 kalanları (FTS5 contentless, otomatik özet kaldırma, format sıkıştırma), Go/LSP kod desteği, gerçek OpenCode oturumunda DeskDive entegrasyon duman testi, native WebKitGTK görsel/CSP testi, 200+ skill için sayfalama, kalan backend metinlerinin TR yerelleştirmesi, otomatik GUI/CLI testleri + CI.
 3. Lansman öncesi (v0.1’den devralınan): isim değişikliği (Cortex çalışma adı), lisans/marka hukuk taraması, uzak depo + CI koşumu, paketleme/imzalama, 5–8 kullanıcı testi, 2D/List erişilebilir graf, Truth Ledger UI yazma/silme/doğrulama, rollback dosya önizlemesi, export/import/backup/GC/şifreleme.

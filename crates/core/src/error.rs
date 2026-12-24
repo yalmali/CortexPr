@@ -30,6 +30,9 @@ pub enum CortexError {
     InvalidInput(String),
     #[error("validation failed: {0}")]
     Validation(String),
+    /// Switched off, or this project has no folder: a state, not a mistake.
+    #[error("not available: {0}")]
+    Unavailable(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("security check failed: {0}")]

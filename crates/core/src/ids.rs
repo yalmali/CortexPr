@@ -42,6 +42,13 @@ pub fn short_hash(parts: &[&[u8]]) -> String {
     hex[..12].to_string()
 }
 
+/// `full_hash` of a file of any size, without holding it in memory.
+pub(crate) fn file_hash(path: &std::path::Path) -> std::io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut hasher)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 pub fn full_hash(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }

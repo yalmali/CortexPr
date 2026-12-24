@@ -24,6 +24,47 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+/// `~/.claude.json` serves every project, so naming one there made the tools
+/// answer about that project in all the others.
+#[test]
+fn claude_code_entry_follows_the_open_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = test_paths(dir.path());
+    fs::create_dir_all(&paths.home).unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    paths.project_root = Some(ws);
+    let pinned = r#"{"mcpServers":{"cortex":{"command":"/nonexistent/cortex-integration-test","args":["mcp","--project-dir","/old"]}}}"#;
+    fs::write(paths.claude_config(), pinned).unwrap();
+    let info = |p: &IntegrationPaths| {
+        integration_infos(p)
+            .into_iter()
+            .find(|i| i.target == "claude-code")
+            .unwrap()
+    };
+    assert!(
+        !info(&paths).configured,
+        "an old pinned entry needs an update"
+    );
+    integration_apply(&paths, "claude-code").unwrap();
+    let entry = &read_json(&paths.claude_config())["mcpServers"]["cortex"];
+    assert_eq!(entry["args"], serde_json::json!(["mcp"]));
+    assert!(info(&paths).configured);
+    assert!(!info(&paths).snippet.contains("--project-dir"));
+
+    // Cursor and Codex do not promise a working directory: say what it means.
+    for host in ["cursor", "codex"] {
+        let done = integration_apply(&paths, host).unwrap();
+        assert!(
+            done.diff_summary
+                .iter()
+                .any(|s| s.contains("in other projects the tools still answer about")),
+            "{:?}",
+            done.diff_summary
+        );
+    }
+}
+
 #[test]
 fn claude_code_apply_idempotent_revoke_and_skill_handling() {
     let dir = tempfile::tempdir().unwrap();

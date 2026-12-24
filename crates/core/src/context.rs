@@ -245,7 +245,6 @@ impl Store {
             && self.setting_bool("code.enabled")
             && self.setting_bool("context.include_code");
         let mut code_text = String::new();
-        let mut code_files_tokens = 0usize;
         let mut code_snippet_count = 0usize;
         if include_code {
             let _ = self.auto_refresh_code(project_id);
@@ -267,7 +266,9 @@ impl Store {
                 }
             }
             let q = format!("{} {}", task, focus_files.join(" "));
-            if let Ok(hits) = self.search_code(project_id, &q, None, None, 6) {
+            if let Ok(hits) = self.search_code(project_id, &q, None, None, 14) {
+                let words = crate::code_names::PromptWords::new(&task);
+                let named = crate::code_names::identifiers(&task);
                 let qtokens: Vec<String> = query_tokens(&task)
                     .into_iter()
                     .filter(|t| t.chars().count() >= 3)
@@ -286,7 +287,19 @@ impl Store {
                     let focus_hit = focus_norm
                         .iter()
                         .any(|f| path_l == *f || path_l.starts_with(&format!("{f}/")));
-                    let token_hit = qtokens.iter().any(|t| hay.contains(t.as_str()));
+                    // One common word in a long request ("token") is no reason to
+                    // show code; two are, and so is a name spelled out.
+                    let token_hit = match &words {
+                        Some(w) if w.len() > 2 => {
+                            let parts = crate::code_names::segments(&format!(
+                                "{} {}",
+                                sym.name,
+                                sym.parent.as_deref().unwrap_or_default()
+                            ));
+                            w.used_in(&parts).len() >= 2 || named.contains(&sym.name.as_str())
+                        }
+                        _ => qtokens.iter().any(|t| hay.contains(t.as_str())),
+                    };
                     if (focus_hit || token_hit) && seen.insert(sym.id.clone()) {
                         candidates.push(h);
                     }
@@ -296,14 +309,15 @@ impl Store {
                 let heading = "## Code Snippets (indexed; open only needed ranges)\n";
                 let mut text = String::from(heading);
                 let mut used_tokens = estimate_tokens(heading);
-                let mut files_seen: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                let mut file_tokens_sum = 0usize;
+                // Signatures are cheap and keep an agent from writing the same
+                // function again; whole bodies did not help more.
+                let signature_budget = code_budget * 3 / 10;
+                let mut shown: std::collections::HashSet<&str> = std::collections::HashSet::new();
                 for h in candidates.iter().take(8) {
-                    if used_tokens + 40 >= code_budget {
+                    if used_tokens + 40 >= code_budget - signature_budget {
                         break;
                     }
-                    let remaining = code_budget - used_tokens;
+                    let remaining = code_budget - signature_budget - used_tokens;
                     let Ok(block) = self.read_code_symbol(project_id, &h.symbol.id) else {
                         continue;
                     };
@@ -318,19 +332,37 @@ impl Store {
                     let mut candidate = rendered;
                     candidate.push('\n');
                     let t = estimate_tokens(&candidate);
-                    if used_tokens + t > code_budget {
+                    if used_tokens + t > code_budget - signature_budget {
                         continue;
                     }
                     text.push_str(&candidate);
                     used_tokens += t;
                     code_snippet_count += 1;
-                    if files_seen.insert(block.file_path.clone()) {
-                        file_tokens_sum += block.file_tokens;
-                    }
+                    shown.insert(&h.symbol.id);
                 }
-                if code_snippet_count > 0 {
+                let mut listed = 0;
+                for h in candidates.iter().filter(|h| {
+                    matches!(h.symbol.kind.as_str(), "function" | "method")
+                        && !shown.contains(h.symbol.id.as_str())
+                        && !crate::code_index::is_test_path(&h.symbol.file_path)
+                }) {
+                    let line = self.signature_line(root_path.as_deref(), &h.symbol);
+                    let heading = if listed == 0 {
+                        "Existing functions (use them instead of writing new ones):\n"
+                    } else {
+                        ""
+                    };
+                    let t = estimate_tokens(&line) + estimate_tokens(heading);
+                    if used_tokens + t > code_budget {
+                        break;
+                    }
+                    text.push_str(heading);
+                    text.push_str(&line);
+                    used_tokens += t;
+                    listed += 1;
+                }
+                if code_snippet_count + listed > 0 {
                     code_text = text;
-                    code_files_tokens = file_tokens_sum;
                 }
             }
         }
@@ -459,6 +491,7 @@ impl Store {
             HashMap::new()
         };
 
+        let question = crate::question::classify(&task);
         let mut scored: Vec<(usize, f32)> = Vec::new();
         let mut explanations = HashMap::new();
         for (i, node) in lite.iter().enumerate() {
@@ -494,6 +527,9 @@ impl Store {
                 NodeKind::File | NodeKind::Symbol => 0.015,
                 _ => 0.0,
             };
+            if question.is_some_and(|q| q.answered_by(node.kind)) {
+                score += 0.12;
+            }
             if matches!(node.status.as_str(), "verified" | "confirmed" | "accepted") {
                 score += 0.035;
             }
@@ -734,7 +770,6 @@ impl Store {
                 chosen.pop();
             } else if !code_text.is_empty() {
                 code_text.clear();
-                code_files_tokens = 0;
                 code_snippet_count = 0;
             } else if skill_block.is_some() {
                 skill_block = None;
@@ -795,19 +830,19 @@ impl Store {
             }
         }
         let tokens_est = estimate_tokens(&text);
-        let baseline = code_files_tokens
-            + chosen
-                .iter()
-                .map(|&i| {
-                    let n = &candidates[i].node;
-                    estimate_tokens(&n.title) + estimate_tokens(&n.content)
-                })
-                .sum::<usize>();
+        // Memory only: nobody knows which code files would have been read instead.
+        let baseline = chosen
+            .iter()
+            .map(|&i| {
+                let n = &candidates[i].node;
+                estimate_tokens(&n.title) + estimate_tokens(&n.content)
+            })
+            .sum::<usize>();
         let content = chosen.iter().map(|&i| candidates[i].tokens).sum::<usize>()
             + skill_block.as_ref().map_or(0, |b| b.tokens)
-            + decision_block.as_ref().map_or(0, |b| b.tokens)
-            + estimate_tokens(&code_text);
-        let overhead = tokens_est.saturating_sub(content);
+            + decision_block.as_ref().map_or(0, |b| b.tokens);
+        // Code comes on top of the memory, so it is neither saved nor lost here.
+        let overhead = tokens_est.saturating_sub(content + estimate_tokens(&code_text));
         if opts.record {
             let items: Vec<_> = chosen
                 .iter()
@@ -828,7 +863,7 @@ impl Store {
                 project_id,
                 tokens_est,
                 baseline,
-                tokens_est - overhead,
+                content,
                 overhead,
                 code_snippet_count,
                 &skill_block,
@@ -853,8 +888,8 @@ impl Store {
     }
 
     /// Write savings ledger events for one context pack. Baseline is the full
-    /// content of the selected nodes + represented code files only (never all
-    /// stored memory); actual is the rendered pack split into returned content
+    /// content of the selected nodes only (never all stored memory, no code
+    /// files); actual is the rendered pack split into returned content
     /// and scaffolding overhead. Skill cards are potential until a host proves
     /// they were loaded.
     #[allow(clippy::too_many_arguments)]
@@ -874,7 +909,7 @@ impl Store {
                 pack_tokens, baseline, used_tokens, overhead_tokens
             );
             if code_snippets > 0 {
-                detail.push_str(&format!("; {} code snippet(s)", code_snippets));
+                detail.push_str(&format!("; {} code snippet(s) not counted", code_snippets));
             }
             if let Some(b) = skill_block {
                 detail.push_str(&format!("; {} skill card(s)", b.suggested.len()));

@@ -573,8 +573,8 @@ pub struct SkillSuggestionBlock {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedSkill {
-    name: String,
-    description: String,
+    pub(crate) name: String,
+    pub(crate) description: String,
     tags: String,
     category: Option<String>,
     pub(crate) body: String,
