@@ -453,13 +453,13 @@ fn trim_graph_to_budget(graph: &mut GraphData) {
     }
 }
 
-/// File-level code graph for the Brain Map. Reads only indexed rows (no file
-/// system walk): every indexed file becomes a node, symbol calls are rolled up
+/// File-level code graph for the Brain Map. Reads indexed rows, plus the
+/// `Cargo.toml` of each indexed Rust library (no file system walk): every indexed file becomes a node, symbol calls are rolled up
 /// to their defining files, and relative JS/TS plus Rust module imports are
 /// resolved to target files. Raw symbol-level edges remain in SQLite; this
 /// presentation layer is bounded and reports shown/total counts explicitly.
 pub fn code_graph_data(store: &Store, project_id: &str) -> Result<CodeGraphData> {
-    store.require_project(project_id)?;
+    let project = store.require_project(project_id)?;
     let conn = store.conn();
     let total_files: i64 = conn.query_row(
         "SELECT COUNT(*) FROM code_files WHERE project_id = ?1",
@@ -539,6 +539,11 @@ pub fn code_graph_data(store: &Store, project_id: &str) -> Result<CodeGraphData>
 
     let mut agg: BTreeMap<(String, String), (u32, u32)> = BTreeMap::new();
     let mut imported: HashMap<String, HashSet<String>> = HashMap::new();
+    let crates = project
+        .root_path
+        .as_deref()
+        .map(|root| workspace_crates(root, &all_paths))
+        .unwrap_or_default();
     // Imports: only deterministic, resolvable module specifiers become edges.
     {
         let mut stmt = conn.prepare(
@@ -553,7 +558,11 @@ pub fn code_graph_data(store: &Store, project_id: &str) -> Result<CodeGraphData>
             if !all_paths.contains(&src) {
                 continue;
             }
-            let Some(dst) = resolve_code_import(&all_paths, &src, &spec) else {
+            let resolved = resolve_code_import(&all_paths, &src, &spec).or_else(|| {
+                (language_family(&src) == "rs")
+                    .then(|| resolve_crate_import(&all_paths, &crates, spec.trim()))?
+            });
+            let Some(dst) = resolved else {
                 continue;
             };
             if dst == src || !all_paths.contains(&dst) {
@@ -665,7 +674,7 @@ pub fn code_graph_data(store: &Store, project_id: &str) -> Result<CodeGraphData>
 
 /// Method names most standard libraries also define. A call to one of these says
 /// nothing about a project file unless the caller imports that file.
-const COMMON_CALL_NAMES: &[&str] = &[
+pub(crate) const COMMON_CALL_NAMES: &[&str] = &[
     "add",
     "all",
     "any",
@@ -940,6 +949,68 @@ fn resolve_rust_import(files: &HashSet<String>, source_path: &str, spec: &str) -
         }
     }
     None
+}
+
+/// Name other crates use for a Cargo package: `[lib] name`, else the package
+/// name, with `-` written as `_`.
+fn crate_name(manifest: &str) -> Option<String> {
+    let mut section = "";
+    let (mut package, mut lib) = (None, None);
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line;
+        } else if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "name"
+        {
+            let name = value.split('"').nth(1).map(|n| n.replace('-', "_"));
+            match section {
+                "[package]" => package = name,
+                "[lib]" => lib = name,
+                _ => {}
+            }
+        }
+    }
+    lib.or(package)
+}
+
+/// Importable crate names of the workspace, with the `src` folder of each. A
+/// name that two crates share is left out.
+fn workspace_crates(root: &str, files: &HashSet<String>) -> HashMap<String, String> {
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for lib in files.iter().filter(|path| path.ends_with("src/lib.rs")) {
+        let Some((src_root, "lib.rs")) = rust_src_root(lib) else {
+            continue;
+        };
+        let manifest = format!("{}Cargo.toml", src_root.strip_suffix("src").unwrap_or(""));
+        let manifest = crate::provenance::confined_file(root, &manifest)
+            .and_then(|(path, _)| crate::skills::read_limited_utf8(&path, 256 * 1024));
+        if let Some(name) = manifest.as_deref().and_then(crate_name) {
+            found.entry(name).or_default().push(src_root.to_string());
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(name, mut roots)| (roots.len() == 1).then(|| (name, roots.remove(0))))
+        .collect()
+}
+
+/// `use other_crate::module::Item`: the module file, or the crate's `lib.rs`
+/// for an item the crate root exports.
+fn resolve_crate_import(
+    files: &HashSet<String>,
+    crates: &HashMap<String, String>,
+    spec: &str,
+) -> Option<String> {
+    let mut segs = spec.split("::");
+    let src_root = crates.get(segs.next()?)?;
+    let mut module: Vec<String> = segs.map(str::to_string).collect();
+    while !module.is_empty() {
+        if let Some(hit) = rust_module_file(files, src_root, &module) {
+            return Some(hit);
+        }
+        module.pop();
+    }
+    Some(format!("{src_root}/lib.rs"))
 }
 
 fn resolve_code_import(files: &HashSet<String>, source_path: &str, spec: &str) -> Option<String> {

@@ -1024,3 +1024,177 @@ fn workspace_operations_are_project_isolated() {
         .unwrap_err();
     assert!(matches!(missing, CortexError::NotFound(_)), "{missing}");
 }
+
+/// Apply one op, then roll back and require a truthful, complete restore.
+fn apply_then_roll_back(f: &Fixture, op: WorkspaceOp) {
+    let rep = f.store.workspace_apply(&f.pid, &[op], false, None).unwrap();
+    let out = f
+        .store
+        .rollback_checkpoint(&f.pid, rep.checkpoint_id.as_deref().unwrap(), true)
+        .unwrap();
+    assert_eq!(out.status, RollbackStatus::Complete, "{out:?}");
+}
+
+#[test]
+fn rollback_restores_gitignored_files_changed_by_apply() {
+    let f = fixture();
+    fs::write(f.ws.join(".gitignore"), ".env*\nbuild/\n").unwrap();
+    let env = f.ws.join(".env");
+    let secret = "API_KEY=local-only\n";
+    for op in [
+        delete_op(".env"),
+        replace_op(".env", "local-only", "changed"),
+        rename_op(".env", ".env.bak"),
+    ] {
+        fs::write(&env, secret).unwrap();
+        apply_then_roll_back(&f, op);
+        assert_eq!(fs::read_to_string(&env).unwrap(), secret);
+        assert!(!f.ws.join(".env.bak").exists());
+    }
+    apply_then_roll_back(&f, create_op("build/out.txt", "generated"));
+    assert!(!f.ws.join("build/out.txt").exists());
+}
+
+#[test]
+fn rollback_restores_large_files_changed_by_apply_and_unbackupable_files_are_refused() {
+    let f = fixture();
+    let big = f.ws.join("big.bin");
+    let content = vec![7u8; 4 * 1024 * 1024];
+    for op in [delete_op("big.bin"), rename_op("big.bin", "moved.bin")] {
+        fs::write(&big, &content).unwrap();
+        apply_then_roll_back(&f, op);
+        assert!(fs::read(&big).unwrap() == content);
+        assert!(!f.ws.join("moved.bin").exists());
+    }
+    let huge = cortex_core::checkpoint::MAX_TOUCHED_FILE_BYTES + 1;
+    fs::File::create(&big).unwrap().set_len(huge).unwrap();
+    let err = f
+        .store
+        .workspace_apply(&f.pid, &[delete_op("big.bin")], false, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("too large to back up"), "{err}");
+    assert_eq!(fs::metadata(&big).unwrap().len(), huge);
+}
+
+#[test]
+fn apply_refuses_version_control_internals() {
+    let f = fixture();
+    fs::create_dir_all(f.ws.join(".git/hooks")).unwrap();
+    let config = "[core]\n\tbare = false\n";
+    fs::write(f.ws.join(".git/config"), config).unwrap();
+    fs::write(f.ws.join("a.txt"), "a").unwrap();
+    for op in [
+        replace_op(".git/config", "bare = false", "fsmonitor = evil"),
+        create_op(".git/hooks/pre-commit", "#!/bin/sh\n"),
+        create_op("vendor/lib/.GIT/config", "x"),
+        create_op("GIT~1/config", "x"),
+        create_op(".git", "gitdir: elsewhere"),
+        rename_op("a.txt", ".git/hooks/post-checkout"),
+        delete_op(".git/config"),
+    ] {
+        for preview in [true, false] {
+            let err = f
+                .store
+                .workspace_apply(&f.pid, std::slice::from_ref(&op), preview, None)
+                .unwrap_err();
+            assert!(
+                matches!(err, CortexError::Security(_)),
+                "{}: {err}",
+                op.path
+            );
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(f.ws.join(".git/config")).unwrap(),
+        config
+    );
+    // Ordinary files whose names merely start the same way still work.
+    f.store
+        .workspace_apply(
+            &f.pid,
+            &[
+                create_op(".gitignore", "x\n"),
+                create_op(".github/a.yml", "a: 1\n"),
+            ],
+            false,
+            None,
+        )
+        .unwrap();
+}
+
+#[test]
+fn agent_config_needs_a_preview_token_and_a_wrong_token_is_always_refused() {
+    let f = fixture();
+    let ops = [create_op(".claude/settings.json", "{}")];
+    let err = f
+        .store
+        .workspace_apply(&f.pid, &ops, false, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("requires a preview token"));
+    let token = f
+        .store
+        .workspace_apply(&f.pid, &ops, true, None)
+        .unwrap()
+        .preview_token;
+    f.store
+        .workspace_apply(&f.pid, &ops, false, token.as_deref())
+        .unwrap();
+
+    // policy.require_preview is off here.
+    let plain = [create_op("plain.txt", "x")];
+    let err = f
+        .store
+        .workspace_apply(&f.pid, &plain, false, token.as_deref())
+        .unwrap_err();
+    assert!(err.to_string().contains("preview token mismatch"), "{err}");
+    assert!(!f.ws.join("plain.txt").exists());
+}
+
+#[test]
+fn rollback_to_an_older_checkpoint_undoes_later_edits_of_ignored_files() {
+    let f = fixture();
+    fs::write(f.ws.join(".gitignore"), ".env*\nbuild/\n").unwrap();
+    fs::write(f.ws.join(".env"), "A=1\n").unwrap();
+    let older = f
+        .store
+        .create_checkpoint(&f.pid, Some("before"), "manual")
+        .unwrap();
+    for op in [
+        replace_op(".env", "A=1", "A=2"),
+        replace_op(".env", "A=2", "A=3"),
+        create_op("build/out.txt", "generated"),
+    ] {
+        f.store.workspace_apply(&f.pid, &[op], false, None).unwrap();
+    }
+    let preview = f.store.preview_rollback(&f.pid, &older.id).unwrap();
+    assert!(preview.would_restore.contains(&".env".to_string()));
+    assert!(preview.would_remove.contains(&"build/out.txt".to_string()));
+    let out = f
+        .store
+        .rollback_checkpoint(&f.pid, &older.id, true)
+        .unwrap();
+    assert_eq!(out.status, RollbackStatus::Complete, "{out:?}");
+    assert_eq!(fs::read_to_string(f.ws.join(".env")).unwrap(), "A=1\n");
+    assert!(!f.ws.join("build/out.txt").exists());
+}
+
+#[test]
+fn rollback_of_a_truncated_snapshot_still_removes_files_cortex_created() {
+    let f = fixture();
+    let rep = f
+        .store
+        .workspace_apply(&f.pid, &[create_op("made.txt", "x")], false, None)
+        .unwrap();
+    let id = rep.checkpoint_id.unwrap();
+    // What a workspace over the file-count limit records.
+    f.store
+        .conn()
+        .execute(
+            "UPDATE checkpoints SET meta = json_set(meta, '$.truncated', json('true')) WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    let out = f.store.rollback_checkpoint(&f.pid, &id, true).unwrap();
+    assert!(!f.ws.join("made.txt").exists(), "{out:?}");
+    assert_ne!(out.status, RollbackStatus::Complete, "{out:?}");
+}

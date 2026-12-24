@@ -1396,7 +1396,8 @@ class BrainEngine {
   private frameGap(nowMs: number): number {
     if (this.tween || this.dragging || nowMs - this.lastActive < ACTIVE_MS) return 0;
     const focused = document.hasFocus();
-    if (this.autoRotate) return focused ? 0 : 33;
+    // The slow turn looks the same at 30 fps for half the work.
+    if (this.autoRotate) return focused ? 33 : 66;
     if (!focused) return 125;
     return this.pulsePoints ? 33 : 66;
   }

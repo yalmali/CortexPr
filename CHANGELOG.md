@@ -2,6 +2,78 @@
 
 All notable changes to Cortex (working title) are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows SemVer once v1.0 is reached.
 
+## [Unreleased] — R19 every feature measured against its own purpose (24 Dec 2026, no schema/MCP tool/Tauri command change)
+
+Run `cortex hook install --yes` after rebuilding. Code indexes are rebuilt once on the first search.
+
+### Fixed
+- **Tool answers reach the agent again.** `search`, `context_pack` and `workspace tree/grep/apply` also sent a structured copy, and Claude Code 2.1.358 shows the model only that copy: titles and ids without contents. Successful answers are now plain text; errors keep their structured code.
+- **Claude Code works on the project you opened.** `cortex integrate claude-code --apply` wrote one project into the user-wide `~/.claude.json`, so in every other project the tools read and wrote the first one's memory and code. The entry names no project now; run the command again to update an old one. Cursor and Codex entries still name a project, and applying them says so.
+- **The savings ledger no longer counts guesses as measured.** Code search and code reads are always `potential`, old rows included, and are compared with the matching definitions, not with every whole file. A read is compared with at most the 25,000 tokens a host would return. Rolling context counts its own input as overhead.
+- **Code search finds more for about the same tokens:** a name written out in a sentence, words from doc comments, whole signatures; tests rank lower and path or kind filters apply before the result limit.
+- **Edit notes:** "files that usually change together" needs at least five shared commits and an 80% share, and appears once per agent.
+- **`task finish`** reports hygiene findings only for files the task changed. Older ones are a count.
+- **Session brief** in Claude Code no longer repeats the git status and the reminders the host already shows.
+- **Checks:** `--help`, `--version`, `--no-run` and `--list` runs are not evidence; pytest `deselected` counts as skipped; `manage.py test` is read.
+- **Context packs** add a code snippet only when it shares two words with the task or is named in it.
+
+### Security
+- **A repository cannot exhaust memory with links.** `CLAUDE.md` or a lock file linked to `/dev/zero` is no longer read; such reads are limited to regular files of bounded size.
+- **Redaction** covers JSON keys in quotes, Turkish `parola`/`şifre`, `--password VALUE`, `curl -u`, cookies, netrc, Discord and Slack webhooks, SendGrid, Vault and Telegram tokens.
+- **Source code stays readable:** `self.password = password` or `token: Token[Ctx]` in a code answer is no longer replaced by `[REDACTED]`.
+
+### Changed
+- The Brain Map draws 30 frames per second while it rotates by itself (15 without focus) instead of 60.
+- The note after an edit asks git for its status only when it needs it.
+
+## [Unreleased] — R18 honest checks, undo and quieter help (24 Dec 2026, no schema/MCP tool/Tauri command change)
+
+Run `cortex hook install --yes` again after updating: the new hook events are only active once they are in your Claude Code settings.
+
+### Added
+- **Undo for destructive shell commands:** before a command such as `rm`, `git reset --hard`, `git clean` or an overwriting redirect, the PreToolUse hook saves what it may lose. `cortex undo` lists and reverts that one command and nothing that came later. The last 20 commands are kept.
+- **Honest verification:** Cortex reads what a test, build or lint command really printed. A run without tests, or a `pass` that the output contradicts, is recorded as `no evidence` instead of passed.
+- **Notes after an edit:** an import of a package the project does not have (JavaScript, Python), a test that checks less than before, a near copy of an existing function, and files that usually change together. At most five notes per agent, each given once; nothing is blocked.
+- **Prompts find code names in any language:** `sipariş state machine'ini düzelt` points at `OrderStateMachine`.
+- **Search knows question kinds** (why, where, what failed, and so on, in Turkish and English) and orders matching results accordingly. `search` with `kind=message` looks in the host's own transcript after a compaction.
+- **Code answers show their evidence:** references say whether a name was resolved or is ambiguous, and results from a file changed since indexing are flagged.
+- **Session brief:** commands that worked here before, functions that changed since the last session, and a small map of a project that is new or was not opened for 30 days.
+- **Plain summary at `task finish`:** what changed, in Turkish or English, and whether the last check is older than the last change.
+- **Memory care:** a memory edited by a person is not overwritten by an agent. `cortex lint` finds stale, unproven and duplicate memories. `cortex code reasons [--save]` lists `WHY:`/`NOTE:`/`HACK:`/`FIXME:` comments and decision records, and can propose them for review.
+- **Launch checks** in `hygiene scan`: database tables open to everyone (missing row level security) and settings that run something on their own when a project is opened.
+- **Guides shipped inside npm packages:** `cortex skills packages --allow <package>`. Nothing is shown until you allow a package.
+- **`cortex skills self-test`** runs the router against the evaluation prompts that skills ship and reports look-alike descriptions.
+- **Pi coding agent:** `cortex hook install --pi --yes` adds one extension file and an MCP entry whose tools Pi loads on demand.
+
+### Changed
+- `cortex status` and `cortex doctor` say whether the installed hooks are current, outdated or missing. Installing again repairs old entries, keeps other hooks and writes the same bytes when nothing changed.
+- Long tool answers are shortened, with the full text in a local file. An answer such as "this module is switched off" is no longer reported as a tool error.
+
+### Fixed
+- The first session in a larger project spent up to three seconds on the project map; it now takes about a tenth of a second.
+- Four helper functions that existed twice are now one each.
+
+## [Unreleased] — R17 fixes and harness helpers (24 Dec 2026, no schema/tool/command change)
+
+### Fixed
+- **Rollback loses nothing Cortex changed:** `workspace apply` and `code edit` now capture ignored files and files over 2 MiB before changing them (up to 64 MiB; larger ones are refused). Rollback restores them and removes files Cortex created, also in ignored folders, beyond the file-count limit and when you go back to an older checkpoint.
+- **No writes into `.git`, `.hg` or `.svn`.** Changing agent, editor or shell configuration needs a preview token, and a supplied token is always checked.
+- **Untrusted repositories:** the session brief and `task start` no longer run `git status` or signature checks with programs named in the repository's own config.
+- **Session state:** prompts are stored redacted and owner-only, and old state is deleted reliably.
+- **Stale memories are marked in the session brief** as they already were in search and context packs.
+- **Windows:** the CLI runs on a thread with an 8 MiB stack, so debug builds no longer overflow. Confirmed on Linux with a small stack; Windows itself runs in CI after a push.
+- **`scripts/security-check.sh`** no longer passes when a check finds nothing to check.
+
+### Added
+- **Memories bound to functions:** a memory that names a function or type of its file becomes stale when that definition changes, not on every edit of the file. Rewriting its content binds it again.
+- **One memory for all worktrees** of a repository. Checkpoints and the code index stay separate.
+- **PreCompact hook** and a fuller brief after compaction: goal, uncommitted files, last check, dead ends, decisions. Run `cortex hook install` again to activate it.
+- **Resume cost warning** for large sessions whose prompt cache has probably expired.
+- **`cortex usage --claude [DIR]`:** tokens and a list-price estimate from Claude Code transcripts. The price table (v2) has the current Anthropic models, one-hour cache writes and long-prompt rates.
+- **MCP 2026-07-28** (`server/discover`, `_meta`, `resultType`, cache hints) next to the older revisions.
+- **Search** also looks up a word that no memory contains in its other forms and in the other language (Turkish/English glossary).
+- **Brain Map** links Rust imports to files of other crates in the workspace.
+
 ## [Unreleased] — R16.1 Code Atlas: true links, scale and memories (22 Dec 2026, no schema/tool/command change)
 
 - **File links are real links:** `code_graph_data` now resolves calls by name when the graph is read, instead of through the stored `to_symbol`. The old path picked an arbitrary file when several defined the same name, linked Rust calls to TypeScript functions, and lost every link into a file as soon as it was edited (symbol ids embed line numbers). Resolution order: the caller's own file, imported files, a unique definition in the same language family, with the same package breaking ties among several candidates; ambiguous names and common method names (`get`, `new`, `len`) stay unlinked. Test-path detection is shared with the code index (`test_`/`_test.` files and directories) and `.pyi` stubs share the Python family with `.py` files (extensions are matched case-insensitively). On the 133-file index snapshot: old 993 → new 623 links and cross-language 93 → 0 (implementation-time snapshot: 1,077 → 623 and 106 → 0); after indexing `atlas.spec.ts` the live repo is 134 files / 625 links. A one-line edit of `store.rs` used to drop its degree from 105 to 50 and now changes nothing.

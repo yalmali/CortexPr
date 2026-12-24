@@ -415,3 +415,49 @@ fn links_survive_an_edit_that_moves_the_target_symbol() {
     assert_eq!(report.indexed_files, 1);
     assert_eq!(call_links(&store, &pid), before);
 }
+
+#[test]
+fn rust_imports_from_another_workspace_crate_link_to_its_files() {
+    let (_dir, store, pid, ws) = store_with_project();
+    for (path, text) in [
+        (
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"demo-core\" # shared\nversion = \"0.1.0\"\n",
+        ),
+        ("crates/core/src/lib.rs", "pub mod store;\n"),
+        ("crates/core/src/store.rs", "pub fn open_store() {}\n"),
+        (
+            "crates/gui/Cargo.toml",
+            "[package]\nname = \"demo-gui\"\n\n[lib]\nname = \"gui_lib\"\n",
+        ),
+        ("crates/gui/src/lib.rs", "pub fn show_window() {}\n"),
+        (
+            "crates/cli/src/main.rs",
+            "use demo_core::store::open_store;\nuse gui_lib::show_window;\nuse serde::Serialize;\nfn main() { open_store(); show_window(); }\n",
+        ),
+        (
+            "crates/core/tests/flow.rs",
+            "use demo_core::store::open_store;\nfn flow() { open_store(); }\n",
+        ),
+    ] {
+        let file = ws.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    store.index_code(&pid).unwrap();
+    let graph = code_graph_data(&store, &pid).unwrap();
+    let imports: Vec<(&str, &str)> = graph
+        .edges
+        .iter()
+        .filter(|e| e.imports > 0)
+        .map(|e| (&e.source[5..], &e.target[5..]))
+        .collect();
+    for expected in [
+        ("crates/cli/src/main.rs", "crates/core/src/store.rs"),
+        ("crates/cli/src/main.rs", "crates/gui/src/lib.rs"),
+        ("crates/core/tests/flow.rs", "crates/core/src/store.rs"),
+    ] {
+        assert!(imports.contains(&expected), "{expected:?} in {imports:?}");
+    }
+    assert_eq!(imports.len(), 3, "no invented links: {imports:?}");
+}

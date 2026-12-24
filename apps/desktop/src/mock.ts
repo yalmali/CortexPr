@@ -2228,9 +2228,9 @@ function mockSavingsSummary(projectId: string): SavingsSummary {
   }
   const byCategory: SavingsSummary['byCategory'] = [
     { category: 'context_pack', label: 'measured-in-process', events: 10, baselineTokens: 21000, usedTokens: 5200, overheadTokens: 1600, savedTokens: 15800, netSavedTokens: 14200 },
-    { category: 'code_search', label: 'measured-in-process', events: 6, baselineTokens: 9200, usedTokens: 1800, overheadTokens: 300, savedTokens: 7400, netSavedTokens: 7100 },
+    { category: 'code_search', label: 'potential', events: 6, baselineTokens: 9200, usedTokens: 1800, overheadTokens: 300, savedTokens: 7400, netSavedTokens: 7100 },
     { category: 'skill_route', label: 'potential', events: 4, baselineTokens: 7600, usedTokens: 1200, overheadTokens: 200, savedTokens: 6400, netSavedTokens: 6200 },
-    { category: 'code_read', label: 'measured-in-process', events: 2, baselineTokens: 6800, usedTokens: 2900, overheadTokens: 300, savedTokens: 3900, netSavedTokens: 3600 },
+    { category: 'code_read', label: 'potential', events: 2, baselineTokens: 6800, usedTokens: 2900, overheadTokens: 300, savedTokens: 3900, netSavedTokens: 3600 },
     { category: 'remember_batch', label: 'potential', events: 2, baselineTokens: 3600, usedTokens: 1500, overheadTokens: 100, savedTokens: 2100, netSavedTokens: 2000 },
   ];
   const sumBucket = (label: string) => {
@@ -2254,7 +2254,7 @@ function mockSavingsSummary(projectId: string): SavingsSummary {
     recent: [
       { id: 24, projectId, category: 'context_pack', label: 'measured-in-process', counterfactual: 'selected_items_full_content', baselineTokens: 2400, usedTokens: 612, savedTokens: 1788, overheadTokens: 40, netSavedTokens: 1748, valueDelivered: true, detail: '[est:chars/4-tr-script@v3] pack vs selected-items baseline; 2 code snippet(s)', createdAt: BASE_TIME - 2 * 60_000 },
       { id: 23, projectId, category: 'skill_route', label: 'potential', counterfactual: 'full_skill_bodies', baselineTokens: 1900, usedTokens: 86, savedTokens: 1814, overheadTokens: 0, netSavedTokens: 1814, valueDelivered: false, detail: '[est:chars/4-tr-script@v3] 3 skill card(s) vs full bodies (potential)', createdAt: BASE_TIME - 2 * 60_000 },
-      { id: 22, projectId, category: 'code_search', label: 'measured-in-process', counterfactual: 'full_matched_files', baselineTokens: 1800, usedTokens: 164, savedTokens: 1636, overheadTokens: 0, netSavedTokens: 1636, valueDelivered: true, detail: '[est:chars/4-tr-script@v3] 3 symbol hit(s) vs full matched files', createdAt: BASE_TIME - 9 * 60_000 },
+      { id: 22, projectId, category: 'code_search', label: 'potential', counterfactual: 'matched_definitions', baselineTokens: 1800, usedTokens: 164, savedTokens: 1636, overheadTokens: 0, netSavedTokens: 1636, valueDelivered: false, detail: '[est:chars/4-tr-script@v3] 3 symbol hit(s) vs reading each matched definition', createdAt: BASE_TIME - 9 * 60_000 },
     ],
     computed,
     estimatorId: 'chars/4-tr-script@v3',

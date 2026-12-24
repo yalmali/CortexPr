@@ -74,7 +74,7 @@ const MAX_SECRET_SCAN_BYTES: u64 = 1_000_000;
 #[serde(rename_all = "camelCase")]
 pub struct HygieneIssue {
     pub path: String,
-    pub kind: String,     // junk | secret | untracked | sensitive_file
+    pub kind: String, // junk | secret | untracked | sensitive_file | auto_run | open_table
     pub severity: String, // high | medium | low
     pub detail: String,
     pub cleanable: bool,
@@ -134,6 +134,10 @@ impl Store {
         let mut junk_count = 0usize;
         let mut secret_count = 0usize;
         let mut suppressed_count = 0usize;
+        let mut tables = crate::launch::Tables::default();
+        for issue in crate::launch::auto_run_settings(&root) {
+            push_issue(&mut issues, &mut truncated, issue);
+        }
 
         for path in files.iter().take(MAX_SCAN_FILES) {
             let Ok(rel) = path.strip_prefix(&root) else {
@@ -157,7 +161,7 @@ impl Store {
                 );
             }
 
-            if is_sensitive_filename(name) {
+            if is_sensitive_filename(name) || (name == ".npmrc" && npmrc_has_login(path)) {
                 push_issue(
                     &mut issues,
                     &mut truncated,
@@ -193,6 +197,9 @@ impl Store {
             }
             secret_scanned += 1;
             let text = String::from_utf8_lossy(&bytes);
+            if !allowlisted {
+                tables.read(&rel_slash, &text);
+            }
             let mut secret_lines: Vec<usize> = Vec::new();
             let mut secret_rules: Vec<&'static str> = Vec::new();
             let mut file_hits = 0usize;
@@ -254,6 +261,9 @@ impl Store {
         }
         if files.len() > MAX_SCAN_FILES {
             truncated = true;
+        }
+        for issue in tables.issues() {
+            push_issue(&mut issues, &mut truncated, issue);
         }
 
         // Untracked files (git repos only). Low severity, informational.
@@ -420,19 +430,30 @@ fn junk_match(name: &str) -> Option<(&'static str, &'static str)> {
     Some(("medium", detail))
 }
 
+/// Most `.npmrc` files only hold settings; a login is what must stay private.
+fn npmrc_has_login(path: &Path) -> bool {
+    read_if_regular(path).is_some_and(|bytes| {
+        let text = String::from_utf8_lossy(&bytes);
+        text.lines().any(|line| {
+            line.split_once('=').is_some_and(|(key, value)| {
+                let key = key.trim().to_ascii_lowercase();
+                // `${NPM_TOKEN}` is filled in from the environment.
+                (key.ends_with("_authtoken")
+                    || key.ends_with("_auth")
+                    || key.ends_with("_password"))
+                    && !value.trim().trim_matches('"').starts_with("${")
+            })
+        })
+    })
+}
+
 fn is_sensitive_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == ".env"
         || lower.starts_with(".env.")
         || matches!(
             lower.as_str(),
-            "id_rsa"
-                | "id_ed25519"
-                | "id_dsa"
-                | ".npmrc"
-                | ".pypirc"
-                | "credentials.json"
-                | "secrets.json"
+            "id_rsa" | "id_ed25519" | "id_dsa" | ".pypirc" | "credentials.json" | "secrets.json"
         )
         || lower.ends_with(".pem")
         || lower.ends_with(".key")
@@ -473,7 +494,13 @@ pub(crate) fn git_command(root: &Path, hooks_path: &Path) -> Command {
         "core.fsmonitor=false",
         "-c",
         "core.untrackedCache=false",
+        // `git log` would run the repository's `gpg.program`.
+        "-c",
+        "log.showSignature=false",
     ]);
+    // A partial clone fetches missing objects on demand, through any remote
+    // helper or ssh command its config names.
+    cmd.env("GIT_ALLOW_PROTOCOL", "none");
     // Never trust repo/global metadata that can turn read-only queries into
     // code execution: repo `.git/config` may define `filter.*` clean/smudge
     // drivers referenced by a checked-in `.gitattributes`.
@@ -486,6 +513,23 @@ pub(crate) fn git_command(root: &Path, hooks_path: &Path) -> Command {
     hooks.push(hooks_path.as_os_str());
     cmd.arg("-c").arg(hooks);
     cmd
+}
+
+/// Arguments of the one `git status` form that is safe on an untrusted
+/// repository, or `None` when its config defines `filter.*` drivers: status
+/// would run those programs. Submodules bring a config of their own.
+pub(crate) fn git_status_args(root: &Path, hooks_path: &Path) -> Option<[&'static str; 4]> {
+    let filters = git_command(root, hooks_path)
+        .args(["config", "--name-only", "--get-regexp", r"^filter\."])
+        .output()
+        .ok()?;
+    // Exit code 1 means no match; anything else is a match or an error.
+    (filters.status.code() == Some(1)).then_some([
+        "status",
+        "--porcelain",
+        "-z",
+        "--ignore-submodules=dirty",
+    ])
 }
 
 fn git_untracked(root: &Path, hooks_path: &Path) -> Vec<String> {
@@ -568,7 +612,7 @@ fn secret_reporter_patterns() -> &'static SecretReporterPatterns {
         private_key: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
             .expect("valid regex"),
         provider: Regex::new(
-            r"\b(?:sk-[A-Za-z0-9_\-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|gsk_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_\-]{16,}|dop_v1_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9]{20,}|AGE-SECRET-KEY-1[A-Z0-9]{10,})\b",
+            r"\b(?:sk-[A-Za-z0-9_\-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|rk_(?:live|test)_[A-Za-z0-9]{12,}|gsk_[A-Za-z0-9]{20,}|xai-[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_\-]{16,}|dop_v1_[A-Za-z0-9]{20,}|pplx-[A-Za-z0-9]{20,}|AGE-SECRET-KEY-1[A-Z0-9]{10,}|hvs\.[A-Za-z0-9_\-]{20,}|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}|\d{8,10}:AA[A-Za-z0-9_\-]{30,})\b",
         )
         .expect("valid regex"),
         github: Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
@@ -584,7 +628,7 @@ fn secret_reporter_patterns() -> &'static SecretReporterPatterns {
         url_password: Regex::new(r"(?i)([a-z][a-z0-9+.\-]*://[^/\s:@]+:)([^@\s/]{3,})(@)")
             .expect("valid regex"),
         generic_assign: Regex::new(
-            r#"(?i)\b([A-Za-z0-9_\-]*(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|account[_-]?key|shared[_-]?access[_-]?key|sharedaccesskey|sas[_-]?token|connection[_-]?string)[A-Za-z0-9_\-]*)\b\s*[:=]\s*["']?([A-Za-z0-9_\-/+.=$!@%^&*]{12,})"#,
+            r#"(?i)\b([A-Za-z0-9_\-]*(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|account[_-]?key|shared[_-]?access[_-]?key|sharedaccesskey|sas[_-]?token|connection[_-]?string)[A-Za-z0-9_\-]*)\b["']?\s*[:=]\s*["']?([A-Za-z0-9_\-/+.=$!@%^&*]{12,})"#,
         )
         .expect("valid regex"),
         env_assign: Regex::new(r#"\b([A-Z][A-Z0-9_]{2,})\s*=\s*["']?([^\s"'#;]{8,})"#)
@@ -637,16 +681,6 @@ fn looks_placeholder_value(value: &str) -> bool {
             .all(|c| matches!(c, '*' | '.' | 'x' | 'X' | '_' | '-'))
 }
 
-fn looks_code_like_value(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    [
-        "get_", "set_", "generate", "create_", "load_", "read_", "fetch_", "parse_", "std::",
-        "string", "option<", "result<", "none", "true", "false", "null", "self.", "this.", "fn ",
-    ]
-    .iter()
-    .any(|p| lower.starts_with(p))
-}
-
 /// Env-style assignment keys are stricter than the storage redactor: `*_KEY`
 /// constants such as `STORAGE_KEY` / `LAST_PROJECT_KEY` are not sensitive by
 /// themselves (they caused false positives on this repo).
@@ -692,7 +726,7 @@ fn is_sensitive_env_key(key: &str) -> bool {
 fn plausible_secret_value(value: &str, min_len: usize, min_entropy: f32) -> bool {
     if value.chars().count() < min_len
         || looks_placeholder_value(value)
-        || looks_code_like_value(value)
+        || crate::redact::is_code_like(value)
     {
         return false;
     }
@@ -705,6 +739,14 @@ fn plausible_secret_value(value: &str, min_len: usize, min_entropy: f32) -> bool
         + usize::from(has_digit)
         + usize::from(has_symbol);
     classes >= 2 && shannon_entropy(value) >= min_entropy
+}
+
+/// `Name[...]` or `name(...)`: an expression, not a value.
+fn is_call_or_type(value: &str, rest: &str) -> bool {
+    rest.starts_with(['(', '['])
+        && value
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, '_' | '.'))
 }
 
 fn detect_secret_rules(line: &str) -> Vec<&'static str> {
@@ -736,6 +778,7 @@ fn detect_secret_rules(line: &str) -> Vec<&'static str> {
     for caps in p.generic_assign.captures_iter(line) {
         if let Some(value) = caps.get(2)
             && plausible_secret_value(value.as_str(), 12, 2.8)
+            && !is_call_or_type(value.as_str(), &line[value.end()..])
         {
             rules.push("generic_assign");
             break;

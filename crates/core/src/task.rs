@@ -5,7 +5,7 @@
 //! `sections_failed` and as a redacted error line, yet the remaining sections
 //! still run. Outputs stay bounded, local-only and deterministic.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Output;
 
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,8 @@ pub struct TaskFinishReport {
     pub remember_failed: usize,
     pub memory_ids: Vec<String>,
     pub hygiene_summary: Option<String>,
+    /// What changed, in words for somebody who does not read code.
+    pub summary: Option<String>,
     pub sections_failed: Vec<String>,
 }
 
@@ -114,21 +116,8 @@ fn safe_error(err: &CortexError) -> String {
     safe_text(&err.to_string(), MAX_ERROR_CHARS)
 }
 
-fn empty_git_hooks_path() -> PathBuf {
-    #[cfg(windows)]
-    {
-        let dir = std::env::temp_dir().join("cortex-empty-git-hooks");
-        let _ = std::fs::create_dir_all(&dir);
-        dir
-    }
-    #[cfg(not(windows))]
-    {
-        PathBuf::from("/dev/null")
-    }
-}
-
 fn run_git(root: &Path, args: &[&str]) -> std::io::Result<Output> {
-    let hooks_path = empty_git_hooks_path();
+    let hooks_path = crate::hooks::empty_git_hooks_path();
     let mut cmd = crate::hygiene::git_command(root, &hooks_path);
     cmd.args(args);
     cmd.output()
@@ -186,19 +175,7 @@ fn git_summary(root: &Path) -> GitSummary {
         .map(|b| safe_text(&b, 120))
         .filter(|b| !b.is_empty());
 
-    let dirty = match git_query(root, &["status", "--porcelain"]) {
-        Ok(Some(status)) => Some(
-            status
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .count(),
-        ),
-        Ok(None) => None,
-        Err(e) => {
-            note_err(&mut error, e);
-            None
-        }
-    };
+    let dirty = crate::hooks::changed_files(root).map(|files| files.len());
 
     let log = match git_query(root, &["log", "-3", "--format=%h %s"]) {
         Ok(Some(out)) => out
@@ -291,10 +268,8 @@ impl Store {
                 .branch
                 .clone()
                 .unwrap_or_else(|| "(detached)".to_string());
-            text.push_str(&format!(
-                "git: branch {branch_label}, {} changed file(s)\n",
-                git.dirty.unwrap_or(0)
-            ));
+            let line = crate::hooks::branch_line(&branch_label, git.dirty);
+            text.push_str(&format!("git: {line}\n"));
             for line in &git.log {
                 text.push_str(&format!("  - {line}\n"));
             }
@@ -309,8 +284,9 @@ impl Store {
             record: !opts.preview,
             ..Default::default()
         };
-        match self.build_context_pack_with(project_id, &task, budget, &opts.focus_files, &pack_opts)
-        {
+        match self.with_shared_memory(project_id, |id| {
+            self.build_context_pack_with(id, &task, budget, &opts.focus_files, &pack_opts)
+        }) {
             Ok(pack) => {
                 pack_tokens_est = pack.tokens_est;
                 pack_items = pack.items_count;
@@ -366,24 +342,23 @@ impl Store {
 
         // --- pending review count (no payloads) -----------------------------
         let mut pending_review = 0usize;
-        let review_line =
-            match self.review_queue(project_id, Some("pending"), None, PENDING_REVIEW_LIMIT) {
-                Ok(items) => {
-                    pending_review = items.len();
-                    if pending_review >= PENDING_REVIEW_LIMIT {
-                        format!(
-                            "pending review: {pending_review} (capped at {PENDING_REVIEW_LIMIT})"
-                        )
-                    } else {
-                        format!("pending review: {pending_review}")
-                    }
+        let review_line = match self.with_shared_memory(project_id, |id| {
+            self.review_queue(id, Some("pending"), None, PENDING_REVIEW_LIMIT)
+        }) {
+            Ok(items) => {
+                pending_review = items.len();
+                if pending_review >= PENDING_REVIEW_LIMIT {
+                    format!("pending review: {pending_review} (capped at {PENDING_REVIEW_LIMIT})")
+                } else {
+                    format!("pending review: {pending_review}")
                 }
-                Err(e) => {
-                    push_failed(&mut sections_failed, "review");
-                    errors.push(("review".into(), safe_error(&e)));
-                    "pending review: unavailable".to_string()
-                }
-            };
+            }
+            Err(e) => {
+                push_failed(&mut sections_failed, "review");
+                errors.push(("review".into(), safe_error(&e)));
+                "pending review: unavailable".to_string()
+            }
+        };
 
         // --- optional code-index stats --------------------------------------
         let mut code_line = None;
@@ -458,7 +433,7 @@ impl Store {
         project_id: &str,
         opts: &TaskFinishOptions,
     ) -> Result<TaskFinishReport> {
-        self.require_project(project_id)?;
+        let project = self.require_project(project_id)?;
 
         let mut sections_failed: Vec<String> = Vec::new();
         let mut errors: Vec<(String, String)> = Vec::new();
@@ -497,6 +472,11 @@ impl Store {
                     }
                     if let Some(summary) = &v.rollback_summary {
                         section.push_str(&format!("\n  {}", safe_text(summary, 400)));
+                    } else if v.result == crate::checks::NO_EVIDENCE {
+                        section.push_str(&format!(
+                            "\n  not a pass: {}",
+                            safe_text(v.notes.as_deref().unwrap_or_default(), 300)
+                        ));
                     } else if v.result != "pass" {
                         let has_checkpoint = opts
                             .checkpoint_id
@@ -535,7 +515,7 @@ impl Store {
         for (idx, input) in opts.memories.iter().enumerate() {
             let mut item = input.clone();
             item.capture = review_setting || item.capture;
-            match self.remember(project_id, item) {
+            match self.with_shared_memory(project_id, |id| self.remember(id, item)) {
                 Ok(outcome) => {
                     remembered += 1;
                     if outcome.review_state == "pending" {
@@ -574,8 +554,26 @@ impl Store {
             "hygiene: skipped".to_string()
         } else {
             match self.hygiene_scan(project_id) {
-                Ok(report) => {
-                    let summary = format_report_compact(&report);
+                Ok(mut report) => {
+                    // Old findings elsewhere would come back after every task.
+                    let all = report.issues.len();
+                    if let Some(changed) = project_root(&project)
+                        .ok()
+                        .and_then(|r| crate::hooks::changed_files(&r))
+                    {
+                        report.issues.retain(|i| changed.contains(&i.path));
+                    }
+                    let older = all - report.issues.len();
+                    let mut summary = if report.issues.is_empty() && older > 0 {
+                        String::from("nothing in the changed files\n")
+                    } else {
+                        format_report_compact(&report)
+                    };
+                    if older > 0 {
+                        summary.push_str(&format!(
+                            "{older} finding(s) in unchanged files: `hygiene` action=scan\n"
+                        ));
+                    }
                     hygiene_summary = Some(summary.clone());
                     format!("hygiene:\n{}", summary.trim_end())
                 }
@@ -586,6 +584,15 @@ impl Store {
                 }
             }
         };
+
+        // --- what changed, for the person ---------------------------------
+        let summary = project_root(&project)
+            .and_then(|root| self.plain_summary(project_id, &root, opts))
+            .unwrap_or_else(|e| {
+                push_failed(&mut sections_failed, "summary");
+                errors.push(("summary".into(), safe_error(&e)));
+                None
+            });
 
         let nothing_to_do = opts.result.is_none() && opts.memories.is_empty() && opts.skip_hygiene;
         let text = if nothing_to_do {
@@ -619,6 +626,10 @@ impl Store {
             }
             out.push_str(&hygiene_section);
             out.push('\n');
+            if let Some(summary) = &summary {
+                out.push_str(summary);
+                out.push('\n');
+            }
             if !errors.is_empty() {
                 out.push_str("section errors:\n");
                 let shown = errors.len().min(MAX_DISPLAY_LINES);
@@ -644,6 +655,7 @@ impl Store {
             remember_failed,
             memory_ids,
             hygiene_summary,
+            summary,
             sections_failed,
         })
     }

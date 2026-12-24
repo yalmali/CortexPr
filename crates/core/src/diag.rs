@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{CortexError, Result};
-use crate::savings::{LABEL_MEASURED, LABEL_OBSERVED, LABEL_POTENTIAL, normalize_savings_label};
+use crate::savings::{LABEL_MEASURED, LABEL_OBSERVED, LABEL_POTENTIAL, savings_bucket};
 use crate::settings::{SETTINGS, SettingKind};
 use crate::store::Store;
 use crate::util::{iso_from_ms, now_ms};
@@ -128,7 +128,7 @@ fn activity_labels(
             verify hygiene skill doctor eval demo settings skills code savings usage ext optimize backup roll diagnostics review",
         "gui" => include_str!("../../gui/commands.txt"),
         "mcp" => "initialize context_pack remember search link checkpoint verify hygiene code skill settings ext roll",
-        "hook" => "user-prompt-submit post-tool-use session-start unknown-event",
+        "hook" => "user-prompt-submit post-tool-use session-start pre-compact unknown-event",
         _ => "",
     };
     let name = category(name, names);
@@ -142,7 +142,7 @@ fn activity_labels(
             create decide describe disable disabled edit enable expand export frozen get index install integrate
             learned list load none outline plan preview read rebase refs reject remove render reset restore revoke
             revoke-plugin rollback route route-eval scan search session-start set show skip stats status suggested
-            sync tree uninstall unintegrate user-prompt-submit post-tool-use")
+            sync tree uninstall unintegrate user-prompt-submit post-tool-use pre-compact recovery resume-cost")
     };
     let outcome = category(
         if outcome.is_empty() { "ok" } else { outcome },
@@ -165,6 +165,7 @@ pub fn error_kind(err: &CortexError) -> &'static str {
         CortexError::Serialization(_) => "serialization",
         CortexError::InvalidInput(_) => "invalid_input",
         CortexError::Validation(_) => "validation",
+        CortexError::Unavailable(_) => "unavailable",
         CortexError::NotFound(_) => "not_found",
         CortexError::Security(_) => "security",
         CortexError::PathEscape(_) => "path_escape",
@@ -186,6 +187,8 @@ pub fn error_kind_text(msg: &str) -> &'static str {
         "invalid_input"
     } else if m.starts_with("validation failed") {
         "validation"
+    } else if m.starts_with("not available") {
+        "unavailable"
     } else if m.starts_with("not found") {
         "not_found"
     } else if m.starts_with("security check failed") {
@@ -409,7 +412,7 @@ fn savings_section(store: &Store) -> Result<Value> {
             &category,
             "context_pack code_read code_search skill_route remember_batch tool_hide context_roll",
         );
-        let bucket = normalize_savings_label(&label);
+        let bucket = savings_bucket(category, &label);
         buckets
             .entry(bucket)
             .or_default()

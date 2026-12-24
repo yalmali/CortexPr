@@ -411,15 +411,12 @@ fn legacy_ledger_is_recomputed_honestly_and_pack_rows_aligned() {
         .iter()
         .find(|e| e.category == "code_search")
         .unwrap();
-    assert_eq!(code_ev.label, "measured-in-process");
-    // Measured total never includes the potential skill event.
-    assert_eq!(s.events, 2);
-    assert_eq!(s.measured.events, 2);
-    assert_eq!(s.potential.events, 1);
-    assert_eq!(
-        s.measured.net_saved_tokens,
-        pack_ev.net_saved_tokens + code_ev.net_saved_tokens
-    );
+    assert_eq!(code_ev.label, "potential");
+    // Measured total never includes the potential skill and code events.
+    assert_eq!(s.events, 1);
+    assert_eq!(s.measured.events, 1);
+    assert_eq!(s.potential.events, 2);
+    assert_eq!(s.measured.net_saved_tokens, pack_ev.net_saved_tokens);
 }
 
 #[test]

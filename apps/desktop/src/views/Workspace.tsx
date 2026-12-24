@@ -48,6 +48,8 @@ const KIND_KEY: Record<string, TKey> = {
   secret: 'workspace.kind.secret',
   untracked: 'workspace.kind.untracked',
   sensitive_file: 'workspace.kind.sensitive_file',
+  auto_run: 'workspace.kind.auto_run',
+  open_table: 'workspace.kind.open_table',
 };
 
 function isSecretCategory(issue: HygieneIssue): boolean {
@@ -69,7 +71,8 @@ function issueIcon(issue: HygieneIssue): React.ReactNode {
 
 function issueTone(issue: HygieneIssue): string {
   if (issue.kind === 'secret' || issue.kind === 'sensitive_file') return 'danger';
-  if (issue.kind === 'junk') return 'warn';
+  if (issue.kind === 'open_table') return 'danger';
+  if (issue.kind === 'junk' || issue.kind === 'auto_run') return 'warn';
   return 'info';
 }
 

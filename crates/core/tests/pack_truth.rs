@@ -474,3 +474,45 @@ fn auto_title_prefix_is_not_echoed_but_distinct_titles_survive() {
         .unwrap();
     assert!(pack.text.contains("Queue — Queuealpha"), "{}", pack.text);
 }
+
+#[test]
+fn rewriting_a_memory_rebinds_it_to_the_code_it_now_names() {
+    let f = fixture();
+    let file = f._dir.path().join("workspace/a.rs");
+    let write = |login: u8, logout: u8| {
+        fs::write(
+            &file,
+            format!("fn login() {{ {login} }}\nfn logout() {{ {logout} }}\n"),
+        )
+        .unwrap();
+    };
+    write(1, 1);
+    let id = remember(
+        &f,
+        RememberInput {
+            kind: Some("note".into()),
+            title: "Session rule".into(),
+            content: "`login` checks the cookie.".into(),
+            file_path: Some("a.rs".into()),
+            ..Default::default()
+        },
+    );
+    let update = |title: Option<&str>, content: Option<&str>, tags: Option<Vec<String>>| {
+        f.store
+            .update_node(&f.pid, &id, title, content, None, None, tags)
+            .unwrap();
+    };
+    let stale = || {
+        let node = f.store.get_node(&id).unwrap().unwrap();
+        f.store.node_file_stale(&f.pid, &node)
+    };
+    update(None, Some("`logout` clears the cookie."), None);
+    write(2, 1);
+    assert!(!stale(), "the memory no longer speaks about login");
+    write(2, 2);
+    assert!(stale());
+    update(Some("Session rules"), None, Some(vec!["auth".into()]));
+    assert!(stale(), "a new title or tag does not confirm the content");
+    update(None, Some("`logout` clears every cookie."), None);
+    assert!(!stale(), "the content was written against the current file");
+}

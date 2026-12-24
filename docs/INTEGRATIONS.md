@@ -28,7 +28,7 @@ _Current R15 footprint, mirroring the current figures gated by `docs_truth` in R
 
 | Item | Size | When paid |
 |---|---|---|
-| MCP `tools/list` (14 tools default; 13 with `roll` off, 10 with modules off) | 12,911 bytes JSON ≈ 3,228 tokens (chars/4); 11,258 B with `roll` off; 8,488 B with modules off | Directly only if the host exposes full tool schemas. OpenCode Code Mode instead catalogs MCP tools compactly: R17's live OpenCode 2.5.0/2.6.3 measurement showed only ~9 / ~2 marginal tokens per request. |
+| MCP `tools/list` (14 tools default; 13 with `roll` off, 10 with modules off) | 12,171 bytes JSON ≈ 3,043 tokens (chars/4); 10,518 B with `roll` off; 7,753 B with modules off | Directly only if the host exposes full tool schemas. OpenCode Code Mode instead catalogs MCP tools compactly: R17's live OpenCode 2.5.0/2.6.3 measurement showed only ~9 / ~2 marginal tokens per request. |
 | `initialize.instructions` | 458 chars (~115 tokens at chars/4) | Once per MCP session if the host includes it in the system prompt. |
 | Skill entry in system prefix | `description` 117 chars (~30 tokens at chars/4; 30–50 in provider tokenizers) | Always (per installed skill; only when `cortex` skill is allowed/visible). |
 | Skill body `SKILL.md` | 1,988 bytes (~500 tokens; see `ARCHITECTURE.md` for the gated figure) | Only when the agent loads the skill (progressive disclosure). |
@@ -83,6 +83,8 @@ What `--apply` does:
 ```
 Do not use `cortex integrate` to rewrite agent permissions; keep that decision explicit in your own config.
 
+**MCP 2026-07-28 (R17, 24 Dec 2026):** Cortex answers `server/discover` and requests that carry the revision in `_meta`, next to `initialize` for older clients. The check below was made before that change; it has not been repeated with a live host.
+
 **Live compatibility check (independent R17, OpenCode v2.5.0, isolated HOME):** OpenCode's MCP client probes `server/discover` (2026-07-28); Cortex returns `-32601` and OpenCode immediately falls back to `initialize` with protocol `2025-11-25` **in the same process**, then `tools/list` (7 tools) and `prompts/list` succeed. Optional hardening against future probe changes: add `"protocol": "legacy"` to the `cortex` MCP entry to skip the probe entirely (still supported by OpenCode's config schema).
 
 **Restart / new session:** OpenCode reads MCP servers and skills at startup. Open a new session after applying. Existing sessions keep their cached system prefix (which is good for prompt caching).
@@ -131,12 +133,13 @@ Cortex repeats one short instruction through every channel an agent actually rea
 - **MCP `initialize` instructions** (server-supplied, host support varies): start with `task`/`context_pack`, record durable findings with `remember` as you work, `capture != belief` (`capture:true` for unverified; verified needs evidence), never store secrets, checkpoint/verify, finish with `task action=finish`.
 - **Bundled skill** (`skills/cortex/SKILL.md`): says to write memories as you go, include `file_path`/evidence, and not wait to be asked.
 - **Project instruction block**: `cortex integrate <host> --apply` (CLI or GUI Connect, bound project) writes the same reminder into `AGENTS.md` and `CLAUDE.md` with idempotent managed markers, a backup when editing existing content, symlink/dangling-marker refusal and `--revoke` cleanup. Files are 0644 atomic; the block costs ~125 tokens.
+- **Claude Code hooks (R17, R18)**: run `cortex hook install --yes` again after an update. R17 added `PreCompact` and the `fork` event; R18 added `PreToolUse`, `PostToolUseFailure` and a wider `PostToolUse`. `cortex status` and `cortex doctor` name outdated entries.
 - **Claude Code hooks**: `cortex hook session-start` appends a one-line `remember` reminder to the project brief (existing `hook install` / `--scope project`).
 - **OpenCode plugin v0.3.4**: the persistent instruction card (already re-asserted after compaction) always keeps the `Record findings with Cortex remember as you work (capture != belief); finish task.` line and latest checkpoint id while truncating long decisions to the 380-char budget; install with `cortex integrate opencode --apply --plugin`.
 
 ## Claude Code
 
-Auto-apply is not wired (Claude Code stores MCP config in `~/.claude.json` app state). Use the official CLI, which is safer than editing `~/.claude.json` by hand:
+`cortex integrate claude-code --apply` writes `mcpServers.cortex` to `~/.claude.json` (with a backup) and names no project: Claude Code starts the server in the folder it was opened in, and Cortex uses the repository around it. With the official CLI instead:
 ```bash
 claude mcp add --scope user cortex -- cortex mcp
 # optional skill for Claude Code:
@@ -154,7 +157,7 @@ Add to `~/.cursor/mcp.json` (or project `.cursor/mcp.json`):
 ```json
 { "mcpServers": { "cortex": { "command": "cortex", "args": ["mcp"] } } }
 ```
-Cursor usually starts MCP servers in the workspace folder; if not, add `"env": { "CORTEX_PROJECT_DIR": "/abs/path/to/project" }`.
+`cortex integrate cursor --apply` and `codex --apply` write a user-wide config that names one project; the tools answer about that project everywhere. For several projects use the project files. Cursor usually starts MCP servers in the workspace folder; if not, add `"env": { "CORTEX_PROJECT_DIR": "/abs/path/to/project" }`.
 
 ## Codex CLI
 
@@ -165,6 +168,16 @@ command = "cortex"
 args = ["mcp"]
 ```
 Optional: mention in `AGENTS.md` that the agent should follow the Cortex protocol (`context_pack` first, `remember` findings, checkpoint before risky edits, `verify` after checks). Keep that file short — large instruction files cost tokens and research shows mixed benefit.
+
+## Pi coding agent (R18)
+
+```bash
+cortex hook install --pi          # preview
+cortex hook install --pi --yes    # write (backup first)
+cortex hook uninstall --pi --yes
+```
+
+This writes `extensions/cortex.js` and an entry in `mcp.json` under `~/.pi/agent` (or `PI_CODING_AGENT_DIR`). The entry uses `exposure: deferred`, so Pi loads the tool descriptions only when they are needed. Checked with Pi 1.11.0 and a local mock model: brief, backup before `rm`, notes and `cortex undo`. Pi offers no place for the PreCompact text.
 
 ## Any other MCP host
 

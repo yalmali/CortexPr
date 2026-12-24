@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
@@ -474,7 +474,13 @@ pub struct Store {
     pub(crate) paths: CorePaths,
     /// Per-process throttle for implicit code re-indexing (path -> last scan).
     pub(crate) auto_refresh: Mutex<HashMap<String, Instant>>,
+    /// Set while a linked git worktree uses the memory of its main checkout:
+    /// (main project id, worktree root that its file paths resolve against).
+    memory_root: std::cell::RefCell<Option<(String, String)>>,
 }
+
+/// Marks a memory whose text or status a person changed by hand.
+const HUMAN_EDITED: &str = "human_edited";
 
 impl Store {
     /// Open (or create) the database under `paths`, applying pragmas + schema.
@@ -526,6 +532,7 @@ impl Store {
             conn,
             paths: paths.clone(),
             auto_refresh: Mutex::new(HashMap::new()),
+            memory_root: Default::default(),
         };
         store.migrate()?;
         store.run_internal_maintenance()?;
@@ -844,6 +851,12 @@ impl Store {
             store.reembed_stale_node_embeddings()?;
             store.backfill_skill_embeddings()?;
             Ok(())
+        })?;
+        // v4: a definition is indexed with its comment and its whole parameter
+        // list. Unchanged files would keep the old entries otherwise.
+        self.run_marker_maintenance("__cortex.maintenance_v4", |store| {
+            store.conn.execute("UPDATE code_files SET size = -1", [])?;
+            Ok(())
         })
     }
 
@@ -1006,7 +1019,7 @@ impl Store {
     /// id into every detail string. Signed/negative values are preserved.
     fn normalize_savings_ledger_v2(&self) -> Result<()> {
         use crate::savings::{
-            ESTIMATOR_ID, LABEL_MEASURED, LABEL_OBSERVED, LABEL_POTENTIAL, normalize_savings_label,
+            ESTIMATOR_ID, LABEL_MEASURED, LABEL_OBSERVED, LABEL_POTENTIAL, savings_bucket,
         };
         struct PackRow {
             id: String,
@@ -1105,11 +1118,11 @@ impl Store {
                 }
             } else if legacy {
                 label = match category.as_str() {
-                    "context_pack" | "code_search" | "code_read" => LABEL_MEASURED,
-                    _ => normalize_savings_label(&raw_label),
+                    "context_pack" => LABEL_MEASURED,
+                    _ => savings_bucket(&category, &raw_label),
                 };
             } else {
-                label = normalize_savings_label(&raw_label);
+                label = savings_bucket(&category, &raw_label);
             }
             let saved = baseline - used;
             let net = saved - overhead;
@@ -1237,8 +1250,63 @@ impl Store {
     }
 
     pub fn require_project(&self, id: &str) -> Result<Project> {
-        self.project_by_id(id)?
-            .ok_or_else(|| CortexError::NotFound(format!("project {id}")))
+        let mut project = self
+            .project_by_id(id)?
+            .ok_or_else(|| CortexError::NotFound(format!("project {id}")))?;
+        if let Some((main, root)) = self.memory_root.borrow().as_ref()
+            && main == id
+        {
+            project.root_path = Some(root.clone());
+        }
+        Ok(project)
+    }
+
+    /// The main checkout's project when `project_id` is a linked git worktree
+    /// of it. A worktree that already has memories of its own keeps them.
+    pub(crate) fn shared_memory_project(&self, project_id: &str) -> Result<Option<Project>> {
+        let Some(root) = self.project_by_id(project_id)?.and_then(|p| p.root_path) else {
+            return Ok(None);
+        };
+        let Some(main) = main_checkout(Path::new(&root)) else {
+            return Ok(None);
+        };
+        let own: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nodes WHERE project_id = ?1)
+                 OR EXISTS(SELECT 1 FROM roll_streams WHERE project_id = ?1)",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+        if own {
+            return Ok(None);
+        }
+        self.ensure_project_at(&main).map(Some)
+    }
+
+    /// Project whose memory `project_id` reads and writes from now on: for a
+    /// linked git worktree the main checkout, with file paths still resolving
+    /// in the worktree.
+    pub fn bind_shared_memory(&self, project_id: &str) -> Result<Project> {
+        let Some(main) = self.shared_memory_project(project_id)? else {
+            return self.require_project(project_id);
+        };
+        let root = self.require_project(project_id)?.root_path;
+        self.memory_root
+            .replace(root.map(|root| (main.id.clone(), root)));
+        self.require_project(&main.id)
+    }
+
+    /// Run one memory operation with [`Store::bind_shared_memory`] in effect.
+    pub fn with_shared_memory<T>(
+        &self,
+        project_id: &str,
+        op: impl FnOnce(&str) -> Result<T>,
+    ) -> Result<T> {
+        let previous = self.memory_root.borrow().clone();
+        let out = self
+            .bind_shared_memory(project_id)
+            .and_then(|project| op(&project.id));
+        self.memory_root.replace(previous);
+        out
     }
 
     pub fn list_projects(&self) -> Result<Vec<Project>> {
@@ -1358,7 +1426,7 @@ impl Store {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {} FROM nodes WHERE project_id = ?1
              AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
-             ORDER BY updated_at DESC LIMIT ?2",
+             ORDER BY updated_at DESC, seq DESC LIMIT ?2",
             Self::NODE_COLS
         ))?;
         let rows = stmt.query_map(params![project_id, limit as i64], Self::row_to_node)?;
@@ -1564,6 +1632,9 @@ impl Store {
             return Err(CortexError::validation("meta must be a JSON object"));
         }
         redact_json(&mut meta, &mut redacted);
+        if let Some(meta) = meta.as_object_mut() {
+            meta.remove(HUMAN_EDITED); // set by `update_node` only
+        }
         let meta_size = serde_json::to_vec(&meta)?.len();
         if meta_size > 16_000 {
             return Err(CortexError::validation("meta too large (max 16 KB)"));
@@ -1602,6 +1673,7 @@ impl Store {
                     edges_added: 0,
                     similar: Vec::new(),
                     review_state: existing_review,
+                    locked: false,
                 });
             }
             let mut edges_added = 0usize;
@@ -1650,6 +1722,41 @@ impl Store {
             }
             new_tags.sort();
             new_tags.dedup();
+            let same = new_status == existing_node.status
+                && new_source == existing_node.source_url
+                && input
+                    .confidence
+                    .is_none_or(|c| Some(c) == existing_node.confidence)
+                && new_tags.len() == existing_node.tags.len();
+            if input.by_agent && existing_node.meta[HUMAN_EDITED] == true {
+                if !same {
+                    self.remember(
+                        project_id,
+                        RememberInput {
+                            kind: Some("note".into()),
+                            title: short_title(&format!("Proposed change: {}", existing_node.title), 200),
+                            content: format!(
+                                "An agent proposes for [{existing_id}], which a person edited: status {} -> {new_status}, confidence {new_confidence:.2}, source {}, tags {}",
+                                existing_node.status,
+                                new_source.as_deref().unwrap_or("none"),
+                                new_tags.join(" ")
+                            ),
+                            capture: true,
+                            by_agent: true,
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                return Ok(RememberOutcome {
+                    node: existing_node,
+                    deduped: true,
+                    redacted,
+                    edges_added,
+                    similar: Vec::new(),
+                    review_state: existing_review,
+                    locked: !same,
+                });
+            }
             let now = now_ms();
             let closed_valid_to =
                 status_is_invalid(&new_status).then(|| existing_node.valid_to.unwrap_or(now));
@@ -1664,7 +1771,11 @@ impl Store {
             let file_fingerprint = file_path_effective
                 .as_deref()
                 .and_then(|fp| {
-                    crate::provenance::file_fingerprint(project.root_path.as_deref(), fp)
+                    crate::provenance::memory_fingerprint(
+                        project.root_path.as_deref(),
+                        fp,
+                        &format!("{}\n{}", existing_node.title, existing_node.content),
+                    )
                 })
                 .or_else(|| {
                     (existing_node.file_path == file_path_effective)
@@ -1696,6 +1807,7 @@ impl Store {
                 edges_added,
                 similar: Vec::new(),
                 review_state: existing_review,
+                locked: false,
             });
         }
 
@@ -1711,9 +1823,13 @@ impl Store {
         )
         .map(|p| serde_json::to_string(&p))
         .transpose()?;
-        let file_fingerprint = file_path
-            .as_deref()
-            .and_then(|fp| crate::provenance::file_fingerprint(project.root_path.as_deref(), fp));
+        let file_fingerprint = file_path.as_deref().and_then(|fp| {
+            crate::provenance::memory_fingerprint(
+                project.root_path.as_deref(),
+                fp,
+                &format!("{title}\n{content}"),
+            )
+        });
         let initial_valid_to = status_is_invalid(&status).then_some(now);
         let embed_input = format!(
             "{title}\n{}\n{}\n{}",
@@ -1860,6 +1976,7 @@ impl Store {
             edges_added,
             similar,
             review_state,
+            locked: false,
         })
     }
 
@@ -2110,6 +2227,23 @@ impl Store {
         } else {
             None
         };
+        // New content speaks about the file as it is now. A new title alone
+        // must not make a stale memory look fresh.
+        let rebind = content_final != node.content
+            || text_changed
+                && !Self::node_file_stale_with_root(project.root_path.as_deref(), &node);
+        let file_fingerprint = node
+            .file_path
+            .as_deref()
+            .filter(|_| rebind && node.file_fingerprint.is_some())
+            .and_then(|path| {
+                crate::provenance::memory_fingerprint(
+                    project.root_path.as_deref(),
+                    path,
+                    &format!("{title_final}\n{content_final}"),
+                )
+            })
+            .or_else(|| node.file_fingerprint.clone());
         let tx = self.conn.unchecked_transaction()?;
         let seq: i64 = tx.query_row(
             "SELECT seq FROM nodes WHERE id = ?1 AND project_id = ?2",
@@ -2117,12 +2251,12 @@ impl Store {
             |r| r.get(0),
         )?;
         tx.execute(
-            "UPDATE nodes SET title = ?1, content = ?2, summary = ?3, status = ?4, confidence = ?5, tags = ?6, updated_at = ?7, content_hash = ?8, provenance = ?9, valid_to = ?10 WHERE id = ?11 AND project_id = ?12",
+            "UPDATE nodes SET title = ?1, content = ?2, summary = ?3, status = ?4, confidence = ?5, tags = ?6, updated_at = ?7, content_hash = ?8, provenance = ?9, valid_to = ?10, file_fingerprint = ?11, meta = json_set(meta, '$.human_edited', json('true')) WHERE id = ?12 AND project_id = ?13",
             params![
                 title_final, content_final, summary_text, status_final,
                 confidence.unwrap_or(node.confidence.unwrap_or(0.5)),
                 serde_json::to_string(&tags_final)?, now, content_hash, provenance_json, valid_to,
-                node_id, project_id
+                file_fingerprint, node_id, project_id
             ],
         )?;
         tx.execute("DELETE FROM node_fts WHERE rowid = ?1", params![seq])?;
@@ -2197,11 +2331,20 @@ impl Store {
         if tokens.is_empty() {
             return Vec::new();
         }
-        let match_expr = tokens
+        let mut terms: Vec<String> = tokens
             .iter()
             .map(|t| format!("\"{}\"", t.replace('"', "")))
-            .collect::<Vec<_>>()
-            .join(" OR ");
+            .collect();
+        // A word no memory contains may still be there in another form or in
+        // the other language. Words that do match are left alone, so exact
+        // queries keep their ranking.
+        let turkish = crate::skill_route::looks_turkish(query);
+        for i in 0..tokens.len() {
+            if !self.fts_has_match(project_id, &terms[i]) {
+                terms.extend(crate::skill_route::search_variants(&tokens[i], turkish));
+            }
+        }
+        let match_expr = terms.join(" OR ");
         let mut stmt = match self.conn.prepare(
             "SELECT nodes.id, bm25(node_fts) FROM node_fts JOIN nodes ON nodes.seq = node_fts.rowid
              WHERE node_fts MATCH ?1 AND nodes.project_id = ?2
@@ -2236,6 +2379,25 @@ impl Store {
             scored.retain(|(_, score)| score.abs() >= floor);
         }
         scored.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// True when a current, visible memory of the project matches `expr`.
+    /// Errors count as a match: the query then runs unexpanded.
+    fn fts_has_match(&self, project_id: &str, expr: &str) -> bool {
+        let found = self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM node_fts JOIN nodes ON nodes.seq = node_fts.rowid
+                 WHERE node_fts MATCH ?1 AND nodes.project_id = ?2
+                   AND nodes.valid_from <= ?3 AND (nodes.valid_to IS NULL OR nodes.valid_to > ?3)
+                   AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
+                 LIMIT 1",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(params![expr, project_id, now_ms()], |_| Ok(()))
+                    .optional()
+            });
+        !matches!(found, Ok(None))
     }
 
     /// FTS5 trigram search over folded text. Phase 1 matches query tokens as
@@ -2587,6 +2749,26 @@ impl Store {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.cmp(&b.0))
         });
+        if let Some(question) = crate::question::classify(query) {
+            // The kinds that answer the question go first, when their words
+            // match and they are at least half as good as the best hit.
+            scored.truncate((limit * 3).max(20));
+            let floor = scored.first().map_or(0.0, |h| h.1 / 2.0);
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT kind FROM nodes WHERE id = ?1")?;
+            let mut wanted = HashSet::new();
+            for (id, score, lexical, _) in &scored {
+                let kind: String = stmt.query_row([id], |r| r.get(0))?;
+                if *lexical > 0.0
+                    && *score >= floor
+                    && NodeKind::parse(&kind).is_ok_and(|k| question.answered_by(k))
+                {
+                    wanted.insert(id.clone());
+                }
+            }
+            scored.sort_by_key(|h| !wanted.contains(&h.0)); // stable
+        }
         scored.truncate(limit);
         let mut hits = Vec::with_capacity(scored.len());
         let mut stale_cache: HashMap<(String, String), bool> = HashMap::new();
@@ -2751,7 +2933,8 @@ impl Store {
             |r| r.get(0),
         )?;
         let (verifications, verifications_failed): (i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN result != 'pass' THEN 1 ELSE 0 END),0)
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN result != 'pass'
+                 AND COALESCE(notes, '') NOT LIKE 'no evidence: %' THEN 1 ELSE 0 END),0)
              FROM verifications WHERE project_id = ?1",
             params![project_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -3142,6 +3325,30 @@ pub fn query_tokens(query: &str) -> Vec<String> {
     let folded = fold_turkish(query);
     let lang = detect_query_language(query);
     tokenize_query(&folded, Some(lang))
+}
+
+/// Main checkout of the linked git worktree at `root`, or `None` when `root`
+/// is not one. The link must hold in both directions, as git writes it: a
+/// `.git` file from an unpacked archive must not open another project's memory.
+pub(crate) fn main_checkout(root: &Path) -> Option<PathBuf> {
+    let read = |path: &Path| {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        (meta.is_file() && meta.len() <= 4096)
+            .then(|| std::fs::read_to_string(path).ok())
+            .flatten()
+    };
+    let dot_git = root.join(".git");
+    let link = read(&dot_git)?;
+    // `join` keeps an absolute path and resolves git's relative worktrees.
+    let admin = canonicalize_path(&root.join(link.strip_prefix("gitdir:")?.trim())).ok()?;
+    let back = canonicalize_path(&admin.join(read(&admin.join("gitdir"))?.trim())).ok()?;
+    if back != canonicalize_path(&dot_git).ok()? {
+        return None;
+    }
+    let common = canonicalize_path(&admin.join(read(&admin.join("commondir"))?.trim())).ok()?;
+    (common.file_name()? == ".git" && admin.starts_with(common.join("worktrees")))
+        .then(|| common.parent().map(Path::to_path_buf))
+        .flatten()
 }
 
 /// Code identifiers such as `it`, `is`, `in`, `or`, `at` are real symbol names:

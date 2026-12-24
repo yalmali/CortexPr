@@ -1041,13 +1041,37 @@ fn rollback_protects_files_that_outgrew_recovery_limit() {
         .store
         .create_checkpoint(&f.project_id, None, "manual")
         .unwrap();
+    // Too large even for the touched-file backup: never overwritten.
+    let huge = cortex_core::checkpoint::MAX_TOUCHED_FILE_BYTES + 1;
+    fs::File::create(&path).unwrap().set_len(huge).unwrap();
+    let out = f
+        .store
+        .rollback_checkpoint(&f.project_id, &cp.id, true)
+        .unwrap();
+    assert!(out.skipped_count > 0);
+    assert_eq!(fs::metadata(path).unwrap().len(), huge);
+}
+
+#[test]
+fn rollback_restores_a_file_that_grew_past_the_snapshot_limit_and_stays_reversible() {
+    let f = fixture();
+    let path = f.ws.join("large.txt");
+    fs::write(&path, "small").unwrap();
+    let cp = f
+        .store
+        .create_checkpoint(&f.project_id, None, "manual")
+        .unwrap();
     let large = vec![42u8; 2 * 1024 * 1024 + 1];
     fs::write(&path, &large).unwrap();
     let out = f
         .store
         .rollback_checkpoint(&f.project_id, &cp.id, true)
         .unwrap();
-    assert!(out.skipped_count > 0);
+    assert_eq!(out.skipped_count, 0, "{out:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "small");
+    f.store
+        .rollback_checkpoint(&f.project_id, &out.recovery_checkpoint_id, true)
+        .unwrap();
     assert!(fs::read(path).unwrap() == large);
 }
 
@@ -1469,7 +1493,7 @@ fn stale_embedding_models_are_ignored_then_reembedded_on_open() {
         )
         .unwrap();
     let hits = store
-        .hybrid_search(&pid, "memoizing rerenders selections", None, 5)
+        .hybrid_search(&pid, "memoizers rerenderability selectorless", None, 5)
         .unwrap();
     assert!(
         hits.is_empty(),
@@ -1497,7 +1521,7 @@ fn stale_embedding_models_are_ignored_then_reembedded_on_open() {
     assert_eq!(model, EMBEDDING_MODEL);
     assert_eq!(len as usize, EMBEDDING_DIM + 5);
     let hits = store
-        .hybrid_search(&pid, "memoizing rerenders selections", None, 5)
+        .hybrid_search(&pid, "memoizers rerenderability selectorless", None, 5)
         .unwrap();
     let hit = hits
         .iter()

@@ -334,15 +334,150 @@ const GLOSSARY: &[(&str, &[&str])] = &[
     ("paralel", &["parallel"]),
     ("tablolari", &["table"]),
     ("cikar", &["extract"]),
+    // software words that prompts and memories use every day
+    ("onbellek", &["cache"]),
+    ("bellek", &["memory"]),
+    ("hafiza", &["memory"]),
+    ("performans", &["performance"]),
+    ("basarim", &["performance"]),
+    ("surum", &["version", "release"]),
+    ("icerik", &["content"]),
+    ("arama", &["search"]),
+    ("aramayi", &["search"]),
+    ("ekran", &["screen"]),
+    ("bilesen", &["component"]),
+    ("ozet", &["summary"]),
+    ("ozeti", &["summary"]),
+    ("ozetle", &["summarize", "summary"]),
+    ("kullanici", &["user"]),
+    ("oturum", &["session"]),
+    ("yetkilendirme", &["authorization"]),
+    ("kimlik", &["authentication", "identity"]),
+    ("izin", &["permission"]),
+    ("izinler", &["permission"]),
+    ("ayar", &["setting", "config"]),
+    ("ayarlar", &["setting", "config"]),
+    ("yapilandir", &["config", "configuration"]),
+    ("islev", &["function"]),
+    ("fonksiyon", &["function"]),
+    ("sinif", &["class"]),
+    ("degisken", &["variable"]),
+    ("dizin", &["index", "directory"]),
+    ("klasor", &["folder", "directory"]),
+    ("indeks", &["index"]),
+    ("satir", &["line", "row"]),
+    ("sutun", &["column"]),
+    ("dugme", &["button"]),
+    ("buton", &["button"]),
+    ("baglanti", &["connection", "link"]),
+    ("zamanasimi", &["timeout"]),
+    ("tekrar", &["retry"]),
+    ("yeniden", &["retry"]),
+    ("kilit", &["lock"]),
+    ("kilitlen", &["deadlock", "lock"]),
+    ("sizinti", &["leak"]),
+    ("cokme", &["crash"]),
+    ("cokuyor", &["crash"]),
+    ("kuyruk", &["queue"]),
+    ("bildirim", &["notification"]),
+    ("eklenti", &["plugin", "extension"]),
+    ("kanca", &["hook"]),
+    ("betik", &["script"]),
+    ("komut", &["command"]),
+    ("terminal", &["terminal", "shell"]),
+    ("derle", &["build", "compile"]),
+    ("derleme", &["build", "compile"]),
+    ("paket", &["package"]),
+    ("kutuphane", &["library"]),
+    ("ortam", &["environment"]),
+    ("degisiklik", &["change", "diff"]),
+    ("gecmis", &["history"]),
+    ("geri", &["rollback", "revert"]),
+    ("sirala", &["sort"]),
+    ("filtre", &["filter"]),
+    ("sikistir", &["compress", "compact"]),
+    ("sifrele", &["encrypt"]),
+    ("dogrulama", &["validation", "verification"]),
+    ("birim", &["unit"]),
+    ("kapsam", &["coverage", "scope"]),
+    ("tarayici", &["browser"]),
+    ("mobil", &["mobile"]),
+    ("karanlik", &["dark"]),
+    ("tema", &["theme"]),
+    ("renk", &["color"]),
+    ("animasyon", &["animation"]),
+    ("harita", &["map"]),
+    ("maliyet", &["cost"]),
+    ("temizle", &["clean", "cleanup"]),
+    ("belgele", &["documentation"]),
+    ("yorum", &["comment"]),
+    ("ornek", &["example"]),
+    ("sorun", &["issue", "problem", "bug"]),
 ];
 
 fn glossary_expand(tok: &str) -> Option<&'static [&'static str]> {
-    for (key, vals) in GLOSSARY {
-        if tok == *key || (key.len() >= 5 && tok.starts_with(key)) {
-            return Some(vals);
+    // The longest key wins: `kilitlen` (deadlock) before `kilit` (lock).
+    GLOSSARY
+        .iter()
+        .filter(|(key, _)| tok == *key || (key.len() >= 5 && tok.starts_with(key)))
+        .max_by_key(|(key, _)| key.len())
+        .map(|(_, vals)| *vals)
+}
+
+/// Other forms of a query word for memory search, as FTS5 terms: English
+/// inflections (caching, cached, caches → cache), glossary translations in
+/// both directions, and for a Turkish query the word without its suffixes.
+pub fn search_variants(token: &str, turkish: bool) -> Vec<String> {
+    let tok = fold_ascii(token);
+    if tok.chars().count() < 3 || !tok.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let put = |term: String, out: &mut Vec<String>| {
+        if !out.contains(&term) {
+            out.push(term);
+        }
+    };
+    let inflect = |word: &str, out: &mut Vec<String>| {
+        let base = stem(word);
+        let root = base.strip_suffix('e').unwrap_or(&base);
+        if root.len() < 3 {
+            put(format!("\"{base}\""), out);
+            return;
+        }
+        for end in ["", "e", "s", "es", "ed", "ing"] {
+            put(format!("\"{root}{end}\""), out);
+        }
+        // stem() turns `retries` into `retry` and `running` into `run`.
+        if let Some(y) = base.strip_suffix('y') {
+            put(format!("\"{y}ies\""), out);
+            put(format!("\"{y}ied\""), out);
+        }
+        if let Some(last) = base.chars().last().filter(|c| !"aeiouwxy".contains(*c)) {
+            put(format!("\"{base}{last}ing\""), out);
+            put(format!("\"{base}{last}ed\""), out);
+        }
+    };
+    let translated = glossary_expand(&tok);
+    if let Some(words) = translated {
+        for word in words {
+            inflect(word, &mut out);
         }
     }
-    None
+    if turkish {
+        if let Some(prefix) = turkish_prefix(&tok) {
+            put(format!("\"{}\"*", prefix.trim_start_matches('~')), &mut out);
+        }
+    } else {
+        inflect(&tok, &mut out);
+        let base = stem(&tok);
+        for (key, words) in GLOSSARY {
+            if key.len() >= 5 && words.iter().any(|w| stem(w) == base) {
+                put(format!("\"{key}\"*"), &mut out);
+            }
+        }
+    }
+    out
 }
 
 /// Raw tokens of a text: folded, split on non-alphanumerics, stopwords out.
@@ -359,7 +494,7 @@ fn raw_tokens(text: &str) -> Vec<String> {
 }
 
 /// Document-side terms: stems of raw tokens.
-fn doc_terms(text: &str) -> Vec<String> {
+pub(crate) fn doc_terms(text: &str) -> Vec<String> {
     raw_tokens(text).iter().map(|t| stem(t)).collect()
 }
 
@@ -391,10 +526,25 @@ pub fn query_terms(prompt: &str) -> Vec<(String, f32)> {
     map
 }
 
+/// Each word of a prompt with its translations, stemmed: one group per word,
+/// so two synonyms of one word never count as two matches.
+pub(crate) fn prompt_word_groups(prompt: &str) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for tok in raw_tokens(prompt).into_iter().take(48) {
+        let mut group = vec![stem(&tok)];
+        group.extend(glossary_expand(&tok).into_iter().flatten().map(|w| stem(w)));
+        group.dedup();
+        if !out.contains(&group) {
+            out.push(group);
+        }
+    }
+    out
+}
+
 /// Turkish prompt check for prefix terms: the shared detector, or Turkish
 /// letters without German/French ones (short prompts rarely carry enough
 /// Turkish function words for the detector).
-fn looks_turkish(prompt: &str) -> bool {
+pub(crate) fn looks_turkish(prompt: &str) -> bool {
     if crate::util::is_turkish_text(prompt) {
         return true;
     }
@@ -658,6 +808,26 @@ mod tests {
     fn chit_chat_has_no_terms() {
         assert!(query_terms("merhaba nasılsın").is_empty());
         assert!(query_terms("thanks, looks good").is_empty());
+    }
+
+    #[test]
+    fn search_variants_join_inflections_and_both_languages() {
+        let has = |tok: &str, turkish: bool, want: &str| {
+            let got = search_variants(tok, turkish);
+            assert!(
+                got.iter().any(|t| t == want),
+                "{tok}: {want} not in {got:?}"
+            );
+        };
+        has("caching", false, "\"cache\"");
+        has("cache", false, "\"caching\"");
+        has("retries", false, "\"retry\"");
+        has("run", false, "\"running\"");
+        has("cache", false, "\"onbellek\"*");
+        has("önbelleği", true, "\"onbel\"*");
+        has("önbellekte", true, "\"cache\"");
+        has("kilitlenme", true, "\"deadlock\"");
+        assert!(search_variants("v1.2", false).is_empty());
     }
 }
 

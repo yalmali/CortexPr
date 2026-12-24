@@ -7,9 +7,13 @@
 //! against a local price table, and reports all of it as **observed billed
 //! usage**. It never writes to the host database, never calls the network, and
 //! never sums observed billed usage with Cortex's measured/potential buckets.
+//!
+//! Claude Code has no usage database; `read_claude_usage` builds the same report
+//! from its local session transcripts.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
@@ -30,10 +34,25 @@ pub struct PriceEntry {
     pub cache_read_per_million: f64,
     #[serde(default)]
     pub cache_write_per_million: f64,
+    /// Rate for cache writes kept for one hour; defaults to
+    /// `cache_write_per_million`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_per_million: Option<f64>,
+    /// Higher rates for a whole request with a long prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_prompt: Option<LongPromptRate>,
     /// Defaults to `output_per_million` when omitted (reasoning tokens are
     /// commonly billed at the output rate).
     #[serde(default)]
     pub reasoning_per_million: Option<f64>,
+}
+
+/// Requests whose prompt (cached parts included) is longer than `over_tokens`
+/// pay `multiplier` times every rate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LongPromptRate {
+    pub over_tokens: u64,
+    pub multiplier: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -82,6 +101,8 @@ impl PriceTable {
                 e.cache_read_per_million,
                 e.cache_write_per_million,
                 e.reasoning_per_million.unwrap_or(0.0),
+                e.cache_write_1h_per_million.unwrap_or(0.0),
+                e.long_prompt.as_ref().map_or(0.0, |l| l.multiplier),
             ];
             if rates.iter().any(|r| !r.is_finite() || *r < 0.0) {
                 return Err(CortexError::validation(format!(
@@ -111,11 +132,25 @@ impl PriceEntry {
         let reasoning_rate = self
             .reasoning_per_million
             .unwrap_or(self.output_per_million);
-        (tokens.input as f64 * self.input_per_million
-            + tokens.output as f64 * self.output_per_million
-            + tokens.reasoning as f64 * reasoning_rate
-            + tokens.cache_read as f64 * self.cache_read_per_million
-            + tokens.cache_write as f64 * self.cache_write_per_million)
+        let hour_rate = self
+            .cache_write_1h_per_million
+            .unwrap_or(self.cache_write_per_million);
+        let hour_writes = tokens.cache_write_1h.min(tokens.cache_write);
+        let prompt = tokens
+            .input
+            .saturating_add(tokens.cache_read)
+            .saturating_add(tokens.cache_write);
+        let multiplier = match &self.long_prompt {
+            Some(long) if prompt > long.over_tokens => long.multiplier,
+            _ => 1.0,
+        };
+        multiplier
+            * (tokens.input as f64 * self.input_per_million
+                + tokens.output as f64 * self.output_per_million
+                + tokens.reasoning as f64 * reasoning_rate
+                + tokens.cache_read as f64 * self.cache_read_per_million
+                + (tokens.cache_write - hour_writes) as f64 * self.cache_write_per_million
+                + hour_writes as f64 * hour_rate)
             / 1_000_000.0
     }
 }
@@ -128,6 +163,9 @@ pub struct TokenCounts {
     pub reasoning: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// Part of `cache_write` that is kept for one hour.
+    #[serde(default)]
+    pub cache_write_1h: u64,
 }
 
 impl TokenCounts {
@@ -145,6 +183,7 @@ impl TokenCounts {
         self.reasoning = self.reasoning.saturating_add(other.reasoning);
         self.cache_read = self.cache_read.saturating_add(other.cache_read);
         self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(other.cache_write_1h);
     }
 }
 
@@ -452,6 +491,7 @@ fn load_sessions(
                         reasoning: to_u64(tr),
                         cache_read: to_u64(tcr),
                         cache_write: to_u64(tcw),
+                        cache_write_1h: 0,
                     },
                 });
             }
@@ -537,6 +577,7 @@ fn parse_token_counts(value: &Value) -> std::result::Result<TokenCounts, ()> {
         reasoning,
         cache_read,
         cache_write,
+        cache_write_1h: 0,
     })
 }
 
@@ -1065,6 +1106,181 @@ pub(crate) fn read_opencode_totals(db_path: &Path) -> Result<UsageTotals> {
         totals.add_tokens(&record.tokens);
     })?;
     Ok(totals)
+}
+
+/// Read Claude Code session transcripts (`<config>/projects`) and build the same
+/// report. Only ids, model names, folders and token counts are kept.
+pub fn read_claude_usage(
+    projects_dir: &Path,
+    filter_project: Option<&Path>,
+    prices: &PriceTable,
+) -> Result<UsageReport> {
+    if !projects_dir.is_dir() {
+        return Err(CortexError::validation(format!(
+            "Claude Code transcripts not found: {}",
+            projects_dir.display()
+        )));
+    }
+    let mut files = Vec::new();
+    collect_transcripts(projects_dir, 0, &mut files);
+    files.sort();
+    let mut filter = filter_project.map(Filter::new);
+    let mut skips = UsageSkips::default();
+    let mut records: Vec<UsageRecord> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for file in &files {
+        scan_transcript(file, &mut filter, &mut skips, &mut records, &mut seen);
+    }
+    skips.missing_cost = records.len() as u64;
+    let mut report = build_report(
+        &records,
+        skips,
+        vec!["transcripts".to_string()],
+        &HashMap::new(),
+        prices,
+        filter_project.map(|p| p.display().to_string()),
+    );
+    report.source = "claude-code-transcripts".to_string();
+    report.note = "Token counts Claude Code wrote to its local transcripts (read-only; deleted after 30 days by default). Cost is a list-price estimate, not a bill: subscription plans are billed differently.".to_string();
+    Ok(report)
+}
+
+/// Transcript files, subagent transcripts included. Links are not followed.
+fn collect_transcripts(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() && depth < 6 {
+            collect_transcripts(&entry.path(), depth + 1, out);
+        } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "jsonl") {
+            out.push(entry.path());
+        }
+    }
+}
+
+/// Add the replies of one transcript. A reply is written once per content block
+/// and copied into resumed or forked sessions, so its id counts only once.
+fn scan_transcript(
+    file: &Path,
+    filter: &mut Option<Filter>,
+    skips: &mut UsageSkips,
+    records: &mut Vec<UsageRecord>,
+    seen: &mut HashMap<String, usize>,
+) {
+    let Ok(handle) = fs::File::open(file) else {
+        return;
+    };
+    let mut reader = BufReader::new(handle);
+    let mut line = Vec::new();
+    // The shell can move between folders; the session belongs to the first one.
+    let mut project_dir: Option<String> = None;
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
+        if !(has(b"\"usage\"") || project_dir.is_none() && has(b"\"cwd\"")) {
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+            skips.malformed_rows += 1;
+            continue;
+        };
+        if project_dir.is_none() {
+            project_dir = row.get("cwd").and_then(Value::as_str).map(str::to_string);
+        }
+        if row.get("type").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        if let Some(filter) = filter
+            && !filter.matches(project_dir.as_deref())
+        {
+            continue;
+        }
+        let message = &row["message"];
+        let model = message["model"].as_str().unwrap_or("unknown");
+        // Placeholder replies Claude Code writes itself, without a request.
+        let (Some(id), Some(usage)) = (message["id"].as_str(), message.get("usage")) else {
+            continue;
+        };
+        if model == "<synthetic>" {
+            continue;
+        }
+        let Ok(tokens) = claude_tokens(usage) else {
+            if !seen.contains_key(id) {
+                seen.insert(id.to_string(), usize::MAX);
+                skips.invalid_tokens += 1;
+            }
+            continue;
+        };
+        match seen.get(id) {
+            // Only unreadable lines of this reply so far.
+            Some(&usize::MAX) => skips.invalid_tokens -= 1,
+            Some(&at) => {
+                // Early lines of a streamed reply carry a partial output count.
+                if tokens.output > records[at].tokens.output {
+                    records[at].tokens = tokens;
+                }
+                continue;
+            }
+            None => {}
+        }
+        let mut model = clean_label(undated_model(model), "unknown");
+        if usage["speed"] == "fast" {
+            model.push_str("-fast");
+        }
+        seen.insert(id.to_string(), records.len());
+        records.push(UsageRecord {
+            message_id: id.to_string(),
+            session_id: row["sessionId"].as_str().unwrap_or("unknown").to_string(),
+            project_dir: project_dir.clone(),
+            surface: "transcripts".to_string(),
+            provider: "anthropic".to_string(),
+            model,
+            variant: None,
+            timestamp_ms: 0,
+            tokens,
+            reported_cost_usd: None,
+        });
+    }
+}
+
+fn claude_tokens(usage: &Value) -> std::result::Result<TokenCounts, ()> {
+    let get = |value: Option<&Value>| match value {
+        None | Some(Value::Null) => Ok(0),
+        Some(v) => v.as_u64().ok_or(()),
+    };
+    Ok(TokenCounts {
+        input: get(usage.get("input_tokens"))?,
+        output: get(usage.get("output_tokens"))?,
+        reasoning: 0,
+        cache_read: get(usage.get("cache_read_input_tokens"))?,
+        cache_write: get(usage.get("cache_creation_input_tokens"))?,
+        cache_write_1h: get(usage.pointer("/cache_creation/ephemeral_1h_input_tokens"))?,
+    })
+}
+
+/// `claude-haiku-4-5-20251001` is priced as `claude-haiku-4-5`.
+fn undated_model(model: &str) -> &str {
+    match model.rsplit_once('-') {
+        Some((base, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => model,
+    }
+}
+
+/// Folder Claude Code keeps its transcripts in.
+pub fn default_claude_projects_dir() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::config::home_dir().join(".claude"))
+        .join("projects")
 }
 
 /// Default OpenCode database path for this platform (read-only source).

@@ -37,6 +37,18 @@ pub fn normalize_savings_label(label: &str) -> &'static str {
     }
 }
 
+/// Bucket of one ledger row. What an agent would have read without the code
+/// index is a guess, so its rows are never measured, whatever their label.
+pub(crate) fn savings_bucket(category: &str, label: &str) -> &'static str {
+    match category {
+        "code_search" | "code_read" => LABEL_POTENTIAL,
+        _ => normalize_savings_label(label),
+    }
+}
+
+/// Most a host returns for one file read; a larger file is read in parts.
+pub(crate) const MAX_FILE_READ_TOKENS: usize = 25_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SavingsBucket {
@@ -127,7 +139,7 @@ fn empty_bucket(label: &str) -> SavingsBucket {
 fn counterfactual_for(category: &str) -> &'static str {
     match category {
         "context_pack" => "selected_items_full_content",
-        "code_search" => "full_matched_files",
+        "code_search" => "matched_definitions",
         "code_read" => "full_file",
         "skill_route" => "full_skill_bodies",
         "remember_batch" => "per_item_calls",
@@ -178,7 +190,7 @@ impl Store {
         if category.is_empty() {
             return Ok(());
         }
-        let label = normalize_savings_label(label);
+        let label = savings_bucket(&category, label);
         let count = |n| {
             i64::try_from(n).map_err(|_| {
                 crate::error::CortexError::validation("token count exceeds storage range")
@@ -253,7 +265,7 @@ impl Store {
         let mut merged: BTreeMap<(String, &'static str), SavingsCategory> = BTreeMap::new();
         for r in rows {
             let row = r?;
-            let label = normalize_savings_label(&row.label);
+            let label = savings_bucket(&row.category, &row.label);
             let entry = merged
                 .entry((row.category.clone(), label))
                 .or_insert_with(|| SavingsCategory {
@@ -455,14 +467,24 @@ mod tests {
             )
             .unwrap();
         let s = store.savings_summary(&p.id, 10).unwrap();
-        assert_eq!(s.events, 4);
-        // Signed accounting reconciles: baseline 3000 - used 1100 = 1900 saved
-        // (negative event -100 included), minus overhead 100 = 1800 net.
-        assert_eq!(s.baseline_tokens, 3000);
-        assert_eq!(s.used_tokens, 1100);
-        assert_eq!(s.saved_tokens, 1900);
+        assert_eq!(s.events, 3);
+        // Signed accounting reconciles: baseline 2400 - used 1000 = 1400 saved
+        // (negative event -100 included), minus overhead 100 = 1300 net.
+        assert_eq!(s.baseline_tokens, 2400);
+        assert_eq!(s.used_tokens, 1000);
+        assert_eq!(s.saved_tokens, 1400);
         assert_eq!(s.overhead_tokens, 100);
-        assert_eq!(s.net_saved_tokens, 1800);
+        assert_eq!(s.net_saved_tokens, 1300);
+        // What the code index spares is a guess, whatever label the row has.
+        store
+            .conn
+            .execute(
+                "UPDATE savings_events SET label = 'measured-in-process' WHERE category = 'code_search'",
+                [],
+            )
+            .unwrap();
+        let s = store.savings_summary(&p.id, 10).unwrap();
+        assert_eq!((s.measured.events, s.potential.events), (3, 1));
         let cp = s
             .by_category
             .iter()
@@ -480,7 +502,7 @@ mod tests {
         store
             .record_savings(Some(&p.id), "context_pack", 100, 10, "off")
             .unwrap();
-        assert_eq!(store.savings_summary(&p.id, 10).unwrap().events, 4);
+        assert_eq!(store.savings_summary(&p.id, 10).unwrap().events, 3);
     }
 
     #[test]

@@ -10,6 +10,23 @@ cd "$ROOT"
 if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
 QUICK="${1:-}"
 
+# A missing or failing scanner must never look like a clean result.
+if ! command -v rg >/dev/null 2>&1; then
+  echo "ERROR: ripgrep (rg) is required for the source scans; install it first" >&2
+  exit 1
+fi
+# scan <error message> <rg args...>: rg exits 0 on a match, 1 on none, 2 on error.
+scan() {
+  local message="$1" code=0
+  shift
+  rg "$@" || code=$?
+  case "$code" in
+    0) echo "ERROR: $message" >&2; exit 1 ;;
+    1) ;;
+    *) echo "ERROR: scan could not run (rg exit $code): $message" >&2; exit 1 ;;
+  esac
+}
+
 section() { printf '\n== %s ==\n' "$1"; }
 
 if [ "$QUICK" != "quick" ]; then
@@ -28,14 +45,8 @@ cargo test -p cortex-core --test security
 fi
 
 section "5/8 frontend dangerous-sink scan"
-if rg -n "dangerouslySetInnerHTML|innerHTML\s*=|eval\(|new Function\(|document\.write\(|window\.open\(" apps/desktop/src --glob '!mock.ts'; then
-  echo "ERROR: dangerous frontend sink found" >&2
-  exit 1
-fi
-if rg -n "javascript:" apps/desktop/src --glob '!mock.ts'; then
-  echo "ERROR: javascript: URL usage found" >&2
-  exit 1
-fi
+scan "dangerous frontend sink found" -n "dangerouslySetInnerHTML|innerHTML\s*=|eval\(|new Function\(|document\.write\(|window\.open\(" apps/desktop/src --glob '!mock.ts'
+scan "javascript: URL usage found" -n "javascript:" apps/desktop/src --glob '!mock.ts'
 echo "no dangerous frontend sinks"
 
 section "6/8 Tauri CSP + capability allowlist"
@@ -82,17 +93,11 @@ print(f"CSP strict (style-src inline only); capabilities = core:default + exactl
 PY
 # Ensure no shell/fs/http Tauri plugins are linked. (desktop_gate.rs is exempt:
 # it *lists* the forbidden names as negative assertions; it has no dependencies.)
-if rg -n "tauri-plugin-(shell|fs|http|process)|@tauri-apps/plugin-(shell|fs|http|process)" crates apps/desktop/package.json apps/desktop/src --glob '!crates/core/tests/desktop_gate.rs'; then
-  echo "ERROR: unexpected Tauri plugin dependency" >&2
-  exit 1
-fi
+scan "unexpected Tauri plugin dependency" -n "tauri-plugin-(shell|fs|http|process)|@tauri-apps/plugin-(shell|fs|http|process)" crates apps/desktop/package.json apps/desktop/src --glob '!crates/core/tests/desktop_gate.rs'
 
 section "7/8 tracked-file secret scan (excludes intentional redaction/test fixtures)"
-if rg -nI "(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|-----BEGIN [A-Z ]*PRIVATE KEY-----)" . \
-  -g '!crates/core/src/redact.rs' -g '!**/tests/**' -g '!apps/desktop/src/mock.ts' -g '!docs/**' -g '!*.md' -g '!target/**' -g '!**/node_modules/**' -g '!**/dist/**'; then
-  echo "ERROR: secret-like token found in source" >&2
-  exit 1
-fi
+scan "secret-like token found in source" -nI "(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|-----BEGIN [A-Z ]*PRIVATE KEY-----)" . \
+  -g '!crates/core/src/redact.rs' -g '!**/tests/**' -g '!apps/desktop/src/mock.ts' -g '!docs/**' -g '!*.md' -g '!target/**' -g '!**/node_modules/**' -g '!**/dist/**'
 echo "no secret-like tokens outside intentional fixtures"
 
 section "8/8 zizmor workflow audit (optional, never a false pass)"

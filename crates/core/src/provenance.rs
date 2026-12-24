@@ -12,10 +12,12 @@
 //! This is a structural check only: it never fetches URLs and it does not claim
 //! the content is true. Tiered results stay honest about that limit.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -130,7 +132,10 @@ pub fn extract_inline_refs(text: &str) -> Vec<String> {
 /// Resolve a relative path beneath `root`, refusing absolute paths, `..` and
 /// any symlink component (directories included) so reads stay inside the
 /// workspace. Only a regular final file is accepted.
-fn confined_file(root: &str, reference: &str) -> Option<(std::path::PathBuf, fs::Metadata)> {
+pub(crate) fn confined_file(
+    root: &str,
+    reference: &str,
+) -> Option<(std::path::PathBuf, fs::Metadata)> {
     if reference.is_empty()
         || reference.contains('\0')
         || reference.contains(':')
@@ -391,16 +396,163 @@ pub fn file_fingerprint(root_path: Option<&str>, file_path: &str) -> Option<Stri
     ))
 }
 
-fn stored_metadata(stored: &str) -> Option<(u64, u128, &str)> {
-    let mut parts = stored.splitn(4, ':');
-    let version = parts.next()?;
-    if version != "v1" {
-        return None;
+/// Most definitions one memory is bound to.
+const MAX_ANCHORS: usize = 8;
+
+/// Fingerprint for a memory linked to `file_path`. When its text names
+/// definitions of that file (`` `login` ``, `login()`, `Session::login`), the
+/// fingerprint also records a hash of each named definition, so an edit
+/// elsewhere in the file does not make the memory stale:
+///
+/// `v2:<len>:<mtime>:<file hash>:<symbol hash>@<name>|<symbol hash>@<name>`
+///
+/// A memory that names none keeps the plain file fingerprint.
+pub fn memory_fingerprint(root_path: Option<&str>, file_path: &str, text: &str) -> Option<String> {
+    let plain = file_fingerprint(root_path, file_path)?;
+    let names = named_identifiers(text);
+    if names.is_empty() {
+        return Some(plain);
     }
+    let state = fingerprint_path(root_path, file_path)
+        .and_then(|(path, meta)| file_state(&path, &meta, file_path, true))
+        // The definitions must come from the bytes just fingerprinted.
+        .filter(|state| plain.ends_with(&state.hash));
+    let Some(symbols) = state.and_then(|state| state.symbols) else {
+        return Some(plain);
+    };
+    let anchors: Vec<String> = names
+        .iter()
+        .filter_map(|name| Some(format!("{}@{name}", symbols.get(name)?)))
+        .take(MAX_ANCHORS)
+        .collect();
+    if anchors.is_empty() {
+        return Some(plain);
+    }
+    let base = plain.strip_prefix("v1:")?;
+    Some(format!("v2:{base}:{}", anchors.join("|")))
+}
+
+/// Hash per definition name. Overloads count together, and a type covers its
+/// methods, which in Rust live outside its body.
+fn symbol_hashes(rel_path: &str, text: &str) -> HashMap<String, String> {
+    let mut bodies: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, parent, body) in crate::code_index::symbol_bodies(rel_path, text) {
+        if let Some(parent) = parent.filter(|p| *p != name) {
+            bodies.entry(parent).or_default().push(body.clone());
+        }
+        bodies.entry(name).or_default().push(body);
+    }
+    bodies
+        .into_iter()
+        .map(|(name, all)| {
+            let hash = full_hash(all.join("\0").as_bytes())[..32].to_string();
+            (name, hash)
+        })
+        .collect()
+}
+
+/// Current hashes of a linked file.
+#[derive(Clone)]
+struct FileState {
+    len: u64,
+    mtime: u128,
+    hash: String,
+    symbols: Option<Rc<HashMap<String, String>>>,
+}
+
+/// Files whose hashes one thread keeps.
+const MAX_FILE_STATES: usize = 64;
+
+thread_local! {
+    /// Many memories link the same file, and every read checks each of them.
+    static FILE_STATES: RefCell<HashMap<PathBuf, FileState>> = RefCell::new(HashMap::new());
+}
+
+fn file_state(path: &Path, meta: &fs::Metadata, rel: &str, symbols: bool) -> Option<FileState> {
+    let (len, mtime) = (meta.len(), mtime_ns(meta));
+    let known = FILE_STATES.with_borrow(|states| states.get(path).cloned());
+    if let Some(known) = known
+        && (known.len, known.mtime) == (len, mtime)
+        && (known.symbols.is_some() || !symbols)
+        && !recent_windows_timestamp(mtime)
+    {
+        return Some(known);
+    }
+    let bytes = fs::read(path).ok()?;
+    let state = FileState {
+        len,
+        mtime,
+        hash: full_hash(&bytes),
+        symbols: symbols.then(|| {
+            let text = std::str::from_utf8(&bytes).unwrap_or_default();
+            Rc::new(symbol_hashes(rel, text))
+        }),
+    };
+    FILE_STATES.with_borrow_mut(|states| {
+        if states.len() >= MAX_FILE_STATES {
+            states.clear();
+        }
+        states.insert(path.to_path_buf(), state.clone());
+    });
+    Some(state)
+}
+
+/// Identifiers a text clearly means as code: inline code, `name()` calls and
+/// snake_case or camelCase words. Plain words never count, because "login"
+/// in a sentence is not a claim about a function called `login`.
+fn named_identifiers(text: &str) -> BTreeSet<String> {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut names = BTreeSet::new();
+    for (idx, part) in text.split('`').enumerate() {
+        let inline_code = idx % 2 == 1 && !part.contains('\n');
+        let mut rest = part;
+        while let Some(start) = rest.find(is_ident) {
+            let word_on = &rest[start..];
+            let end = word_on.find(|c| !is_ident(c)).unwrap_or(word_on.len());
+            let (word, after) = word_on.split_at(end);
+            let mixed_case = word.chars().skip(1).any(char::is_uppercase)
+                && word.chars().any(char::is_lowercase);
+            let code_like = inline_code
+                || after.starts_with("()")
+                || word.trim_matches('_').contains('_')
+                || mixed_case;
+            if code_like && word.chars().count() >= 2 && word.len() <= MAX_REF_CHARS {
+                names.insert(word.to_string());
+            }
+            rest = after;
+        }
+    }
+    names
+}
+
+struct StoredFingerprint<'a> {
+    len: u64,
+    mtime: u128,
+    hash: &'a str,
+    /// (symbol hash, name); empty for a whole-file fingerprint.
+    anchors: Vec<(&'a str, &'a str)>,
+}
+
+fn parse_stored(stored: &str) -> Option<StoredFingerprint<'_>> {
+    let mut parts = stored.splitn(5, ':');
+    let version = parts.next()?;
     let len = parts.next()?.parse::<u64>().ok()?;
     let mtime = parts.next()?.parse::<u128>().ok()?;
     let hash = parts.next()?;
-    Some((len, mtime, hash))
+    let anchors = match (version, parts.next()) {
+        ("v1", None) => Vec::new(),
+        ("v2", Some(list)) => list
+            .split('|')
+            .map(|item| item.split_once('@'))
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    Some(StoredFingerprint {
+        len,
+        mtime,
+        hash,
+        anchors,
+    })
 }
 
 /// On Windows, writes within the filesystem timestamp tick (NTFS ~15 ms;
@@ -419,20 +571,34 @@ fn recent_windows_timestamp(mtime: u128) -> bool {
 /// file can no longer be fingerprinted). Nodes without a stored fingerprint are
 /// never reported stale. Unchanged size+mtime avoids re-reading the file; when
 /// metadata differs the content hash is compared so a pure touch is not stale.
+/// A fingerprint bound to definitions is stale only when one of them changed,
+/// was renamed or is gone.
 pub fn file_changed(root_path: Option<&str>, file_path: &str, stored: &str) -> bool {
     let Some((path, meta)) = fingerprint_path(root_path, file_path) else {
         return true;
     };
-    if let Some((len, mtime, stored_hash)) = stored_metadata(stored) {
-        if meta.len() == len && mtime_ns(&meta) == mtime && !recent_windows_timestamp(mtime) {
-            return false;
-        }
-        let Ok(bytes) = fs::read(&path) else {
-            return true;
-        };
-        return full_hash(&bytes) != stored_hash;
+    let Some(stored) = parse_stored(stored) else {
+        return true;
+    };
+    if meta.len() == stored.len
+        && mtime_ns(&meta) == stored.mtime
+        && !recent_windows_timestamp(stored.mtime)
+    {
+        return false;
     }
-    true
+    let Some(state) = file_state(&path, &meta, file_path, !stored.anchors.is_empty()) else {
+        return true;
+    };
+    if state.hash == stored.hash {
+        return false;
+    }
+    let Some(symbols) = state.symbols.filter(|_| !stored.anchors.is_empty()) else {
+        return true;
+    };
+    stored
+        .anchors
+        .iter()
+        .any(|(hash, name)| symbols.get(*name).map(String::as_str) != Some(*hash))
 }
 
 #[cfg(test)]
@@ -488,6 +654,62 @@ mod tests {
         assert!(
             file_changed(Some(&root), "rapid.rs", &fp),
             "same-size same-tick rewrite must be detected as changed"
+        );
+    }
+
+    #[test]
+    fn memory_naming_a_function_goes_stale_only_when_that_function_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let write = |text: &str| fs::write(dir.path().join("a.rs"), text).unwrap();
+        let original = "fn login() {\n    check();\n}\n\nfn other() {}\n";
+        write(original);
+        let stale = |fp: &str| file_changed(Some(&root), "a.rs", fp);
+        let bound = |text| memory_fingerprint(Some(&root), "a.rs", text).unwrap();
+        let named = bound("`login` must call check() first.");
+        let plain = bound("The login flow lives here.");
+        assert!(named.starts_with("v2:"), "{named}");
+        assert!(plain.starts_with("v1:"), "{plain}");
+        assert!(!stale(&named) && !stale(&plain));
+
+        // Another function changes and the named one moves down.
+        write("// header\nfn other() { new_code(); }\n\nfn login() {\n    check();\n}\n");
+        assert!(!stale(&named), "an unrelated edit is not staleness");
+        assert!(stale(&plain));
+
+        write(&original.replace("check();", "skip_check();"));
+        assert!(stale(&named), "the named function changed");
+        write(&original.replace("fn login", "fn sign_in"));
+        assert!(stale(&named), "the named function was renamed");
+        fs::remove_file(dir.path().join("a.rs")).unwrap();
+        assert!(stale(&named), "the file is gone");
+        assert!(file_changed(Some(&root), "a.rs", "v3:unknown"));
+    }
+
+    #[test]
+    fn memory_naming_a_rust_type_follows_its_methods() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let write = |text: &str| fs::write(dir.path().join("a.rs"), text).unwrap();
+        let original =
+            "struct Session;\nimpl Session {\n    fn login(&self) { check(); }\n}\nfn other() {}\n";
+        write(original);
+        let fp = memory_fingerprint(Some(&root), "a.rs", "`Session` checks first.").unwrap();
+        write(&original.replace("other() {}", "other() { more(); }"));
+        assert!(!file_changed(Some(&root), "a.rs", &fp));
+        write(&original.replace("check()", "skip_check()"));
+        assert!(file_changed(Some(&root), "a.rs", &fp));
+    }
+
+    #[test]
+    fn only_code_like_words_name_a_definition() {
+        let names = named_identifiers(
+            "Login calls `Session::login`, retry() and parse_token; see fooBar. Plain word.",
+        );
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            ["Session", "fooBar", "login", "parse_token", "retry"]
         );
     }
 

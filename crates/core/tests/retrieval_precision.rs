@@ -43,7 +43,7 @@ fn semantic_only_morphological_match_retrieves_and_enters_pack() {
         "Memoized selectors stop the inspector panel from rerendering every neuron when the selected node changes.",
     );
     let hits = store
-        .hybrid_search(&pid, "memoizing rerenders selections", None, 5)
+        .hybrid_search(&pid, "memoizers rerenderability selectorless", None, 5)
         .unwrap();
     assert!(
         hits.iter().any(|h| h.node.id == react),
@@ -57,7 +57,7 @@ fn semantic_only_morphological_match_retrieves_and_enters_pack() {
         hit.semantic
     );
     let pack = store
-        .build_context_pack(&pid, "memoizing rerenders selections", 700, &[])
+        .build_context_pack(&pid, "memoizers rerenderability selectorless", 700, &[])
         .unwrap();
     assert!(pack.text.contains(&react), "{}", pack.text);
 }

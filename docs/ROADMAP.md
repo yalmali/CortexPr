@@ -1,6 +1,66 @@
 # Roadmap
 
-This roadmap combines the v0.1 prototype and Phases 3–9 with the research findings (R01–R35, 42 Phase 6 reports, ecosystem review, independent audits). Everything in v0.1 and the Phase 3–8 sections below is implemented and tested; later items are plans, not promises.
+This roadmap combines the v0.1 prototype, Phases 3–10 and rounds R7–R19 with the research findings (R01–R35, 42 Phase 6 reports, ecosystem review, independent audits). Everything in v0.1 and the Phase 3–8 sections below is implemented and tested; later items are plans, not promises.
+
+## Next (24 Dec 2026)
+
+The current list. Sections below it are the record of earlier rounds. Counts come from the R19 section of [`MEASUREMENTS.md`](MEASUREMENTS.md). The rule since R19: a feature that works against its own purpose is a bug, for example a token-saving feature that costs tokens.
+
+**Waiting for a decision**
+
+- Turn `roll` off by default? The agent has to write the raw text again to append it, which costs more than it saves in hosts that compact by themselves. Recommended: off.
+- Measure how byte-stable the text is that Cortex adds to a session. Changing text defeats the provider's prompt cache.
+- Run a paired A/B with a real model. It costs money, and nothing else shows the effect on bills or solved tasks.
+
+**Next, in order**
+
+1. Cursor and Codex: stop binding the user-wide entry to one project. First confirm the folder in which each host starts the server.
+2. Code search: 8 of 30 held-out questions still miss the right file in the top 8.
+3. Skill router: 4 of 18 held-out prompts miss.
+4. `cortex undo`: `dd of=`, deletes through `python -c`, `npm run clean`, `make clean`, `ln -sf`, `patch`, `git apply`.
+5. Command undo for OpenCode, whose plugin deliberately starts no shell.
+6. Checks behind a pipe (`cargo clippy | tail`) record nothing when they fail. They never record a pass.
+7. Unrelated questions: 2 of 8 still return a memory.
+8. A command that deletes old checkpoints with their blobs.
+9. Small waste: `code plan` prints a full 64-character hash; `hygiene` flags example keys in documentation.
+10. Unmaintained Rust crates and the `glib` and `tao` advisories, together with a Tauri update.
+
+**Not tested:** a paid model, a live OpenCode session, R17–R19 on Windows, and the compiled desktop app of R19. The extension hub, backup, the OpenCode and Pi plugins, search in old messages and worktree memory passed their tests but were not measured against their purpose.
+
+**Later**
+
+| Idea | Why it waits |
+|---|---|
+| Installer | Needed just before other people use Cortex. |
+| Claude plugin directory | Binaries are reviewed by hand, and the name Cortex clashes with other projects. |
+| Database map | The evidence is one very small experiment without better accuracy. |
+| Architecture rules | The user would have to write the rules. |
+| Error log and server output | Easier now that hooks read command output. |
+| Learning from the user's corrections | High risk of learning the wrong lesson. |
+| Memory export and import, also into the repository for cloud and CI sessions | No common format; plain JSON or Markdown is enough. |
+| Links from an answer to the memory in the desktop app (`cortex://memory/<id>`) | Convenience only. |
+| Fixed 200–300 character card per file, built from its comments, exports and imports | Would be a first level before reading code; not measured. |
+| Optional SCIP index for exact references | Needs an external indexer per language. |
+
+**Not planned:** graph-first answers or blocking grep (two independent tests showed more tokens), an external graph database, TOON or TRON output (less accurate), forcing more tests, an own browser driver, MCP Apps while Claude Code does not support them, tracking which lines an AI wrote, detectors that stop a session.
+
+## Shipped — R19 (working tree, no schema/MCP tool/Tauri command change; 24 Dec 2026)
+
+Every feature was measured against its own purpose, and the tests were checked by breaking the code on purpose: 9 of 16 defects went unnoticed at first. Tool answers now reach Claude Code as text, its entry follows the opened project, the ledger no longer counts guesses as measured, code search finds more, and notes repeat less. Bounded reads and wider redaction closed two security weaknesses. See the changelog.
+
+## Shipped — R18 (working tree, no schema/MCP tool/Tauri command change; 24 Dec 2026)
+
+Undo for destructive shell commands, verification that reads the real output, a budget of five notes per agent, edit notes, code names from prompts in any language, question kinds, evidence and staleness flags on code answers, a fuller session brief, plain summaries, memory lint and protection of human edits, launch checks, guides from npm packages, skill self-test and the Pi extension. See the changelog.
+
+**Deliberately different from the proposals:** the project map groups by folder instead of clustering; reasons in comments become memories only through review; Rust imports are left to the compiler; package guides cover npm only and stay out of the global skill registry; releasing memory when idle was not needed (peak 27 MB measured).
+
+**Why:** files deleted by a shell command could not be brought back, a claimed test pass was recorded without evidence, and agents rewrote code that already existed. What stayed open is under Next.
+
+## Shipped — R17 (working tree, no schema/tool/command change; 24 Dec 2026)
+
+Fixes and improvements from the review of R16: complete rollback of ignored and large files, closed `.git` writes, preview tokens for agent configuration, function-level memory anchors, shared memory across git worktrees, PreCompact recovery text and resume cost warning, `cortex usage --claude`, MCP 2026-07-28 next to older revisions, cross-crate Rust links in the Brain Map, glossary-expanded search. Details: [`CHANGELOG.md`](../CHANGELOG.md).
+
+**Why:** the review found a rollback that lost files and memories that stayed trusted after their code changed. Still open besides the list under Next: a live host check of MCP 2026-07-28.
 
 ## Shipped — R7–R16 (Phases 8–10 + local agent workbench + Brain Map code layer and Code Atlas, schema v16; 22 Dec 2026)
 
@@ -10,7 +70,7 @@ This roadmap combines the v0.1 prototype and Phases 3–9 with the research find
 
 **Shipped in R7 (`r7-windows`, schema v11, on top of R6):** multilingual token estimator (`chars/4-tr-script@v3`), embedding v2 (`cortex-hash-v2` + maintenance re-embed), skill router (`skill_route.rs`, BM25F, Turkish→English glossary, shortlist + usage learning schema v11, `evals/skill_routing.jsonl`), Claude Code hooks (`hook install/user-prompt-submit/session-start/post-tool-use`), Windows hardening (Job Object process-tree timeout, hidden consoles, handle identity checks, verbatim paths, `windows-latest` CI), rollback safety (dry-run default, only files created after the checkpoint removed, root/home refusal), same-tick code re-hash, Turkish contraction fix, batched MCP `search`/`code` calls, `skills.suggest` on by default. Clean-room/philosophy constraints unchanged: local-first, zero telemetry/egress, no LLM in core, SQLite single source, no new network/analytics dependency.
 
-**Shipped in R11–R13 (working tree on top of `b4876ed`, schema v16):** local agent workbench — query-aware/fence-aware snippets, hardened hook file writes, evidence trail + contradiction visibility, MCP `outputSchema`/`structuredContent`/structured errors, `code action=plan`; `task start|finish`, policy flags (`policy.write_globs`, `policy.rollback_dry_run`, `policy.require_preview`) with preview tokens, `settings action=status|doctor`, Claude Code/Cursor/Codex `integrate --apply/--revoke`, 24-task agent-loop eval harness; guarded `workspace` tool (`tree|grep|apply`, preview default, one atomic checkpoint, `workspace_ops` journal), digest pins for review/evidence (`unpinned`/`stale`), eval coverage ledger + paired cluster bootstrap (roster hashes pinned), and the trigram side-index experiment (v16). 14 compact MCP tools; default catalog 12,911 B / 3,228 tokens. New tests: `r12_mcp_flow`, `r12_flow`, `r13_flow`, `r13_workspace_mcp`, `workspace_tool`, `evidence_pins`, `policy`, `task_flow`, `change_plan`, `integrations_apply`, `agent_loop_eval`, `eval_coverage`, `hook_safety`, `trigram_retrieval`; frozen eval 14/14 and heldout 0.828/0.970 remain.
+**Shipped in R11–R13 (working tree on top of `b4876ed`, schema v16):** local agent workbench — query-aware/fence-aware snippets, hardened hook file writes, evidence trail + contradiction visibility, structured MCP errors/structured errors, `code action=plan`; `task start|finish`, policy flags (`policy.write_globs`, `policy.rollback_dry_run`, `policy.require_preview`) with preview tokens, `settings action=status|doctor`, Claude Code/Cursor/Codex `integrate --apply/--revoke`, 24-task agent-loop eval harness; guarded `workspace` tool (`tree|grep|apply`, preview default, one atomic checkpoint, `workspace_ops` journal), digest pins for review/evidence (`unpinned`/`stale`), eval coverage ledger + paired cluster bootstrap (roster hashes pinned), and the trigram side-index experiment (v16). 14 compact MCP tools; default catalog 12,911 B / 3,228 tokens. New tests: `r12_mcp_flow`, `r12_flow`, `r13_flow`, `r13_workspace_mcp`, `workspace_tool`, `evidence_pins`, `policy`, `task_flow`, `change_plan`, `integrations_apply`, `agent_loop_eval`, `eval_coverage`, `hook_safety`, `trigram_retrieval`; frozen eval 14/14 and heldout 0.828/0.970 remain.
 
 ### Phase 8 — Local product analytics & one-click diagnostics export (implemented in this round, schema v12)
 
@@ -51,7 +111,7 @@ This roadmap combines the v0.1 prototype and Phases 3–9 with the research find
 
 In the synthetic `budgeted_archives_are_paged_and_bound_to_the_stream_generation` fixture, the initial render dropped from 714 to 185 estimated tokens (74%, above the 25% initial-view target). Expanding both archived blocks added 590 estimated MCP response tokens, for 775 in total before counting request overhead. This fixture measures local output size, not provider billing or cache reuse.
 
-## Now — R10 rolling recovery, Phase 10 (22 Dec 2026)
+## Record — R10 rolling recovery, Phase 10 (22 Dec 2026)
 
 **Current shipped state:** R10 (`b4876ed`, schema v14) is on `main`; R11–R13 and R15 are implemented in this working tree (schema v16). The Phase 8–10 sections above and R11–R13/R15 below are shipped. R14 items remain trigger-gated until a real host/user signal exists.
 
@@ -62,7 +122,7 @@ In the synthetic `budgeted_archives_are_paged_and_bound_to_the_stream_generation
 ### R11 — Agent contract and quick wins (`shipped`, no schema change)
 
 - Query-aware, block/fence-aware snippets for search excerpts and context-pack items; keep ranking and rendered budgets unchanged.
-- MCP success contract: `outputSchema`/`structuredContent` where host cost permits, parameter descriptions, `title`, `openWorldHint:false`, safe `idempotentHint`, structured errors (`code`, `hint`, `allowed`, `retryable`), and explicit truncation/pagination hints (`truncated`, omitted count, next call). Keep the compact catalog budget measured.
+- MCP success contract: parameter descriptions, `title`, `openWorldHint:false`, safe `idempotentHint`, structured errors (`code`, `hint`, `allowed`, `retryable`), and explicit truncation/pagination hints (`truncated`, omitted count, next call). Keep the compact catalog budget measured.
 - `code action=plan`: one read-only call returns callers/importers, heuristic test candidates, related decisions/dead ends, file sha and staleness; label lexical edges and heuristic tests honestly.
 - Hook hardening: use private atomic writes, symlink refusal, locking and unique backups in `cortex hook install`; share repo-safe git flags in `hooks::git`.
 - Evidence trail and contradiction visibility: show approved trusted contradictions/mixed evidence without changing node status; pending/rejected evidence stays hidden and secret-tagged evidence is not exposed.
@@ -102,14 +162,14 @@ In the synthetic `budgeted_archives_are_paged_and_bound_to_the_stream_generation
 
 - `verify action=run`: human-defined allowlisted checks only, no shell, `checks.enabled=false` by default, bounded/redacted output, timeout/process-tree handling, existing rollback semantics; clearly not a sandbox.
 - `search scope=journal|all`/rolling archive FTS after long-session need is measured; include `workspace_ops` to avoid a second migration.
-- Optional loopback HTTP daemon and `resource_link`/recall handles only if external clients or large outputs require them; MCP 2026-07-28 dual-stack only when a host actually negotiates it (no partial migration). Tool search is not added while the catalog stays compact (currently 14 tools).
+- Optional loopback HTTP daemon and `resource_link`/recall handles only if external clients or large outputs require them. Tool search is not added while the catalog stays compact (currently 14 tools).
 - Raw tool-output capture/PostToolUse replacement remains trigger-gated: it conflicts with the dropped-v3 Squeeze/artifact-spill boundary and needs real host token/accuracy evidence. Do not reopen it without a new decision record.
 
 **Explicit non-goals for R11–R15:** arbitrary shell/exec, auto-approve hooks, LLM/network calls in core, raw logs into the memory graph, BUSL/RTK engine code, Open Recursion governance machinery, and savings claims without host-reported or billed evidence.
 
 **Next:** edge-text FTS, code health/named undo, decision timeline using the accessible list, TTL task KV, hash-chained ledger mirror, one-way Markdown/JSON export and prediction calibration. Phase 6 P2 remains trigger-gated. Pilot and release evidence remains separate: real host sessions, cross-platform native smoke, user testing, packaging/signing and brand.
 
-## Next — Phase 6 Plan v4 (19 Dec 2026)
+## Record — Phase 6 Plan v4 (19 Dec 2026)
 
 **Authoritative plan:** [`docs/PHASE6-PLAN.md`](PHASE6-PLAN.md) v4 — evidence-based revision after the independent adversarial review of v3 and follow-up checks. Phase 6 v4 supersedes the overlapping items in the “v0.2 (next)” list below where they conflict.
 
@@ -171,7 +231,7 @@ Implemented on top of v0.1 (`cortex/` working tree, not yet committed/tagged/rel
 
 ## v0.2 — Depth, speed and trust hardening (deferred; Phase 6 v4 first)
 
-> Phase 6 Plan v4 is the current next step. This list is the longer-term backlog; several items (encrypted export, signed updater, SBOM/reproducible builds, full host adapters, packaging) are P2/gated in v4 and should not start before the P0/P1 trust fixes.
+> The current list is under Next at the top. This list is the longer-term backlog; several items (encrypted export, signed updater, SBOM/reproducible builds, full host adapters, packaging) are P2/gated in v4 and should not start before the P0/P1 trust fixes.
 
 **Security & robustness (P0 from audit)**
 - Address every Critical/High finding from the independent security audit; add regression tests/property tests for path/manifest/JSONC logic.

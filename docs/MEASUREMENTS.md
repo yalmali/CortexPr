@@ -313,3 +313,19 @@ Reproduce: `bash scripts/perf.sh --sizes 1000,5000,25000 --runs 9 --code-files 2
 - **Mock preview (Playwright):** Code overview/focus/ego/Both screenshots inspected at 1366×768, 1280×720, 1024×768 and 800×700 for label/chip/crumb clearance against the measured legend, Inspector, dock, hint and header rectangles (no overlap; with the Inspector open at ≤900 px the search box yields the header lane and tabs/crumbs stay on one line). Inspector-open search box narrows to 220 px on desktop.
 - **Review queue concurrency:** `concurrent_same_review_decision_has_one_winner_and_one_event` failed once in 80–100 runs before the fix (two approvals both returned Ok and two `approved` events could be appended because the pre-checks and the UPDATE guard read inconsistent snapshots). After `BEGIN IMMEDIATE` + in-transaction validation: 400/400 repeated runs pass.
 - **Tests:** full workspace **406 passed / 0 failed / 1 ignored**; `code_graph` **10/10**; Playwright **21/21** (isolated run: `gui.spec.ts` 11 + `atlas.spec.ts` 10 including narrow viewports and brain-envelope containment); `tsc --noEmit`, `node scripts/check-commands.mjs` (67 commands), `npm run build`; EN/TR key parity **865/865**; plugin `node --test` 12/12; `docs_truth` 10/10.
+
+## R19 features against their purpose (24 Dec 2026, Linux container, release build)
+
+Agent-side answers were observed in Claude Code 2.1.358 with a scripted fake model. No paid model was used, so nothing here shows an effect on solved tasks or on a bill.
+
+| Feature | Before (R18) | After (R19) |
+|---|---|---|
+| Code search, 15 known questions: right file in the top 8 / tokens for all | 5 / 4,073 | 10 / 4,100 |
+| Code search, 30 held-out questions: top 8 / top 3 | 12 / 9 | 22 / 18 |
+| Grep with patterns written knowing the answer, same 15 questions | 15 / 9,919 | same |
+| "Measured" savings claimed for 19 calls | about 1,071,000 tokens | 0 for code search and reads (now `potential`) |
+| Co-change note, 545 real edits | on 37% of edits, 37% right | only strong pairs, about 58% right, once per agent |
+| Hook after an edit, p50 (flask / this repository) | 52 / 30 ms | 43 / 26 ms |
+| Prompt hook, p50 | 17–20 ms | about 21 ms |
+
+Unchanged and measured for the first time: memory search top 1 16/24 and top 5 19/24, with a memory returned for 2 of 8 unrelated questions; skill router 41/50 with the names-only shortlist on a 559-skill catalog and 14/18 on held-out prompts; undo recovered 43 of 50 destructive commands (not `dd of=`, `python -c`, `npm run clean`, `make clean`, `ln -sf`, `patch`, `git apply`); MCP server start 13–14 ms, 10 MB idle, 24 MB at most; first index 0.24 s (flask), 0.74 s (ripgrep), 1.5 s (zod).

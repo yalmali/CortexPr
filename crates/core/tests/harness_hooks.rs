@@ -199,7 +199,7 @@ fn session_start_brief_reminds_capture_in_empty_registered_project() {
 #[test]
 fn unknown_event_is_an_error() {
     let (_d, store) = setup();
-    assert!(run_claude_hook(&store, "pre-tool-use", &json!({})).is_err());
+    assert!(run_claude_hook(&store, "notification", &json!({})).is_err());
 }
 
 #[test]
@@ -333,4 +333,319 @@ fn session_start_git_ignores_malicious_repo_fsmonitor_command() {
         !marker.exists(),
         "malicious repo core.fsmonitor executed during SessionStart"
     );
+}
+
+fn session_start(store: &Store, cwd: &Path, extra: serde_json::Value) -> Option<serde_json::Value> {
+    let mut input = json!({"session_id": "s1", "cwd": cwd.display().to_string()});
+    input
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    run_claude_hook(store, "session-start", &input).unwrap()
+}
+
+#[test]
+fn stored_prompt_is_redacted_and_owner_only() {
+    let (d, store) = setup();
+    let secret = format!("sk-{}", "a1B2".repeat(10));
+    run_claude_hook(
+        &store,
+        "user-prompt-submit",
+        &json!({"session_id": "s1", "prompt": format!("fix the failing test, my key is {secret}")}),
+    )
+    .unwrap();
+    let dir = d.path().join("data/hooks");
+    let files: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(
+        files
+            .iter()
+            .any(|p| p.extension().is_some_and(|e| e == "prompt"))
+    );
+    for path in files {
+        assert!(
+            !fs::read_to_string(&path).unwrap().contains(&secret),
+            "{path:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{path:?}");
+        }
+    }
+}
+
+#[test]
+fn session_brief_marks_memories_whose_file_changed() {
+    let (d, store) = setup();
+    let ws = d.path().join("proj");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("auth.rs"), "fn login() {}\n").unwrap();
+    let project = store.ensure_project_at(&ws).unwrap();
+    store
+        .remember(
+            &project.id,
+            serde_json::from_value(json!({
+                "kind": "decision", "title": "Login uses cookies",
+                "content": "Session cookies only.", "filePath": "auth.rs"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let brief = || context(&session_start(&store, &ws, json!({"source": "startup"})));
+    assert!(!brief().contains("STALE"), "{}", brief());
+    fs::remove_file(ws.join("auth.rs")).unwrap();
+    assert!(brief().contains("Login uses cookies [STALE"), "{}", brief());
+}
+
+#[test]
+fn resumed_session_with_expired_cache_warns_the_user_only_when_it_costs() {
+    let (d, store) = setup();
+    let warn = |extra| {
+        session_start(&store, d.path(), extra)
+            .and_then(|v| v["systemMessage"].as_str().map(str::to_string))
+    };
+    let text = warn(json!({
+        "source": "resume", "prompt_cache_likely_expired": true,
+        "context_tokens": 142_500, "estimated_cache_write_usd": 0.888
+    }))
+    .unwrap();
+    assert!(
+        text.contains("142k tokens") && text.contains("$0.89"),
+        "{text}"
+    );
+    for quiet in [
+        json!({"source": "resume", "prompt_cache_likely_expired": false, "context_tokens": 142_500}),
+        json!({"source": "resume", "prompt_cache_likely_expired": true, "context_tokens": 9_000}),
+        json!({"source": "startup", "prompt_cache_likely_expired": true, "context_tokens": 142_500}),
+        json!({"source": "resume"}),
+    ] {
+        assert_eq!(warn(quiet.clone()), None, "{quiet}");
+    }
+}
+
+#[test]
+fn compaction_keeps_goal_changed_files_last_check_and_decisions() {
+    let (d, store) = setup();
+    let ws = d.path().join("proj");
+    fs::create_dir_all(&ws).unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&ws)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "start",
+    ]);
+    fs::write(ws.join("pay ment.rs"), "fn pay() {}\n").unwrap();
+    let project = store.ensure_project_at(&ws).unwrap();
+    store
+        .remember(
+            &project.id,
+            serde_json::from_value(json!({
+                "kind": "decision", "title": "Retry payments three times", "content": "Gateway flaps."
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    store
+        .record_verification(&project.id, None, "cargo test", None, "fail", None, None)
+        .unwrap();
+    for prompt in ["Make payment retries reliable", "Now add a test for it"] {
+        run_claude_hook(
+            &store,
+            "user-prompt-submit",
+            &json!({"session_id": "s1", "prompt": prompt}),
+        )
+        .unwrap();
+    }
+    let before = run_claude_hook(
+        &store,
+        "pre-compact",
+        &json!({"session_id": "s1", "cwd": ws.display().to_string(), "trigger": "auto"}),
+    )
+    .unwrap()
+    .unwrap();
+    let before = before.as_str().expect("plain text").to_string();
+    let after = context(&session_start(&store, &ws, json!({"source": "compact"})));
+    for text in [&before, &after] {
+        for part in [
+            "Make payment retries reliable",
+            "Now add a test for it",
+            "pay ment.rs",
+            "cargo test = fail",
+            "Retry payments three times",
+        ] {
+            assert!(text.contains(part), "missing {part:?} in:\n{text}");
+        }
+    }
+    assert!(after.len() <= cortex_core::hooks::HOOK_MAX_CHARS + 4);
+
+    // A new session does not inherit the old goal.
+    session_start(&store, &ws, json!({"source": "clear"}));
+    let fresh = context(&session_start(&store, &ws, json!({"source": "compact"})));
+    assert!(!fresh.contains("Make payment"), "{fresh}");
+}
+
+#[test]
+fn a_new_session_deletes_state_of_sessions_older_than_two_days() {
+    let (d, store) = setup();
+    let prompt = |id: &str| {
+        run_claude_hook(
+            &store,
+            "user-prompt-submit",
+            &json!({"session_id": id, "prompt": "hello there"}),
+        )
+        .unwrap();
+    };
+    prompt("old");
+    let old = d.path().join("data/hooks/old.goal");
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 3600);
+    fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    prompt("new");
+    assert!(!old.exists());
+    assert!(d.path().join("data/hooks/new.goal").exists());
+}
+
+#[test]
+fn long_decisions_do_not_push_dead_ends_out_after_compaction() {
+    let (d, store) = setup();
+    let ws = d.path().join("proj");
+    fs::create_dir_all(&ws).unwrap();
+    let project = store.ensure_project_at(&ws).unwrap();
+    let save = |kind: &str, title: String| {
+        let input = json!({"kind": kind, "title": title, "content": title});
+        store
+            .remember(&project.id, serde_json::from_value(input).unwrap())
+            .unwrap();
+    };
+    for i in 0..3 {
+        save("dead_end", format!("DEAD{i} {}", "word ".repeat(20)));
+    }
+    for i in 0..5 {
+        save("decision", format!("D{i} {}", "word ".repeat(20)));
+    }
+    for prompt in ["first ", "latest "] {
+        let input = json!({"session_id": "s1", "prompt": prompt.repeat(100)});
+        run_claude_hook(&store, "user-prompt-submit", &input).unwrap();
+    }
+    let brief = context(&session_start(&store, &ws, json!({"source": "compact"})));
+    assert_eq!(brief.matches("DEAD").count(), 3, "{brief}");
+    let input = json!({"session_id": "s1", "cwd": ws, "trigger": "auto"});
+    let summary = run_claude_hook(&store, "pre-compact", &input)
+        .unwrap()
+        .unwrap()
+        .to_string();
+    assert_eq!(summary.matches("DEAD").count(), 3, "{summary}");
+}
+
+#[test]
+fn a_word_in_common_is_not_enough_for_a_skill() {
+    let (_d, store) = setup();
+    for p in [
+        "add a services section to the readme",
+        "the charts folder is empty, delete it",
+        "write the release notes for this version",
+    ] {
+        let out = run_claude_hook(
+            &store,
+            "user-prompt-submit",
+            &json!({"session_id": "s1", "prompt": p}),
+        )
+        .unwrap();
+        assert!(out.is_none(), "{p}: {out:?}");
+    }
+    // One vague word may name a skill, but is no reason for its card.
+    for p in ["charts", "services"] {
+        let out = run_claude_hook(
+            &store,
+            "user-prompt-submit",
+            &json!({"session_id": "s1", "prompt": p}),
+        )
+        .unwrap();
+        assert!(!context(&out).contains("\n- "), "{p}: {out:?}");
+    }
+}
+
+#[test]
+fn the_brief_stays_small_and_repeats_nothing_the_host_already_shows() {
+    let (d, store) = setup();
+    let root = d.path().join("proj");
+    fs::create_dir_all(&root).unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{ok:?}");
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "first commit subject",
+    ]);
+    let project = store.ensure_project_at(&root).unwrap();
+    for i in 0..60 {
+        for kind in ["decision", "dead_end", "task"] {
+            store
+                .remember(
+                    &project.id,
+                    serde_json::from_value(json!({
+                        "kind": kind,
+                        "title": format!("{kind} number {i} {}", "about one long subject ".repeat(6)),
+                        "content": format!("unique {kind} {i} {}", "details of it ".repeat(40)),
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+    }
+    let brief = |extra: serde_json::Value| context(&session_start(&store, &root, extra));
+    let plain = brief(json!({}));
+    assert!(plain.contains("first commit subject"), "{plain}");
+    assert!(plain.contains("`remember`"), "{plain}");
+    // A fixed number on purpose: every session pays for it.
+    assert!(plain.chars().count() <= 2_600, "{}", plain.len());
+
+    // Claude Code shows the branch and the last commits itself, and the
+    // instruction file already says how to use Cortex.
+    fs::write(
+        root.join("CLAUDE.md"),
+        cortex_core::integrations::managed_instruction_block(),
+    )
+    .unwrap();
+    let claude = brief(json!({"hook_event_name": "SessionStart"}));
+    assert!(claude.contains("decision number"), "{claude}");
+    for repeated in ["first commit subject", "- git:", "`remember`"] {
+        assert!(!claude.contains(repeated), "{repeated}: {claude}");
+    }
 }

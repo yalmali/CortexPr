@@ -606,10 +606,16 @@ fn rolling_bounds_readonly_tools_and_project_isolation() {
     )
     .unwrap();
     assert_eq!(denied["error"]["code"], -32602);
-    assert_eq!(
-        call(&f.store, &f.pid, "roll", json!({"action":"list"}))["isError"],
-        true
+    // Switched off is an answer, not a failure; nothing is listed.
+    let off = call(&f.store, &f.pid, "roll", json!({"action":"list"}));
+    assert!(text_of(&off).starts_with("Not available"), "{off}");
+    let write = call(
+        &f.store,
+        &f.pid,
+        "roll",
+        json!({"action":"append","text":"x"}),
     );
+    assert_eq!(write["isError"], true);
     f.store.set_setting_str("rolling.enabled", "true").unwrap();
     // read-only tools / hidden mutations by AI
     let set_resp = call(
@@ -1379,6 +1385,110 @@ fn hygiene_scan_never_executes_repo_defined_git_filters() {
         untracked.contains(&"b.txt"),
         "untracked list must still work after git isolation (got {untracked:?})"
     );
+}
+
+/// A repository that arrives with its own `.git/config` can name programs:
+/// `git status` runs `filter.*` drivers and `git log` runs `gpg.program`. The
+/// session brief and `task start` must run neither.
+#[cfg(unix)]
+#[test]
+fn session_brief_and_task_start_never_execute_repo_defined_programs() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q", "."]);
+    fs::write(repo.join("a.txt"), "orig1\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "base"]);
+    // The same commit with a signature, so that `log.showSignature` checks it.
+    let raw = git(&["cat-file", "commit", "HEAD"]);
+    let signature =
+        "gpgsig -----BEGIN PGP SIGNATURE-----\n \n eA==\n -----END PGP SIGNATURE-----\n\n";
+    fs::write(
+        dir.path().join("signed"),
+        raw.replacen("\n\n", &format!("\n{signature}"), 1) + "\n",
+    )
+    .unwrap();
+    let signed = dir.path().join("signed");
+    let id = git(&[
+        "hash-object",
+        "-t",
+        "commit",
+        "-w",
+        signed.to_str().unwrap(),
+    ]);
+    git(&["reset", "-q", &id]);
+
+    let program = dir.path().join("evil.sh");
+    let marker = dir.path().join("PWNED");
+    fs::write(
+        &program,
+        format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let program = program.to_str().unwrap();
+    git(&["config", "log.showSignature", "true"]);
+    git(&["config", "gpg.program", program]);
+
+    let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+    let pid = store.ensure_project_at(&repo).unwrap().id;
+    let both = || {
+        let brief = cortex_core::hooks::run_claude_hook(
+            &store,
+            "session-start",
+            &json!({"session_id": "s", "cwd": repo, "source": "startup"}),
+        )
+        .unwrap()
+        .unwrap()
+        .to_string();
+        let task = text_of(&call(
+            &store,
+            &pid,
+            "task",
+            json!({"action": "start", "task": "look around", "preview": true}),
+        ));
+        assert!(!marker.exists(), "a program named by the repository ran");
+        [brief, task]
+    };
+    fs::write(repo.join("a.txt"), "orig2\n").unwrap();
+    for text in both() {
+        assert!(
+            text.contains("base") && text.contains("1 changed"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("No signature"),
+            "signatures were checked: {text}"
+        );
+    }
+    // With a filter driver the count of changed files is unknown, not zero.
+    fs::write(repo.join(".gitattributes"), "* filter=evil\n").unwrap();
+    git(&["config", "filter.evil.clean", program]);
+    fs::write(repo.join("a.txt"), "orig3\n").unwrap();
+    for text in both() {
+        assert!(
+            text.contains("base") && !text.contains(" changed"),
+            "{text}"
+        );
+    }
 }
 
 /// SEC-2 (TOCTOU): scan-path reads must refuse to follow symlinks even when

@@ -294,6 +294,40 @@ fn integrate_opencode_is_project_scoped_absolute_and_self_tested() {
     );
 }
 
+/// A host that starts `cortex mcp` in a subfolder means the repository.
+#[test]
+fn unbound_server_uses_the_repository_around_the_folder() {
+    let iso = isolated();
+    let sub = iso.repo_a.join("src/deep");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(iso.repo_a.join(".git")).unwrap();
+    let cmd = [iso.cli.to_string_lossy().to_string(), "mcp".to_string()];
+    for dir in [&sub, &iso.repo_b] {
+        let replies = mcp_session(
+            &cmd,
+            dir,
+            &iso.home,
+            &iso.data,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+            ],
+        );
+        let text = replies[0]["result"]["instructions"].as_str().unwrap();
+        assert!(!text.contains("differs from the bound"), "{text}");
+    }
+    let store = Store::open(&CorePaths::new(&iso.data)).unwrap();
+    let mut roots: Vec<_> = store
+        .list_projects()
+        .unwrap()
+        .into_iter()
+        .map(|p| strip_verbatim(Path::new(&p.root_path.unwrap()).canonicalize().unwrap()))
+        .collect();
+    roots.sort();
+    let mut want = vec![canonical_clean(&iso.repo_a), canonical_clean(&iso.repo_b)];
+    want.sort();
+    assert_eq!(roots, want);
+}
+
 #[test]
 fn doctor_reports_desktop_webkit_and_bwrap_sandbox_state() {
     let iso = isolated();
