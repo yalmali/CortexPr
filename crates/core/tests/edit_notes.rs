@@ -166,7 +166,10 @@ fn an_import_of_an_unknown_package_is_named() {
 #[test]
 fn python_imports_are_checked_against_modules_and_manifests() {
     let e = setup(&[
-        ("requirements.txt", "requests==2\nPyYAML>=6\n"),
+        (
+            "requirements.txt",
+            "requests==2\nPyYAML>=6\n# fastjsonx: too slow\n",
+        ),
         ("pkg/util.py", "x = 1\n"),
         ("pkg/main.py", "import os\n"),
     ]);

@@ -1,5 +1,6 @@
 //! The prompts that skills ship for their own evaluation test the router.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -66,10 +67,16 @@ fn skills_are_tested_with_their_own_prompts() {
         (3, 1, 0),
         "{report:?}"
     );
-    assert!(report.found >= 1, "{report:?}");
-    assert!(
-        report.problems.iter().any(|p| p.contains("bake a cake")),
+    assert_eq!(report.found, 2, "{report:?}");
+    assert_eq!(
+        report.problems,
+        vec!["pdf-forms: was not named first: bake a cake".to_string()],
         "{report:?}"
     );
-    assert_eq!(report.alike, [("charts".to_string(), "graphs".to_string())]);
+    let alike: BTreeSet<_> = report.alike.iter().cloned().collect();
+    let expected: BTreeSet<_> = [("charts".to_string(), "graphs".to_string())]
+        .into_iter()
+        .collect();
+    assert_eq!(report.alike.len(), expected.len(), "{report:?}");
+    assert_eq!(alike, expected);
 }

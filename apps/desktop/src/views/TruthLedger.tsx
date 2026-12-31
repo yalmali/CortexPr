@@ -9,8 +9,8 @@ import {
   Sigma,
   X,
 } from 'lucide-react';
-import { api } from '../api';
 import { DetailPanel } from '../components/DetailPanel';
+import { fetchGraph, invalidateCachedOverview, peekGraph } from '../dataCache';
 import { ReviewQueuePanel } from '../components/p3/ReviewQueuePanel';
 import {
   ConfidenceBar,
@@ -23,7 +23,7 @@ import {
 } from '../components/ui';
 import { useI18n } from '../i18n';
 import type { GraphData, GraphNode, Project } from '../types';
-import { cx, formatRelative, hexToRgba, normalizeError } from '../utils';
+import { cx, formatRelative, hexToRgba, normalizeError, onTabListKey } from '../utils';
 
 type Tab = 'all' | 'needs' | 'verified' | 'disputed';
 const LEDGER_KINDS = new Set(['fact', 'claim', 'source']);
@@ -46,15 +46,18 @@ const TABS: Array<{ id: Tab; key: 'truth.tab.all' | 'truth.tab.needs' | 'truth.t
 export function TruthLedgerView({
   project,
   refreshKey,
+  onAddMemory,
 }: {
   project: Project;
   refreshKey: number;
+  onAddMemory: () => void;
 }) {
   const { t, lang } = useI18n();
   const [graph, setGraph] = useState<GraphData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const forcedRef = useRef(0);
   const [tab, setTab] = useState<Tab>('all');
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -70,12 +73,26 @@ export function TruthLedgerView({
     }
   }, [project.id]);
 
+  // Shared (project, refreshKey) graph cache: view switches reuse the Brain
+  // Map payload; a local reload (e.g. after a review decision) forces one
+  // refetch that also refreshes the cache for every other view.
   useEffect(() => {
     const seq = ++seqRef.current;
+    const force = reloadTick !== forcedRef.current;
+    forcedRef.current = reloadTick;
+    if (!force) {
+      const cached = peekGraph(project.id, refreshKey);
+      if (cached) {
+        setGraph(cached);
+        setError(null);
+        setLoading(false);
+        setSelectedId((cur) => (cur && cached.nodes.some((n) => n.id === cur) ? cur : null));
+        return;
+      }
+    }
     setLoading(true);
     setError(null);
-    api
-      .graph(project.id)
+    fetchGraph(project.id, refreshKey, force)
       .then((res) => {
         if (seq !== seqRef.current) return;
         setGraph(res);
@@ -164,7 +181,10 @@ export function TruthLedgerView({
       <ReviewQueuePanel
         projectId={project.id}
         refreshKey={refreshKey}
-        onChanged={() => setReloadTick((n) => n + 1)}
+        onChanged={() => {
+          invalidateCachedOverview(project.id);
+          setReloadTick((n) => n + 1);
+        }}
       />
 
       <div className="truth-banner glass">
@@ -208,7 +228,7 @@ export function TruthLedgerView({
         />
       </div>
 
-      {error && !graph && (
+      {error && (
         <InlineError
           message={`${t('truth.loadError')} ${error}`}
           onRetry={() => setReloadTick((n) => n + 1)}
@@ -225,13 +245,14 @@ export function TruthLedgerView({
         <div className={cx('truth-body', selectedId && 'has-drawer')}>
           <section className="glass panel-card truth-list-card">
             <div className="truth-toolbar">
-              <div className="tabs" role="tablist" aria-label={t('truth.title')}>
+              <div className="tabs" role="tablist" aria-label={t('truth.title')} onKeyDown={onTabListKey}>
                 {TABS.map((item) => (
                   <button
                     key={item.id}
                     type="button"
                     role="tab"
                     aria-selected={tab === item.id}
+                    tabIndex={tab === item.id ? 0 : -1}
                     className={cx('tab', tab === item.id && 'is-active')}
                     onClick={() => setTab(item.id)}
                   >
@@ -257,7 +278,7 @@ export function TruthLedgerView({
                     type="button"
                     className="truth-search-clear"
                     onClick={() => setQuery('')}
-                    aria-label={t('common.close')}
+                    aria-label={t('common.clear')}
                   >
                     <X size={14} aria-hidden="true" />
                   </button>
@@ -278,7 +299,11 @@ export function TruthLedgerView({
                 icon={<Scale size={24} aria-hidden="true" />}
                 title={t('truth.emptyAllTitle')}
                 desc={t('truth.emptyAllDesc')}
-              />
+              >
+                <button type="button" className="btn btn-primary btn-sm" onClick={onAddMemory}>
+                  {t('overview.quickMemory')}
+                </button>
+              </EmptyState>
             ) : filtered.length === 0 ? (
               <EmptyState
                 icon={<Search size={22} aria-hidden="true" />}
@@ -414,14 +439,18 @@ function TruthRow({
           title={t('truth.evidenceTitle', { count: evidenceCount })}
         >
           <CheckCircle2 size={13} aria-hidden="true" />
-          {evidenceCount}
+          <span aria-hidden="true">{evidenceCount}</span>
+          <span className="sr-only">{t('truth.evidenceTitle', { count: evidenceCount })}</span>
         </span>
         <span
           className={cx('count-chip', contradictionCount > 0 ? 'tone-danger' : 'tone-muted')}
           title={t('truth.contradictionsTitle', { count: contradictionCount })}
         >
           <AlertTriangle size={13} aria-hidden="true" />
-          {contradictionCount}
+          <span aria-hidden="true">{contradictionCount}</span>
+          <span className="sr-only">
+            {t('truth.contradictionsTitle', { count: contradictionCount })}
+          </span>
         </span>
       </span>
 

@@ -160,10 +160,17 @@ test('brain map keyboard: slash focuses code search', async ({ page }) => {
 test('brain tabs: ArrowRight moves focus and activates tab', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: 'Brain Map', exact: true }).click();
-  const tab = page.getByRole('tab').first();
-  await tab.focus();
+  await page.locator('.brain-tab-add').click();
+  await page.locator('#brain-tab-menu').getByRole('menuitem').first().click();
+  const tabs = page.locator('.brain-tab-main');
+  await expect(tabs).toHaveCount(2);
+  await tabs.first().click();
+  await tabs.first().focus();
   await page.keyboard.press('ArrowRight');
-  await expect(page.getByRole('tab').first()).toBeFocused();
+  await expect(tabs.nth(1)).toBeFocused();
+  await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('Home');
+  await expect(tabs.first()).toHaveAttribute('aria-selected', 'true');
 });
 
 // UX-RESPONSIVE: primary nav remains reachable at 800px viewport.

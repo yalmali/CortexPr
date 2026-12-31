@@ -42,32 +42,36 @@ impl Store {
             };
             let gone =
                 |path: &str| root.is_some_and(|r| !std::path::Path::new(r).join(path).exists());
+            let shown = |path: &str| truncate_words(&crate::redact::sanitize_line(path).0, 120);
             match n.file_path.as_deref() {
                 Some(path) if gone(path) => add(
                     "file_gone",
                     format!(
-                        "{path} no longer exists. If the memory is obsolete: cortex forget {} --yes",
+                        "{} no longer exists. If the memory is obsolete: cortex forget {} --yes",
+                        shown(path),
                         n.id
                     ),
                 ),
-                Some(path) if Self::node_file_stale_with_root(root, n) => add(
+                Some(path) if self.node_file_stale_with_root(root, n) => add(
                     "file_changed",
                     format!(
-                        "Compare it with {path}; if it is still right, save its text again: cortex update {} --content ...",
+                        "Compare it with {}; if it is still right, save its text again: cortex update {} --content ...",
+                        shown(path),
                         n.id
                     ),
                 ),
                 _ => {}
             }
-            if n.status == "verified"
+            if NodeKind::status_requires_evidence(&n.status)
                 && n.source_url.is_none()
                 && !self.node_has_trusted_support(project_id, &n.id)?
             {
                 add(
                     "evidence_missing",
                     format!(
-                        "Its evidence was removed or changed: cortex update {} --status unverified",
-                        n.id
+                        "Its evidence was removed or changed: cortex update {} --status {}",
+                        n.id,
+                        n.kind.default_status()
                     ),
                 );
             }

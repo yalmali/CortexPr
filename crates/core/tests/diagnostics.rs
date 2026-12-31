@@ -326,6 +326,7 @@ fn write_export_creates_private_json_file() {
 #[test]
 fn mcp_initialize_tools_and_hooks_record_categorical_activity() {
     let f = fixture();
+    f.store.set_setting_str("rolling.enabled", "true").unwrap();
     let init = rpc(
         &f.store,
         &f.project_id,

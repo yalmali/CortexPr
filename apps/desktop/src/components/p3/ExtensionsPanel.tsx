@@ -12,7 +12,7 @@ import { api } from '../../api';
 import { useI18n, type TKey } from '../../i18n';
 import { useToast } from '../../toast';
 import type { ExtensionActionReport, ExtensionInfo, JsonValue } from '../../types';
-import { cx, normalizeError } from '../../utils';
+import { cx, normalizeError, userError } from '../../utils';
 import { ConfirmModal, } from '../ConfirmModal';
 import { ExternalLink as UiExternalLink, InlineError, Spinner, Switch } from '../ui';
 
@@ -64,7 +64,7 @@ export function ExtensionsPanel() {
       const text = await api.extensionInstallPlan(ext.id);
       setPlan({ id: ext.id, text });
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -91,7 +91,7 @@ export function ExtensionsPanel() {
     try {
       applyReport(await fn());
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -103,7 +103,7 @@ export function ExtensionsPanel() {
       await api.extensionSetEnabled(ext.id, next);
       await load();
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -119,7 +119,7 @@ export function ExtensionsPanel() {
       setRemoveTarget(null);
       await load();
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -149,7 +149,7 @@ export function ExtensionsPanel() {
       setAddOpen(false);
       await load();
     } catch (err) {
-      setFormError(normalizeError(err));
+      setFormError(userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -276,13 +276,13 @@ export function ExtensionsPanel() {
             {ext.mcpEntry && (
               <details className="p3-details">
                 <summary>{t('p3.ext.entry')}</summary>
-                <pre className="p3-code">{JSON.stringify(ext.mcpEntry, null, 2)}</pre>
+                <pre className="p3-code" tabIndex={0}>{JSON.stringify(ext.mcpEntry, null, 2)}</pre>
               </details>
             )}
             {plan?.id === ext.id && (
               <div className="p3-confirm p3-confirm-block" role="group" aria-live="polite">
                 <strong>{t('p3.ext.confirmInstallTitle', { name: ext.name })}</strong>
-                <pre className="p3-code">{plan.text}</pre>
+                <pre className="p3-code" tabIndex={0}>{plan.text}</pre>
                 <span>{t('p3.ext.confirmInstallHint')}</span>
                 <div className="p3-actions">
                   <button type="button" className="btn btn-primary btn-sm" disabled={extBusy} onClick={() => void confirmInstall(ext.id)}>
@@ -361,7 +361,7 @@ export function ExtensionsPanel() {
           {report.output && (
             <details className="p3-details">
               <summary>{t('p3.ext.output')}</summary>
-              <pre className="p3-code">{report.output}</pre>
+              <pre className="p3-code" tabIndex={0}>{report.output}</pre>
             </details>
           )}
         </section>

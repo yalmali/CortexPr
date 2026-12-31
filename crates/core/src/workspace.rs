@@ -15,10 +15,10 @@ use crate::checkpoint::{
     list_workspace_files_excluding, path_has_symlink, project_root, refuse_vcs_internal,
     validate_rel_path,
 };
-use crate::config::{atomic_replace, canonicalize_path};
+use crate::config::canonicalize_path;
 use crate::error::{CortexError, Result};
-use crate::ids::{full_hash, new_id};
-use crate::redact::{redact_secrets, strip_control_chars};
+use crate::ids::{file_hash, full_hash, new_id};
+use crate::redact::{redact_secrets, sanitize_line, strip_control_chars};
 use crate::settings::{glob_match, normalize_glob_pattern};
 use crate::store::Store;
 use crate::util::{collapse_ws, now_ms, path_to_slash, truncate_chars};
@@ -240,27 +240,41 @@ fn count_nul(bytes: &[u8]) -> bool {
 }
 
 /// Read a workspace source file as UTF-8 text with symlink/data-root checks.
-fn read_utf8_file(root: &Path, rel: &str, full: &Path) -> Result<(String, Vec<u8>)> {
+fn read_utf8_file(root: &Path, rel: &str, full: &Path) -> Result<(String, String)> {
     require_regular_file(root, rel, full)?;
-    let bytes = fs::read(full)?;
-    let text = String::from_utf8(bytes.clone())
+    let max = WORKSPACE_MAX_RESULT_BYTES as u64;
+    let bytes = crate::beneath::read(root, full, max)
+        .ok_or_else(|| CortexError::validation(format!("cannot read {rel}")))?;
+    if bytes.len() as u64 > max {
+        return Err(CortexError::validation(format!(
+            "{rel} is too large to edit here (max {max} bytes)"
+        )));
+    }
+    let hash = full_hash(&bytes);
+    let text = String::from_utf8(bytes)
         .map_err(|_| CortexError::validation(format!("file is not valid UTF-8: {rel}")))?;
-    Ok((text, bytes))
+    Ok((text, hash))
 }
 
-fn occurrence_lines(text: &str, needle: &str) -> Vec<(usize, usize)> {
-    let mut hits = Vec::new();
+fn occurrence_lines(text: &str, needle: &str) -> (usize, Vec<usize>) {
+    let mut lines = Vec::new();
+    let mut count = 0usize;
     let mut start = 0usize;
+    let mut line = 1usize;
     while start <= text.len() {
         let Some(pos) = text[start..].find(needle) else {
             break;
         };
         let abs = start + pos;
-        let line = text[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
-        hits.push((abs, line));
+        line += text[start..abs].bytes().filter(|&b| b == b'\n').count();
+        count += 1;
+        if lines.len() < 8 {
+            lines.push(line);
+        }
         start = abs + needle.len();
+        line += needle.bytes().filter(|&b| b == b'\n').count();
     }
-    hits
+    (count, lines)
 }
 
 #[derive(Debug, Clone)]
@@ -334,29 +348,47 @@ fn reject_extra_fields(op: &WorkspaceOp, action: &str, idx: usize) -> Result<()>
 }
 
 fn op_summary_line(op: &WorkspaceOpResult) -> String {
+    let path = sanitize_line(&op.path).0;
     match op.action.as_str() {
         "create" => format!(
             "create {} ({}, {} B)",
-            op.path,
+            path,
             op.sha_after.as_deref().map(short_sha).unwrap_or_default(),
             op.bytes_after
         ),
         "replace" => format!(
             "replace {} ({}, {} B -> {} B)",
-            op.path,
+            path,
             op.sha_after.as_deref().map(short_sha).unwrap_or_default(),
             op.bytes_before,
             op.bytes_after
         ),
         "rename" => format!(
             "rename {} -> {} ({} B)",
-            op.old_path.as_deref().unwrap_or(""),
-            op.path,
+            op.old_path
+                .as_deref()
+                .map(|p| sanitize_line(p).0)
+                .unwrap_or_default(),
+            path,
             op.bytes_after
         ),
-        "delete" => format!("delete {} ({} B)", op.path, op.bytes_before),
-        other => format!("{other} {}", op.path),
+        "delete" => format!("delete {} ({} B)", path, op.bytes_before),
+        other => format!("{other} {path}"),
     }
+}
+
+fn sanitized_ops(results: &[WorkspaceOpResult]) -> Vec<WorkspaceOpResult> {
+    results
+        .iter()
+        .map(|result| {
+            let mut result = result.clone();
+            result.path = sanitize_line(&result.path).0;
+            if let Some(old_path) = &result.old_path {
+                result.old_path = Some(sanitize_line(old_path).0);
+            }
+            result
+        })
+        .collect()
 }
 
 fn short_sha(sha: &str) -> String {
@@ -384,7 +416,8 @@ impl Store {
         ensure_safe_workspace_root(&root)?;
 
         let prefix = match opts.path.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => {
+            // `.` is the usual way to ask for the whole project.
+            Some(raw) if !matches!(raw.trim(), "" | "." | "./") => {
                 let (rel, full) = validate_abs_path(&root, &self.paths.root, raw)?;
                 let meta = fs::symlink_metadata(&full).map_err(|_| {
                     CortexError::NotFound(format!("workspace path not found: {rel}"))
@@ -434,14 +467,14 @@ impl Store {
                 .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
                 .unwrap_or(0);
             files.push(WorkspaceTreeEntry {
-                path: rel_slash,
+                path: sanitize_line(&rel_slash).0,
                 bytes,
             });
         }
 
         let mut lines: Vec<String> = files
             .iter()
-            .map(|f| format!("{} ({} B)", f.path, f.bytes))
+            .map(|f| format!("{} ({} B)", sanitize_line(&f.path).0, f.bytes))
             .collect();
         if truncated {
             lines.push(format!(
@@ -498,6 +531,8 @@ impl Store {
         let mut matches: Vec<WorkspaceGrepMatch> = Vec::new();
         let mut truncated = false;
         let mut files_scanned = 0usize;
+        // "No matches" must not hide a file nobody looked into.
+        let mut files_skipped = 0usize;
 
         'files: for path in
             list_workspace_files_excluding(&root, std::slice::from_ref(&self.paths.root))
@@ -519,16 +554,22 @@ impl Store {
                 _ => continue,
             };
             if meta.len() > max_file_bytes as u64 {
+                files_skipped += 1;
                 continue;
             }
-            let bytes = match fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(_) => continue,
+            let bytes = match crate::beneath::read(&root, &path, max_file_bytes as u64) {
+                Some(bytes) => bytes,
+                None => {
+                    files_skipped += 1;
+                    continue;
+                }
             };
             if bytes.len() > max_file_bytes || count_nul(&bytes) {
+                files_skipped += 1;
                 continue;
             }
             let Ok(text) = String::from_utf8(bytes) else {
+                files_skipped += 1;
                 continue;
             };
             files_scanned += 1;
@@ -545,7 +586,7 @@ impl Store {
                 let (redacted, _) = redact_secrets(&collapsed);
                 let preview = truncate_chars(&redacted, PREVIEW_CHARS);
                 matches.push(WorkspaceGrepMatch {
-                    path: rel_slash.clone(),
+                    path: sanitize_line(&rel_slash).0,
                     line: idx + 1,
                     preview,
                 });
@@ -554,7 +595,7 @@ impl Store {
 
         let mut lines: Vec<String> = matches
             .iter()
-            .map(|m| format!("{}:{}: {}", m.path, m.line, m.preview))
+            .map(|m| format!("{}:{}: {}", sanitize_line(&m.path).0, m.line, m.preview))
             .collect();
         if truncated {
             lines.push(format!(
@@ -566,9 +607,13 @@ impl Store {
             lines.push("(no matches)".to_string());
         }
         let text = format!(
-            "workspace grep: {} match(es) in {} scanned file(s){}",
+            "workspace grep: {} match(es) in {} scanned file(s){}{}",
             matches.len(),
             files_scanned,
+            match files_skipped {
+                0 => String::new(),
+                n => format!(", {n} skipped (too large or not text)"),
+            },
             if truncated { ", truncated" } else { "" }
         ) + "\n"
             + &lines.join("\n");
@@ -719,9 +764,13 @@ impl Store {
             let mut record = |rel: &str| {
                 let full = root.join(rel);
                 let state = match fs::symlink_metadata(&full) {
-                    Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => fs::read(&full)
-                        .map(|b| full_hash(&b))
-                        .unwrap_or_else(|_| "unreadable".to_string()),
+                    Ok(meta)
+                        if meta.is_file()
+                            && !meta.file_type().is_symlink()
+                            && !path_has_symlink(&root, &full) =>
+                    {
+                        file_hash(&full).unwrap_or_else(|_| "unreadable".to_string())
+                    }
                     Ok(_) => "other".to_string(),
                     Err(_) => "absent".to_string(),
                 };
@@ -768,26 +817,25 @@ impl Store {
                     });
                 }
                 "replace" => {
-                    let (text, bytes) = read_utf8_file(&root, &op.path, &full)
+                    let (text, sha) = read_utf8_file(&root, &op.path, &full)
                         .map_err(|e| prefix_op_error(idx, "replace", e))?;
                     let old_text = op.old_text.as_deref().unwrap_or_default();
                     let new_text = op.new_text.as_deref().unwrap_or_default();
-                    let hits = occurrence_lines(&text, old_text);
-                    if hits.len() != 1 {
-                        let line_hint = if hits.is_empty() {
+                    let (count, hit_lines) = occurrence_lines(&text, old_text);
+                    if count != 1 {
+                        let line_hint = if hit_lines.is_empty() {
                             String::new()
                         } else {
                             let mut lines: Vec<String> =
-                                hits.iter().take(8).map(|(_, l)| l.to_string()).collect();
-                            if hits.len() > 8 {
+                                hit_lines.iter().map(|l| l.to_string()).collect();
+                            if count > lines.len() {
                                 lines.push("...".to_string());
                             }
                             format!(" at lines {}", lines.join(", "))
                         };
                         return Err(CortexError::validation(format!(
-                            "op #{idx} (replace {}): old_text must occur exactly once (found {} occurrence(s){line_hint})",
-                            op.path,
-                            hits.len()
+                            "op #{idx} (replace {}): old_text must occur exactly once (found {count} occurrence(s){line_hint})",
+                            op.path
                         )));
                     }
                     let next = text.replacen(old_text, new_text, 1);
@@ -803,9 +851,9 @@ impl Store {
                         action: "replace".to_string(),
                         path: op.path.clone(),
                         old_path: None,
-                        sha_before: Some(full_hash(&bytes)),
+                        sha_before: Some(sha),
                         sha_after: Some(full_hash(&next_bytes)),
-                        bytes_before: bytes.len(),
+                        bytes_before: text.len(),
                         bytes_after: next_bytes.len(),
                     });
                     effects.push(ApplyEffect::Replace {
@@ -829,9 +877,8 @@ impl Store {
                         Err(e) if e.kind() == ErrorKind::NotFound => {}
                         Err(e) => return Err(e.into()),
                     }
-                    let bytes = fs::read(&full)?;
-                    let sha = full_hash(&bytes);
-                    let size = usize::try_from(meta.len()).unwrap_or(bytes.len());
+                    let sha = file_hash(&full)?;
+                    let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
                     results.push(WorkspaceOpResult {
                         action: "rename".to_string(),
                         path: dest_rel.clone(),
@@ -851,9 +898,8 @@ impl Store {
                 "delete" => {
                     let meta = require_regular_file(&root, &op.path, &full)
                         .map_err(|e| prefix_op_error(idx, "delete", e))?;
-                    let bytes = fs::read(&full)?;
-                    let sha = full_hash(&bytes);
-                    let size = usize::try_from(meta.len()).unwrap_or(bytes.len());
+                    let sha = file_hash(&full)?;
+                    let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
                     results.push(WorkspaceOpResult {
                         action: "delete".to_string(),
                         path: op.path.clone(),
@@ -930,7 +976,7 @@ impl Store {
                 checkpoint_id: None,
                 reindexed: false,
                 ops_applied: 0,
-                ops: results,
+                ops: sanitized_ops(&results),
             });
         }
 
@@ -974,6 +1020,17 @@ impl Store {
             })?;
         let checkpoint_id = cp.id.clone();
 
+        // Folders the operations will have to make, outermost first.
+        let mut new_dirs: Vec<PathBuf> = touched_paths
+            .iter()
+            .flat_map(|rel| Path::new(rel).ancestors().skip(1))
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| root.join(dir))
+            .filter(|dir| !dir.exists())
+            .collect();
+        new_dirs.sort();
+        new_dirs.dedup();
+
         // 8) Apply filesystem mutations with symlink checks at every step.
         for (idx, effect) in effects.iter().enumerate() {
             let outcome: Result<()> = (|| match effect {
@@ -992,24 +1049,28 @@ impl Store {
                         Err(e) if e.kind() == ErrorKind::NotFound => {}
                         Err(e) => return Err(e.into()),
                     }
-                    ensure_parent_dirs(&root, full, rel)?;
                     if path_has_symlink(&root, full) {
                         return Err(CortexError::security(format!(
                             "refusing to write through a symlink: {rel}"
                         )));
                     }
-                    atomic_replace(full, content, Some(0o644))
+                    crate::beneath::replace(&root, full, content, Some(0o644))
                 }
                 ApplyEffect::Replace { rel, full, content } => {
-                    require_regular_file(&root, rel, full)?;
-                    ensure_parent_dirs(&root, full, rel)?;
+                    let (_, now) = read_utf8_file(&root, rel, full)?;
+                    if results.get(idx).and_then(|r| r.sha_before.as_ref()) != Some(&now) {
+                        return Err(CortexError::validation(format!(
+                            "{} changed while the edit was prepared; read it again",
+                            crate::redact::sanitize_line(rel).0
+                        )));
+                    }
                     if path_has_symlink(&root, full) {
                         return Err(CortexError::security(format!(
                             "refusing to write through a symlink: {rel}"
                         )));
                     }
                     let mode = current_mode(full);
-                    atomic_replace(full, content, mode)
+                    crate::beneath::replace(&root, full, content, mode)
                 }
                 ApplyEffect::Rename {
                     old_rel,
@@ -1018,6 +1079,13 @@ impl Store {
                     new_full,
                 } => {
                     require_regular_file(&root, old_rel, old_full)?;
+                    let now = file_hash(old_full)?;
+                    if results.get(idx).and_then(|r| r.sha_before.as_ref()) != Some(&now) {
+                        return Err(CortexError::validation(format!(
+                            "{} changed while the edit was prepared; read it again",
+                            crate::redact::sanitize_line(old_rel).0
+                        )));
+                    }
                     if path_has_symlink(&root, new_full) {
                         return Err(CortexError::security(format!(
                             "refusing to rename through a symlink: {new_rel}"
@@ -1032,26 +1100,42 @@ impl Store {
                         Err(e) if e.kind() == ErrorKind::NotFound => {}
                         Err(e) => return Err(e.into()),
                     }
-                    ensure_parent_dirs(&root, new_full, new_rel)?;
                     if path_has_symlink(&root, new_full) {
                         return Err(CortexError::security(format!(
                             "refusing to rename through a symlink: {new_rel}"
                         )));
                     }
-                    fs::rename(old_full, new_full)?;
+                    if fs::symlink_metadata(new_full).is_ok() {
+                        return Err(CortexError::validation(format!(
+                            "rename destination appeared during apply: {new_rel}"
+                        )));
+                    }
+                    crate::beneath::rename(&root, old_full, new_full)?;
                     Ok(())
                 }
                 ApplyEffect::Delete { rel, full } => {
                     require_regular_file(&root, rel, full)?;
-                    fs::remove_file(full)?;
+                    let now = file_hash(full)?;
+                    if results.get(idx).and_then(|r| r.sha_before.as_ref()) != Some(&now) {
+                        return Err(CortexError::validation(format!(
+                            "{} changed while the edit was prepared; read it again",
+                            crate::redact::sanitize_line(rel).0
+                        )));
+                    }
+                    crate::beneath::remove(&root, full)?;
                     Ok(())
                 }
             })();
             if let Err(e) = outcome {
                 let action = results.get(idx).map(|r| r.action.as_str()).unwrap_or("op");
                 let path = results.get(idx).map(|r| r.path.as_str()).unwrap_or("");
-                let cause = format!("op #{} ({action} {path}): {e}", idx + 1);
-                return Err(self.fail_workspace_apply(project_id, &checkpoint_id, cause));
+                let cause = format!("op #{idx} ({action} {path}): {e}");
+                return Err(self.fail_workspace_apply(
+                    project_id,
+                    &checkpoint_id,
+                    &new_dirs,
+                    cause,
+                ));
             }
         }
 
@@ -1086,6 +1170,7 @@ impl Store {
             return Err(self.fail_workspace_apply(
                 project_id,
                 &checkpoint_id,
+                &new_dirs,
                 format!("workspace_ops journal write failed: {e}"),
             ));
         }
@@ -1123,7 +1208,7 @@ impl Store {
             checkpoint_id: Some(checkpoint_id),
             reindexed,
             ops_applied: results.len(),
-            ops: results,
+            ops: sanitized_ops(&results),
         })
     }
 
@@ -1131,9 +1216,14 @@ impl Store {
         &self,
         project_id: &str,
         checkpoint_id: &str,
+        new_dirs: &[PathBuf],
         cause: String,
     ) -> CortexError {
         let rollback = self.rollback_checkpoint(project_id, checkpoint_id, true);
+        for dir in new_dirs.iter().rev() {
+            // Only an empty folder can be removed this way.
+            let _ = fs::remove_dir(dir);
+        }
         let summary = match rollback {
             Ok(o) => format!(
                 "rollback {} (restored {}, removed {}, recovery checkpoint {})",
@@ -1159,50 +1249,4 @@ fn prefix_op_error(idx: usize, action: &str, err: CortexError) -> CortexError {
         CortexError::NotFound(msg) => CortexError::NotFound(format!("op #{idx} ({action}): {msg}")),
         other => other,
     }
-}
-
-/// Create parent directories of `full` one component at a time inside `root`,
-/// refusing symlinks and non-directory obstructions at every step.
-fn ensure_parent_dirs(root: &Path, full: &Path, rel: &str) -> Result<()> {
-    let parent = full
-        .parent()
-        .ok_or_else(|| CortexError::security(format!("invalid target path: {rel}")))?;
-    if parent == root {
-        return Ok(());
-    }
-    let rel_parent = parent
-        .strip_prefix(root)
-        .map_err(|_| CortexError::security(format!("path escapes workspace: {rel}")))?;
-    let mut cur = root.to_path_buf();
-    for comp in rel_parent.components() {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CortexError::security(format!(
-                        "refusing to traverse a symlinked parent directory: {rel}"
-                    )));
-                }
-                if !meta.is_dir() {
-                    return Err(CortexError::validation(format!(
-                        "parent path component is not a directory: {rel}"
-                    )));
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => match fs::create_dir(&cur) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    let meta = fs::symlink_metadata(&cur)?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(CortexError::security(format!(
-                            "refusing to traverse an unsafe parent directory: {rel}"
-                        )));
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            },
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
 }

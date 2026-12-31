@@ -20,8 +20,8 @@ import {
 import { api } from '../api';
 import { useI18n, type TKey } from '../i18n';
 import type { Project, SearchLite, ViewId } from '../types';
-import { cx } from '../utils';
-import { KindPill, Spinner } from './ui';
+import { cx, normalizeError } from '../utils';
+import { KindPill, Spinner, holdBackground } from './ui';
 
 interface NavItem {
   view: ViewId;
@@ -80,10 +80,11 @@ export function CommandPalette({
   onNavigate: (view: ViewId) => void;
   onOpenBrain: (nodeId: string) => void;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<SearchLite[]>([]);
   const [searching, setSearching] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -96,9 +97,11 @@ export function CommandPalette({
     setSearching(false);
     setActive(0);
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 30);
+    const release = holdBackground();
+    // At once: a key pressed before the focus moves would reach nothing.
+    inputRef.current?.focus();
     return () => {
-      window.clearTimeout(focusTimer);
+      release();
       previous?.focus?.();
     };
   }, [open]);
@@ -107,6 +110,7 @@ export function CommandPalette({
     if (!open) return;
     const q = query.trim();
     const seq = ++seqRef.current;
+    setError(null);
     if (!q || !activeProject) {
       setHits([]);
       setSearching(false);
@@ -119,8 +123,9 @@ export function CommandPalette({
         if (seq !== seqRef.current) return;
         setHits(res);
         setSearching(false);
-      } catch {
+      } catch (err) {
         if (seq !== seqRef.current) return;
+        setError(normalizeError(err));
         setHits([]);
         setSearching(false);
       }
@@ -129,11 +134,11 @@ export function CommandPalette({
   }, [query, open, activeProject]);
 
   const items = useMemo<PaletteItem[]>(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim().toLocaleLowerCase(lang);
     const nav: PaletteItem[] = NAV_ITEMS.filter((n) => {
       if (!q) return true;
       return (
-        t(n.labelKey).toLowerCase().includes(q) ||
+        t(n.labelKey).toLocaleLowerCase(lang).includes(q) ||
         n.view.toLowerCase().includes(q)
       );
     }).map((n) => ({
@@ -146,7 +151,7 @@ export function CommandPalette({
     }));
     const settingsNav: PaletteItem[] = SETTINGS_COMMANDS.filter((cmd) => {
       if (!q) return true;
-      return t(cmd.labelKey).toLowerCase().includes(q);
+      return t(cmd.labelKey).toLocaleLowerCase(lang).includes(q);
     }).map((cmd) => ({
       kind: 'nav',
       id: `settings-${cmd.tab}`,
@@ -162,7 +167,7 @@ export function CommandPalette({
       hit,
     }));
     return [...nav, ...settingsNav, ...memory];
-  }, [query, hits, t]);
+  }, [query, hits, t, lang]);
 
   // Clamp the active index whenever the list shrinks/changes.
   useEffect(() => {
@@ -270,8 +275,8 @@ export function CommandPalette({
 
         <div className="palette-list" id="palette-listbox" role="listbox">
           {navCount > 0 && (
-            <>
-              <div className="palette-group-label">{t('palette.nav')}</div>
+            <div role="group" aria-label={t('palette.nav')}>
+              <div className="palette-group-label" aria-hidden="true">{t('palette.nav')}</div>
               {items.map((item, index) => {
                 if (item.kind !== 'nav') return null;
                 const Icon = item.icon;
@@ -295,12 +300,12 @@ export function CommandPalette({
                   </button>
                 );
               })}
-            </>
+            </div>
           )}
 
           {memoryItems.length > 0 && (
-            <>
-              <div className="palette-group-label">{t('palette.memories')}</div>
+            <div role="group" aria-label={t('palette.memories')}>
+              <div className="palette-group-label" aria-hidden="true">{t('palette.memories')}</div>
               {items.map((item, index) => {
                 if (item.kind !== 'memory') return null;
                 return (
@@ -324,10 +329,15 @@ export function CommandPalette({
                   </button>
                 );
               })}
-            </>
+            </div>
           )}
 
-          {q && items.length === 0 && !searching && (
+          {error && (
+            <div className="palette-empty" role="alert">
+              {t('palette.searchFailed')} {error}
+            </div>
+          )}
+          {q && items.length === 0 && !searching && !error && (
             <div className="palette-empty">{t('palette.noResults')}</div>
           )}
           {!q && activeProject && (

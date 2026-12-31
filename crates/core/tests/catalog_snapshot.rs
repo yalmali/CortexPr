@@ -1,7 +1,9 @@
 use std::fs;
 
 use cortex_core::config::CorePaths;
-use cortex_core::mcp::{McpSession, handle_rpc_with_session, tool_catalog_hash, tool_definitions};
+use cortex_core::mcp::{
+    McpSession, call_tool, handle_rpc_with_session, tool_catalog_hash, tool_definitions,
+};
 use cortex_core::store::Store;
 use serde_json::{Value, json};
 
@@ -16,6 +18,7 @@ fn fixture() -> Fixture {
     let ws = dir.path().join("workspace");
     fs::create_dir_all(&ws).unwrap();
     let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+    store.set_setting_str("rolling.enabled", "true").unwrap();
     let p = store.ensure_project_at(&ws).unwrap();
     Fixture {
         _dir: dir,
@@ -191,4 +194,53 @@ fn catalog_hash_is_deterministic_and_all_fourteen_tools_are_snapshotted_when_ena
             "{name} rejected as unavailable in all-enabled session: {text}"
         );
     }
+}
+
+#[test]
+fn catalog_stays_within_byte_pin_and_publishes_batch_item_schemas() {
+    let f = fixture();
+    let tools = tool_definitions();
+    let payload = serde_json::to_string(&json!({ "tools": tools })).unwrap();
+    eprintln!("tools/list payload: {} bytes", payload.len());
+    assert!(
+        payload.len() <= 13_500,
+        "tools/list payload too heavy: {}",
+        payload.len()
+    );
+    for name in ["remember", "task"] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let item = &tool["inputSchema"]["properties"]["items"]["items"];
+        assert_eq!(item["type"], "object", "{name}");
+        assert_eq!(item["additionalProperties"], false, "{name}");
+        assert_eq!(item["required"], json!(["kind"]), "{name}");
+        let props = item["properties"]
+            .as_object()
+            .expect("{name} item properties");
+        assert!(props.contains_key("kind") && props.contains_key("content"));
+        // Agents mark single items as unsure; refusing the field lost the batch.
+        assert!(props.contains_key("capture"), "{name} per-item capture");
+    }
+    let search = tools.iter().find(|t| t["name"] == "search").unwrap();
+    assert_eq!(
+        search["inputSchema"]["properties"]["queries"]["items"]["type"],
+        "string"
+    );
+    let code = tools.iter().find(|t| t["name"] == "code").unwrap();
+    assert_eq!(
+        code["inputSchema"]["properties"]["queries"]["items"]["type"],
+        "string"
+    );
+    assert_eq!(
+        code["inputSchema"]["properties"]["reads"]["items"]["type"],
+        "object"
+    );
+    let bad = call_tool(
+        &f.store,
+        &f.pid,
+        "remember",
+        Some(json!({"items": [{"kind": "fact", "evidence": "x"}]})),
+    );
+    assert_eq!(bad["isError"], true, "{bad}");
+    let hint = bad["structuredContent"]["hint"].as_str().unwrap();
+    assert!(hint.contains("meta"), "truncated serde error: {hint}");
 }

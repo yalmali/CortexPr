@@ -1,3 +1,4 @@
+import type { KeyboardEvent } from 'react';
 import type { JsonValue } from './types';
 
 export function cx(...parts: Array<string | false | null | undefined>): string {
@@ -40,6 +41,13 @@ export function normalizeError(err: unknown): string {
   }
 }
 
+/** An error for the screen when no headline of its own stands next to it. */
+export function userError<K extends string>(err: unknown, t: (key: K, vars?: Record<string, string | number>) => string): string {
+  const detail = normalizeError(err);
+  const headline = errorHeadline(detail, t);
+  return headline === detail ? t('error.unknown' as K, { detail }) : headline;
+}
+
 export function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.trim().replace(/^#/, '');
   const full =
@@ -66,7 +74,61 @@ export function truncate(text: string, max: number): string {
   if (!Number.isFinite(max)) return max > 0 ? text : '';
   if (max <= 0) return '';
   if (text.length <= max) return text;
-  return `${text.slice(0, Math.max(0, Math.floor(max) - 1)).trimEnd()}…`;
+  const cut = text.slice(0, Math.max(0, Math.floor(max) - 1));
+  // Do not leave half of an emoji behind.
+  return `${cut.replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…`;
+}
+
+/** Arrow, Home and End keys on a tab list: move the focus and open that tab. */
+export function onTabListKey(event: KeyboardEvent<HTMLElement>): void {
+  const tabs = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')];
+  const at = tabs.indexOf(document.activeElement as HTMLElement);
+  const last = tabs.length - 1;
+  const next = { ArrowRight: at < last ? at + 1 : 0, ArrowLeft: at > 0 ? at - 1 : last, Home: 0, End: last }[
+    event.key
+  ];
+  if (at < 0 || next === undefined) return;
+  event.preventDefault();
+  tabs[next].focus();
+  tabs[next].click();
+}
+
+const RECENT_PATHS_KEY = 'cortex.recentPaths';
+
+export function readRecentPaths(limit = 5): string[] {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(RECENT_PATHS_KEY) ?? '[]');
+    return Array.isArray(raw)
+      ? raw.filter((x): x is string => typeof x === 'string').slice(0, limit)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function rememberRecentPath(path: string, limit = 5): string[] {
+  const next = [path, ...readRecentPaths(limit).filter((x) => x !== path)].slice(0, limit);
+  try {
+    localStorage.setItem(RECENT_PATHS_KEY, JSON.stringify(next));
+  } catch {
+    /* storage unavailable */
+  }
+  return next;
+}
+
+/** Split a code_outline response into symbol rows and its omitted-symbol count. */
+export function parseOutline(text: string): { lines: string[]; omitted: number } {
+  const trimmed = text.trim();
+  if (!trimmed) return { lines: [], omitted: 0 };
+  const lines = trimmed.split('\n');
+  if (lines.length === 1 && /^no indexed symbols\b/i.test(lines[0])) {
+    return { lines: [], omitted: 0 };
+  }
+  const last = lines[lines.length - 1].trim();
+  const match = /^…\s+(\d+)\s+more symbol\(s\)/i.exec(last);
+  if (!match) return { lines, omitted: 0 };
+  lines.pop();
+  return { lines, omitted: Number(match[1]) };
 }
 
 export function parseTags(input: string): string[] {
@@ -106,6 +168,11 @@ export function localeOf(lang: string): string {
 
 export function formatNumber(n: number, lang: string): string {
   return new Intl.NumberFormat(localeOf(lang)).format(n);
+}
+
+/** `ratio` 0.15 is "15%" in English and "%15" in Turkish. */
+export function formatPercent(ratio: number, lang: string): string {
+  return new Intl.NumberFormat(localeOf(lang), { style: 'percent', maximumFractionDigits: 0 }).format(ratio);
 }
 
 export function formatCompact(n: number, lang: string): string {
@@ -208,8 +275,8 @@ export function isEmptyMeta(value: JsonValue | null | undefined): boolean {
   return false;
 }
 
-export function greetingPart(hour: number): 'morning' | 'afternoon' | 'evening' {
-  if (hour < 5 || hour >= 22) return 'evening';
+export function greetingPart(hour: number): 'morning' | 'afternoon' | 'evening' | 'night' {
+  if (hour < 5) return 'night';
   if (hour < 12) return 'morning';
   if (hour < 18) return 'afternoon';
   return 'evening';

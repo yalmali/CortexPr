@@ -55,3 +55,18 @@ test("edits are translated", () => {
 test("a missing or slow program gives no note", async () => {
   assert.equal(await runHook("session-start", { cwd: process.cwd() }, 1000, "/nope/cortex"), null);
 });
+
+test("handlers fail open when content or an event field is missing", async () => {
+  const pi = start({ "post-tool-use": "NOTE", "user-prompt-submit": "SKILLS" });
+  const answer = await pi.fire("tool_result", {
+    toolName: "bash",
+    toolCallId: "t",
+    input: { command: "echo ok" },
+    isError: false,
+  });
+  assert.deepEqual(answer.content, [{ type: "text", text: "\nNOTE" }]);
+  assert.equal(pi.calls.at(-1)[1].tool_response.stdout, "");
+  assert.equal(await pi.fire("before_agent_start", undefined), undefined);
+  assert.equal(await pi.fire("tool_result", undefined), undefined);
+  assert.equal(await pi.fire("session_start", undefined), undefined);
+});

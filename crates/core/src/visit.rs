@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::checks::{CheckKind, classify};
 use crate::error::Result;
-use crate::redact::sanitize_untrusted;
+use crate::redact::{sanitize_line, sanitize_untrusted};
 use crate::shell::{Call, program_name};
 use crate::store::Store;
 use crate::util::{now_ms, path_to_slash};
@@ -53,14 +53,14 @@ struct Recipe {
     lock: String,
 }
 
-fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+pub(crate) fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
     fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) {
     if let Ok(body) = serde_json::to_string(value) {
         crate::hooks::write_session_state(path, &body);
     }
@@ -68,15 +68,19 @@ fn write_json<T: Serialize>(path: &Path, value: &T) {
 
 /// Changes whenever a lock file next to the command or in the root does.
 fn lock_state(root: &Path, dir: &str) -> String {
-    let mut text = Vec::new();
-    for base in [root.to_path_buf(), root.join(dir)] {
-        for name in LOCK_FILES {
-            text.extend(
-                crate::imports::read(&base.join(name))
-                    .unwrap_or_default()
-                    .into_bytes(),
-            );
-        }
+    let read = |base: &Path| -> Vec<u8> {
+        LOCK_FILES
+            .iter()
+            .filter_map(|name| crate::imports::read(&base.join(name)))
+            .flat_map(String::into_bytes)
+            .collect()
+    };
+    let mut text = read(root);
+    if dir.is_empty() {
+        // Read once, hashed twice: known recipes keep their hash.
+        text.extend_from_within(..);
+    } else {
+        text.extend(read(&root.join(dir)));
     }
     crate::ids::full_hash(&text)
 }
@@ -107,7 +111,7 @@ fn repeatable(calls: &[Call]) -> Option<(CheckKind, String)> {
 }
 
 impl Store {
-    fn project_note(&self, folder: &str, project_id: &str) -> PathBuf {
+    pub(crate) fn project_note(&self, folder: &str, project_id: &str) -> PathBuf {
         self.paths()
             .root
             .join(folder)
@@ -152,6 +156,7 @@ impl Store {
     fn command_lines(&self, project_id: &str, root: &Path) -> String {
         let known: Vec<Recipe> = read_json(&self.project_note("recipes", project_id));
         let mut out = String::new();
+        let mut locks: HashMap<&str, String> = HashMap::new();
         for recipe in known.iter().rev().take(5) {
             let kind = match recipe.kind {
                 CheckKind::Install => "install",
@@ -162,14 +167,17 @@ impl Store {
             };
             let dir = match recipe.dir.as_str() {
                 "" => String::new(),
-                dir => format!(" in {}", sanitize_untrusted(dir).0),
+                dir => format!(" in {}", sanitize_line(dir).0),
             };
-            let stale = if lock_state(root, &recipe.dir) == recipe.lock {
+            let lock = locks
+                .entry(&recipe.dir)
+                .or_insert_with(|| lock_state(root, &recipe.dir));
+            let stale = if *lock == recipe.lock {
                 ""
             } else {
                 " (a lock file changed since; dependencies may need installing)"
             };
-            let command = sanitize_untrusted(&recipe.command).0;
+            let command = sanitize_line(&recipe.command).0;
             out.push_str(&format!("  - {kind} `{command}`{dir}{stale}\n"));
         }
         if out.is_empty() {
@@ -192,7 +200,7 @@ impl Store {
         }
         let path = self.project_note("visits", project_id);
         let mut visit: Visit = read_json(&path);
-        let away = now_ms() - visit.at;
+        let away = (now_ms() - visit.at).max(0);
         let head = crate::hooks::git(root, &["rev-parse", "HEAD"]).unwrap_or_default();
         if !visit.head.is_empty()
             && !head.is_empty()
@@ -313,7 +321,7 @@ impl Store {
                  SELECT name, MIN(file_path) AS file_path FROM code_symbols
                  WHERE project_id = ?1 GROUP BY name HAVING COUNT(*) = 1)
              SELECT used.name, defined.file_path FROM used JOIN defined USING (name)
-             ORDER BY used.n DESC, used.name LIMIT 60",
+             ORDER BY used.n DESC, used.name LIMIT 300",
         )?;
         // `push` or `path` are mostly calls into libraries.
         let own = |name: &str| !crate::api::COMMON_CALL_NAMES.contains(&name);
@@ -355,18 +363,18 @@ pub(crate) fn changes_between(root: &Path, old: &str, new: &str) -> Option<Strin
         ],
     )?;
     let files: Vec<&str> = raw.split('\0').filter(|f| !f.is_empty()).collect();
-    let show = |commit: &str, file: &str| {
-        crate::hooks::git(
-            root,
-            &["show", "--no-textconv", &format!("{commit}:./{file}")],
-        )
-        .unwrap_or_default()
-    };
+    let compared = &files[..files.len().min(MAX_COMPARED_FILES)];
+    let objects: Vec<String> = [old, new]
+        .iter()
+        .flat_map(|commit| compared.iter().map(move |f| format!("{commit}:./{f}")))
+        .collect();
+    let mut before = crate::hooks::git_texts(root, &objects);
+    let after = before.split_off(compared.len());
     let (added, changed, removed) = changed_definitions(
-        files
+        compared
             .iter()
-            .take(MAX_COMPARED_FILES)
-            .map(|f| (f.to_string(), show(old, f), show(new, f))),
+            .zip(before.into_iter().zip(after))
+            .map(|(f, (old, new))| (f.to_string(), old, new)),
     );
     let plural = if commits == "1" { "" } else { "s" };
     let mut out = format!("{commits} commit{plural}, {} file(s)\n", files.len());

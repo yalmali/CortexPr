@@ -1,9 +1,16 @@
-import type { CodeGraphEdge, CodeGraphFile } from './types';
+import type { CodeGraphEdge, CodeGraphFile, Region } from './types';
+import {
+  HRA_ANCHOR_EROSION,
+  HRA_ENVELOPE,
+  clampToHra,
+  isInsideHra,
+  worldAnchorFor,
+} from './brain/world';
 
 /** Directory-grouped code atlas layout. Pure, deterministic and finite: the same
  *  index always produces the same map, and every loop is bounded. Code nodes live
- *  inside the same 3D brain volume as memory neurons; the offsets keep the safe
- *  canvas area between the left navigator and the right Inspector clear. */
+ *  in the ONE HRA brain volume (brain/world.ts) together with memory neurons —
+ *  same envelope, same camera, no external rings. */
 
 type Vec3 = [number, number, number];
 
@@ -33,6 +40,8 @@ export interface ModuleLink {
   target: string;
   calls: number;
   imports: number;
+  /** Functions of the strongest file links in it. */
+  names: string[];
 }
 
 /** Most folder groups the overview can label without the names colliding. */
@@ -229,10 +238,14 @@ export function moduleLinks(
     const source = moduleOf.get(edge.source);
     const target = moduleOf.get(edge.target);
     if (!source || !target || source === target) continue;
-    const key = `${source}\n${target}`;
-    const row = agg.get(key) ?? { source, target, calls: 0, imports: 0 };
+    const key = JSON.stringify([source, target]);
+    const row = agg.get(key) ?? { source, target, calls: 0, imports: 0, names: [] };
     row.calls += edge.calls;
     row.imports += edge.imports;
+    // The edges come strongest first.
+    for (const name of edge.names) {
+      if (row.names.length < 3 && !row.names.includes(name)) row.names.push(name);
+    }
     agg.set(key, row);
   }
   return [...agg.values()].sort(
@@ -348,101 +361,116 @@ function indexLinks(
   return [...rows.values()].map(([a, b, w]) => [a, b, Math.log1p(w) / scale]);
 }
 
-/** Inscribed brain volume: every Code-layer point stays inside this ellipsoid.
- *  Its convex-hull support sits ≈0.04 world units inside the procedural brain
- *  cloud silhouette (≈15 px at the home camera), leaving room for neuron halos
- *  so modules, files and ego neighbours never drift outside the brain. */
-export const BRAIN_ENVELOPE = {
-  center: [0, 0.17, -0.02] as Vec3,
-  radii: [0.72, 0.5, 0.8] as Vec3,
-};
+/** The ONE brain volume every layer shares: the HRA atlas normalization
+ *  (brain/world.ts) — x ±0.72, y [-0.72, 0.64], z ±0.86, as an ellipsoid
+ *  centered at [0, -0.04, 0]. Kept as an alias for existing imports/tests. */
+export const BRAIN_ENVELOPE = HRA_ENVELOPE;
 
-/** True when `point` lies inside (or on) the Code-layer brain envelope. */
+/** True when `point` lies inside (or on) the HRA brain hull. */
 export function insideBrainEnvelope(point: Vec3, tolerance = 1e-4): boolean {
-  const { center, radii } = BRAIN_ENVELOPE;
-  const r = Math.hypot(
-    (point[0] - center[0]) / radii[0],
-    (point[1] - center[1]) / radii[1],
-    (point[2] - center[2]) / radii[2],
-  );
-  return Number.isFinite(r) && r <= 1 + tolerance;
+  return isInsideHra(point, tolerance);
 }
 
-/** Scale a point radially into the brain envelope without changing its angle. */
+/** Scale a point radially into the HRA hull without changing its angle. */
 function clampToBrain(point: Vec3): Vec3 {
-  const { center, radii } = BRAIN_ENVELOPE;
-  const x = point[0] - center[0];
-  const y = point[1] - center[1];
-  const z = point[2] - center[2];
-  const r = Math.hypot(x / radii[0], y / radii[1], z / radii[2]);
-  if (r > 1) {
-    point[0] = center[0] + x / r;
-    point[1] = center[1] + y / r;
-    point[2] = center[2] + z / r;
-  }
-  return point;
+  return clampToHra(point);
 }
 
-/** Code layer overview: folders as a 3D cloud, with linked folders closer. */
+/** Relaxation radii for module anchors: the HRA radii eroded by the anchor
+ *  margin, so a relaxed module dot and its whole satellite ring stay inside
+ *  the hull. */
+const ANCHOR_RADII: Vec3 = [
+  HRA_ENVELOPE.radii[0] * HRA_ANCHOR_EROSION,
+  HRA_ENVELOPE.radii[1] * HRA_ANCHOR_EROSION,
+  HRA_ENVELOPE.radii[2] * HRA_ANCHOR_EROSION,
+];
+
+/** Code layer overview: every folder at its canonical HRA atlas anchor
+ *  (deterministic per module key — the same dot in Both), relaxed so linked
+ *  folders drift closer without ever leaving the eroded hull. */
 export function moduleOverviewLayout(
   modules: readonly CodeModule[],
   links: readonly ModuleLink[],
 ): Map<string, Vec3> {
   const n = modules.length;
-  if (n === 1) return new Map([[modules[0].key, [0.14, 0.13, 0.04] as Vec3]]);
-  const radii = BRAIN_ENVELOPE.radii;
-  const center = BRAIN_ENVELOPE.center;
-  const points = modules.map((_, i): Vec3 => {
-    const [sx, sy, sz] = goldenSphere(i, n);
-    const depth = 0.72 + 0.28 * radialJitter(i);
-    return [sx * radii[0] * depth, sy * radii[1] * depth, sz * radii[2] * depth];
+  if (n === 1) {
+    return new Map([[modules[0].key, worldAnchorFor(`module:${modules[0].key}`)]]);
+  }
+  const center = HRA_ENVELOPE.center;
+  const points = modules.map((m): Vec3 => {
+    const anchor = worldAnchorFor(`module:${m.key}`);
+    return [anchor[0] - center[0], anchor[1] - center[1], anchor[2] - center[2]];
   });
-  relax(points, indexLinks(modules.map((m) => m.key), links), { radii, gap: [0.36, 0.2] });
+  relax(points, indexLinks(modules.map((m) => m.key), links), {
+    radii: ANCHOR_RADII,
+    gap: [0.36, 0.2],
+  });
   return new Map(
     modules.map((m, i) => {
-      const p: Vec3 = [center[0] + points[i][0], center[1] + points[i][1], center[2] + points[i][2]];
-      clampToBrain(p);
-      return [m.key, p];
+      const p: Vec3 = [
+        center[0] + points[i][0],
+        center[1] + points[i][1],
+        center[2] + points[i][2],
+      ];
+      return [m.key, clampToBrain(p)];
     }),
   );
 }
 
-/** Both layer: code modules orbit the memory brain on a tilted 3D ring. */
-export function bothModulePosition(index: number, count: number): Vec3 {
-  const n = Math.max(1, count);
-  if (n === 1) return [0.26, -0.78, 0.28];
-  const angle = -Math.PI / 2 + (index * Math.PI * 2) / n;
-  const tilt = 0.68;
-  const ry = 0.88;
-  return [
-    0.27 + Math.cos(angle) * 0.86,
-    -0.12 + Math.sin(angle) * ry * Math.cos(tilt),
-    0.1 + Math.sin(angle) * ry * Math.sin(tilt),
-  ];
+/** Both layer: a module dot sits at its canonical HRA atlas anchor — the same
+ *  coordinates the Code overview shows (BrainMap feeds Both from
+ *  moduleOverviewLayout so shared items never move between layers). */
+export function bothModulePosition(id: string, region: Region | null = null): Vec3 {
+  return worldAnchorFor(id, region);
 }
 
-/** Files of one folder group distributed in a 3D lobe, linked files closer. */
+/** How deep a folder's file-lobe anchor sits (normalized): 0.6 + a 0.26 lobe
+ *  stays inside the hull on every axis (y: 0.6·0.68 + 0.208 < 0.68). */
+const FILE_LOBE_ANCHOR_EROSION = 0.6;
+const FILE_LOBE_MAX = 0.26;
+
+/** Files of one folder group as a 3D lobe around the module's own HRA anchor,
+ *  linked files closer. Passing the module's overview anchor keeps the lobe
+ *  where the folder dot lives, so opening a folder never teleports the eye. */
 export function moduleFilesLayout(
   files: readonly CodeGraphFile[],
   edges: readonly CodeGraphEdge[] = [],
+  anchor?: Vec3,
 ): Map<string, Vec3> {
   const n = files.length;
   if (n === 0) return new Map();
-  if (n === 1) return new Map([[files[0].id, [0.14, 0.13, 0.06] as Vec3]]);
-  const radii = BRAIN_ENVELOPE.radii;
-  const center = BRAIN_ENVELOPE.center;
+  const center = HRA_ENVELOPE.center;
+  const base: Vec3 = anchor
+    ? clampToHra([anchor[0], anchor[1], anchor[2]], FILE_LOBE_ANCHOR_EROSION)
+    : [center[0] + 0.14, center[1] + 0.17, center[2] + 0.06];
+  if (n === 1) return new Map([[files[0].id, base]]);
+  const lobe = Math.min(FILE_LOBE_MAX, 0.09 + 0.032 * Math.sqrt(n));
+  const radii: Vec3 = [lobe, lobe * 0.8, lobe * 0.9];
   const points = files.map((_, i): Vec3 => {
     const [sx, sy, sz] = goldenSphere(i, n);
     const depth = 0.68 + 0.32 * radialJitter(i);
     return [sx * radii[0] * depth, sy * radii[1] * depth, sz * radii[2] * depth];
   });
   const gap: [number, number] = n <= 40 ? [0.2, 0.13] : [0.1, 0.08];
-  relax(points, indexLinks(files.map((f) => f.id), edges), { radii, gap });
+  relax(points, indexLinks(files.map((f) => f.id), edges), {
+    radii,
+    gap,
+    constrain: (p) => {
+      const global: Vec3 = [base[0] + p[0], base[1] + p[1], base[2] + p[2]];
+      clampToBrain(global);
+      p[0] = global[0] - base[0];
+      p[1] = global[1] - base[1];
+      p[2] = global[2] - base[2];
+    },
+  });
   return new Map(
     files.map((f, i) => {
-      const p: Vec3 = [center[0] + points[i][0], center[1] + points[i][1], center[2] + points[i][2]];
-      clampToBrain(p);
-      return [f.id, p];
+      const p: Vec3 = [
+        base[0] + points[i][0],
+        base[1] + points[i][1],
+        base[2] + points[i][2],
+      ];
+      return [f.id, clampToBrain(p)];
     }),
   );
 }

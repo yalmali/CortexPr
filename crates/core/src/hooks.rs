@@ -69,7 +69,15 @@ pub fn format_skill_cards(hits: &[RouteHit]) -> String {
 pub fn format_skill_shortlist(hits: &[RouteHit], after_cards: bool) -> String {
     let names: Vec<String> = hits
         .iter()
-        .map(|h| crate::redact::sanitize_untrusted(&h.skill.name).0)
+        .map(|h| {
+            let name = crate::redact::sanitize_line(&h.skill.name).0;
+            if h.skill.managed {
+                // The host cannot load a skill that only Cortex holds.
+                format!("{name} (Cortex MCP `skill` action=load id={})", h.skill.id)
+            } else {
+                name
+            }
+        })
         .collect();
     if after_cards {
         format!("Also possibly relevant: {}.\n", names.join(", "))
@@ -82,11 +90,11 @@ pub fn format_skill_shortlist(hits: &[RouteHit], after_cards: bool) -> String {
 }
 
 /// Write a per-session state file: owner-only, never through a symlink.
-pub(crate) fn write_session_state(path: &Path, body: &str) {
+pub(crate) fn write_session_state(path: &Path, body: &str) -> bool {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let _ = crate::config::atomic_replace(path, body.as_bytes(), Some(0o600));
+    crate::config::atomic_replace(path, body.as_bytes(), Some(0o600)).is_ok()
 }
 
 /// What the user asked for in this session: the first request and the latest
@@ -160,14 +168,36 @@ fn prune_session_state(dir: &Path) {
     }
 }
 
-/// Context for a prompt: routed skill cards, minus skills already suggested
-/// in this session. `None` means print nothing.
-pub fn user_prompt_context(
-    store: &Store,
-    prompt: &str,
-    session_id: Option<&str>,
-) -> Result<Option<String>> {
-    Ok(user_prompt_context_labeled(store, prompt, session_id)?.0)
+/// Blocks a host puts into a prompt by itself. They are not the user's words.
+const HOST_BLOCKS: [&str; 6] = [
+    "task-notification",
+    "system-reminder",
+    "ci-monitor-event",
+    "side-sessions-event",
+    "local-command-stdout",
+    "local-command-caveat",
+];
+
+/// The part of a prompt the user wrote: without the blocks the host put in
+/// front of it, and empty for an automated notification.
+pub(crate) fn user_words(prompt: &str) -> &str {
+    let mut rest = prompt.trim();
+    if rest.starts_with("[SYSTEM NOTIFICATION - NOT USER INPUT]") {
+        return "";
+    }
+    while let Some(tag) = HOST_BLOCKS.iter().find(|tag| {
+        rest.strip_prefix('<')
+            .and_then(|r| r.strip_prefix(**tag))
+            .is_some_and(|r| r.starts_with(['>', ' ']))
+    }) {
+        let close = format!("</{tag}>");
+        // A block that was cut off has no words of the user after it.
+        let Some(end) = rest.find(&close) else {
+            return "";
+        };
+        rest = rest[end + close.len()..].trim_start();
+    }
+    rest
 }
 
 fn user_prompt_context_labeled(
@@ -262,8 +292,8 @@ fn code_names_note(store: &Store, input: &Value, prompt: &str) -> Result<Option<
     let list: Vec<String> = names
         .iter()
         .map(|n| {
-            let (name, _) = crate::redact::sanitize_untrusted(&n.name);
-            let (path, _) = crate::redact::sanitize_untrusted(&n.file_path);
+            let (name, _) = crate::redact::sanitize_line(&n.name);
+            let (path, _) = crate::redact::sanitize_line(&n.file_path);
             format!("`{name}` ({path}:{})", n.line)
         })
         .collect();
@@ -334,6 +364,11 @@ pub(crate) fn empty_git_hooks_path() -> PathBuf {
 }
 
 pub(crate) fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let out = git_bytes(root, args)?;
+    Some(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+fn git_bytes(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let hooks_path = empty_git_hooks_path();
     let mut cmd = crate::hygiene::git_command(root, &hooks_path);
     cmd.args(args);
@@ -341,7 +376,59 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Some(out.stdout)
+}
+
+/// The texts of many `commit:./path` objects from one git process; one that
+/// does not exist gives an empty text.
+pub(crate) fn git_texts(root: &Path, objects: &[String]) -> Vec<String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    let mut out = vec![String::new(); objects.len()];
+    // The names go to git one per line.
+    let asked: Vec<usize> = (0..objects.len())
+        .filter(|i| !objects[*i].contains('\n'))
+        .collect();
+    let lines: String = asked.iter().map(|i| format!("{}\n", objects[*i])).collect();
+    let spawned = crate::hygiene::git_command(root, &empty_git_hooks_path())
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return out;
+    };
+    if let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) {
+        // Git answers while it still reads, so a second thread asks.
+        let writer = std::thread::spawn(move || stdin.write_all(lines.as_bytes()));
+        let mut stdout = BufReader::new(stdout);
+        for i in asked {
+            let mut head = Vec::new();
+            if !stdout.read_until(b'\n', &mut head).is_ok_and(|n| n > 0) {
+                break;
+            }
+            let head = String::from_utf8_lossy(&head);
+            // `<id> blob <size>`; `<name> missing` has no text after it.
+            let mut words = head.trim_end().rsplitn(3, ' ');
+            let (size, kind) = (words.next().map(str::parse::<u64>), words.next());
+            let (Some(Ok(size)), Some("blob" | "tree" | "commit" | "tag")) = (size, kind) else {
+                continue;
+            };
+            let mut text = Vec::new();
+            if (&mut stdout).take(size + 1).read_to_end(&mut text).is_err() {
+                break;
+            }
+            text.pop();
+            if kind == Some("blob") {
+                out[i] = String::from_utf8_lossy(&text).into_owned();
+            }
+        }
+        drop(stdout);
+        let _ = writer.join();
+    }
+    let _ = child.wait();
+    out
 }
 
 /// Find the registered Cortex project that contains `cwd` (deepest root wins).
@@ -396,24 +483,35 @@ pub fn session_start_context(store: &Store, cwd: &Path) -> Result<Option<String>
 pub(crate) fn changed_files(cwd: &Path) -> Option<Vec<String>> {
     // `-z` keeps odd names unquoted; a rename is followed by its old path.
     let args = crate::hygiene::git_status_args(cwd, &empty_git_hooks_path())?;
-    let raw = git(cwd, &args)?;
+    let raw = git_bytes(cwd, &args)?;
+    // Git names the files from the top of the repository.
+    let below = cwd
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .and_then(|top| cwd.strip_prefix(top).ok())
+        .map(crate::util::path_to_slash)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| format!("{dir}/"))
+        .unwrap_or_default();
     let mut out = Vec::new();
-    let mut fields = raw.split('\0');
+    let mut fields = raw.split(|b| *b == 0);
     while let Some(field) = fields.next() {
-        // `git()` trims, so the first field may have lost its leading space.
-        let Some((status, path)) = field.trim_start().split_once(' ') else {
+        // Two status bytes, one space, then the path (which may have spaces).
+        if field.len() < 4 || field[2] != b' ' {
             continue;
-        };
-        if status.starts_with(['R', 'C']) {
+        }
+        if field[..2].iter().any(|s| matches!(s, b'R' | b'C')) {
             fields.next();
         }
-        out.push(path.trim_start().to_string());
+        let path = String::from_utf8_lossy(&field[3..]);
+        out.extend(path.strip_prefix(&below).map(str::to_string));
     }
     Some(out)
 }
 
 /// Branch with the number of changed files, when that is known.
 pub(crate) fn branch_line(branch: &str, changed: Option<usize>) -> String {
+    let branch = crate::redact::sanitize_line(branch).0;
     match changed {
         Some(n) => format!("branch {branch}, {n} changed file(s)"),
         None => format!("branch {branch}"),
@@ -424,7 +522,7 @@ fn changed_files_line(files: &[String], max: usize) -> String {
     let mut names: Vec<String> = files
         .iter()
         .take(max)
-        .map(|f| crate::redact::sanitize_untrusted(f).0)
+        .map(|f| crate::redact::sanitize_line(f).0)
         .collect();
     if files.len() > max {
         names.push(format!("+{} more", files.len() - max));
@@ -433,7 +531,7 @@ fn changed_files_line(files: &[String], max: usize) -> String {
 }
 
 fn goal_lines(goal: &SessionGoal) -> String {
-    let clean = |text: &str| crate::redact::sanitize_untrusted(text).0;
+    let clean = |text: &str| crate::redact::sanitize_line(text).0;
     let mut out = format!("- goal of this session: {}\n", clean(&goal.first));
     if goal.latest != goal.first {
         out.push_str(&format!("- latest request: {}\n", clean(&goal.latest)));
@@ -450,7 +548,7 @@ fn last_check_line(store: &Store, project_id: &str) -> Result<Option<String>> {
     if minutes > 24 * 60 {
         return Ok(None);
     }
-    let name = crate::redact::sanitize_untrusted(&check.name).0;
+    let name = crate::redact::sanitize_line(&check.name).0;
     Ok(Some(format!(
         "- last recorded check: {} = {}, {minutes} min ago\n",
         truncate_words(&name, 110),
@@ -472,6 +570,7 @@ const MEMORY_SECTIONS: [(NodeKind, &str, usize); 3] = [
 /// Titles of current memories of one kind. A memory whose file changed since
 /// it was written is marked, so it is checked instead of trusted.
 fn memory_section(
+    store: &Store,
     nodes: &[crate::model::Node],
     root: Option<&str>,
     kind: NodeKind,
@@ -493,8 +592,8 @@ fn memory_section(
         if out.is_empty() {
             out.push_str(&format!("- {label}:\n"));
         }
-        let (t, _) = crate::redact::sanitize_untrusted(&n.title);
-        let stale = if Store::node_file_stale_with_root(root, n) {
+        let (t, _) = crate::redact::sanitize_line(&n.title);
+        let stale = if store.node_file_stale_with_root(root, n) {
             " [STALE: its file changed or is gone; verify first]"
         } else {
             ""
@@ -512,10 +611,11 @@ fn fit_lines(text: &str, max: usize) -> String {
     for line in text.lines() {
         let need = line.chars().count() + 1;
         if need > room {
-            if room > 40 {
-                let indent = &line[..line.len() - line.trim_start().len()];
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let left = room.saturating_sub(indent.chars().count() + 1);
+            if left > 30 {
                 out.push_str(indent);
-                out.push_str(&truncate_words(line, room - indent.len() - 1));
+                out.push_str(&truncate_words(line, left));
                 out.push('\n');
             }
             break;
@@ -549,10 +649,10 @@ fn pre_compact_text(
     if let Some(project) = project_for_dir(store, cwd)? {
         store.note_compacted(&project.id, input);
         check = last_check_line(store, &project.id)?.unwrap_or_default();
-        let nodes = store.with_shared_memory(&project.id, |id| store.recent_nodes(id, 60))?;
+        let nodes = store.with_shared_memory(&project.id, |id| store.brief_nodes(id))?;
         let root = project.root_path.as_deref();
         for (kind, label, max) in MEMORY_SECTIONS {
-            memory.push_str(&memory_section(&nodes, root, kind, label, max));
+            memory.push_str(&memory_section(store, &nodes, root, kind, label, max));
         }
         if let Ok(root) = crate::checkpoint::project_root(&project) {
             let (changed, read) = crate::transcript::touched_files(input, &root);
@@ -646,17 +746,20 @@ fn session_start_context_labeled(
         if !host_shows_git {
             let log = git(cwd, &["log", "-3", "--format=%h %s"]).unwrap_or_default();
             for l in log.lines() {
-                out.push_str(&format!("  - {}\n", truncate_words(l, 100)));
+                let l = crate::redact::sanitize_line(l).0;
+                out.push_str(&format!("  - {}\n", truncate_words(&l, 100)));
             }
         }
     }
     if let Some(project) = project {
+        out.push_str(&store.everywhere_lines()?);
+        out.push_str(&store.allowed_checks_line(&project.id)?);
         if goal.is_some()
             && let Some(line) = last_check_line(store, &project.id)?
         {
             out.push_str(&line);
         }
-        let nodes = store.with_shared_memory(&project.id, |id| store.recent_nodes(id, 60))?;
+        let nodes = store.with_shared_memory(&project.id, |id| store.brief_nodes(id))?;
         let root = project.root_path.as_deref();
         if let Ok(root) = crate::checkpoint::project_root(&project) {
             about = store.project_lines(&project.id, &root, new_session)?;
@@ -671,14 +774,14 @@ fn session_start_context_labeled(
             out.push_str("- Record durable findings with Cortex MCP `remember` as you work (capture != belief; secrets redacted); finish with `task` action=finish.\n");
         }
         for (kind, label, max) in MEMORY_SECTIONS {
-            out.push_str(&memory_section(&nodes, root, kind, label, max));
+            out.push_str(&memory_section(store, &nodes, root, kind, label, max));
         }
         if !told {
             out.push_str("- Search more with Cortex MCP `search` / `context_pack` instead of re-reading files.\n");
         }
         useful = true;
     }
-    let skills = store.list_skills(true).map(|s| s.len()).unwrap_or(0);
+    let skills = store.offered_skill_count().unwrap_or(0);
     if skills > 0 {
         out.push_str(&format!(
             "- {skills} skills indexed; Cortex names the relevant ones per prompt, so there is no need to browse the skill list.\n"
@@ -740,9 +843,14 @@ pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Opti
     let session = input.get("session_id").and_then(Value::as_str);
     let outcome: Result<(Option<Value>, &'static str)> = (|| match canonical {
         "user-prompt-submit" => {
-            let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("");
+            let prompt = user_words(input.get("prompt").and_then(Value::as_str).unwrap_or(""));
             let (ctx, mut label) = user_prompt_context_labeled(store, prompt, session)?;
             let names = code_names_note(store, input, prompt)?;
+            if let Some(project) =
+                hook_cwd(input).and_then(|c| project_for_dir(store, &c).transpose())
+            {
+                store.propose_corrections(&project?.id, prompt)?;
+            }
             if ctx.is_none() && names.is_some() {
                 label = "names";
             }
@@ -763,7 +871,10 @@ pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Opti
             if learn_from_tool_use(store, input)? {
                 return Ok((None, "learned"));
             }
-            let note = crate::tool_hooks::after_tool(store, input, false)?;
+            let note = match crate::tool_hooks::after_tool(store, input, false)? {
+                Some(note) => Some(note),
+                None => crate::edit_notes::post_tool_file_note(store, input)?,
+            };
             let label = if note.is_some() { "note" } else { "none" };
             Ok((note.map(|n| claude_hook_output("PostToolUse", &n)), label))
         }
@@ -861,11 +972,16 @@ pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Opti
 }
 
 /// The hook entries Cortex adds to a Claude Code settings file.
-fn cortex_hook_entries(cortex_cmd: &str) -> [(&'static str, Value); 6] {
+fn cortex_hook_entries(cortex_cmd: &str, include_read: bool) -> [(&'static str, Value); 6] {
+    let post_tools = if include_read {
+        "Skill|mcp__cortex__skill|mcp__cortex__code|Bash|Read|Edit|MultiEdit|Write"
+    } else {
+        "Skill|mcp__cortex__skill|mcp__cortex__code|Bash|Edit|MultiEdit|Write"
+    };
     [
         (
             "PostToolUse",
-            json!({"matcher": "Skill|mcp__cortex__skill|mcp__cortex__code|Bash|Edit|MultiEdit|Write", "hooks": [{"type": "command", "command": format!("{cortex_cmd} hook post-tool-use"), "timeout": 10}]}),
+            json!({"matcher": post_tools, "hooks": [{"type": "command", "command": format!("{cortex_cmd} hook post-tool-use"), "timeout": 10}]}),
         ),
         (
             "PostToolUseFailure",
@@ -899,9 +1015,18 @@ pub(crate) fn cortex_hook_program(command: &str) -> Option<&str> {
     if event.is_empty() || !event.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
         return None;
     }
-    let quoted = program.strip_prefix('"').and_then(|p| p.strip_suffix('"'));
+    // Within single quotes a shell reads every character as it is.
+    let literal = program
+        .strip_prefix('\'')
+        .and_then(|p| p.strip_suffix('\''));
+    let double = program.strip_prefix('"').and_then(|p| p.strip_suffix('"'));
+    let quoted = literal.or(double);
     let program = quoted.unwrap_or(program);
-    let odd = |c: char| ";|&$`<>\"'\n".contains(c) || (quoted.is_none() && c == ' ');
+    let odd = |c: char| match literal {
+        Some(_) => matches!(c, '\'' | '\n'),
+        None if double.is_some() => matches!(c, '$' | '`' | '"' | '\n'),
+        None => ";|&$`<>\"\n '".contains(c),
+    };
     let name = program.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
     (matches!(name.as_str(), "cortex" | "cortex.exe") && !program.contains(odd)).then_some(program)
 }
@@ -934,7 +1059,8 @@ pub enum HookState {
 }
 
 /// Compare a settings file with what `cortex hook install` would write.
-pub fn claude_hook_state(existing: &str, cortex_cmd: &str) -> Result<HookState> {
+/// `file_notes` is the setting that needs the Read event.
+pub fn claude_hook_state(existing: &str, cortex_cmd: &str, file_notes: bool) -> Result<HookState> {
     let root = parse_settings(existing)?;
     let installed = root
         .get("hooks")
@@ -949,8 +1075,10 @@ pub fn claude_hook_state(existing: &str, cortex_cmd: &str) -> Result<HookState> 
     if !installed {
         return Ok(HookState::Missing);
     }
-    let (_, changed) = merge_claude_hooks(existing, cortex_cmd)?;
-    Ok(if changed {
+    // An extra Read event does no harm; a missing one makes the setting mute.
+    let (_, changed_read) = merge_claude_hooks_inner(existing, cortex_cmd, true)?;
+    let (_, changed) = merge_claude_hooks_inner(existing, cortex_cmd, false)?;
+    Ok(if changed_read && (changed || file_notes) {
         HookState::Outdated
     } else {
         HookState::Current
@@ -974,6 +1102,25 @@ fn parse_settings(existing: &str) -> Result<Value> {
 /// Add (or refresh) Cortex hooks in a Claude Code settings JSON, keeping every
 /// other key and hook. Returns the new text and whether it changed.
 pub fn merge_claude_hooks(existing: &str, cortex_cmd: &str) -> Result<(String, bool)> {
+    merge_claude_hooks_inner(existing, cortex_cmd, false)
+}
+
+/// Like [`merge_claude_hooks`], optionally matching Read so `hooks.file_notes`
+/// can note a file when the agent reads it. Off keeps the installed file
+/// byte-for-byte the same as before.
+pub fn merge_claude_hooks_with_read(
+    existing: &str,
+    cortex_cmd: &str,
+    include_read: bool,
+) -> Result<(String, bool)> {
+    merge_claude_hooks_inner(existing, cortex_cmd, include_read)
+}
+
+fn merge_claude_hooks_inner(
+    existing: &str,
+    cortex_cmd: &str,
+    include_read: bool,
+) -> Result<(String, bool)> {
     let mut root = parse_settings(existing)?;
     let before = root.clone();
     let hooks = root
@@ -987,7 +1134,7 @@ pub fn merge_claude_hooks(existing: &str, cortex_cmd: &str) -> Result<(String, b
         ));
     }
     let hooks = hooks.as_object_mut().expect("object");
-    let entries = cortex_hook_entries(cortex_cmd);
+    let entries = cortex_hook_entries(cortex_cmd, include_read);
     for (event, entry) in &entries {
         let list = hooks.entry(*event).or_insert_with(|| json!([]));
         let Some(groups) = list.as_array_mut() else {
@@ -1107,7 +1254,10 @@ mod tests {
     fn installing_twice_changes_no_byte_for_any_install_path() {
         for cmd in ["cortex", "\"/opt/my apps/cortex\"", r"C:\tools\cortex.exe"] {
             let (first, _) = merge_claude_hooks("{}", cmd).unwrap();
-            assert_eq!(claude_hook_state(&first, cmd).unwrap(), HookState::Current);
+            assert_eq!(
+                claude_hook_state(&first, cmd, false).unwrap(),
+                HookState::Current
+            );
             let (second, changed) = merge_claude_hooks(&first, cmd).unwrap();
             assert!(!changed, "{cmd}");
             assert_eq!(first, second);
@@ -1122,14 +1272,17 @@ mod tests {
             .unwrap()
             .push(json!({"hooks": []}));
         assert_eq!(
-            claude_hook_state(&v.to_string(), "cortex").unwrap(),
+            claude_hook_state(&v.to_string(), "cortex", false).unwrap(),
             HookState::Current
         );
         assert_eq!(
-            claude_hook_state(&v.to_string(), "/new/cortex").unwrap(),
+            claude_hook_state(&v.to_string(), "/new/cortex", false).unwrap(),
             HookState::Outdated
         );
-        assert_eq!(claude_hook_state("", "cortex").unwrap(), HookState::Missing);
+        assert_eq!(
+            claude_hook_state("", "cortex", false).unwrap(),
+            HookState::Missing
+        );
     }
 
     #[test]
@@ -1137,5 +1290,76 @@ mod tests {
         assert!(merge_claude_hooks("[1,2]", "cortex").is_err());
         assert!(merge_claude_hooks("{not json", "cortex").is_err());
         assert!(merge_claude_hooks(r#"{"hooks":[]}"#, "cortex").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_files_keeps_spaces_and_skips_paths_outside_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let sub = root.join("packages/app");
+        fs::create_dir_all(sub.join("src")).unwrap();
+        let ok = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        fs::write(sub.join("src/a  b.rs"), "x").unwrap();
+        fs::write(sub.join("src/ lead.rs "), "x").unwrap();
+        fs::write(root.join(" lead.rs "), "x").unwrap();
+        fs::write(root.join("outside.txt"), "x").unwrap();
+        let ok = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["add", "-A"])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let changed = changed_files(&sub).unwrap();
+        assert!(changed.contains(&"src/a  b.rs".to_string()), "{changed:?}");
+        assert!(
+            changed.contains(&"src/ lead.rs ".to_string()),
+            "{changed:?}"
+        );
+        assert!(
+            changed.iter().all(|p| !p.contains("outside")),
+            "{changed:?}"
+        );
+        let top = changed_files(&root).unwrap();
+        assert!(top.contains(&" lead.rs ".to_string()), "{top:?}");
+    }
+
+    #[test]
+    fn reader_hook_is_added_only_when_requested_and_state_accepts_both() {
+        let (plain, _) = merge_claude_hooks("{}", "cortex").unwrap();
+        let (with_read, _) = merge_claude_hooks_with_read("{}", "cortex", true).unwrap();
+        let plain_v: Value = serde_json::from_str(&plain).unwrap();
+        let read_v: Value = serde_json::from_str(&with_read).unwrap();
+        assert!(
+            !plain_v["hooks"]["PostToolUse"][0]["matcher"]
+                .as_str()
+                .unwrap()
+                .contains("Read")
+        );
+        assert!(
+            read_v["hooks"]["PostToolUse"][0]["matcher"]
+                .as_str()
+                .unwrap()
+                .contains("Read")
+        );
+        assert_eq!(
+            claude_hook_state(&with_read, "cortex", false).unwrap(),
+            HookState::Current
+        );
+        assert_eq!(
+            claude_hook_state(&plain, "cortex", true).unwrap(),
+            HookState::Outdated,
+            "the setting is on but Claude Code never reports reads"
+        );
+        let (again, changed) = merge_claude_hooks_with_read(&with_read, "cortex", true).unwrap();
+        assert!(!changed);
+        assert_eq!(again, with_read);
+        let (removed, _) = remove_claude_hooks(&with_read).unwrap();
+        assert_eq!(removed.trim(), "{}");
     }
 }

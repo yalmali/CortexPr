@@ -12,7 +12,7 @@ import {
   defaultConfidence,
 } from '../theme';
 import type { NodeKind, RememberInput } from '../types';
-import { normalizeError, parseTags } from '../utils';
+import { parseTags, userError } from '../utils';
 import { Modal, RegionDot, Spinner } from './ui';
 
 export function AddMemoryModal({
@@ -32,7 +32,7 @@ export function AddMemoryModal({
   const [kind, setKind] = useState<NodeKind>('fact');
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
-  const [status, setStatus] = useState(KIND_STATUSES.fact[0]);
+  const [status, setStatus] = useState(KIND_DEFAULT_STATUS.fact);
   const [confidence, setConfidence] = useState(0.45);
   const [sourceUrl, setSourceUrl] = useState('');
   const [filePath, setFilePath] = useState('');
@@ -45,8 +45,8 @@ export function AddMemoryModal({
     setKind('fact');
     setTitle('');
     setContent('');
-    setStatus(KIND_STATUSES.fact[0]);
-    setConfidence(defaultConfidence('fact', KIND_STATUSES.fact[0]));
+    setStatus(KIND_DEFAULT_STATUS.fact);
+    setConfidence(defaultConfidence('fact', KIND_DEFAULT_STATUS.fact));
     setSourceUrl('');
     setFilePath('');
     setTags('');
@@ -100,7 +100,7 @@ export function AddMemoryModal({
       onClose();
       onCreated(outcome.node.id);
     } catch (err) {
-      setError(normalizeError(err));
+      setError(userError(err, t));
       setSubmitting(false);
     }
   };

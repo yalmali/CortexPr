@@ -187,10 +187,6 @@ export function SearchBox({
                 <span className="search-result-title">{hit.node.title}</span>
                 <span className="search-result-summary">{hit.node.summary}</span>
               </span>
-              <span className="search-result-score" title={`${Math.round(hit.score * 100)}%`}>
-                {(hit.score * 100).toFixed(0)}
-                <span className="search-result-score-unit">%</span>
-              </span>
             </button>
           ))}
           {!error && results.length > 0 && (

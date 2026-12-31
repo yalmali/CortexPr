@@ -6,6 +6,7 @@
 *.db-wal
 *.db-shm
 *.log
+!apps/desktop/tests/brain-perf-baseline.log
 .DS_Store
 Thumbs.db
 .idea/

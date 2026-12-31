@@ -54,6 +54,7 @@ fn fixture() -> Fixture {
         ],
     );
     let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+    store.set_setting_str("rolling.enabled", "true").unwrap();
     Fixture {
         dir,
         store,
@@ -230,4 +231,25 @@ fn a_worktree_inside_the_main_checkout_resolves_its_own_files() {
         Path::new(project.root_path.as_deref().unwrap()),
         nested.canonicalize().unwrap()
     );
+}
+
+#[test]
+fn a_kind_argument_does_not_split_the_shared_streams() {
+    let f = fixture();
+    let main = f.store.ensure_project_at(&f.main).unwrap().id;
+    let linked = f.store.ensure_project_at(&f.linked).unwrap().id;
+    remember(&f.store, &main, "Login uses signed cookies", "auth.rs");
+    tool(
+        &f.store,
+        &linked,
+        "roll",
+        json!({"action": "append", "stream": "s", "text": "hello", "kind": "message"}),
+    );
+    let hits = tool(
+        &f.store,
+        &linked,
+        "search",
+        json!({"query": "signed cookies"}),
+    );
+    assert!(hits.contains("Login uses signed cookies"), "{hits}");
 }

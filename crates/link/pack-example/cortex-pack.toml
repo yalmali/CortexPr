@@ -1,0 +1,60 @@
+# A pack for Cortex: one folder that adds a whole feature to a server. Change
+# what you need and delete the rest; only `name` and `about` have to be there.
+# The owner of the server sees all of this before it gets in.
+#
+#   cortex-server pack check FOLDER   says what is wrong
+#   cortex-server pack add FOLDER     adds it, or puts it in the place of an
+#                                     earlier one with the same name
+#
+# To share it, put the folder into a git repository; others give its https://
+# address instead of the folder. A ZIP file works too.
+
+name = "Countdown"
+version = "1.0"
+about = "Shows how many days are left until dates that matter to you."
+
+# A program with tools, which speaks MCP over its input and output, in any
+# language. `./` stands for the folder of this pack. It runs shut in: it sees
+# this folder, a home folder of its own, and nothing else of the owner.
+# `network` opens the internet to it. `secrets` are names of variables that the
+# owner fills in later, as ["API_KEY"].
+[[tool]]
+name = "countdown"
+command = "python3 ./countdown.py"
+network = false
+secrets = []
+
+# A page with what one of the tools answers. A JSON list of objects becomes a
+# table, everything else is shown as text.
+[[screen]]
+title = "Days left"
+tool = "countdown"
+call = "list"
+
+# With fields the user types something first.
+[[screen]]
+title = "Days until a date"
+tool = "countdown"
+call = "until"
+[[screen.field]]
+name = "date"
+label = "Date, as 2027-04-23"
+
+# Something that the agent does by itself. `when` is one of
+#   { days = [1, 5], time = "09:00" }   1 is Monday
+#   { every = 120 }                     minutes
+#   { at = "2027-01-03T09:00" }         once
+#
+# [[job]]
+# title = "Dates of the week"
+# text = "Use the program countdown and tell me which dates are in the next seven days."
+# when = { days = [1], time = "09:00" }
+
+# News, a podcast or a calendar. `reads = true` lets the model read what is new.
+#
+# [[feed]]
+# title = "Example"
+# address = "https://example.org/feed.xml"
+# reads = false
+
+# Skills need no entry here: each folder in `skills` with a SKILL.md is one.

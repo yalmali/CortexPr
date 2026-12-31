@@ -87,7 +87,7 @@ def quantize(vec):
     out += struct.pack("<f", scale)
     for x in vec:
         q = int(round(x / scale)) if scale > 0 else 0
-        out.append((q + 127) & 0xFF)
+        out.append(q & 0xFF)
     return bytes(out)
 
 
@@ -223,7 +223,8 @@ def run_time(args) -> int:
     try:
         import resource
         rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-        print("peak_rss_kb %d" % rss)
+        # macOS reports bytes, Linux KiB.
+        print("peak_rss_kb %d" % (rss // 1024 if sys.platform == "darwin" else rss))
     except Exception:  # pragma: no cover - platform fallback
         pass
     return 0

@@ -76,6 +76,7 @@ proptest! {
         let ws = dir.path().join("ws");
         fs::create_dir_all(&ws).unwrap();
         let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+        store.set_setting_str("rolling.enabled", "true").unwrap();
         let p = store.ensure_project_at(&ws).unwrap();
         store
             .roll_append(

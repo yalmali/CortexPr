@@ -180,8 +180,9 @@ fn task_tool_start_finish_and_capture_review_semantics() {
     assert_eq!(unknown_field["isError"], true, "{unknown_field}");
     assert!(text_of(&unknown_field).contains("invalid arguments"));
     let missing_task = call(&f.store, &f.pid, "task", json!({ "action": "start" }));
-    assert_eq!(missing_task["isError"], true, "{missing_task}");
-    assert!(text_of(&missing_task).contains("task must not be empty"));
+    // A start without a task still tells the state of the project.
+    assert_ne!(missing_task["isError"], true, "{missing_task}");
+    assert!(text_of(&missing_task).contains("no task text was given"));
     let too_many: Vec<Value> = (0..21)
         .map(|i| json!({ "kind": "note", "title": format!("n{i}"), "content": "x" }))
         .collect();
@@ -618,6 +619,9 @@ fn catalog_metadata_and_payload_caps_match_r12() {
     let tools = tool_definitions();
     assert_eq!(tools.len(), 14);
     assert_eq!(all_tool_count(), 14);
+    // `roll` waits behind its module, which is off by default.
+    assert_eq!(tool_definitions_for(&f.store).len(), 13);
+    f.store.set_setting_str("rolling.enabled", "true").unwrap();
     assert_eq!(tool_definitions_for(&f.store).len(), 14);
     f.store.set_setting_str("code.enabled", "false").unwrap();
     f.store.set_setting_str("skills.enabled", "false").unwrap();
@@ -699,4 +703,97 @@ fn catalog_metadata_and_payload_caps_match_r12() {
             "missing settings action {action}"
         );
     }
+}
+
+/// Inputs that made agents repeat a call in recorded sessions.
+#[test]
+fn inputs_agents_often_send_are_put_right_instead_of_refused() {
+    let f = fixture();
+    let root = f.store.list_projects().unwrap()[0]
+        .root_path
+        .clone()
+        .unwrap();
+    let file = std::path::Path::new(&root).join("fee.py");
+    std::fs::write(&file, "def fee(x):\n    return x\n").unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+
+    let saved = call(
+        &f.store,
+        &f.pid,
+        "remember",
+        json!({ "items": [
+            { "kind": "fact", "title": "Fee", "content": "The fee is the input.",
+              "status": "verified", "evidence_ids": ["fee.py:2"] },
+            { "kind": "fact", "title": "Report", "content": "The report is elsewhere.",
+              "file_path": outside.path().to_string_lossy() },
+            { "content": "Colours are chosen late." },
+            { "kind": "idea", "title": "Later", "content": "Maybe a cache.", "capture": true },
+        ]}),
+    );
+    assert!(text_of(&saved).contains("saved 4/4"), "{saved}");
+    let nodes = f.store.all_nodes(&f.pid).unwrap();
+    let node = |title: &str| nodes.iter().find(|n| n.title.contains(title)).unwrap();
+    assert_eq!(node("Fee").status, "unverified");
+    assert_eq!(node("Fee").meta["cited"], json!(["fee.py:2"]));
+    assert_eq!(node("Report").file_path, None);
+    assert_eq!(node("Colours").kind.as_str(), "note");
+
+    // An id that does not exist stays an error, and so does a path with `..`.
+    for item in [
+        json!({ "kind": "fact", "content": "x y", "evidence_ids": ["n_0123456789abcdef"] }),
+        json!({ "kind": "fact", "content": "x z", "file_path": format!("{root}/../other") }),
+    ] {
+        let bad = call(&f.store, &f.pid, "remember", item);
+        assert_eq!(bad["isError"], true, "{bad}");
+    }
+
+    let started = call(
+        &f.store,
+        &f.pid,
+        "task",
+        json!({ "action": "start", "task": "add a fee", "done_when": ["a", "b", "c", "d"] }),
+    );
+    assert_ne!(started["isError"], true, "{started}");
+
+    let edit = |old: &str| {
+        call(
+            &f.store,
+            &f.pid,
+            "code",
+            json!({ "action": "edit", "edits": [
+                { "file": "fee.py", "oldText": old, "new_text": "    return x + 1" }
+            ]}),
+        )
+    };
+    assert_eq!(edit("    return y")["isError"], true);
+    assert_ne!(edit("    return x")["isError"], true);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "def fee(x):\n    return x + 1\n"
+    );
+}
+
+#[test]
+fn open_done_when_lines_are_named_once_together() {
+    let f = fixture();
+    let start = json!({ "action": "start", "task": "add a fee", "done_when": ["fee is saved", "blank name refused"] });
+    call(&f.store, &f.pid, "task", start);
+    let finish = call(
+        &f.store,
+        &f.pid,
+        "task",
+        json!({ "action": "finish", "items": [
+            { "kind": "file", "title": "fee.py", "content": "Holds the fee.", "status": "verified" },
+            { "kind": "decision", "title": "Fee", "content": "One fee per order.", "status": "unverified" }
+        ]}),
+    );
+    let text = text_of(&finish);
+    assert!(
+        text.contains("- no passing check covers: fee is saved; blank name refused\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("file/current") && text.contains("decision/proposed"),
+        "{text}"
+    );
 }

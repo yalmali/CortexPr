@@ -50,10 +50,6 @@ type ActivityLabels = (
     &'static str,
 );
 
-pub const LATENCY_BUCKETS: [&str; 6] = [
-    "lt10ms", "lt50ms", "lt250ms", "lt1000ms", "lt5000ms", "ge5000ms",
-];
-
 /// Options for building/exporting the diagnostics bundle.
 #[derive(Debug, Clone, Copy)]
 pub struct ExportOptions {
@@ -125,10 +121,10 @@ fn activity_labels(
     let surface = category(surface, "cli gui mcp hook");
     let names = match surface {
         "cli" => "init hook integrate mcp status remember update forget search pack check-quote checkpoint
-            verify hygiene skill doctor eval demo settings skills code savings usage ext optimize backup roll diagnostics review",
+            verify task workspace evidence undo lint code hygiene skill doctor eval demo settings skills code savings usage ext optimize backup roll diagnostics review export",
         "gui" => include_str!("../../gui/commands.txt"),
-        "mcp" => "initialize context_pack remember search link checkpoint verify hygiene code skill settings ext roll",
-        "hook" => "user-prompt-submit post-tool-use session-start pre-compact unknown-event",
+        "mcp" => "initialize context_pack remember search link checkpoint verify task workspace hygiene code skill settings ext roll",
+        "hook" => "user-prompt-submit pre-tool-use post-tool-use post-tool-use-failure session-start pre-compact unknown-event",
         _ => "",
     };
     let name = category(name, names);
@@ -138,11 +134,11 @@ fn activity_labels(
     } else if action.is_empty() {
         ""
     } else {
-        category(action, "ab add adopt append apply apply-plugin approve batch brief build category clean compact
-            create decide describe disable disabled edit enable expand export frozen get index install integrate
-            learned list load none outline plan preview read rebase refs reject remove render reset restore revoke
-            revoke-plugin rollback route route-eval scan search session-start set show skip stats status suggested
-            sync tree uninstall unintegrate user-prompt-submit post-tool-use pre-compact recovery resume-cost")
+        category(action, "ab add adopt append apply apply-plugin approve batch brief build category cards cards+shortlist clean compact
+            create decide describe disable disabled edit enable expand export finish frozen get index install integrate
+            learned list load names none note outline plan preview read rebase refs reject remove render reset restore revoke
+            revoke-plugin rollback route route-eval saved scan search session-start set shortlist show skip start stats status suggested
+            sync tree grep uninstall unintegrate user-prompt-submit post-tool-use pre-compact recovery resume-cost")
     };
     let outcome = category(
         if outcome.is_empty() { "ok" } else { outcome },
@@ -151,10 +147,48 @@ fn activity_labels(
     let error = if error.is_empty() {
         ""
     } else {
-        category(error, "database io serialization invalid_input validation not_found security path_escape config
+        category(error, "database io serialization invalid_input validation unavailable not_found security path_escape config
             conflict rollback_incomplete rollback_failed")
     };
     (surface, name, action, outcome, error)
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::activity_labels;
+
+    /// A tool counted as "other" cannot be told from any other one.
+    #[test]
+    fn every_tool_and_hook_is_counted_under_its_own_name() {
+        for tool in crate::mcp::tool_definitions() {
+            let name = tool["name"].as_str().unwrap();
+            assert_eq!(activity_labels("mcp", name, "", "", "").1, name);
+        }
+        for hook in ["pre-tool-use", "post-tool-use-failure"] {
+            assert_eq!(activity_labels("hook", hook, "", "", "").1, hook);
+        }
+        for action in [
+            "cards",
+            "cards+shortlist",
+            "shortlist",
+            "names",
+            "saved",
+            "note",
+        ] {
+            assert_eq!(
+                activity_labels("hook", "post-tool-use", action, "", "").2,
+                action
+            );
+        }
+        for action in ["start", "finish", "tree", "grep", "apply"] {
+            assert_eq!(activity_labels("mcp", "task", action, "", "").2, action);
+        }
+        assert_eq!(activity_labels("mcp", "/home/x", "", "", "").1, "other");
+        assert_eq!(
+            activity_labels("mcp", "code", "", "error", "unavailable").4,
+            "unavailable"
+        );
+    }
 }
 
 /// Map a core error to a stable category (never includes the message).
@@ -171,6 +205,7 @@ pub fn error_kind(err: &CortexError) -> &'static str {
         CortexError::PathEscape(_) => "path_escape",
         CortexError::Config(_) => "config",
         CortexError::Conflict(_) => "conflict",
+        CortexError::InvalidStatus { .. } | CortexError::InvalidRelation { .. } => "validation",
     }
 }
 
@@ -197,7 +232,10 @@ pub fn error_kind_text(msg: &str) -> &'static str {
         "path_escape"
     } else if m.starts_with("config error") {
         "config"
-    } else if m.starts_with("roll conflict") || m.starts_with("conflict") {
+    } else if m.starts_with("rolling conflict")
+        || m.starts_with("roll conflict")
+        || m.starts_with("conflict")
+    {
         "conflict"
     } else {
         "other"
@@ -314,7 +352,8 @@ pub fn install_id(store: &Store) -> Result<String> {
     let b = crate::ids::new_id("i")?;
     let id = format!("{a}_{}", &b[2..]);
     store.conn().execute(
-        "INSERT OR IGNORE INTO diag_meta(key, value) VALUES('install_id', ?1)",
+        "INSERT INTO diag_meta(key, value) VALUES('install_id', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value = ''",
         params![id],
     )?;
     Ok(store.conn().query_row(
@@ -850,6 +889,9 @@ pub fn write_export(
     out: Option<&Path>,
     opts: ExportOptions,
 ) -> Result<DiagExportOutcome> {
+    if let Some(p) = out {
+        crate::integrations::refuse_symlink_target(p, "write")?;
+    }
     let bundle = build_bundle(store, version, opts)?;
     let generated_at = bundle
         .get("generatedAt")

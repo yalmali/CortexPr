@@ -21,6 +21,7 @@ fn fixture() -> Fixture {
     fs::create_dir_all(&ws).unwrap();
     let data = dir.path().join("data");
     let store = Store::open(&CorePaths::new(&data)).unwrap();
+    store.set_setting_str("rolling.enabled", "true").unwrap();
     let p = store.ensure_project_at(&ws).unwrap();
     Fixture {
         _dir: dir,

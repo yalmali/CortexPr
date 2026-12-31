@@ -20,7 +20,7 @@ fn repo_plugin_path() -> PathBuf {
 #[test]
 fn embedded_plugin_is_hash_pinned_and_installs_privately() {
     verify_embedded_plugin().unwrap();
-    assert_eq!(OPENCODE_PLUGIN_VERSION, "0.3.4");
+    assert_eq!(OPENCODE_PLUGIN_VERSION, "0.4.0");
     assert_eq!(
         sha256_hex(OPENCODE_PLUGIN_SOURCE.as_bytes()),
         OPENCODE_PLUGIN_SHA256
@@ -78,10 +78,42 @@ fn embedded_plugin_is_hash_pinned_and_installs_privately() {
         assert!(install_opencode_plugin(&paths2).is_err());
     }
 
+    // A copy that was changed by hand is neither replaced nor deleted.
+    let shipped = fs::read(&entry).unwrap();
+    fs::write(&entry, "// my own version").unwrap();
+    assert!(install_opencode_plugin(&paths).is_err());
+    assert!(remove_opencode_plugin(&paths).is_err());
+    assert_eq!(fs::read_to_string(&entry).unwrap(), "// my own version");
+    fs::write(&entry, shipped).unwrap();
+
+    // A folder that holds only somebody else's manifest is theirs as well.
+    let dir3 = tempfile::tempdir().unwrap();
+    let paths3 = IntegrationPaths::custom(dir3.path().join("config"), dir3.path().join("home"));
+    let theirs = paths3.opencode_config_dir().join("plugins/cortex");
+    fs::create_dir_all(&theirs).unwrap();
+    fs::write(theirs.join("manifest.json"), r#"{"id":"other"}"#).unwrap();
+    assert!(install_opencode_plugin(&paths3).is_err());
+    assert!(remove_opencode_plugin(&paths3).is_err());
+    assert!(theirs.join("manifest.json").exists());
+
     let removed = remove_opencode_plugin(&paths).unwrap();
     assert!(!removed.installed);
     assert!(!entry.exists());
     assert!(!manifest.exists());
+}
+
+#[test]
+fn remove_takes_the_same_lock_even_before_the_plugin_dir_exists() {
+    use cortex_core::integrations::acquire_lock;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = IntegrationPaths::custom(dir.path().join("config"), dir.path().join("home"));
+    let parent = paths.opencode_config_dir().join("plugins");
+    fs::create_dir_all(&parent).unwrap();
+    let lock = acquire_lock(&parent).unwrap();
+    assert!(remove_opencode_plugin(&paths).is_err());
+    drop(lock);
+    assert!(!remove_opencode_plugin(&paths).unwrap().installed);
 }
 
 fn plugin_runtime() -> Option<PathBuf> {
@@ -120,6 +152,7 @@ fn plugin_runtime() -> Option<PathBuf> {
 #[test]
 fn scripted_opencode_plugin_hooks_survive_compaction_hint_failure_and_fail_open() {
     let Some(runtime) = plugin_runtime() else {
+        assert!(std::env::var_os("CI").is_none(), "CI must run this harness");
         eprintln!("skipping scripted plugin harness: bun or node with node:sqlite not installed");
         return;
     };
@@ -132,6 +165,7 @@ fn scripted_opencode_plugin_hooks_survive_compaction_hint_failure_and_fail_open(
     let data = dir.path().join("data");
     let store = Store::open(&CorePaths::new(&data)).unwrap();
     let project = store.ensure_project_at(&ws).unwrap();
+    store.set_setting_str("rolling.enabled", "true").unwrap();
     store
         .roll_append(
             &project.id,

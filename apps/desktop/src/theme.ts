@@ -158,10 +158,6 @@ export function statusTone(status: string): Tone {
   return STATUS_TONE[status] ?? 'neutral';
 }
 
-export function kindRegion(kind: NodeKind): Region {
-  return KIND_REGION[kind];
-}
-
 export function kindColor(kind: NodeKind): string {
   return REGION_COLOR[KIND_REGION[kind]];
 }
@@ -222,6 +218,3 @@ export const SECTION_COLOR: Record<string, string> = {
 };
 
 export const SECTION_ORDER = ['facts', 'decisions', 'dead_ends', 'files', 'claims', 'ideas'];
-
-export const SUPPORT_RELATIONS = new Set(['supports']);
-export const CONTRADICTION_RELATIONS = new Set(['contradicts']);

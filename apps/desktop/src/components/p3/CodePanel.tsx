@@ -8,16 +8,28 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../../api';
-import { useI18n } from '../../i18n';
+import { useI18n, type Translate } from '../../i18n';
 import { useToast } from '../../toast';
 import type { CodeBlock, CodeHit, CodeIndexStats, Project } from '../../types';
-import { formatNumber, normalizeError } from '../../utils';
+import { formatNumber, normalizeError, userError } from '../../utils';
 import { CopyButton, InlineError, Spinner } from '../ui';
 
 const KINDS = ['', 'function', 'method', 'struct', 'class', 'interface', 'enum', 'type', 'module', 'trait', 'constant', 'macro'];
 
 function qualified(hit: CodeHit): string {
   return hit.symbol.parent ? `${hit.symbol.parent}.${hit.symbol.name}` : hit.symbol.name;
+}
+
+/** The core gives the reason in English; an unknown one is shown as it is. */
+function skipReason(reason: string, t: Translate): string {
+  const limit = /^larger than (\d+) KB/.exec(reason)?.[1];
+  if (limit) return t('p3.code.skip.large', { limit });
+  if (reason === 'empty') return t('p3.code.skip.empty');
+  if (reason === 'not UTF-8 text') return t('p3.code.skip.text');
+  if (reason === 'cannot be read') return t('p3.code.skip.read');
+  if (reason === "path contains '..'" || reason.startsWith('control character')) return t('p3.code.skip.name');
+  if (reason === 'inside the Cortex data directory') return t('p3.code.skip.data');
+  return reason;
 }
 
 export function CodePanel({ project }: { project: Project | null }) {
@@ -33,6 +45,7 @@ export function CodePanel({ project }: { project: Project | null }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<string | null>(null);
+  const [skipped, setSkipped] = useState<{ total: number; files: { path: string; reason: string }[] } | null>(null);
 
   const loadStats = useCallback(async () => {
     if (!project) return;
@@ -50,6 +63,7 @@ export function CodePanel({ project }: { project: Project | null }) {
     setBlock(null);
     setTextPanel(null);
     setReport(null);
+    setSkipped(null);
     void loadStats();
   }, [loadStats]);
 
@@ -66,11 +80,12 @@ export function CodePanel({ project }: { project: Project | null }) {
         edges: rep.edges,
         ms: rep.durationMs,
       });
+      setSkipped(rep.skippedFiles > 0 ? { total: rep.skippedFiles, files: rep.skipped ?? [] } : null);
       setReport(rep.truncated ? `${msg} ${t('p3.code.truncated')}` : msg);
       toast('success', msg);
       await loadStats();
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -94,7 +109,7 @@ export function CodePanel({ project }: { project: Project | null }) {
       setHits(res);
       await loadStats();
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -107,7 +122,7 @@ export function CodePanel({ project }: { project: Project | null }) {
       setTextPanel(null);
       setBlock(await api.codeRead(project.id, { id: hit.symbol.id }));
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -121,7 +136,7 @@ export function CodePanel({ project }: { project: Project | null }) {
       const text = await api.codeRefs(project.id, hit.symbol.id, 40);
       setTextPanel({ title: `${t('p3.code.refsTitle')}: ${qualified(hit)}`, text });
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -135,7 +150,7 @@ export function CodePanel({ project }: { project: Project | null }) {
       const text = await api.codeOutline(project.id, path.trim() || undefined, 80);
       setTextPanel({ title: t('p3.code.outlineTitle'), text });
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -168,6 +183,18 @@ export function CodePanel({ project }: { project: Project | null }) {
         </div>
         <p className="p3-setting-desc">{t('p3.code.desc')}</p>
         {report && <p className="p3-report">{report}</p>}
+        {skipped && (
+          <details className="p3-report p3-skipped">
+            <summary>{t('p3.code.skipped', { count: skipped.total })}</summary>
+            <ul>
+              {skipped.files.map((f) => (
+                <li key={f.path}>
+                  <code>{f.path}</code> {skipReason(f.reason, t)}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
       </section>
 
       {error &&
@@ -241,7 +268,7 @@ export function CodePanel({ project }: { project: Project | null }) {
               {t('common.close')}
             </button>
           </div>
-          <pre className="p3-code">{block ? block.body : textPanel?.text}</pre>
+          <pre className="p3-code" tabIndex={0}>{block ? block.body : textPanel?.text}</pre>
         </section>
       )}
 
@@ -264,6 +291,7 @@ export function CodePanel({ project }: { project: Project | null }) {
                       {hit.symbol.filePath}:{hit.symbol.startLine}-{hit.symbol.endLine} · sha {hit.fileSha.slice(0, 8)} · ~{formatNumber(hit.fileTokens, lang)} tok
                     </p>
                     <code className="p3-signature">{hit.symbol.signature}</code>
+                    {hit.why && <p className="p3-code-loc">{t('p3.code.why', { comment: hit.why })}</p>}
                   </div>
                   <div className="p3-actions">
                     <CopyButton text={hit.symbol.id} iconOnly title={t('p3.code.copyId')} />

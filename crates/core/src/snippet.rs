@@ -4,7 +4,8 @@
 //! contiguous window around query matches; it never produces new text beyond
 //! ellipses and never widens the character budget.
 
-use crate::store::{fold_turkish, query_tokens};
+use crate::skill_route::fold_ascii;
+use crate::store::query_tokens;
 use crate::util::{collapse_ws, truncate_chars, truncate_words};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,8 +127,10 @@ fn tokens_with_chars(text: &str) -> Vec<Token> {
             if current.is_empty() {
                 current_start = char_idx;
             }
-            for folded in fold_turkish(&ch.to_string()).chars() {
-                current.push(folded);
+            if ch.is_ascii() {
+                current.push(ch.to_ascii_lowercase());
+            } else {
+                current.push_str(&fold_ascii(ch.encode_utf8(&mut [0; 4])));
             }
         } else if !current.is_empty() {
             out.push(Token {
@@ -149,17 +152,17 @@ fn tokens_with_chars(text: &str) -> Vec<Token> {
 }
 
 fn effective_terms(query: &str) -> Vec<String> {
-    let mut terms = query_tokens(query);
+    // Many people type Turkish without its letters: `gorev` for `görev`.
+    let mut terms: Vec<String> = query_tokens(query).iter().map(|t| fold_ascii(t)).collect();
     if terms.is_empty() {
-        let folded = fold_turkish(query);
-        terms = tokens_with_chars(&folded)
+        terms = tokens_with_chars(query)
             .into_iter()
             .map(|t| t.folded)
             .filter(|t| !t.is_empty())
             .collect();
-        terms.sort();
-        terms.dedup();
     }
+    terms.sort();
+    terms.dedup();
     terms
 }
 
@@ -173,6 +176,32 @@ fn token_matches(token: &str, term: &str) -> bool {
     }
     let token_len = token.chars().count();
     token_len >= 4 && term_len == token_len + 1 && term.starts_with(token)
+}
+
+/// Distinct query terms present in sanitized `text`, in deterministic order,
+/// capped by `limit` and shortened to `max_chars`.
+pub fn matched_terms(text: &str, query: &str, limit: usize, max_chars: usize) -> Vec<String> {
+    let terms = effective_terms(query);
+    if terms.is_empty() || limit == 0 || max_chars == 0 {
+        return Vec::new();
+    }
+    let tokens: Vec<String> = tokens_with_chars(text)
+        .into_iter()
+        .map(|t| t.folded)
+        .collect();
+    let mut out = Vec::new();
+    for term in terms {
+        if tokens
+            .iter()
+            .any(|token| token_matches(token, &term) || token_matches(&term, token))
+        {
+            out.push(truncate_chars(&term, max_chars));
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Number of distinct query terms present in sanitized `text`.
@@ -190,11 +219,6 @@ pub fn query_match_score(text: &str, query: &str) -> usize {
         }
     }
     matched.into_iter().filter(|m| *m).count()
-}
-
-/// True when any query term is present in sanitized `text`.
-pub fn matches_query(text: &str, query: &str) -> bool {
-    query_match_score(text, query) > 0
 }
 
 fn bounded_window(text: &str, focus_start: usize, focus_end: usize, max_chars: usize) -> String {
@@ -327,6 +351,8 @@ pub fn select_snippet(text: &str, query: &str, max_chars: usize) -> String {
     if terms.is_empty() {
         return truncate_words(&collapse_ws(text), max_chars);
     }
+    // Positions are counted in the text and used in its joined lines.
+    let text = &text.replace("\r\n", "\n");
     let blocks = parse_blocks(text);
     let mut best: Option<(usize, usize, usize, usize, usize)> = None;
     for (idx, block) in blocks.iter().enumerate() {
@@ -432,5 +458,15 @@ mod tests {
         let out = select_snippet(&text, "nomatchterm", 80);
         assert!(out.starts_with("Beginning words"), "{out}");
         assert!(out.chars().count() <= 80);
+    }
+
+    #[test]
+    fn matched_terms_fold_diacritics_and_turkish_suffixes_with_caps() {
+        let text = "Görev çerez iframe.";
+        let terms = matched_terms(text, "gorev çerezlerin iframe", 2, 20);
+        assert_eq!(terms, vec!["cerezlerin".to_string(), "gorev".to_string()]);
+        let terms = matched_terms(text, "gorev çerezlerin", 4, 6);
+        assert_eq!(terms, vec!["cerez…".to_string(), "gorev".to_string()]);
+        assert!(matched_terms(text, "", 2, 8).is_empty());
     }
 }

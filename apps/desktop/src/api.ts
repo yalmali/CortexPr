@@ -227,6 +227,8 @@ export const api = {
     }),
   reviewReject: (project: string, id: string, reason: string) =>
     call<ReviewItem>('review_reject', { project, id, reason }),
+  reviewReopen: (project: string, id: string) =>
+    call<ReviewItem>('review_reject', { project, id, reason: '', undo: true }),
 
   extensionsList: () => call<ExtensionInfo[]>('extensions_list'),
   extensionInstallPlan: (id: string) => call<string>('extension_install_plan', { id }),

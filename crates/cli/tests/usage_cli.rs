@@ -36,6 +36,24 @@ fn build_opencode_db(path: &Path) {
     conn.close().unwrap();
 }
 
+fn snapshot_dir(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut entries: Vec<(String, Vec<u8>)> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let bytes = if path.is_file() {
+                fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            (entry.file_name().to_string_lossy().into_owned(), bytes)
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
 #[test]
 fn usage_cli_reads_opencode_db_read_only_with_builtin_prices_and_json() {
     let dir = tempfile::tempdir().unwrap();
@@ -72,6 +90,12 @@ fn usage_cli_reads_opencode_db_read_only_with_builtin_prices_and_json() {
     );
     assert_eq!(report["reconciliation"]["matchedSessions"], 1);
     assert_eq!(fs::read(&db).unwrap(), before, "DB must stay unchanged");
+    for sidecar in ["opencode.db-wal", "opencode.db-shm"] {
+        assert!(
+            !dir.path().join(sidecar).exists(),
+            "{sidecar} must not be created by a read-only usage run"
+        );
+    }
 
     let human = Command::new(env!("CARGO_BIN_EXE_cortex"))
         .args([
@@ -160,4 +184,94 @@ fn usage_cli_reads_claude_code_transcripts() {
     assert!(text.contains("list-price estimate"), "{text}");
     assert!(!text.contains("observed billed"), "{text}");
     assert!(!text.contains("reconcile"), "{text}");
+
+    // Where OpenCode is not used, no option is needed.
+    let out = Command::new(env!("CARGO_BIN_EXE_cortex"))
+        .env("CLAUDE_CONFIG_DIR", dir.path().join("claude"))
+        .env("OPENCODE_DB", dir.path().join("missing.db"))
+        .env("HOME", dir.path())
+        .arg("--data-dir")
+        .arg(dir.path().join("cortex-data"))
+        .args(["usage", "--json"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["totals"]["computedCostUsd"], 4.0);
+}
+
+#[test]
+fn usage_cli_missing_db_fails_without_touching_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    let db = source.join("missing.db");
+    let before = snapshot_dir(&source);
+    let out = Command::new(env!("CARGO_BIN_EXE_cortex"))
+        .arg("--data-dir")
+        .arg(dir.path().join("cortex-data"))
+        .args(["usage", "--opencode-db"])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "missing database must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("error: "), "{stderr}");
+    assert!(stderr.contains("OpenCode database not found"), "{stderr}");
+    assert!(out.stdout.is_empty(), "no JSON report on failure");
+    assert_eq!(snapshot_dir(&source), before);
+}
+
+#[test]
+fn usage_cli_corrupt_db_fails_without_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    let db = source.join("opencode.db");
+    fs::write(&db, b"not a sqlite database").unwrap();
+    let before = snapshot_dir(&source);
+    let out = Command::new(env!("CARGO_BIN_EXE_cortex"))
+        .arg("--data-dir")
+        .arg(dir.path().join("cortex-data"))
+        .args(["usage", "--opencode-db"])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "corrupt database must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("error: "), "{stderr}");
+    assert!(stderr.contains("not a database"), "{stderr}");
+    assert!(out.stdout.is_empty(), "no JSON report on failure");
+    assert_eq!(snapshot_dir(&source), before);
+}
+
+#[test]
+fn usage_cli_locked_db_fails_without_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    let db = source.join("opencode.db");
+    build_opencode_db(&db);
+    // Reading the file in this process would drop its POSIX locks.
+    let before = snapshot_dir(&source);
+    let host = Connection::open(&db).unwrap();
+    host.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cortex"))
+        .arg("--data-dir")
+        .arg(dir.path().join("cortex-data"))
+        .args(["usage", "--opencode-db"])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let after = snapshot_dir(&source);
+    host.execute_batch("ROLLBACK;").unwrap();
+    host.close().unwrap();
+    assert!(!out.status.success(), "locked database must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("error: "), "{stderr}");
+    assert!(stderr.contains("locked"), "{stderr}");
+    assert!(out.stdout.is_empty(), "no JSON report on failure");
+    assert_eq!(after, before);
 }

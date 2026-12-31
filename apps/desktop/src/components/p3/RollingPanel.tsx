@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive,
   FileText,
@@ -16,7 +16,7 @@ import type {
   RollRenderReport,
   RollStreamSummary,
 } from '../../types';
-import { formatNumber, normalizeError } from '../../utils';
+import { formatNumber, normalizeError, userError } from '../../utils';
 import { InlineError, Spinner } from '../ui';
 
 const normStream = (value: string): string => value.trim().toLowerCase() || 'default';
@@ -45,31 +45,49 @@ export function RollingPanel({ project }: { project: Project | null }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [renderError, setRenderError] = useState<string | null>(null);
   const [confirmRebase, setConfirmRebase] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
 
+  // A stream that exists but cannot be shown must say why.
+  const renderStream = useCallback(async (projectId: string, key: string) => {
+    try {
+      const rend = await api.rollRender(projectId, key);
+      setRenderError(null);
+      return rend;
+    } catch (err) {
+      setRenderError(userError(err, t));
+      return null;
+    }
+  }, []);
+
+  // Only the newest request may fill the panel; an older one can answer last.
+  const seqRef = useRef(0);
   const refresh = useCallback(
     async (rawName: string) => {
       if (!project) return;
       const key = normStream(rawName);
+      const seq = ++seqRef.current;
       try {
         const [list, rend] = await Promise.all([
           api.rollList(project.id),
-          api.rollRender(project.id, key).catch(() => null),
+          renderStream(project.id, key),
         ]);
+        if (seq !== seqRef.current) return;
         setStreams(list);
         const found = list.find((s) => s.stream === key) ?? null;
         setStatus(found);
         setRender(found ? rend : null);
         setExpand(null);
       } catch (err) {
+        if (seq !== seqRef.current) return;
         setStreams([]);
         setStatus(null);
         setRender(null);
         setError(`${t('p3.loadError')} ${normalizeError(err)}`);
       }
     },
-    [project, t],
+    [project, renderStream, t],
   );
 
   useEffect(() => {
@@ -82,12 +100,19 @@ export function RollingPanel({ project }: { project: Project | null }) {
       return;
     }
     let cancelled = false;
+    seqRef.current++;
     setEnabled(null);
     setError(null);
     setNotice(null);
     setExpand(null);
     setConfirmRebase(false);
     setConfirmReset(false);
+    // A draft written for one project must not be saved into another.
+    setAppendText('');
+    setSummary('');
+    setDecisionKey('');
+    setDecisionText('');
+    setDecisionSupersedes('');
     (async () => {
       try {
         const settings = await api.settingsList();
@@ -106,7 +131,7 @@ export function RollingPanel({ project }: { project: Project | null }) {
         const wanted = list.some((s) => s.stream === stream) ? stream : (list[0]?.stream ?? 'default');
         if (wanted !== stream) setStream(wanted);
         if (list.some((s) => s.stream === wanted)) {
-          const rend = await api.rollRender(project.id, wanted).catch(() => null);
+          const rend = await renderStream(project.id, wanted);
           if (cancelled) return;
           setStatus(list.find((s) => s.stream === wanted) ?? null);
           setRender(rend);
@@ -581,7 +606,13 @@ export function RollingPanel({ project }: { project: Project | null }) {
           {render && !render.hashVerified && (
             <p className="p3-dep-note">{t('p3.roll.hashWarning')}</p>
           )}
-          {render ? <pre className="p3-code p3-roll-code">{render.text}</pre> : (
+          {render ? (
+            <pre className="p3-code p3-roll-code" tabIndex={0} aria-label={t('p3.roll.previewTitle')}>
+              {render.text}
+            </pre>
+          ) : status && renderError ? (
+            <InlineError message={renderError} onRetry={() => void refresh(status.stream)} />
+          ) : (
             <p className="p3-muted">{t('p3.roll.emptyPreviewDetail')}</p>
           )}
           {expand && (
@@ -594,7 +625,7 @@ export function RollingPanel({ project }: { project: Project | null }) {
                 })}
               </p>
               {expand.chunks.length > 0 ? (
-                <pre className="p3-code p3-roll-code">
+                <pre className="p3-code p3-roll-code" tabIndex={0}>
                   {expand.chunks
                     .map((c) => `- [seq ${c.seq} · ${c.kind} · ~${c.tokens} tok]\n${c.text}`)
                     .join('\n\n')}

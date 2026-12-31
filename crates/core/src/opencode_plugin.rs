@@ -5,7 +5,7 @@
 //! database, has no network or shell access, and is fail-open.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,9 +15,9 @@ use crate::integrations::{
     IntegrationPaths, acquire_lock, refuse_symlink_target, write_private_atomic,
 };
 
-pub const OPENCODE_PLUGIN_VERSION: &str = "0.3.4";
+pub const OPENCODE_PLUGIN_VERSION: &str = "0.4.0";
 pub const OPENCODE_PLUGIN_SHA256: &str =
-    "d9fd8c1842bd3fd10f88189b09a8d586fdb5d29320932003f387430913bfaa16";
+    "578088dc083b373870946ca8956b994d165d929070f8173d7b58cc62ba5f5748";
 pub const OPENCODE_PLUGIN_SOURCE: &str = include_str!("../../../plugins/opencode/cortex/index.js");
 pub const OPENCODE_PLUGIN_MANIFEST: &str =
     include_str!("../../../plugins/opencode/cortex/manifest.json");
@@ -222,6 +222,31 @@ pub fn installed_plugin_status(paths: &IntegrationPaths) -> PluginInstallStatus 
     status
 }
 
+/// Refuse a plugin of somebody else that has the same folder name.
+fn refuse_foreign(entry: &Path, manifest: &Path) -> Result<()> {
+    let named = fs::read(manifest)
+        .ok()
+        .and_then(|t| serde_json::from_slice::<serde_json::Value>(&t).ok())
+        .filter(|v| v["id"] == "cortex");
+    let ours = match fs::read(entry) {
+        Ok(found) => {
+            let hash = sha256_hex(&normalize_lf_bytes(&found));
+            // The manifest of an older version names the file that came with it.
+            hash == OPENCODE_PLUGIN_SHA256 || named.is_some_and(|v| v["sha256"] == hash.as_str())
+        }
+        // Half an installation: nothing there yet, or only our manifest.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => named.is_some() || !manifest.exists(),
+        Err(_) => false,
+    };
+    if ours {
+        return Ok(());
+    }
+    Err(CortexError::Config(format!(
+        "{} was not written by Cortex or was changed by hand; move it away first",
+        entry.display()
+    )))
+}
+
 /// Install/update the pinned plugin into the global OpenCode config directory.
 /// Explicit opt-in only (CLI `--plugin`).
 pub fn install_opencode_plugin(paths: &IntegrationPaths) -> Result<PluginInstallOutcome> {
@@ -244,6 +269,7 @@ pub fn install_opencode_plugin(paths: &IntegrationPaths) -> Result<PluginInstall
         .ok_or_else(|| CortexError::Config("invalid OpenCode plugin path".into()))?;
     fs::create_dir_all(parent)?;
     let _lock = acquire_lock(parent)?;
+    refuse_foreign(&entry, &manifest)?;
     fs::create_dir_all(&dir)?;
     let source_lf = normalize_lf_bytes(OPENCODE_PLUGIN_SOURCE.as_bytes());
     write_private_atomic(&entry, &source_lf)?;
@@ -283,11 +309,17 @@ pub fn remove_opencode_plugin(paths: &IntegrationPaths) -> Result<PluginInstallO
             dir.display()
         )));
     }
+    let _lock = match dir.parent() {
+        Some(parent) if parent.is_dir() => Some(acquire_lock(parent)?),
+        _ => None,
+    };
     let entry = dir.join("index.js");
     let manifest = dir.join("manifest.json");
     let mut removed = false;
+    refuse_symlink_target(&entry, "remove")?;
+    refuse_symlink_target(&manifest, "remove")?;
+    refuse_foreign(&entry, &manifest)?;
     for file in [&entry, &manifest] {
-        refuse_symlink_target(file, "remove")?;
         if file.exists() {
             fs::remove_file(file)?;
             removed = true;

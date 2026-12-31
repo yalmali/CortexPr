@@ -1,0 +1,40 @@
+{"split": "dev", "query": "Where are secrets removed from text before it is stored?", "file": "crates/core/src/redact.rs"}
+{"split": "dev", "query": "how does a checkpoint restore files", "file": "crates/core/src/checkpoint.rs"}
+{"split": "dev", "query": "which shell commands count as destructive", "file": "crates/core/src/undo.rs"}
+{"split": "dev", "query": "parse the output of pytest and cargo test into counts", "file": "crates/core/src/checks.rs"}
+{"split": "dev", "query": "Yapıştırılan metindeki parolalar nerede gizleniyor?", "file": "crates/core/src/redact.rs"}
+{"split": "dev", "query": "Where is the graph of the 3D brain drawn?", "file": "apps/desktop/src/components/BrainScene.tsx"}
+{"split": "dev", "query": "start of a session: commands that worked before", "file": "crates/core/src/visit.rs"}
+{"split": "dev", "query": "Hangi skill önerileceği nasıl seçiliyor?", "file": "crates/core/src/skill_route.rs"}
+{"split": "dev", "query": "detect an import of a package the project does not have", "file": "crates/core/src/imports.rs"}
+{"split": "dev", "query": "export memories as Markdown for Obsidian", "file": "crates/core/src/export.rs"}
+{"split": "dev", "query": "Where is the list of MCP tools and their descriptions defined?", "file": "crates/core/src/mcp.rs"}
+{"split": "dev", "query": "find git ignored junk files that can be cleaned", "file": "crates/core/src/hygiene.rs"}
+{"split": "dev", "query": "atomic apply of file edits with a preview token", "file": "crates/core/src/workspace.rs"}
+{"split": "dev", "query": "how is the token count of a text estimated", "file": "crates/core/src/util.rs"}
+{"split": "dev", "query": "Bekleyen anıların onaylanması veya reddedilmesi", "file": "crates/core/src/review.rs"}
+{"split": "dev", "query": "keyboard shortcut palette in the app", "file": "apps/desktop/src/components/CommandPalette.tsx"}
+{"split": "dev", "query": "read the host's own session transcript after compaction", "file": "crates/core/src/transcript.rs"}
+{"split": "dev", "query": "database tables without row level security", "file": "crates/core/src/launch.rs"}
+{"split": "dev", "query": "write the server entry into the Codex toml config", "file": "crates/core/src/integrations.rs"}
+{"split": "dev", "query": "limit how many notes one agent gets", "file": "crates/core/src/hints.rs"}
+{"split": "held", "query": "Where is the schema migrated to a new version?", "file": "crates/core/src/store.rs"}
+{"split": "held", "query": "choose which memories fit into the token budget", "file": "crates/core/src/context.rs"}
+{"split": "held", "query": "turn text into a hashed vector", "file": "crates/core/src/embed.rs"}
+{"split": "held", "query": "split a shell command line into the programs it starts", "file": "crates/core/src/shell.rs"}
+{"split": "held", "query": "Which callers use a function, read from the files?", "file": "crates/core/src/code_uses.rs"}
+{"split": "held", "query": "Token tasarrufu nasıl hesaplanıp kaydediliyor?", "file": "crates/core/src/savings.rs"}
+{"split": "held", "query": "check that a memory's file still has the same content", "file": "crates/core/src/provenance.rs"}
+{"split": "held", "query": "summary of the work for somebody who does not read code", "file": "crates/core/src/summary.rs"}
+{"split": "held", "query": "comments that explain why, such as HACK and FIXME", "file": "crates/core/src/reasons.rs"}
+{"split": "held", "query": "Görev bitirilirken neler kaydediliyor?", "file": "crates/core/src/task.rs"}
+{"split": "held", "query": "billed usage of the host read from an export", "file": "crates/core/src/usage.rs"}
+{"split": "held", "query": "install and hash check of the OpenCode plugin", "file": "crates/core/src/opencode_plugin.rs"}
+{"split": "held", "query": "find duplicate or conflicting memories and suggest a merge", "file": "crates/core/src/memory_lint.rs"}
+{"split": "held", "query": "anonymous counters and the diagnostics file", "file": "crates/core/src/diag.rs"}
+{"split": "held", "query": "toast message that disappears after some seconds", "file": "apps/desktop/src/toast.tsx"}
+{"split": "held", "query": "Ayarlar ekranında dil ve özellik seçenekleri", "file": "apps/desktop/src/views/Settings.tsx"}
+{"split": "held", "query": "dialog for adding a new memory", "file": "apps/desktop/src/components/AddMemoryModal.tsx"}
+{"split": "held", "query": "guides that ship inside npm packages", "file": "crates/core/src/package_guides.rs"}
+{"split": "held", "query": "cut a snippet around the matching words", "file": "crates/core/src/snippet.rs"}
+{"split": "held", "query": "place code folders as groups in the 3D layout", "file": "apps/desktop/src/codeLayout.ts"}

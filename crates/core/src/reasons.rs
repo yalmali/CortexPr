@@ -28,6 +28,9 @@ pub struct Reason {
 /// The text of a line that is only a comment.
 fn comment(line: &str) -> Option<&str> {
     let t = line.trim();
+    if t == "*/" {
+        return None;
+    }
     let body = ["///", "//!", "//", "/**", "/*", "#", "--", "*", ";;"]
         .iter()
         .find_map(|p| t.strip_prefix(p))?;
@@ -80,7 +83,10 @@ impl Store {
     pub fn code_reasons(&self, project_id: &str, path: Option<&str>) -> Result<Vec<Reason>> {
         let project = self.require_project(project_id)?;
         let root = crate::checkpoint::project_root(&project)?;
-        let prefix = path.map(|p| p.trim().trim_start_matches("./").trim_end_matches('/'));
+        let prefix = path.map(|p| p.trim().replace('\\', "/"));
+        let prefix = prefix
+            .as_deref()
+            .map(|p| p.trim_start_matches("./").trim_end_matches('/'));
         let mut stmt = self
             .conn()
             .prepare("SELECT path FROM code_files WHERE project_id = ?1 ORDER BY path")?;
@@ -111,9 +117,9 @@ impl Store {
     }
 
     /// Put the reasons into the review queue. Returns how many were new.
-    pub fn propose_code_reasons(&self, project_id: &str, path: Option<&str>) -> Result<usize> {
+    pub fn propose_code_reasons(&self, project_id: &str, reasons: &[Reason]) -> Result<usize> {
         let mut added = 0;
-        for reason in self.code_reasons(project_id, path)? {
+        for reason in reasons.iter().cloned() {
             let kind = match reason.tag.as_str() {
                 "why" | "adr" => NodeKind::Decision,
                 _ => NodeKind::Note,

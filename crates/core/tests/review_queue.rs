@@ -79,6 +79,7 @@ fn capture_is_hidden_from_recall_until_approved() {
     assert!(
         !f.store
             .fts_candidates(&f.project_id, "ZEBRA_CAPTURE_MARKER", 10)
+            .unwrap()
             .contains(&pending.id)
     );
     let pack = f
@@ -648,5 +649,44 @@ fn concurrent_same_review_decision_has_one_winner_and_one_event() {
             .map(|e| e.decision.as_str())
             .collect::<Vec<_>>(),
         vec!["captured", "approved"]
+    );
+}
+
+#[test]
+fn a_decision_can_be_taken_back_and_the_history_keeps_it() {
+    let f = fixture();
+    let node = capture(&f, "Undo me", "UNDO_MARKER quokka");
+    let hits = |f: &Fixture| {
+        f.store
+            .hybrid_search(&f.project_id, "UNDO_MARKER quokka", None, 10)
+            .unwrap()
+            .len()
+    };
+    assert!(f.store.review_reopen(&f.project_id, &node.id).is_err());
+
+    f.store
+        .review_approve(&f.project_id, &node.id, "ok", "test", "cargo test")
+        .unwrap();
+    assert_eq!(hits(&f), 1);
+    let item = f.store.review_reopen(&f.project_id, &node.id).unwrap();
+    assert_eq!(item.state, "pending");
+    assert_eq!((item.reason.as_str(), item.evidence_ref.as_str()), ("", ""));
+    assert!(item.reviewed_at.is_none());
+    assert_eq!(hits(&f), 0, "a capture without a decision is not recalled");
+
+    f.store
+        .review_reject(&f.project_id, &node.id, "wrong button")
+        .unwrap();
+    f.store.review_reopen(&f.project_id, &node.id).unwrap();
+    let decisions: Vec<String> = f
+        .store
+        .review_events(&f.project_id, &node.id)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.decision)
+        .collect();
+    assert_eq!(
+        decisions,
+        ["captured", "approved", "captured", "rejected", "captured"]
     );
 }

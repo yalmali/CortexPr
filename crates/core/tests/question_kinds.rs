@@ -192,6 +192,7 @@ fn a_very_long_answer_keeps_both_ends_and_the_rest_in_a_file() {
     let body: String = (0..4000).map(|i| format!("line {i}\n")).collect();
     fs::write(dir.path().join("proj/src/long.txt"), &body).unwrap();
     let whole = "x".repeat(200);
+    store.set_setting_str("rolling.enabled", "true").unwrap();
     store
         .roll_append(
             &project,

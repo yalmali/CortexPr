@@ -143,11 +143,12 @@ pub fn validate_status(kind: NodeKind, status: &str) -> Result<()> {
             }
             _ => "",
         };
-        Err(CortexError::validation(format!(
-            "invalid status '{status}' for kind '{}'; allowed: {}{hint}",
-            kind.as_str(),
-            kind.allowed_statuses().join(", ")
-        )))
+        Err(CortexError::InvalidStatus {
+            value: crate::util::truncate_chars(&crate::redact::sanitize_line(status).0, 60),
+            kind: kind.as_str(),
+            allowed: kind.allowed_statuses().to_vec(),
+            hint,
+        })
     }
 }
 
@@ -156,7 +157,7 @@ pub fn default_confidence(kind: NodeKind, status: &str) -> f64 {
         "verified" => 0.95,
         "derived" => 0.75,
         "confirmed" => 0.9,
-        "accepted" => 0.85,
+        "accepted" | "validated" => 0.85,
         "refuted" | "rejected" | "superseded" | "unreachable" | "suspicious" | "missing" => 0.9,
         "current" | "retrieved" | "done" => 0.8,
         "hypothesis" | "suspected" | "exploring" | "open" => 0.4,
@@ -229,10 +230,6 @@ pub fn tags_mark_secret(tags: &[String]) -> bool {
     })
 }
 
-pub fn node_is_secret(node: &Node) -> bool {
-    tags_mark_secret(&node.tags)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Edge {
@@ -271,10 +268,12 @@ pub fn validate_relation(relation: &str) -> Result<()> {
     if r == SEMANTIC_RELATION || EXPLICIT_RELATIONS.contains(&r.as_str()) {
         Ok(())
     } else {
-        Err(CortexError::validation(format!(
-            "invalid relation '{relation}'; allowed: {}, {SEMANTIC_RELATION}",
-            EXPLICIT_RELATIONS.join(", ")
-        )))
+        let mut allowed: Vec<&'static str> = EXPLICIT_RELATIONS.to_vec();
+        allowed.push(SEMANTIC_RELATION);
+        Err(CortexError::InvalidRelation {
+            value: crate::util::truncate_chars(&crate::redact::sanitize_line(relation).0, 60),
+            allowed,
+        })
     }
 }
 

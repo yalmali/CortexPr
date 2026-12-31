@@ -48,7 +48,12 @@ fn trigram_flag_defaults_off_and_indexes_sync_on_write_update_delete() {
     assert!(schema.contains("trigram"), "{schema}");
 
     // Default flag off: exact-token BM25 cannot match a typo.
-    assert!(store.fts_candidates(&pid, "busy_timout", 5).is_empty());
+    assert!(
+        store
+            .fts_candidates(&pid, "busy_timout", 5)
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         store
             .hybrid_search(&pid, "busy_timout", None, 5)
@@ -59,7 +64,7 @@ fn trigram_flag_defaults_off_and_indexes_sync_on_write_update_delete() {
     );
     // Trigram query itself reaches the typo even while the flag is off.
     assert_eq!(
-        store.trigram_candidates(&pid, "busy_timout", 5),
+        store.trigram_candidates(&pid, "busy_timout", 5).unwrap(),
         vec![node.id.clone()]
     );
 
@@ -84,9 +89,14 @@ fn trigram_flag_defaults_off_and_indexes_sync_on_write_update_delete() {
             None,
         )
         .unwrap();
-    assert!(store.trigram_candidates(&pid, "busy_timout", 5).is_empty());
+    assert!(
+        store
+            .trigram_candidates(&pid, "busy_timout", 5)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
-        store.trigram_candidates(&pid, "roll_compac", 5),
+        store.trigram_candidates(&pid, "roll_compac", 5).unwrap(),
         vec![node.id.clone()]
     );
     // Delete removes both rows.
@@ -96,7 +106,12 @@ fn trigram_flag_defaults_off_and_indexes_sync_on_write_update_delete() {
         .query_row("SELECT COUNT(*) FROM node_fts_tri", [], |r| r.get(0))
         .unwrap();
     assert_eq!(tri_left, 0);
-    assert!(store.trigram_candidates(&pid, "roll_compact", 5).is_empty());
+    assert!(
+        store
+            .trigram_candidates(&pid, "roll_compact", 5)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -136,7 +151,9 @@ fn trigram_respects_project_review_and_validity_filters() {
             rusqlite::params![pending.node.id, pid],
         )
         .unwrap();
-    let tri = store.trigram_candidates(&pid, "captured_secret", 10);
+    let tri = store
+        .trigram_candidates(&pid, "captured_secret", 10)
+        .unwrap();
     assert!(
         tri.iter().all(|id| id != &pending.node.id),
         "pending review item leaked into trigram: {tri:?}"
@@ -147,7 +164,9 @@ fn trigram_respects_project_review_and_validity_filters() {
         .unwrap();
     assert!(hits.iter().all(|h| h.node.id != pending.node.id));
     // Other project isolation.
-    let other_hits = store.trigram_candidates(&other, "captured_secret", 10);
+    let other_hits = store
+        .trigram_candidates(&other, "captured_secret", 10)
+        .unwrap();
     assert!(other_hits.is_empty());
 
     // Superseded / expired node is filtered by bitemporal bounds.
@@ -172,6 +191,7 @@ fn trigram_respects_project_review_and_validity_filters() {
     assert!(
         store
             .trigram_candidates(&pid, "expired_window_marker", 10)
+            .unwrap()
             .is_empty()
     );
 }

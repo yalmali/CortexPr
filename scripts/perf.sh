@@ -9,7 +9,8 @@
 # no live user database (every path lives under a temp dir).
 #
 # Usage: scripts/perf.sh [--sizes 1000,5000,25000] [--runs 9] [--query "auth token cache"]
-#                        [--code-files 200] [--usage-db PATH] [--binary PATH] [--keep]
+#                        [--code-files 200] [--code-corpus 1000,5000] [--usage-db PATH]
+#                        [--binary PATH] [--keep] [--self-test]
 
 set -euo pipefail
 
@@ -42,7 +43,7 @@ while [ $# -gt 0 ]; do
     --binary) BINARY="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
     --self-test) SELF_TEST=1; shift ;;
-    -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "perf: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -54,11 +55,27 @@ if [ "$SELF_TEST" = "1" ]; then
   CODE_CORPUS=20
 fi
 
-BINARY="${BINARY:-$REPO_ROOT/target/release/cortex}"
+if [ -z "$BINARY" ]; then
+  BINARY="$REPO_ROOT/target/release/cortex"
+  case "${OS:-}:$(uname -s 2>/dev/null || true)" in
+    Windows_NT:*|*:MINGW*|*:MSYS*|*:CYGWIN*) BINARY="$BINARY.exe" ;;
+  esac
+fi
 if [ ! -x "$BINARY" ]; then
   echo "perf: release binary not found: $BINARY (build it first)" >&2
   exit 2
 fi
+
+command -v sqlite3 >/dev/null || { echo "perf: the sqlite3 command is needed" >&2; exit 2; }
+
+sql_scalar() { # <db> <query> -> value or NA on failure/empty
+  local out
+  if out=$(sqlite3 "$1" "$2" 2>/dev/null) && [ -n "$out" ]; then
+    printf '%s\n' "$out"
+  else
+    printf 'NA\n'
+  fi
+}
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cortex-perf-XXXXXX")"
 cleanup() { [ "$KEEP" = "1" ] || rm -rf "$TMP_ROOT"; }
@@ -84,14 +101,20 @@ EOF
 
 MEASURED=0
 SELF_CHECKS=0
+PERF4_MEASURED=0
+PERF4_EXPECTED=0
 
 measure() { # <label> <home> <workspace> <args...>
   local label="$1" home="$2" ws="$3"; shift 3
-  local out="$TMP_ROOT/times.txt"
+  local out="$TMP_ROOT/times.txt" summary
   "$PY" "$FIXTURE" time --runs "$RUNS" --cwd "$ws" --env "CORTEX_HOME=$home" \
     -- "$BINARY" --project-dir "$ws" "$@" >"$out"
-  MEASURED=$((MEASURED + 1))
-  printf '%-28s %s\n' "$label" "$(stats "$out")"
+  summary="$(stats "$out")"
+  case "$summary" in
+    *median=NA*) ;;
+    *) MEASURED=$((MEASURED + 1)) ;;
+  esac
+  printf '%-28s %s\n' "$label" "$summary"
 }
 
 echo "== Cortex perf harness (PERF-1) =="
@@ -116,13 +139,17 @@ for size in ${SIZES//,/ }; do
   measure "search (n=$size)" "$home" "$ws" search "$QUERY"
   measure "pack   (n=$size)" "$home" "$ws" pack "$QUERY"
   db="$home/cortex.db"
-  echo "   db bytes: $(stat -c %s "$db")"
-  if sqlite3 "$db" "SELECT 1 FROM pragma_compile_options WHERE compile_options LIKE 'ENABLE_DBSTAT_VTAB%';" | grep -q 1; then
+  echo "   db bytes: $(wc -c <"$db" | tr -d " ")"
+  if [ "$(sql_scalar "$db" "SELECT 1 FROM pragma_compile_options WHERE compile_options LIKE 'ENABLE_DBSTAT_VTAB%';")" = "1" ]; then
     echo "   dbstat (bytes per table):"
-    sqlite3 "$db" "SELECT name, sum(pgsize) FROM dbstat GROUP BY name ORDER BY 2 DESC LIMIT 10;" \
-      | sed 's/^/     /'
+    dbstat_rows=$(sql_scalar "$db" "SELECT name, sum(pgsize) FROM dbstat GROUP BY name ORDER BY 2 DESC LIMIT 10;")
+    if [ "$dbstat_rows" = "NA" ]; then
+      echo "     NA (dbstat query failed)"
+    else
+      printf '%s\n' "$dbstat_rows" | sed 's/^/     /'
+    fi
   else
-    echo "   dbstat: unavailable in this sqlite3 build (table bytes skipped)"
+    echo "   dbstat: unavailable in this sqlite3 build (table bytes NA)"
   fi
   echo
 done
@@ -160,16 +187,21 @@ for files in ${CODE_CORPUS//,/ }; do
   out="$TMP_ROOT/code-index-$files.txt"
   "$PY" "$FIXTURE" time --runs 1 --cwd "$probe_ws" --env "CORTEX_HOME=$probe_home" \
     -- "$BINARY" --project-dir "$probe_ws" code index >"$out"
-  indexed=$(sqlite3 "$probe_home/cortex.db" "SELECT COUNT(*) FROM code_files;" 2>/dev/null || echo "?")
-  symbols=$(sqlite3 "$probe_home/cortex.db" "SELECT COUNT(*) FROM code_symbols;" 2>/dev/null || echo "?")
-  edges=$(sqlite3 "$probe_home/cortex.db" "SELECT COUNT(*) FROM code_edges;" 2>/dev/null || echo "?")
-  db_bytes=$(stat -c %s "$probe_home/cortex.db")
-  fts_bytes=$(sqlite3 "$probe_home/cortex.db" \
-    "SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name LIKE 'code_fts%';" 2>/dev/null || echo 0)
-  printf '%-28s %s ms | files=%s symbols=%s edges=%s db=%s B code_fts=%s B (%.1f %%)\n' \
+  PERF4_EXPECTED=$((PERF4_EXPECTED + 1))
+  indexed=$(sql_scalar "$probe_home/cortex.db" "SELECT COUNT(*) FROM code_files;")
+  symbols=$(sql_scalar "$probe_home/cortex.db" "SELECT COUNT(*) FROM code_symbols;")
+  edges=$(sql_scalar "$probe_home/cortex.db" "SELECT COUNT(*) FROM code_edges;")
+  db_bytes=$(wc -c <"$probe_home/cortex.db" | tr -d " ")
+  fts_bytes=$(sql_scalar "$probe_home/cortex.db" \
+    "SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name LIKE 'code_fts%';")
+  case "$indexed$symbols$edges$fts_bytes" in
+    *NA*) ;;
+    *) PERF4_MEASURED=$((PERF4_MEASURED + 1)) ;;
+  esac
+  printf '%-28s %s ms | files=%s symbols=%s edges=%s db=%s B code_fts=%s\n' \
     "code corpus ($files)" "$(awk '/^run 1/{print $3}' "$out")" "$indexed" "$symbols" "$edges" \
-    "$db_bytes" "$fts_bytes" \
-    "$(awk -v f="$fts_bytes" -v d="$db_bytes" 'BEGIN{ if (d>0) printf "%.1f", 100*f/d; else print "0" }')"
+    "$db_bytes" \
+    "$(awk -v f="$fts_bytes" -v d="$db_bytes" 'BEGIN{ if (f ~ /^[0-9]+$/ && d>0) printf "%d B (%.1f %%)", f, 100*f/d; else print "NA" }')"
 done
 echo
 
@@ -188,9 +220,10 @@ fi
 echo "== done =="
 
 if [ "$SELF_TEST" = "1" ]; then
-  if [ "$SELF_CHECKS" -lt 1 ] || [ "$MEASURED" -lt 1 ]; then
-    echo "perf: self-test FAILED (checks=$SELF_CHECKS measurements=$MEASURED)" >&2
+  if [ "$SELF_CHECKS" -lt 1 ] || [ "$MEASURED" -lt 1 ] || [ "$PERF4_EXPECTED" -lt 1 ] \
+    || [ "$PERF4_MEASURED" -lt "$PERF4_EXPECTED" ]; then
+    echo "perf: self-test FAILED (checks=$SELF_CHECKS measurements=$MEASURED perf4=$PERF4_MEASURED/$PERF4_EXPECTED)" >&2
     exit 1
   fi
-  echo "perf: self-test OK (checks=$SELF_CHECKS measurements=$MEASURED)"
+  echo "perf: self-test OK (checks=$SELF_CHECKS measurements=$MEASURED perf4=$PERF4_MEASURED/$PERF4_EXPECTED)"
 fi

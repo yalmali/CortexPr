@@ -461,3 +461,107 @@ fn rust_imports_from_another_workspace_crate_link_to_its_files() {
     }
     assert_eq!(imports.len(), 3, "no invented links: {imports:?}");
 }
+
+#[test]
+fn unresolved_crate_modules_do_not_invent_lib_rs_links() {
+    let (_dir, store, pid, ws) = store_with_project();
+    for (path, text) in [
+        (
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"demo-core\"\n",
+        ),
+        ("crates/core/src/lib.rs", "pub mod store;\n"),
+        ("crates/core/src/store.rs", "pub fn open_store() {}\n"),
+        ("crates/gui/Cargo.toml", "[package]\nname = \"demo-gui\"\n"),
+        ("crates/gui/src/lib.rs", "pub enum Panel { Left }\n"),
+        (
+            "crates/cli/src/main.rs",
+            "use demo_core::missing_module::Thing;\nuse demo_core::store::open_store;\nuse demo_gui::Panel::Left;\nfn main() {}\n",
+        ),
+    ] {
+        let file = ws.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    store.index_code(&pid).unwrap();
+    let graph = code_graph_data(&store, &pid).unwrap();
+    let imports: Vec<(&str, &str)> = graph
+        .edges
+        .iter()
+        .filter(|e| e.imports > 0)
+        .map(|e| (&e.source[5..], &e.target[5..]))
+        .collect();
+    assert_eq!(
+        imports,
+        vec![
+            ("crates/cli/src/main.rs", "crates/core/src/store.rs"),
+            ("crates/cli/src/main.rs", "crates/gui/src/lib.rs"),
+        ],
+        "no invented root-module link"
+    );
+}
+
+#[test]
+fn a_link_names_the_functions_it_comes_from() {
+    let (_dir, store, pid, ws) = store_with_project();
+    std::fs::write(
+        ws.join("src/tools.ts"),
+        "export function zip() { return 1; }\nexport function cut() { return 1; }\n\
+         export function dye() { return 1; }\nexport function fold() { return 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("src/shop.ts"),
+        "import { zip, cut, dye, fold } from './tools';\n\
+         export function a() { return zip() + cut(); }\nexport function b() { return zip() + dye(); }\n\
+         export function c() { return zip() + fold(); }\n",
+    )
+    .unwrap();
+    store.index_code(&pid).unwrap();
+    let code = code_graph_data(&store, &pid).unwrap();
+    assert_eq!(code.edges.len(), 1);
+    // The one called most comes first, the rest by name.
+    assert_eq!(code.edges[0].names, ["zip", "cut", "dye"]);
+    assert_eq!(code.edges[0].name_count, 4);
+}
+
+#[test]
+fn python_imports_lead_to_their_files() {
+    let (_dir, store, pid, ws) = store_with_project();
+    let write = |path: &str, text: &str| {
+        let path = ws.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("src/shop/__init__.py", "NAME = 1\n");
+    write("src/shop/money.py", "def tax():\n    return 1\n");
+    // Has the name of a module of Python's own library.
+    write("src/shop/api/json.py", "def dump():\n    return 1\n");
+    // Empty, as it often is: not in the index, but the folder is a package.
+    write("src/shop/api/__init__.py", "");
+    write(
+        "src/shop/api/view.py",
+        "import json\nfrom ..money import tax  # price\nfrom . import form\nfrom .... import far\n",
+    );
+    write("src/shop/api/form.py", "import shop.money as m\n");
+    write("tests/test_shop.py", "from shop import (money, other)\n");
+    store.index_code(&pid).unwrap();
+    let code = code_graph_data(&store, &pid).unwrap();
+    let mut links: Vec<(&str, &str)> = code
+        .edges
+        .iter()
+        .filter(|e| e.imports > 0)
+        .map(|e| (&e.source["code:".len()..], &e.target["code:".len()..]))
+        .collect();
+    links.sort();
+    assert_eq!(
+        links,
+        [
+            ("src/shop/api/form.py", "src/shop/money.py"),
+            ("src/shop/api/view.py", "src/shop/api/form.py"),
+            ("src/shop/api/view.py", "src/shop/money.py"),
+            ("tests/test_shop.py", "src/shop/__init__.py"),
+            ("tests/test_shop.py", "src/shop/money.py"),
+        ]
+    );
+}

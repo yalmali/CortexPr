@@ -17,7 +17,6 @@ use crate::redact::redact_secrets;
 use crate::store::Store;
 use crate::util::{collapse_ws, now_ms};
 
-pub const REVIEW_STATES: [&str; 3] = ["pending", "approved", "rejected"];
 pub const EVIDENCE_KINDS: [&str; 4] = ["test", "commit", "file", "user"];
 pub const MAX_REVIEW_REASON: usize = 500;
 pub const MAX_EVIDENCE_REF: usize = 300;
@@ -500,5 +499,33 @@ impl Store {
         self.get_node_scoped(project_id, node_id)?;
         let reason = clean_reason(reason)?;
         self.review_transition(project_id, node_id, "rejected", &reason, "", "")
+    }
+
+    /// Take a decision back: the capture waits for review again and is hidden
+    /// from recall until then. The history keeps both steps.
+    pub fn review_reopen(&self, project_id: &str, node_id: &str) -> Result<ReviewItem> {
+        self.get_node_scoped(project_id, node_id)?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let changed = tx.execute(
+            "UPDATE review_items
+             SET state = 'pending', reason = '', evidence_kind = '', evidence_ref = '', reviewed_at = NULL
+             WHERE node_id = ?1 AND project_id = ?2 AND state <> 'pending'",
+            params![node_id, project_id],
+        )?;
+        if changed != 1 {
+            return Err(CortexError::validation(format!(
+                "capture '{node_id}' has no decision to take back"
+            )));
+        }
+        tx.execute(
+            "INSERT INTO review_events(node_id, project_id, decision, reason, created_at)
+             VALUES (?1, ?2, 'captured', 'decision taken back', ?3)",
+            params![node_id, project_id, now_ms()],
+        )?;
+        tx.commit()?;
+        self.review_item(project_id, node_id)
     }
 }

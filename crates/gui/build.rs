@@ -2,6 +2,9 @@
 // commands.txt, src/lib.rs generate_handler!, capabilities/default.json and docs.
 fn main() {
     println!("cargo:rerun-if-changed=commands.txt");
+    // Re-embed the frontend whenever the desktop bundle changes; otherwise a
+    // cached release GUI silently falls back to tauri.conf.json's devUrl.
+    println!("cargo:rerun-if-changed=../../apps/desktop/dist");
     let commands: &'static [&'static str] = Box::leak(
         include_str!("commands.txt")
             .lines()

@@ -52,17 +52,47 @@ fn claude_code_entry_follows_the_open_folder() {
     assert!(info(&paths).configured);
     assert!(!info(&paths).snippet.contains("--project-dir"));
 
-    // Cursor and Codex do not promise a working directory: say what it means.
-    for host in ["cursor", "codex"] {
-        let done = integration_apply(&paths, host).unwrap();
-        assert!(
-            done.diff_summary
-                .iter()
-                .any(|s| s.contains("in other projects the tools still answer about")),
-            "{:?}",
-            done.diff_summary
-        );
+    // Codex starts the server in the folder of the session as well.
+    integration_apply(&paths, "codex").unwrap();
+    let toml = fs::read_to_string(paths.codex_config()).unwrap();
+    assert!(!toml.contains("--project-dir"), "{toml}");
+}
+
+/// Cursor runs a server of the user-wide file once for all windows, so every
+/// project gets its own file.
+#[test]
+fn cursor_projects_keep_their_own_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = test_paths(dir.path());
+    let user = paths.cursor_user_config();
+    fs::create_dir_all(user.parent().unwrap()).unwrap();
+    let old = r#"{"mcpServers":{"cortex":{"command":"cortex","args":["mcp","--project-dir","/old"]},"other":{"command":"o"}}}"#;
+    fs::write(&user, old).unwrap();
+
+    let mut files = Vec::new();
+    for name in ["a", "b"] {
+        let ws = dir.path().join(name);
+        fs::create_dir_all(&ws).unwrap();
+        paths.project_root = Some(ws.clone());
+        let done = integration_apply(&paths, "cursor").unwrap();
+        let note = done.diff_summary.join("\n");
+        assert!(note.contains("older entry"), "{note}");
+        let file = ws.join(".cursor/mcp.json");
+        let entry = &read_json(&file)["mcpServers"]["cortex"];
+        assert_eq!(entry["args"][2].as_str(), ws.to_str());
+        files.push(file);
     }
+    assert_eq!(fs::read_to_string(&user).unwrap(), old);
+
+    // Revoking also takes the older entry away, and nothing else.
+    assert!(integration_revoke(&paths, "cursor").unwrap().changed);
+    let left = &read_json(&user)["mcpServers"];
+    assert!(
+        left["cortex"].is_null() && left["other"].is_object(),
+        "{left}"
+    );
+    assert!(read_json(&files[1])["mcpServers"]["cortex"].is_null());
+    assert!(read_json(&files[0])["mcpServers"]["cortex"].is_object());
 }
 
 #[test]
@@ -393,8 +423,9 @@ fn codex_toml_apply_idempotent_revoke_and_preserve_content() {
     assert!(again.backup_path.is_none());
     assert_eq!(fs::read_to_string(&cfg).unwrap(), after);
 
-    // Existing different Cortex table is replaced, not duplicated.
-    let custom = "# keep\n[mcp_servers.cortex]\ncommand = \"old\"\nargs = [\"mcp\"]\nmodel = \"x\"\n\n[other]\nvalue = 1\n";
+    // An existing Cortex table is updated, not duplicated; keys Cortex does not
+    // write are the user's.
+    let custom = "# keep\n[mcp_servers.cortex]\ncommand = \"old\"\nargs = [\"mcp\"]\nenv = { PORT = 8080 }\nmodel = \"x\"\n\n[other]\nvalue = 1\n";
     fs::write(&cfg, custom).unwrap();
     let updated = integration_apply(&paths, "codex").unwrap();
     assert!(updated.changed);
@@ -402,7 +433,8 @@ fn codex_toml_apply_idempotent_revoke_and_preserve_content() {
     assert!(text.contains("# keep"));
     assert!(text.contains("[other]"));
     assert!(!text.contains("\"old\""));
-    assert!(!text.contains("model = \"x\""));
+    assert!(text.contains("model = \"x\""));
+    assert!(text.contains("PORT = 8080"), "{text}");
     assert_eq!(text.matches("[mcp_servers.cortex]").count(), 1);
 
     let revoked = integration_revoke(&paths, "codex").unwrap();
@@ -579,7 +611,7 @@ fn apply_and_revoke_write_project_instruction_files() {
     assert!(agents.contains(INSTRUCTIONS_START));
     let claude = fs::read_to_string(ws.join("CLAUDE.md")).unwrap();
     assert!(claude.contains(INSTRUCTIONS_START));
-    assert!(claude.contains("Record durable findings"));
+    assert!(claude.contains("record findings with `remember`"));
     let backups = fs::read_dir(&ws)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -757,4 +789,61 @@ fn apply_rolls_back_config_and_skill_when_instruction_lock_fails() {
     );
     assert!(!ws.join("AGENTS.md").exists());
     assert!(!ws.join("CLAUDE.md").exists());
+}
+
+#[test]
+fn settings_the_user_added_to_the_cortex_entry_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = test_paths(dir.path());
+    fs::create_dir_all(paths.cursor_config().parent().unwrap()).unwrap();
+    fs::create_dir_all(paths.codex_config().parent().unwrap()).unwrap();
+    fs::write(
+        paths.cursor_config(),
+        r#"{"mcpServers":{"cortex":{"command":"/old/cortex","args":["mcp"],"disabled":true,"env":{"CORTEX_HOME":"/old","HTTP_PROXY":"http://p"}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        paths.codex_config(),
+        "[mcp_servers.cortex]\ncommand = \"/old/cortex\"\nargs = [\"mcp\"]\nstartup_timeout_sec = 30 # slow disk\n\n[mcp_servers.cortex.env]\nCORTEX_HOME = \"/old\"\nHTTP_PROXY = \"http://p\"\n\n[mcp_servers.cortex.tools.search]\napproval_mode = \"approve\"\n\n[other]\nx = 1\n",
+    )
+    .unwrap();
+    for home in [Some("/data".to_string()), None] {
+        paths.cortex_home_env = home.clone();
+        for host in ["cursor", "codex"] {
+            assert!(integration_apply(&paths, host).unwrap().changed);
+            assert!(!integration_apply(&paths, host).unwrap().changed);
+        }
+        let entry = read_json(&paths.cursor_config())["mcpServers"]["cortex"].clone();
+        assert_eq!(entry["command"], "/nonexistent/cortex-integration-test");
+        assert_eq!(entry["disabled"], true);
+        assert_eq!(entry["env"]["HTTP_PROXY"], "http://p");
+        assert_eq!(entry["env"]["CORTEX_HOME"].as_str(), home.as_deref());
+        let toml = fs::read_to_string(paths.codex_config()).unwrap();
+        assert!(!toml.contains("/old"), "{toml}");
+        assert!(
+            toml.contains("startup_timeout_sec = 30 # slow disk"),
+            "{toml}"
+        );
+        assert!(toml.contains("HTTP_PROXY = \"http://p\""), "{toml}");
+        assert!(toml.contains("[mcp_servers.cortex.tools.search]\napproval_mode = \"approve\""));
+        assert!(toml.contains("[other]\nx = 1"), "{toml}");
+        assert_eq!(toml.contains("CORTEX_HOME"), home.is_some(), "{toml}");
+    }
+}
+
+#[test]
+fn comments_around_a_config_survive_and_odd_escapes_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    fs::create_dir_all(paths.cursor_config().parent().unwrap()).unwrap();
+    fs::create_dir_all(paths.codex_config().parent().unwrap()).unwrap();
+    fs::write(paths.cursor_config(), "// my servers\n{}\n// end\n").unwrap();
+    integration_apply(&paths, "cursor").unwrap();
+    integration_revoke(&paths, "cursor").unwrap();
+    let left = fs::read_to_string(paths.cursor_config()).unwrap();
+    assert_eq!(left, "// my servers\n{}\n// end\n");
+
+    fs::write(paths.codex_config(), "x = \"\\uİ€\"\n").unwrap();
+    let error = integration_apply(&paths, "codex").unwrap_err().to_string();
+    assert!(error.contains("invalid unicode escape"), "{error}");
 }

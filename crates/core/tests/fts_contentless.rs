@@ -83,7 +83,10 @@ fn node_fts_is_contentless_with_stable_seq_and_supports_search_update_delete() {
         .unwrap()
         .node;
     assert!(
-        !f.store.fts_candidates(&f.pid, "alphaword", 5).is_empty(),
+        !f.store
+            .fts_candidates(&f.pid, "alphaword", 5)
+            .unwrap()
+            .is_empty(),
         "insert not searchable"
     );
     let seq: i64 = f
@@ -118,11 +121,14 @@ fn node_fts_is_contentless_with_stable_seq_and_supports_search_update_delete() {
         )
         .unwrap();
     assert!(
-        f.store.fts_candidates(&f.pid, "alphaword", 5).is_empty(),
+        f.store
+            .fts_candidates(&f.pid, "alphaword", 5)
+            .unwrap()
+            .is_empty(),
         "old term still matches after update"
     );
     assert_eq!(
-        f.store.fts_candidates(&f.pid, "betaword", 5),
+        f.store.fts_candidates(&f.pid, "betaword", 5).unwrap(),
         vec![node.id.clone()]
     );
     let seq_after: i64 = f
@@ -136,7 +142,12 @@ fn node_fts_is_contentless_with_stable_seq_and_supports_search_update_delete() {
 
     // Delete removes the FTS entry and leaves no dangling row.
     f.store.delete_node(&f.pid, &node.id).unwrap();
-    assert!(f.store.fts_candidates(&f.pid, "betaword", 5).is_empty());
+    assert!(
+        f.store
+            .fts_candidates(&f.pid, "betaword", 5)
+            .unwrap()
+            .is_empty()
+    );
     let fts_count: i64 = f
         .store
         .conn()
@@ -167,11 +178,14 @@ fn node_fts_is_contentless_with_stable_seq_and_supports_search_update_delete() {
         .unwrap();
     assert!(seq2 > 0);
     assert_eq!(
-        f.store.fts_candidates(&f.pid, "gammaword", 5),
+        f.store.fts_candidates(&f.pid, "gammaword", 5).unwrap(),
         vec![node2.id.clone()]
     );
     assert!(
-        f.store.fts_candidates(&f.pid, "betaword", 5).is_empty(),
+        f.store
+            .fts_candidates(&f.pid, "betaword", 5)
+            .unwrap()
+            .is_empty(),
         "reused stable seq must not resurrect deleted FTS content"
     );
 }

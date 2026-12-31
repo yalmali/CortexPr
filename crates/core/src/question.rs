@@ -101,7 +101,6 @@ pub(crate) fn classify(query: &str) -> Option<Question> {
     let words: Vec<String> = fold_ascii(query)
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
-        .take(60)
         .map(str::to_string)
         .collect();
     let matches = |pattern: &str| {

@@ -213,10 +213,21 @@ fn mentions(text: &str, name: &str) -> bool {
     })
 }
 
+/// Keys of `paths`; `lib`, `types` and `include` hold lists too.
 fn alias_prefixes(tsconfig: &str) -> Vec<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r#""([^"]+)"\s*:\s*\["#).expect("static regex"));
-    re.captures_iter(tsconfig)
+    let tsconfig: String = tsconfig
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Some(at) = tsconfig.find("\"paths\"") else {
+        return Vec::new();
+    };
+    let paths = &tsconfig[at..];
+    let paths = &paths[..paths.find('}').unwrap_or(paths.len())];
+    re.captures_iter(paths)
         .map(|c| c[1].trim_end_matches('*').to_string())
         .filter(|a| !a.is_empty())
         .collect()
@@ -283,7 +294,13 @@ fn unknown_python(root: &Path, rel: &str, text: &str) -> Vec<String> {
                     | "environment.yaml"
             ) || (name.contains("requirements") && name.ends_with(".txt"))
             {
-                manifests.extend(read(&entry.path()).map(|t| t.to_lowercase()));
+                for line in read(&entry.path()).unwrap_or_default().lines() {
+                    // A name in a comment is not installed.
+                    if !line.trim_start().starts_with('#') {
+                        manifests.push_str(&line.to_lowercase());
+                        manifests.push('\n');
+                    }
+                }
             } else if matches!(name.as_str(), ".venv" | "venv" | "env") {
                 site_packages.push(entry.path().join("Lib/site-packages"));
                 for lib in fs::read_dir(entry.path().join("lib"))
@@ -315,15 +332,31 @@ fn unknown_python(root: &Path, rel: &str, text: &str) -> Vec<String> {
                 .iter()
                 .find(|(import, _)| *import == low)
                 .map_or(low.as_str(), |(_, dist)| dist);
-            // A manifest lists `opencv-python` or `types-requests`, so a part
-            // of a name is enough here.
-            !manifests.contains(&listed.replace('_', "-"))
+            !lists_distribution(&manifests, &listed.replace('_', "-"))
                 && !local(name)
                 && !site_packages
                     .iter()
                     .any(|d| d.join(name).exists() || d.join(format!("{name}.py")).exists())
         })
         .collect()
+}
+
+/// `requests` is listed by `types-requests==2`, `opencv` by `opencv-python`
+/// and `serial` by `pyserial`, but `toml` is not listed by `tomli`.
+fn lists_distribution(manifests: &str, name: &str) -> bool {
+    manifests.match_indices(name).any(|(at, _)| {
+        let before = manifests[..at]
+            .rsplit(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or("");
+        let after = manifests[at + name.len()..]
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or("");
+        matches!(before, "" | "py" | "python")
+            && (matches!(after, "" | "s" | "py" | "python")
+                || after.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 #[cfg(test)]
@@ -344,6 +377,34 @@ mod tests {
             "$lib/x",
         ] {
             assert_eq!(js_package(local), None, "{local}");
+        }
+    }
+
+    #[test]
+    fn only_the_paths_of_a_tsconfig_are_aliases() {
+        let config = r#"{ "compilerOptions": { "lib": ["DOM"], "types": ["node"],
+            "paths": { "@app/*": ["./src/*"], "ui": ["./ui"] } }, "include": ["src"] }"#;
+        assert_eq!(alias_prefixes(config), ["@app/", "ui"]);
+        assert!(alias_prefixes(r#"{ "include": ["src"] }"#).is_empty());
+        let commented = "{\n  // \"paths\": { \"@old/*\": [\"x\"] },\n  \"paths\": {\n    \"@app/*\": [\n      \"./src/*\"\n    ]\n  }\n}";
+        assert_eq!(alias_prefixes(commented), ["@app/"]);
+    }
+
+    #[test]
+    fn a_python_name_inside_another_is_not_listed() {
+        let manifest = "tomli>=2\ncatalog==1\ntypes-requests\nopencv-python\npyserial\nattrs\nbeautifulsoup4\n";
+        for name in ["toml", "log", "quest", "cat"] {
+            assert!(!lists_distribution(manifest, name), "{name}");
+        }
+        for name in [
+            "tomli",
+            "requests",
+            "opencv",
+            "serial",
+            "attr",
+            "beautifulsoup",
+        ] {
+            assert!(lists_distribution(manifest, name), "{name}");
         }
     }
 

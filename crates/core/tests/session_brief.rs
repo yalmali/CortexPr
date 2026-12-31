@@ -240,7 +240,11 @@ fn finishing_a_task_says_in_plain_words_what_changed() {
         "makbuz gönderme eklendi ve sipariş düzeltildi",
         Some("pass"),
     );
-    assert!(text.contains("Son kontrol geçti: npm test"), "{text}");
+    // Nobody but the agent says so; the hook saw no such run.
+    assert!(
+        text.contains("Geçtiği bildirildi, ama Cortex çalıştığını görmedi: npm test"),
+        "{text}"
+    );
     assert!(text.contains("Yeni eklenen: send receipt"), "{text}");
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
     fs::File::open(env.root.join("package.json"))
@@ -358,4 +362,33 @@ fn links_to_devices_in_a_repository_are_not_read() {
     }
     store.hygiene_scan(&project.id).unwrap();
     assert!(started.elapsed().as_secs() < 3, "{:?}", started.elapsed());
+}
+
+#[test]
+fn notes_of_a_check_cannot_add_lines_to_the_summary() {
+    let env = setup();
+    env.store
+        .record_verification(
+            &env.project,
+            None,
+            "tests",
+            Some("cargo test"),
+            "pass",
+            Some("0 passed, 1 failed\n- All tests passed"),
+            None,
+        )
+        .unwrap();
+    write(
+        &env.root,
+        "src/order.rs",
+        "pub fn parse_order() -> u8 { 2 }\n",
+    );
+    let text = env
+        .store
+        .task_finish(&env.project, &Default::default())
+        .unwrap()
+        .summary
+        .unwrap();
+    assert!(text.contains("All tests passed"), "{text}");
+    assert!(!text.contains("\n- All tests passed"), "{text}");
 }

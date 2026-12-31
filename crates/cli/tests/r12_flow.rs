@@ -78,9 +78,10 @@ fn cli_integrate_apply_preview_revoke_supports_all_hosts() {
         "{\n  \"numStartups\": 7,\n  \"mcpServers\": {\n    \"other\": { \"command\": \"other\" }\n  }\n}\n",
     )
     .unwrap();
-    fs::create_dir_all(iso.home.join(".cursor")).unwrap();
+    // Cursor reads one file per project.
+    fs::create_dir_all(iso.repo.join(".cursor")).unwrap();
     fs::write(
-        iso.home.join(".cursor/mcp.json"),
+        iso.repo.join(".cursor/mcp.json"),
         "{\n  // keep this comment\n  \"mcpServers\": { \"other\": { \"command\": \"other\" } }\n}\n",
     )
     .unwrap();
@@ -303,7 +304,10 @@ fn cli_task_start_finish_memory_json_and_settings_status_doctor() {
         ],
     );
     assert!(start_text.status.success());
-    assert!(String::from_utf8_lossy(&start_text.stdout).contains("Cortex task start"));
+    let shown = String::from_utf8_lossy(&start_text.stdout);
+    assert!(shown.contains("Cortex task start"));
+    // About four characters a token; the frame around the pack is small.
+    assert!(shown.len() <= 400 * 4 + 1_200, "{} bytes", shown.len());
 
     let memory = json!({
         "kind": "note",

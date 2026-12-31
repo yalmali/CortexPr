@@ -710,6 +710,36 @@ fn apply_refuses_symlinked_paths_and_data_root_targets() {
             assert!(!outside.join("evil.txt").exists());
         }
     }
+    #[cfg(windows)]
+    {
+        let junction = f.ws.join("linkdir");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+        let before = table_counts(&f.paths);
+        for ops in [
+            vec![create_op("linkdir/evil.txt", "x")],
+            vec![replace_op("linkdir/target.txt", "outside", "changed")],
+            vec![delete_op("linkdir/target.txt")],
+            vec![rename_op("linkdir/target.txt", "moved.txt")],
+        ] {
+            let err = f
+                .store
+                .workspace_apply(&f.pid, &ops, false, None)
+                .unwrap_err();
+            assert!(matches!(err, CortexError::Security(_)), "{err}");
+            assert_eq!(table_counts(&f.paths), before);
+            assert_eq!(
+                fs::read_to_string(outside.join("target.txt")).unwrap(),
+                "outside\n"
+            );
+            assert!(!outside.join("evil.txt").exists());
+        }
+    }
 
     // Data root inside workspace: targets under it are refused, other paths work.
     let dir = tempfile::tempdir().unwrap();

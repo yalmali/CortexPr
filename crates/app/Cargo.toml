@@ -1,0 +1,26 @@
+[package]
+name = "cortex-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Window of Cortex: this computer's memory and the user's own server in one program."
+
+[dependencies]
+cortex-core.workspace = true
+cortex-link.workspace = true
+serde_json.workspace = true
+jiff = "1"
+# Young, and it says that breaking changes will come: a new version is taken
+# on purpose, after its tests.
+rust-glass = "=0.5.1"
+
+# The kit already uses it, but without this feature a copied text reaches no
+# program that runs under Wayland.
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
+[dev-dependencies]
+cortex-server = { path = "../server", version = "0.1.0" }
+tempfile.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

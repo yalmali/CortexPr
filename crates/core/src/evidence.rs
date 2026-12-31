@@ -71,17 +71,11 @@ impl Store {
             if edge.relation != relation {
                 continue;
             }
-            let other_id = if relation == "supports" {
-                if edge.to_id != node_id {
-                    continue;
-                }
-                edge.from_id.as_str()
-            } else if edge.from_id == node_id {
-                edge.to_id.as_str()
-            } else {
-                edge.from_id.as_str()
-            };
-            let Ok(other) = self.get_node_scoped(project_id, other_id) else {
+            // Both relations speak about the node they point to.
+            if edge.to_id != node_id {
+                continue;
+            }
+            let Ok(other) = self.get_node_scoped(project_id, &edge.from_id) else {
                 continue;
             };
             if tags_mark_secret(&other.tags)
@@ -189,7 +183,7 @@ impl Store {
         }
         let file_stale = match (node.file_path.as_deref(), node.file_fingerprint.as_deref()) {
             (Some(fp), Some(stored)) => {
-                crate::provenance::file_changed(project.root_path.as_deref(), fp, stored)
+                self.linked_file_changed(project.root_path.as_deref(), fp, stored)
             }
             _ => false,
         };

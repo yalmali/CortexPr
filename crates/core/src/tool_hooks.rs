@@ -108,7 +108,7 @@ fn note_check(
     let Some(seen) = checks::observe(&calls, &output, failed) else {
         return Ok(None);
     };
-    store.record_verification(
+    store.record_check(
         project_id,
         None,
         &format!("{OBSERVED_PREFIX}{}", seen.check.tool),
@@ -122,6 +122,13 @@ fn note_check(
         && let Some(cwd) = crate::hooks::hook_cwd(input)
     {
         store.learn_command(project_id, &root, &cwd, &calls);
+        store.note_solved(project_id, &seen.check.tool, &root);
+    }
+    if seen.result == "fail"
+        && let Some(known) = store.note_error(project_id, &seen.check.tool, &output)
+        && hints::take(store, input, &format!("error {known}"))
+    {
+        return Ok(Some(known));
     }
     if seen.result == NO_EVIDENCE && hints::take(store, input, "no-tests") {
         return Ok(Some(format!(

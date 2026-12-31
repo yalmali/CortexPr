@@ -19,17 +19,6 @@ pub fn new_id(prefix: &str) -> Result<String> {
     Ok(format!("{}_{}", prefix, random_hex(8)?))
 }
 
-pub fn is_valid_id(id: &str) -> bool {
-    let Some((prefix, rest)) = id.split_once('_') else {
-        return false;
-    };
-    !prefix.is_empty()
-        && prefix.len() <= 4
-        && prefix.bytes().all(|b| b.is_ascii_lowercase())
-        && rest.len() == 16
-        && rest.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// Deterministic short hex digest for content hashing and project ids.
 pub fn short_hash(parts: &[&[u8]]) -> String {
     let mut hasher = blake3::Hasher::new();

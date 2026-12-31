@@ -169,6 +169,27 @@ pub const SETTINGS: &[SettingDef] = &[
         2048
     ),
     bool_setting!(
+        "code.dependents_note",
+        "code",
+        "Name code that depends on a record",
+        "When a task deletes, renames or merges a kind of record, its start answer names the other files that keep or look up that record. Reads only the code index.",
+        true
+    ),
+    bool_setting!(
+        "hooks.file_notes",
+        "hooks",
+        "File decisions and dead ends",
+        "After a file is read or edited, show one decision or dead end recorded for that file once per session. Off by default. Claude Code reports reads only after `cortex hook install` runs again.",
+        false
+    ),
+    bool_setting!(
+        "hooks.related_tests",
+        "hooks",
+        "Suggest related tests",
+        "After an edit changes a function body, name up to 3 test files or tests that likely call it. Off by default.",
+        false
+    ),
+    bool_setting!(
         "skills.enabled",
         "skills",
         "Skill router",
@@ -237,8 +258,8 @@ pub const SETTINGS: &[SettingDef] = &[
         "rolling.enabled",
         "rolling",
         "Rolling context",
-        "Enable append-only rolling context streams and the roll MCP tool (compact only uncompacted tail chunks, never rewrite earlier compacted blocks).",
-        true
+        "Enable append-only rolling context streams and the roll MCP tool (compact only uncompacted tail chunks, never rewrite earlier compacted blocks). Off by default; its active decisions are kept as decision memories.",
+        false
     ),
     int_setting!(
         "rolling.keep_tail_tokens",
@@ -275,6 +296,18 @@ pub const SETTINGS: &[SettingDef] = &[
         false
     ),
     string_setting!(
+        "model.address",
+        "context",
+        "Your own text model: address",
+        "Cortex contains no model. Name the address of a model program on this computer (Ollama: http://localhost:11434, LM Studio: http://localhost:1234) or of a provider (https://api.openai.com/v1) and search also finds what says the same in other words. A provider gets the texts of your memories and code, without those marked as secret. Empty: words only."
+    ),
+    string_setting!(
+        "model.name",
+        "context",
+        "Your own text model: name",
+        "Name of a text embedding model there, for example embeddinggemma. It is checked when you save it and refused when it cannot tell related texts from unrelated ones. The search is prepared in the background."
+    ),
+    string_setting!(
         "policy.write_globs",
         "policy",
         "Allowed code edit paths",
@@ -293,6 +326,22 @@ pub const SETTINGS: &[SettingDef] = &[
         "Require code edit preview",
         "Require a matching preview token from code action=edit preview=true before applying code edits.",
         false
+    ),
+    bool_setting!(
+        "capture.corrections",
+        "capture",
+        "Propose lasting instructions",
+        "Sentences of yours such as 'from now on use pnpm' go into the review queue as proposals. Nothing is learned until you accept it there.",
+        false
+    ),
+    int_setting!(
+        "usage.month_limit_usd",
+        "context",
+        "Monthly limit for agents (US dollars)",
+        "Cortex warns when the usage of your agents on this computer reaches 80% and 100% of this sum in a month (0 = no limit). It is an estimate at list prices, not a bill, and it stops nothing.",
+        0,
+        0,
+        1000000
     ),
 ];
 
@@ -331,14 +380,25 @@ fn normalize_policy_path(raw: &str) -> Option<String> {
     }
 }
 
+/// The matcher is recursive, so the pattern length bounds its stack use.
+const MAX_GLOB_CHARS: usize = 1_024;
+
 /// Normalize a workspace-relative glob pattern the same way paths are
 /// normalized. Absolute patterns and `..` components are rejected.
 fn normalize_glob_opt(raw: &str) -> Option<String> {
+    if raw.chars().nth(MAX_GLOB_CHARS).is_some() {
+        return None;
+    }
     normalize_policy_path(raw)
 }
 
 /// Validate and normalize one glob pattern.
 pub fn normalize_glob_pattern(raw: &str) -> Result<String> {
+    if raw.chars().nth(MAX_GLOB_CHARS).is_some() {
+        return Err(CortexError::invalid(format!(
+            "glob pattern is too long (at most {MAX_GLOB_CHARS} characters)"
+        )));
+    }
     normalize_glob_opt(raw).ok_or_else(|| {
         CortexError::invalid(format!(
             "invalid policy.write_globs pattern '{}': must be workspace-relative without '..' or an absolute prefix",
@@ -487,28 +547,30 @@ impl Store {
     }
 
     /// Normalized workspace-relative globs allowed for code edits. An empty
-    /// list means unrestricted.
-    pub fn policy_write_globs(&self) -> Vec<String> {
-        let raw = self.setting_string("policy.write_globs");
-        match parse_write_globs(&raw) {
-            Ok(globs) => globs,
-            Err(_) => raw
-                .split([',', '\n'])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect(),
-        }
+    /// list means unrestricted; invalid or corrupt stored values fail closed.
+    pub fn policy_write_globs(&self) -> Result<Vec<String>> {
+        use rusqlite::OptionalExtension;
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'policy.write_globs'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let text = match raw {
+            Some(encoded) => serde_json::from_str::<String>(&encoded)
+                .map_err(|e| CortexError::invalid(format!("policy.write_globs: {e}")))?,
+            None => String::new(),
+        };
+        parse_write_globs(&text)
     }
 
     /// Whether a workspace-relative path may be changed by code edits under
     /// `policy.write_globs`. Invalid stored globs fail closed.
     pub fn policy_path_allowed(&self, rel_path: &str) -> bool {
-        let raw = self.setting_string("policy.write_globs");
-        if raw.trim().is_empty() {
-            return true;
-        }
-        let Ok(patterns) = parse_write_globs(&raw) else {
+        // A rule that cannot be read is no permission.
+        let Ok(patterns) = self.policy_write_globs() else {
             return false;
         };
         if patterns.is_empty() {
@@ -647,6 +709,17 @@ fn value_valid(def: &SettingDef, value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_overlong_glob_is_refused_and_not_followed() {
+        let long = "**/".repeat(200_000) + "x";
+        assert!(!glob_match(&long, "a.txt"));
+        let error = normalize_glob_pattern(&long).unwrap_err().to_string();
+        assert!(error.contains("too long") && error.len() < 200, "{error}");
+        // The longest pattern that is allowed still works.
+        let most = "**/".repeat((MAX_GLOB_CHARS - 5) / 3) + "a.txt";
+        assert!(glob_match(&most, "a.txt"));
+    }
     use crate::config::CorePaths;
 
     #[test]
@@ -749,16 +822,22 @@ impl Store {
             .max(1)
             .saturating_mul(1024) as u64;
         let mut stmt = self.conn.prepare(
-            "SELECT path, sha FROM code_files WHERE project_id = ?1 ORDER BY path LIMIT ?2",
+            "SELECT path, sha, size, mtime FROM code_files WHERE project_id = ?1 ORDER BY path LIMIT ?2",
         )?;
         let rows = stmt.query_map(
             rusqlite::params![project_id, HEALTH_STALE_SCAN_CAP as i64],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    (r.get::<_, i64>(2)?, r.get::<_, i64>(3)?),
+                ))
+            },
         )?;
         let root_path = std::path::Path::new(root);
         let mut stale = 0i64;
         for row in rows {
-            let (path, sha) = row?;
+            let (path, sha, stamp) = row?;
             if root.trim().is_empty() {
                 stale += 1;
                 continue;
@@ -770,6 +849,11 @@ impl Store {
             };
             if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
                 stale += 1;
+                continue;
+            }
+            // Same size and time as when indexed: no need to read the file.
+            let mtime = crate::code_index::file_mtime_ms(&meta);
+            if stamp == (meta.len() as i64, mtime) && crate::code_index::stamp_is_reliable(mtime) {
                 continue;
             }
             match std::fs::read(&full) {
@@ -881,6 +965,19 @@ impl Store {
                 format!("PRAGMA quick_check reported: {sqlite_integrity}"),
             ));
         }
+        match self.search_index_gap() {
+            Ok(0) => {}
+            Ok(gap) => issues.push(health_issue(
+                "search_index_gap",
+                "error",
+                format!("search tables are {gap} row(s) away from the records, so search can miss some; run `cortex optimize`"),
+            )),
+            Err(e) => issues.push(health_issue(
+                "search_index_gap",
+                "error",
+                format!("search tables could not be checked: {e}"),
+            )),
+        }
         if !data_dir_writable_estimate {
             issues.push(health_issue(
                 "data_dir_not_writable",
@@ -913,6 +1010,13 @@ impl Store {
                 "code_index_stale",
                 "warn",
                 format!("{code_stale_files} indexed file(s) are missing or changed"),
+            ));
+        }
+        if code_enabled && code_indexed_files > HEALTH_STALE_SCAN_CAP as i64 {
+            issues.push(health_issue(
+                "code_index_partly_checked",
+                "info",
+                format!("only the first {HEALTH_STALE_SCAN_CAP} of {code_indexed_files} indexed files were checked for changes"),
             ));
         }
         if pending_reviews > 0 {

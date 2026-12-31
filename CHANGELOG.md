@@ -2,6 +2,133 @@
 
 All notable changes to Cortex (working title) are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows SemVer once v1.0 is reached.
 
+## [Unreleased] — R22 your own text model, first server program (30 Dec 2026, no schema/MCP tool/Tauri command change)
+
+### Added
+- **A new native window, `cortex-app`,** for this computer and for your server in one program, drawn with `rust-glass` and without a browser inside. All pages of the earlier interface are there, the brain map included, and all pages of the server. It has English and Turkish, a command palette, keyboard control, and names for screen readers. A still picture costs no work: the map is drawn again only when something changes. The earlier interface stays until this one has proven itself. Not tried yet: a screen reader, input methods such as those for Chinese, and a computer without a graphics card
+- **Use the server from your computer.** `cortex-server pair`, or "Connect a computer" on its page, gives a code; `cortex server connect CODE` connects this computer over an encrypted port that was closed until then. After that `cortex server` shows the state, opens the page, chats and changes the key of the provider, which is typed unseen and never comes back. The code names the key of the server, so another machine in its place gets nothing. Each computer can be removed on the page.
+- **Your agents give the server's agent work.** With a connected server, the MCP tool `task` has the action `server`: a task goes there, the answer and the files come back into the project. The same by hand: `cortex server task` and `tasks`. The computer that gave a task cannot also allow its actions. No new tool; without a server nothing changes in the tool list
+- **Several people and agents on one project, over the server.** `cortex server project share` puts a git repository there, `people invite NAME` or the page lets somebody in, and `get`, `update` and `send` work on it from each computer. A change is joined with the newest state, tried with the project's own check in a closed place, accepted by somebody other than its sender (or the owner, or nobody if the check passes, as you choose), and only then comes in, in one step; until then nothing in the project moves. Each change can be undone while later ones stay. The project also has a list of work (who is at what), decisions that all agents read, and messages. An invited person reaches these projects and nothing else of the server. Agents take part through the MCP tool `task` (action `project`), the agent of the server with a copy of its own; none of them can accept a change. `send` refuses commits with something that looks like a password or a key. Needs git 2.38 or newer
+- **News, calendar, jobs and notices on the server.** It reads feeds and calendars that you connect and shows of each whether it works; the model writes a short note on new entries and you see which it read, when, and what it thought. Your own calendar has repetition, reminders and ICS export. The agent does jobs at the times you set. A bell collects what you should know, and a phone can get a sign through ntfy that says nothing about the content. All of it on the page and in the terminal (`news`, `calendar`, `jobs`, `notices`). After the agent has read news or a foreign calendar, it needs your approval for every change, whatever you set
+- **Mail on the server.** Mailboxes with an app password (Gmail, iCloud, Yandex, Yahoo, Fastmail and others) are read without changing anything in them. The agent only writes drafts; a mail goes out when you press the button. Whether the model reads new mail is a switch that is off at first. Outlook.com and Hotmail need a sign-in that is not built yet, and attachments are only named
+- **More tools for the agent over MCP.** Connect a program or an address, also by pasting the `mcpServers` list of another program. Programs run shut in: they get their own folder and the ones that you give them. You decide about each tool: after asking, without asking, or not at all; a tool that is new or describes itself differently waits for you. Addresses that only let you in over a sign-in page do not work yet
+- **Skills for the server's agent,** from a folder, a ZIP file or a git address. A skill whose files changed is not given to the agent until you accept it
+- **Your health data on the server.** It reads FHIR R4 from files or from an address, the export of Apple Health, and reports as PDF or text, shows each measure over time with its usual range, and keeps all of it in a file of its own. The agent sees nothing until you open it. e-Nabız has no official connection for citizens; its reports can be read as PDF, as text and not as single values
+- **Search inside files of the server,** on the page and with `cortex server files --text`
+- **Copying on the server,** also moving to another disk, in the background with progress. A half copy never has the real name
+- **An agent for the server.** In a chat that you open for it, the model looks around on the server, writes files and runs commands. It asks before commands and system files (or always, or never, as you choose), everything it did is listed, its files can be undone, and one button stops everything. Commands that only look are shut in by systemd: they can change nothing and have no network, so they need no question. From a terminal: `chat --agent` and `agent`
+- **Packs: whole features that others wrote.** One folder brings programs, screens, jobs, feeds and skills. You see what is in it before it gets in, its programs run shut in, and it leaves without a trace. `cortex-server pack new` writes an example to start from; see `docs/PACKS.md`
+- **New versions, signed.** `upgrade` looks, shows what is new, installs after a yes and can go back; once a week Cortex looks by itself and says so in one line. Nothing is asked until the makers have named an address and a key (`scripts/release.sh`)
+- **Packages run on older systems,** from glibc 2.34 on, wherever they were built (`scripts/older-glibc.py`)
+- **A remote desktop, if you want it** (package `cortex-desk`). The server shows a desktop of its own in your browser, to look or to control, also from a connected computer through the encrypted connection. The program that draws it, Selkies, is fetched once after a question and checked. The server works without all of this
+- **Administrator rights for it, if you want** (`sudo cortex-privd on`, off at first). A small separate program that runs only while it is asked. The server then has a system user of its own, so your other programs cannot use these rights. Changes in `/etc` can be undone, and those that touch SSH, firewall or network go back by themselves unless confirmed. `scripts/privd-vm-test.sh` tries it in a virtual machine
+- **Files and machine of the server.** The page of the server has a file manager for the whole machine: look, search by name, preview, download (folders as ZIP), upload, rename, move, trash. It also shows processor, memory, disks, services, log, open ports and waiting updates, and says what needs attention. From your computer: `cortex server files`, `get`, `put` and `machine`. Transfers go on after a break, and only whole files appear.
+- **Models of providers.** The model for the chat of the server and the one for search are chosen separately, and each can run on your computer or at a provider with your own key (OpenRouter, OpenAI, Anthropic, Google, DeepSeek, Mistral and others with the same requests). The key is typed unseen, tried before it replaces the earlier one, kept in a file only you can read, and never shown again. The server records what the chat costs and can keep to a monthly limit.
+- **Connect your own text model.** Cortex still contains none and needs none. With a model in Ollama, LM Studio, llama.cpp or a similar program on the same computer, `search`, code search and the search of the app also find what says the same in other words: `cortex model connect ADDRESS NAME`, or Settings. The model is tested before it is accepted. With EmbeddingGemma (338 MB) 15 instead of 4 of 30 questions in other words found their memory among the first five.
+- **`cortex-server` for Linux, first part.** A click on its icon starts the server and opens its page in the browser. It starts with the computer unless turned off, runs on machines without a desktop, lists and removes signed-in browsers, and writes checked backups that can be restored. An answer goes on when the page is closed. A chat can use the memories of one project, and each answer lists those it got. No tools yet.
+- **`scripts/package.sh`** makes `.deb` and `.tar.gz` with checksums: `cortex` for a computer, `cortex-server` for the terminal only, `cortex-server-desktop` also with the window, the page and its icon. The server opens nothing by itself; a switch also opens the window at login.
+- **Brain Map says why two files are linked:** the functions called most, and whether the link comes from an import or only from a matching function name. An open folder has the list "Links of …" with the folders it uses and that use it, so the links between folders can be read and followed without the 3D view.
+- **Brain Map follows Python imports,** relative and absolute ones. Before, links between Python files came from function names only.
+
+- **Search in documents and settings.** `search` with `kind=document`, `cortex search … --kind document` and the command palette find the section of a Markdown file or the key of a JSON, YAML or TOML file, with its lines. The files are read at that moment; nothing is stored
+- **Go** in the code brain and on the Brain Map, with links between packages through `go.mod`.
+- **Notes come in as memories.** `cortex import FOLDER`, or the button in the Truth Ledger, takes Markdown notes and earlier exports. You see first what would come in, and it waits for your review.
+- **Memories are edited, merged and deleted** in the window; `cortex merge` does it in a terminal. Links and tags move along.
+- **Going back shows the lines first:** before a rollback, each file opens the lines that would change.
+- **Usage page and `cortex usage`:** what Claude Code and OpenCode used on this computer, by day, model and project, with an estimate at list prices. Without OpenCode the command reads Claude Code by itself. With a monthly limit (`usage.month_limit_usd`) the overview warns at 80% and 100%; nothing is stopped.
+- **Earlier sessions, step by step:** what was asked, said, run and changed, and what failed. On the usage page and with `cortex sessions [ID]`, read from the records of the two programs; nothing is copied.
+- **Checks that Cortex runs itself.** You allow a command by a name, in the window or with `cortex checks allow NAME COMMAND`; an agent can then start it with `verify` and `result=run`. It gives only the name, never a command. After a failure the given checkpoint is restored.
+- **An error that comes back** names the files whose change solved it the last time (Claude Code hooks).
+- **Memories for every project.** `cortex everywhere ID`, or a button at the memory: its title is then told in each session of each project. Only a person can do that, an agent cannot.
+- **Lasting instructions as proposals** (`capture.corrections`, off at first): "from now on use pnpm" goes into the review queue. Nothing is learned before you accept it.
+- **Time on the Brain Map:** a slider shows the memory as it was, and a button plays it from its beginning. The closer you look, the more names appear.
+- **Colors for color blindness** in the settings of the window, and a test that every page can be used with a screen reader.
+- **`cortex doctor` tells whether the data lies on an encrypted disk** (Linux).
+- **Packages list what is in them:** `THIRD-PARTY.txt` with all licenses and `sbom.cdx.json` (CycloneDX).
+
+### Fixed
+- **A folder swapped for a link** can no longer lead a rollback, an edit or a cleanup outside the project (Linux: each folder is opened step by step without following links).
+- **Packages contained the folder names of the computer they were built on.** They are left out, and the build fails if one is found.
+- **Typed text was lost** when something above the field finished loading.
+- **`cortex … | head`** no longer ends with an error message.
+- **`cortex-server start`** no longer takes another program at its port for the server; it says that the port is in use.
+- **A command in a subfolder** works with the repository around it, as the MCP server already did. Before, `crates/core` could become a project of its own.
+- **"Connect OpenCode"** is offered only when OpenCode is not connected. An empty project always showed it.
+- **Brain Map:** the list of links no longer covers the list of folders in a low window.
+
+## [Unreleased] — R21 fewer calls, honest checks, clearer app (29–30 Dec 2026, no schema/MCP tool/Tauri command change)
+
+Run `cortex hook install --yes` and the `cortex integrate` command of your agent after rebuilding, so that the shorter instructions are installed.
+
+### Changed
+- **Fewer dead ends for agents.** 914 Cortex calls from real sessions were read again; what made agents repeat a call is now put right and told in one line: a file line given as evidence (kept as `cited`, never counted as evidence), a file outside the project, a memory without a kind, `verified` for a file or source, `task` start without a task, `capture` on a single item, and `code` edits by `old_text` instead of line numbers and sha. `done_when` takes up to eight lines, and `finish` names the unproven ones once, together
+- **`verify` offers `result=run` only in projects with an allowed check,** and names those checks. Before, agents without a terminal tried it everywhere: in a measurement 66 of 71 calls ended in an error
+- **Which other code depends on a record** (`code.dependents_note`, on by default, can be turned off in the settings). When a task deletes, renames or merges a kind of record, the answer of `task start` names the other files that keep or look up that record. Agents had deleted customers and left their addresses, contacts and credit limits behind without a word. Measured in `docs/MEASUREMENTS.md`: far fewer things forgotten, at a higher cost for each task; one project and one model so far
+- **Agents save less at the end of a task:** only what a later session cannot see in the code or git, such as a rule you gave or why a choice was made, not a description of the change
+- **A check that was not run can be called that.** `result=not_run` records nothing and takes back a pass claimed before; a pass that Cortex did not see run is answered with exactly that. Agents without a terminal had left an untrue pass in 6 of 24 sessions, now in 1 of 24
+- Messages for agents no longer name terminal commands that only a person can use
+- **Rolling context is off by default** (`rolling.enabled`). Active decisions in its streams are copied to normal decision memories, so none is lost.
+- **Fewer calls per task.** The instructions now ask for one call at the start and one at the end that carries the findings and the check. In a paired test the extra cost of Cortex went from 19% to 6%; see the limits in `docs/MEASUREMENTS.md`.
+- **Common slips no longer cost a second call:** a task saved as `verified`, a check id given as evidence, `.` as a folder, and only one end of a line range are understood.
+- **Skill suggestions need a real match.** Ordinary requests get a wrong skill card far less often (14 to 2 of 40 on the test requests).
+
+### Fixed
+- **Checkpoint cleanup could delete a copy that a checkpoint was just being given.** Saving and cleaning now lock each other out, and an undo record that cannot be read stops the cleanup.
+- **A pass that only the agent reported says so.** It is shown as "Reported as passed, but Cortex did not see it run", and the text of the agent cannot imitate a check that the hook saw.
+- **Questions made of everyday words** ("how do I", `nasıl`, `ne zaman`, the ending in `Stripe'ın`) no longer bring a memory just because of those words. Of 36 unrelated questions, 5 instead of 13 still bring one, always through one shared ordinary word.
+- **A context pack stays empty when nothing fits:** for a task of four or more words, memories that share only one ordinary word with it are left out, and the pack says so. On 50 new unrelated questions 1 pack still brings a memory; 50 new answerable questions all keep their answer. `search` still shows weak matches.
+- **Code search** also uses file names, the opening comment of a file and the comment of a definition, and one file fills at most three places. On 40 questions about this repository the right file is in the first three 32 times instead of 21, and in the first eight 34 times instead of 28.
+- **Cursor and Codex** no longer answer about one project everywhere. Codex follows the folder of the session; Cursor gets `.cursor/mcp.json` in each project. Run `cortex integrate cursor --apply` in each project, and `cortex integrate codex --apply` once.
+- **Checkpoints** say how many file copies were new and how much they take on disk; `cortex status` shows the total. A code answer found only through its comment shows that comment.
+- **Hygiene:** `cortex hygiene scan --explain` says what each finding means and what to do, `--changed` looks only at changed and new files. An exception needs a reason, `cortex:allow <reason>`, and may end: `until=2027-03-01`. A secret in a new folder is no longer missed at the end of a task.
+- **Review queue:** a decision can be taken back (`Undo` in the app, `cortex review reopen`), and a capture can be put aside until tomorrow. The window title and the menu show how many wait.
+- **Easier to find your way:** `?` lists the keyboard shortcuts, the start page lists what happened, empty pages offer the next step, and the map turns and zooms with buttons and `+`/`-`.
+- **A deeply nested JSON or TOML config** is refused with an error; before, it ended the program.
+- **Settings → Code Brain** names the files that the index left out, each with the reason.
+- **A command with two test runners** says that the counts belong to both, instead of naming only the last one.
+- **Less blur.** Only the dialog, the command palette and the project menu still blur what is behind them. Turkish texts no longer use "yakalama" and "rolling".
+- **`cortex hygiene scan --changed` and the end of a task** scan the changed files on their own. Before, a secret in a changed file could be missed when older findings had already filled the report, and the counts spoke about all files. An `until=` date that is not in the calendar is refused.
+- **OpenCode card:** invisible characters no longer hide an order in a stored decision, and many secret decisions no longer push out the usable ones.
+- **Tauri 2.13.1.** Closes the two advisories in the desktop app's packages, RUSTSEC-2024-0429 (`glib`) and RUSTSEC-2026-0717 (`tao`), and drops eight unmaintained or withdrawn ones. The command line program is not affected.
+- **`scripts/measure.sh`** prints the current measurements again.
+- **A build or lint that fails behind a pipe** (`cargo clippy | tail`) is recorded as failed when its output shows the error line.
+- **Desktop app:** the first start follows the language of the system, texts are at least 11 pixels high (12 outside the map), messages stay while you read them, the focused field is visible, errors have a plain text in both languages, and the map panels fit narrow windows. The About box credits the authors of the brain shape, as its licence asks (see `NOTICE`).
+
+## [Unreleased] — R20 whole-project audit (29 Dec 2026, no schema/MCP tool/Tauri command change)
+
+Every Rust, TypeScript, script and document file was read in 13 parts by two independent models, and each finding was checked against the code before it was changed. Run `cortex hook install --yes` after rebuilding. Search tables are rebuilt once on the first start.
+
+### Fixed
+- **Undo and checkpoints:** a command that names one file saves that file only, an undo that met a conflict can be finished later, one unreadable file no longer stops a checkpoint, and committed files in a build folder come back.
+- **Two programs at once:** saving, updating and deleting a memory now lock first, so two agents cannot store the same memory twice or overwrite each other's edit.
+- **Stale memories stay stale.** Saving the same words again no longer marks an old memory as fresh. Naming the file again does.
+- **Turkish:** words with `ı/İ`, and functions with Turkish names, are found with and without the Turkish letters.
+- **Code answers say what is missing:** cut lists, long files read without a range, skipped files and unreadable files are named instead of left out silently. Re-exports, decorated classes and calls inside methods are followed.
+- **Checks:** a failed check makes the command exit with code 2, so scripts can see it. A pass that rests on an earlier run names a file that was changed after that run.
+- **Search errors are errors.** A search that failed inside the database no longer looks like "nothing found".
+- **Checkpoint preview** also shows changed file permissions, and names the paths it leaves alone.
+- **OpenCode plugin:** a plugin file that somebody else wrote, or that was changed by hand, is neither replaced nor deleted.
+- **Your own settings stay** when Cortex updates its entry in the Codex config, numbers and switches included.
+- **`cortex optimize` repairs search.** If the search tables lost rows, `cortex settings doctor` says so and `optimize` rebuilds them.
+- **Desktop app:** the page behind a dialog is out of reach, a key pressed right after `Ctrl+K` works, one view that fails no longer empties the whole window, errors are shown without hiding older data, dialogs keep the keyboard focus, tabs work with arrow keys, and every setting has a Turkish text.
+
+### Added
+- **"Waiting for you"** on the start page: the last failed check, memories to review and open tasks.
+- **Search in the settings**, and a hint to run `cortex doctor` when the app cannot start.
+
+### Security
+- File names, saved text, tool output and error messages cannot add lines or invisible characters to an answer.
+- The launch check also reads `.opencode/opencode.json`, and finds tables whose row protection is switched off again.
+- Quoted passwords with spaces are hidden to the last word.
+- Hygiene never offers files that are committed in a repository above the project.
+- **One hostile source file no longer stops Cortex.** A file under the size limit with tens of thousands of nested brackets made every command that reads code, the hooks included, end with a stack overflow. Nesting deeper than 400 levels is now not searched for definitions. A file pattern (`glob`) of 180 KB did the same to the MCP server; patterns are now limited to 1,024 characters.
+
+### Faster
+- Context pack 82 to 23 ms, Turkish search 41 to 14 ms (35 ms while the code index is older than a hit's file), after-edit hook 31 to 14 ms, session start 51 to 40 ms. See `docs/MEASUREMENTS.md`.
+
+### Removed
+- 16 unused functions and constants in the core, and unused code, texts and styles in the app.
+
 ## [Unreleased] — R19 every feature measured against its own purpose (24 Dec 2026, no schema/MCP tool/Tauri command change)
 
 Run `cortex hook install --yes` after rebuilding. Code indexes are rebuilt once on the first search.

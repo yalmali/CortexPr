@@ -121,6 +121,7 @@ fn mcp_session(
         .env("HOME", env_home)
         .env("XDG_CONFIG_HOME", env_home.join(".config"))
         .env("CORTEX_HOME", env_data)
+        .env("CORTEX_MCP_ARGS", "--evil-cli-arg")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -329,6 +330,28 @@ fn unbound_server_uses_the_repository_around_the_folder() {
 }
 
 #[test]
+fn a_command_in_a_subfolder_uses_the_repository_around_it() {
+    let iso = isolated();
+    let sub = iso.repo_a.join("src/deep");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(iso.repo_a.join(".git")).unwrap();
+    let out = run_cli(&iso, &sub, &["lint"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let store = Store::open(&CorePaths::new(&iso.data)).unwrap();
+    let projects = store.list_projects().unwrap();
+    assert_eq!(projects.len(), 1);
+    let root = projects[0].root_path.as_ref().unwrap();
+    assert_eq!(
+        strip_verbatim(Path::new(root).canonicalize().unwrap()),
+        canonical_clean(&iso.repo_a)
+    );
+}
+
+#[test]
 fn doctor_reports_desktop_webkit_and_bwrap_sandbox_state() {
     let iso = isolated();
     let out = run_cli(&iso, &iso.repo_a, &["doctor", "--json"]);
@@ -339,13 +362,18 @@ fn doctor_reports_desktop_webkit_and_bwrap_sandbox_state() {
     );
     let doc = parse_json(&out);
     assert!(doc["desktop"].is_object(), "{doc}");
-    let normal_bwrap = doc["desktop"]["bwrapAvailable"].as_bool().unwrap_or(false);
     let note = doc["desktop"]["sandboxNote"].as_str().unwrap_or("");
     if cfg!(windows) {
         assert!(note.contains("WebView2"), "{doc}");
         assert_eq!(doc["desktop"]["bwrapAvailable"], false, "{doc}");
+    } else if cfg!(target_os = "macos") {
+        assert!(note.contains("WKWebView"), "{doc}");
+        assert_eq!(doc["desktop"]["bwrapAvailable"], false, "{doc}");
+        assert!(doc["desktop"]["webkitGtkVersion"].is_null(), "{doc}");
     } else {
         assert!(note.contains("WebKitGTK"), "{doc}");
+        let installed = Command::new("bwrap").arg("--version").output().is_ok();
+        assert_eq!(doc["desktop"]["bwrapAvailable"], installed, "{doc}");
     }
     if let Some(ver) = doc["desktop"]["webkitGtkVersion"].as_str() {
         assert!(!ver.trim().is_empty());
@@ -374,10 +402,11 @@ fn doctor_reports_desktop_webkit_and_bwrap_sandbox_state() {
     let note_no = doc_no["desktop"]["sandboxNote"].as_str().unwrap_or("");
     if cfg!(windows) {
         assert!(note_no.contains("WebView2"), "{doc_no}");
+    } else if cfg!(target_os = "macos") {
+        assert!(note_no.contains("WKWebView"), "{doc_no}");
     } else {
         assert!(note_no.contains("not found"), "{doc_no}");
     }
-    assert!(normal_bwrap || !normal_bwrap, "sanity");
 }
 
 #[test]

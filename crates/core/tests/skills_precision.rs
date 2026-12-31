@@ -219,3 +219,37 @@ fn tie_gate_suppresses_generic_tasks_and_clear_match_caps_at_two() {
         pack.text
     );
 }
+
+#[test]
+fn route_eval_uses_the_same_block_builder_as_context_pack() {
+    use cortex_core::skill_route::RouteCase;
+
+    let f = fixture();
+    seed_skills(&f);
+    let task = "debug crash root cause failure";
+    let skills = f.store.list_skills(true).unwrap();
+    let extras = f.store.skill_route_extras(&skills).unwrap();
+    let shared = cortex_core::skills::suggest_skill_block_from(&skills, &extras, task, 2);
+    let direct = f.store.suggest_skill_block(task, 2).unwrap();
+    assert_eq!(
+        shared.as_ref().map(|b| &b.text),
+        direct.as_ref().map(|b| &b.text)
+    );
+
+    let cases = vec![
+        RouteCase {
+            prompt: task.into(),
+            expect: vec!["systematic-debugging".into()],
+        },
+        RouteCase {
+            prompt: "inspect hello_world in src/lib.rs".into(),
+            expect: vec![],
+        },
+    ];
+    let rep = f.store.route_eval(&cases).unwrap();
+    assert_eq!(rep.router.any_correct, 1, "{rep:?}");
+    assert_eq!(rep.context_pack.any_correct, rep.router.any_correct);
+    assert_eq!(rep.context_pack.false_fires, rep.router.false_fires);
+    assert_eq!(rep.context_pack.cards_shown, rep.router.cards_shown);
+    assert!(rep.avg_route_micros > 0);
+}

@@ -64,25 +64,31 @@ fn read_guides(root: &Path, base: &Path, name: &str) -> Option<PackageGuides> {
         return None;
     }
     let dir = package_dir(root, base, name)?;
-    let mut files: Vec<PathBuf> = WalkDir::new(dir.join("skills"))
-        .max_depth(4)
-        .sort_by_file_name()
+    // `skills` itself may be a link; one that leaves the package is refused.
+    let skills = crate::config::canonicalize_path(&dir.join("skills"))
+        .ok()
+        .filter(|real| real.starts_with(&dir));
+    let mut files: Vec<PathBuf> = skills
         .into_iter()
-        .filter_map(std::result::Result::ok)
-        .filter(|e| e.file_type().is_file() && e.file_name() == "SKILL.md")
-        .map(|e| e.into_path())
-        // `skills` itself may be a link.
-        .filter(|f| crate::config::canonicalize_path(f).is_ok_and(|real| real.starts_with(&dir)))
+        .flat_map(|skills| {
+            WalkDir::new(skills)
+                .max_depth(4)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_map(std::result::Result::ok)
+                .filter(|e| e.file_type().is_file() && e.file_name() == "SKILL.md")
+                .map(|e| e.into_path())
+        })
         .take(MAX_GUIDES)
         .collect();
-    // The most general guide first.
-    files.sort_by_key(|f| f.components().count());
     for name in ["llms.txt", "AGENTS.md"] {
         let file = dir.join(name);
         if fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
             files.push(file);
         }
     }
+    // The most general guide first.
+    files.sort_by_key(|f| f.components().count());
     let guides: Vec<Guide> = files
         .iter()
         .filter_map(|file| {

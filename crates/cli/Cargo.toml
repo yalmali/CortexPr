@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 cortex-core.workspace = true
+cortex-link = { workspace = true, features = ["terminal"] }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

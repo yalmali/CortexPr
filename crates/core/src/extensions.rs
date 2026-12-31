@@ -13,7 +13,7 @@
 //!   Integrate.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -237,7 +237,8 @@ fn managed_binary_path(root: &Path, id: &str) -> Option<PathBuf> {
     let dir = root.join("extensions").join(id).join(DESKDIVE_VERSION);
     for name in ["deskdive", "deskdive.exe"] {
         let p = dir.join(name);
-        if p.is_file() {
+        // A link would run something that was never checked.
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
             return Some(p);
         }
     }
@@ -489,7 +490,9 @@ pub fn validate_mcp_entry(entry: &Value) -> Result<Value> {
             let Some(url) = obj.get("url").and_then(|v| v.as_str()) else {
                 return Err(CortexError::validation("remote mcp_entry needs a url"));
             };
-            validate_https_url(url)?;
+            let mut entry = entry.clone();
+            entry["url"] = validate_https_url(url)?.into();
+            return Ok(entry);
         }
     }
     Ok(entry.clone())
@@ -654,6 +657,21 @@ mod win_job {
     }
 }
 
+/// Read a pipe until it closes and keep its end.
+fn read_end(pipe: &mut impl Read) -> Vec<u8> {
+    const KEPT: usize = 256 * 1024;
+    let mut buf = Vec::new();
+    let mut part = [0; 16 * 1024];
+    while let Ok(n @ 1..) = pipe.read(&mut part) {
+        buf.extend_from_slice(&part[..n]);
+        if buf.len() > 2 * KEPT {
+            buf.drain(..buf.len() - KEPT);
+        }
+    }
+    buf.drain(..buf.len().saturating_sub(KEPT));
+    buf
+}
+
 /// Run a command with captured output and a hard timeout. Returns
 /// `(status_opt, stdout, stderr)`; `status_opt == None` means timed out/killed.
 ///
@@ -661,8 +679,9 @@ mod win_job {
 /// `pre_exec`); on Windows it is placed in a Job Object that kills the whole
 /// process tree on timeout/close. Reader threads send through a channel and we
 /// wait at most 2 s after exit, so a grandchild holding pipe descriptors open
-/// can never block the caller (and the GUI store mutex) forever.
-fn run_capture(
+/// can never block the caller (and the GUI store mutex) forever. Of each pipe
+/// the last 256 KiB are kept: that is where a program says what went wrong.
+pub(crate) fn run_capture(
     cmd: &mut Command,
     timeout: Duration,
 ) -> Result<(Option<std::process::ExitStatus>, String, String)> {
@@ -717,17 +736,11 @@ fn run_capture(
     let mut err_pipe = child.stderr.take();
     let tx_out = tx.clone();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(p) = out_pipe.as_mut() {
-            let _ = p.take(256 * 1024).read_to_end(&mut buf);
-        }
+        let buf = out_pipe.as_mut().map(read_end).unwrap_or_default();
         let _ = tx_out.send((true, buf));
     });
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(p) = err_pipe.as_mut() {
-            let _ = p.take(256 * 1024).read_to_end(&mut buf);
-        }
+        let buf = err_pipe.as_mut().map(read_end).unwrap_or_default();
         let _ = tx.send((false, buf));
     });
     let started = Instant::now();
@@ -905,11 +918,12 @@ fn redacted_entry_preview(entry: &Value) -> Value {
 
 struct InstallLock {
     path: PathBuf,
+    token: String,
 }
 
 impl Drop for InstallLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        crate::integrations::remove_own_lock(&self.path, &self.token);
     }
 }
 
@@ -921,10 +935,13 @@ fn acquire_install_lock(base: &Path) -> Result<InstallLock> {
             .create_new(true)
             .open(&path)
         {
-            Ok(mut f) => {
-                let _ = write!(f, "{}", std::process::id());
-                return Ok(InstallLock { path });
-            }
+            Ok(mut f) => match crate::integrations::write_lock_token(&mut f) {
+                Ok(token) => return Ok(InstallLock { path, token }),
+                Err(e) => {
+                    let _ = fs::remove_file(&path);
+                    return Err(e);
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // A crash can leave a stale lock; treat locks older than 1h as stale.
                 let stale = fs::metadata(&path)
@@ -933,8 +950,7 @@ fn acquire_install_lock(base: &Path) -> Result<InstallLock> {
                     .and_then(|t| t.elapsed().ok())
                     .map(|d| d.as_secs() > 3600)
                     .unwrap_or(false);
-                if stale && attempt == 0 {
-                    let _ = fs::remove_file(&path);
+                if stale && attempt == 0 && crate::integrations::clear_stale_lock(&path, 3600) {
                     continue;
                 }
                 return Err(CortexError::validation(
@@ -1184,7 +1200,8 @@ impl Store {
                 "custom extensions have no installer; install the MCP server yourself and use Integrate",
             ));
         }
-        let spec = builtin(id).ok_or_else(|| CortexError::NotFound(format!("builtin {id}")))?;
+        let spec =
+            builtin(&row.id).ok_or_else(|| CortexError::NotFound(format!("builtin {id}")))?;
         if let Some(path) = managed_binary_path(&self.paths.root, spec.id) {
             let detail = format!("managed binary at {}", path.display());
             self.update_extension_fields(spec.id, None, Some(true), None, "installed", &detail)?;
@@ -1620,7 +1637,7 @@ impl Store {
             backup_path.map(|p| p.to_string_lossy().to_string()),
             Some(serde_json::to_string_pretty(&EntryPreview {
                 server: row.id.clone(),
-                entry,
+                entry: redacted_entry_preview(&entry),
             })?),
         )
     }
@@ -1637,6 +1654,7 @@ impl Store {
         let config_path = paths.opencode_config();
         let mut changed = false;
         let mut backup_path: Option<PathBuf> = None;
+        let mut customised = false;
         if row.owned {
             refuse_symlink_target(&config_path, "edit")?;
             if config_path.exists() {
@@ -1648,8 +1666,14 @@ impl Store {
                 let before = fs::read_to_string(&config_path).map_err(|e| {
                     CortexError::Config(format!("cannot read {}: {e}", config_path.display()))
                 })?;
+                // An entry the user changed since is theirs.
+                let ours = opencode_mcp_entry(&before, &row.id).is_none_or(|entry| {
+                    serde_json::from_str::<Value>(&row.mcp_entry)
+                        .is_ok_and(|written| written == entry)
+                });
+                customised = !ours;
                 let (after, removed) = remove_opencode_mcp_entry(&before, &row.id)?;
-                if removed {
+                if ours && removed {
                     let bak = unique_backup_path(&config_path);
                     write_private_atomic(&bak, before.as_bytes())?;
                     backup_path = Some(bak);
@@ -1668,7 +1692,13 @@ impl Store {
         } else {
             "ready"
         };
-        let message = if !row.owned {
+        let message = if customised {
+            format!(
+                "mcp.servers.{} was changed after Cortex added it (left untouched in {})",
+                row.id,
+                config_path.display()
+            )
+        } else if !row.owned {
             format!(
                 "mcp.servers.{} was not added by Cortex (left untouched in {})",
                 row.id,
@@ -1809,7 +1839,7 @@ impl Store {
             }
         }
         if let Some(p) = &e.binary_path {
-            out.push_str(&format!("\nbinary: {p}"));
+            out.push_str(&format!("\nbinary: {}", crate::redact::sanitize_line(p).0));
         }
         if let Some(entry) = &e.mcp_entry {
             // Never expose environment values or secret-looking command/url
@@ -1823,11 +1853,14 @@ impl Store {
         if !e.install_hint.is_empty() {
             out.push_str(&format!(
                 "\ninstall: {}",
-                truncate_chars(&e.install_hint, 400)
+                truncate_chars(&crate::redact::sanitize_line(&e.install_hint).0, 400)
             ));
         }
         if !e.detail.is_empty() {
-            out.push_str(&format!("\ndetail: {}", truncate_chars(&e.detail, 300)));
+            out.push_str(&format!(
+                "\ndetail: {}",
+                truncate_chars(&crate::redact::sanitize_line(&e.detail).0, 300)
+            ));
         }
         // Defense in depth: redact anything secret-looking in the final text.
         let (clean, _) = crate::redact::redact_secrets(&out);
@@ -1868,10 +1901,40 @@ mod tests {
         assert!(text.contains("DeskDive"));
         let detail = store.format_extension_detail("deskdive").unwrap();
         assert!(
-            detail.contains("mcp --print-config")
-                || detail.contains("MCP")
-                || detail.contains("DeskDive")
+            detail.contains("DeskDive [deskdive] — not_installed · enabled · builtin=true"),
+            "{detail}"
         );
+        assert!(
+            detail.contains("source: https://github.com/lymvista/DeskDive"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("install: Pinned official GitHub release v0.4.0"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn an_expired_install_holder_does_not_remove_a_replacement_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_holder = acquire_install_lock(dir.path()).unwrap();
+        let path = dir.path().join(".install.lock");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(crate::integrations::clear_stale_lock(&path, 3600));
+        let replacement = acquire_install_lock(dir.path()).unwrap();
+        drop(old_holder);
+        assert!(
+            path.exists(),
+            "old holder deleted the replacement install lock"
+        );
+        drop(replacement);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -2014,6 +2077,17 @@ mod tests {
                 .unwrap()
                 .integrated
         );
+        // An entry the user changed after Cortex wrote it is theirs.
+        store.extension_integrate(&paths, "auto_tool").unwrap();
+        let edited = fs::read_to_string(&cfg)
+            .unwrap()
+            .replace("auto-mcp", "my-own-build");
+        fs::write(&cfg, &edited).unwrap();
+        let r4 = store
+            .extension_remove_integration(&paths, "auto_tool")
+            .unwrap();
+        assert!(!r4.changed && r4.message.contains("was changed after"));
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), edited);
         assert!(store.remove_custom_extension("auto_tool").unwrap());
         // Builtin cannot be deleted
         assert!(store.remove_custom_extension("deskdive").is_err());

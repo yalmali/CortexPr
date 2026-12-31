@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 use crate::config::restrict_file;
 use crate::config::{CorePaths, canonicalize_path, resolve_workspace};
 use crate::embed::{
-    EMBEDDING_DIM, EMBEDDING_MODEL, cosine, cosine_query_blob, decode_vec, embed_text,
-    encode_vec_quantized,
+    EMBEDDING_DIM, EMBEDDING_MODEL, cosine_query_blob, decode_vec, embed_text, encode_vec_quantized,
 };
 use crate::error::{CortexError, Result};
 use crate::ids::{full_hash, new_id, short_hash};
@@ -481,6 +480,7 @@ pub struct Store {
 
 /// Marks a memory whose text or status a person changed by hand.
 const HUMAN_EDITED: &str = "human_edited";
+const ROLL_ADOPTED_MARKER: &str = "__cortex.roll_decisions_adopted";
 
 impl Store {
     /// Open (or create) the database under `paths`, applying pragmas + schema.
@@ -536,6 +536,8 @@ impl Store {
         };
         store.migrate()?;
         store.run_internal_maintenance()?;
+        // Until the copy works the pack keeps showing the register itself.
+        let _ = store.adopt_roll_decisions();
         #[cfg(unix)]
         {
             for name in ["cortex.db", "cortex.db-wal", "cortex.db-shm"] {
@@ -846,18 +848,111 @@ impl Store {
         })?;
         // v3: embeddings are now cortex-hash-v2 (Turkish diacritic folding and
         // scale-invariant cosine). Refresh stale node rows and skill caches
-        // once so existing databases keep full semantic recall.
-        self.run_marker_maintenance("__cortex.maintenance_v3", |store| {
-            store.reembed_stale_node_embeddings()?;
-            store.backfill_skill_embeddings()?;
-            Ok(())
-        })?;
+        // once so existing databases keep full semantic recall. Work commits in
+        // short transactions before the marker so old databases never hold one
+        // write lock for the whole backfill.
+        if !self.maintenance_marker_set("__cortex.maintenance_v3")? {
+            self.reembed_stale_node_embeddings()?;
+            self.backfill_skill_embeddings()?;
+            self.run_marker_maintenance("__cortex.maintenance_v3", |_| Ok(()))?;
+        }
         // v4: a definition is indexed with its comment and its whole parameter
         // list. Unchanged files would keep the old entries otherwise.
         self.run_marker_maintenance("__cortex.maintenance_v4", |store| {
             store.conn.execute("UPDATE code_files SET size = -1", [])?;
             Ok(())
+        })?;
+        // v5: methods of decorated classes, calls and names with Turkish letters.
+        self.run_marker_maintenance("__cortex.maintenance_v5", |store| {
+            store.conn.execute("UPDATE code_files SET size = -1", [])?;
+            Ok(())
+        })?;
+        // v6: content hashes fold Turkish i variants so "İSTANBUL" and
+        // "istanbul" share one digest; translate pins that matched the old one.
+        self.run_marker_maintenance("__cortex.maintenance_v6", |store| {
+            store.rehash_node_content_hashes()
+        })?;
+        // v7: the opening comment of a file is searched with its first definition.
+        self.run_marker_maintenance("__cortex.maintenance_v7", |store| {
+            store.conn.execute("UPDATE code_files SET size = -1", [])?;
+            Ok(())
         })
+    }
+
+    /// Active rolling decisions up to this time already exist as memories.
+    /// 0 while the rolling module is on: the register is in charge then.
+    pub(crate) fn roll_decisions_adopted_until(&self) -> i64 {
+        if self.setting_bool("rolling.enabled") {
+            return 0;
+        }
+        self.conn
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?1",
+                [ROLL_ADOPTED_MARKER],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    }
+
+    /// With the rolling module off its decisions could be neither corrected
+    /// nor replaced, so each active one is copied once into a decision memory.
+    /// The register itself stays as it is.
+    fn adopt_roll_decisions(&self) -> Result<usize> {
+        if self.setting_bool("rolling.enabled") {
+            return Ok(0);
+        }
+        let done = self.roll_decisions_adopted_until();
+        let rows: Vec<(String, Option<String>, String, i64)> = self
+            .conn
+            .prepare(
+                "SELECT project_id, key, text, updated_at FROM roll_decisions
+                 WHERE status = 'active' AND updated_at > ?1 ORDER BY updated_at",
+            )?
+            .query_map([done], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some(newest) = rows.last().map(|r| r.3) else {
+            return Ok(0);
+        };
+        for (project_id, key, text, updated_at) in &rows {
+            // A tag holds 40 characters, a key up to 48.
+            let key = key.as_deref().filter(|k| k.len() <= 40);
+            let tags = ["roll"].into_iter().chain(key).map(String::from);
+            let saved = self.remember(
+                project_id,
+                RememberInput {
+                    kind: Some("decision".into()),
+                    title: short_title(text, 80),
+                    content: text.clone(),
+                    tags: tags.collect(),
+                    by_agent: true,
+                    ..Default::default()
+                },
+            )?;
+            if !saved.deduped {
+                self.conn.execute(
+                    "UPDATE nodes SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                    params![updated_at, saved.node.id],
+                )?;
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![ROLL_ADOPTED_MARKER, newest.to_string(), now_ms()],
+        )?;
+        Ok(rows.len())
+    }
+
+    fn maintenance_marker_set(&self, marker: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM settings WHERE key = ?1",
+                params![marker],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     fn run_marker_maintenance(
@@ -865,15 +960,7 @@ impl Store {
         marker: &str,
         run: impl FnOnce(&Store) -> Result<()>,
     ) -> Result<()> {
-        let done: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                params![marker],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if done.is_some() {
+        if self.maintenance_marker_set(marker)? {
             return Ok(());
         }
         let mut acquired = false;
@@ -893,15 +980,7 @@ impl Store {
             ));
         }
         let result = (|| -> Result<()> {
-            let done: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT value FROM settings WHERE key = ?1",
-                    params![marker],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if done.is_some() {
+            if self.maintenance_marker_set(marker)? {
                 return Ok(());
             }
             run(self)?;
@@ -930,17 +1009,112 @@ impl Store {
     /// Recompute embeddings for nodes with missing or stale model rows. Old
     /// vectors stay readable (legacy decode), but mixing embedding spaces
     /// would silently degrade ranking, so model/dim mismatch invalidates them.
+    /// Batches commit in short Immediate transactions so one old database
+    /// never holds the write lock while embedding many rows.
     fn reembed_stale_node_embeddings(&self) -> Result<usize> {
+        const BATCH: usize = 64;
+        let mut total = 0usize;
+        loop {
+            let rows: Vec<(String, String, String, String, String)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT n.id, n.title, COALESCE(n.summary, ''), COALESCE(n.content, ''),
+                            COALESCE(n.tags, '[]')
+                     FROM nodes n LEFT JOIN embeddings e ON e.node_id = n.id
+                     WHERE e.node_id IS NULL
+                        OR e.model IS NULL OR e.model != ?1
+                        OR e.dim IS NULL OR e.dim != ?2
+                     ORDER BY n.id
+                     LIMIT ?3",
+                )?;
+                let iter = stmt.query_map(
+                    params![EMBEDDING_MODEL, EMBEDDING_DIM as i64, BATCH as i64],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    },
+                )?;
+                let mut out = Vec::new();
+                for r in iter {
+                    out.push(r?);
+                }
+                out
+            };
+            if rows.is_empty() {
+                break;
+            }
+            let now = now_ms();
+            let updates: Vec<(String, Vec<u8>)> = rows
+                .iter()
+                .map(|(id, title, summary, content, tags_json)| {
+                    let tags: Vec<String> = serde_json::from_str(tags_json).unwrap_or_default();
+                    let embed_input = format!("{title}\n{summary}\n{content}\n{}", tags.join(" "));
+                    let embed_input: String = embed_input.chars().take(12_000).collect();
+                    let vector = embed_text(&embed_input);
+                    (id.clone(), encode_vec_quantized(&vector))
+                })
+                .collect();
+            let mut acquired = false;
+            for attempt in 0..60u32 {
+                match self.conn.execute_batch("BEGIN IMMEDIATE;") {
+                    Ok(()) => {
+                        acquired = true;
+                        break;
+                    }
+                    Err(e) if is_busy_db_error(&e) => sleep_db_backoff(attempt),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if !acquired {
+                return Err(CortexError::Config(
+                    "timed out waiting for embedding maintenance lock".into(),
+                ));
+            }
+            let write = (|| -> Result<()> {
+                for (id, blob) in &updates {
+                    self.conn.execute(
+                        "INSERT INTO embeddings(node_id, model, dim, vector, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(node_id) DO UPDATE SET model = excluded.model, dim = excluded.dim, vector = excluded.vector, created_at = excluded.created_at",
+                        params![
+                            id,
+                            EMBEDDING_MODEL,
+                            EMBEDDING_DIM as i64,
+                            blob,
+                            now
+                        ],
+                    )?;
+                }
+                Ok(())
+            })();
+            match write {
+                Ok(()) => {
+                    if let Err(e) = self.conn.execute_batch("COMMIT;") {
+                        let _ = self.conn.execute_batch("ROLLBACK;");
+                        return Err(e.into());
+                    }
+                }
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
+            total += updates.len();
+        }
+        Ok(total)
+    }
+
+    /// Rewrite stored digests made by the old lowercase formula so they match
+    /// the folded formula, moving matching review/evidence pins with them.
+    fn rehash_node_content_hashes(&self) -> Result<()> {
         let rows: Vec<(String, String, String, String, String)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT n.id, n.title, COALESCE(n.summary, ''), COALESCE(n.content, ''),
-                        COALESCE(n.tags, '[]')
-                 FROM nodes n LEFT JOIN embeddings e ON e.node_id = n.id
-                 WHERE e.node_id IS NULL
-                    OR e.model IS NULL OR e.model != ?1
-                    OR e.dim IS NULL OR e.dim != ?2",
-            )?;
-            let iter = stmt.query_map(params![EMBEDDING_MODEL, EMBEDDING_DIM as i64], |r| {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, kind, title, content, content_hash FROM nodes")?;
+            let iter = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -955,25 +1129,28 @@ impl Store {
             }
             out
         };
-        let now = now_ms();
-        for (id, title, summary, content, tags_json) in &rows {
-            let tags: Vec<String> = serde_json::from_str(tags_json).unwrap_or_default();
-            let embed_input = format!("{title}\n{summary}\n{content}\n{}", tags.join(" "));
-            let embed_input: String = embed_input.chars().take(12_000).collect();
-            let vector = embed_text(&embed_input);
+        for (id, kind, title, content, stored) in rows {
+            if stored != legacy_node_content_hash(&kind, &title, &content) {
+                continue;
+            }
+            let folded = node_content_hash(&kind, &title, &content);
+            if folded == stored {
+                continue;
+            }
             self.conn.execute(
-                "INSERT INTO embeddings(node_id, model, dim, vector, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(node_id) DO UPDATE SET model = excluded.model, dim = excluded.dim, vector = excluded.vector, created_at = excluded.created_at",
-                params![
-                    id,
-                    EMBEDDING_MODEL,
-                    EMBEDDING_DIM as i64,
-                    encode_vec_quantized(&vector),
-                    now
-                ],
+                "UPDATE review_items SET content_hash = ?1 WHERE node_id = ?2 AND content_hash = ?3",
+                params![folded, id, stored],
+            )?;
+            self.conn.execute(
+                "UPDATE edges SET pinned_hash = ?1 WHERE from_id = ?2 AND pinned_hash = ?3",
+                params![folded, id, stored],
+            )?;
+            self.conn.execute(
+                "UPDATE nodes SET content_hash = ?1 WHERE id = ?2",
+                params![folded, id],
             )?;
         }
-        Ok(rows.len())
+        Ok(())
     }
 
     fn rebuild_node_fts_folded(&self) -> Result<()> {
@@ -1043,14 +1220,28 @@ impl Store {
             }
             out
         };
-        let selected_tokens_for = |pack_id: &str| -> Result<i64> {
-            Ok(self.conn.query_row(
-                "SELECT COALESCE(SUM(CASE WHEN n.id IS NOT NULL THEN ((LENGTH(n.title)+3)/4 + (LENGTH(n.content)+3)/4) ELSE 0 END),0)
-                 FROM pack_items i LEFT JOIN nodes n ON n.id = i.node_id WHERE i.pack_id = ?1",
-                params![pack_id],
-                |r| r.get(0),
-            )?)
+        let selected_tokens: HashMap<String, i64> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.pack_id, n.title, n.content
+                 FROM pack_items i JOIN nodes n ON n.id = i.node_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut totals: HashMap<String, i64> = HashMap::new();
+            for r in rows {
+                let (pack_id, title, content) = r?;
+                let tokens = (estimate_tokens(&title) + estimate_tokens(&content)) as i64;
+                *totals.entry(pack_id).or_insert(0) += tokens;
+            }
+            totals
         };
+        let selected_tokens_for =
+            |pack_id: &str| -> i64 { selected_tokens.get(pack_id).copied().unwrap_or(0) };
         type LegacyEventRow = (i64, String, String, i64, i64, i64, String, i64);
         let events: Vec<LegacyEventRow> = {
             let mut stmt = self.conn.prepare(
@@ -1099,7 +1290,7 @@ impl Store {
                     }
                 }
                 if let Some((pi, _)) = best {
-                    let selected = selected_tokens_for(&packs[pi].id)?;
+                    let selected = selected_tokens_for(&packs[pi].id);
                     pack_used[pi] = true;
                     baseline = selected;
                     self.conn.execute(
@@ -1154,7 +1345,7 @@ impl Store {
             if pack_used[i] {
                 continue;
             }
-            let selected = selected_tokens_for(&p.id)?;
+            let selected = selected_tokens_for(&p.id);
             self.conn.execute(
                 "UPDATE context_packs SET naive_tokens_est = ?1 WHERE id = ?2",
                 params![selected, p.id],
@@ -1167,7 +1358,8 @@ impl Store {
         self.conn.execute_batch(
             "DELETE FROM code_fts;
              INSERT INTO code_fts(rowid, symbol_id, name, signature, preview, file_path)
-             SELECT rowid, id, name, signature, preview, file_path FROM code_symbols;",
+             SELECT rowid, id, replace(name, 'ı', 'i'), replace(signature, 'ı', 'i'),
+                    replace(preview, 'ı', 'i'), file_path FROM code_symbols;",
         )?;
         Ok(())
     }
@@ -1206,6 +1398,9 @@ impl Store {
             .unwrap_or_else(|| "project".to_string());
         let now = now_ms();
         if let Some(existing) = self.project_by_id(&id)? {
+            if existing.root_path.as_deref() == Some(root_str.as_str()) {
+                return Ok(existing);
+            }
             self.conn.execute(
                 "UPDATE projects SET root_path = ?1, updated_at = ?2 WHERE id = ?3",
                 params![root_str, now, id],
@@ -1217,22 +1412,9 @@ impl Store {
             });
         }
         self.conn.execute(
-            "INSERT INTO projects(id, name, root_path, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+            "INSERT INTO projects(id, name, root_path, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(id) DO NOTHING",
             params![id, name, root_str, now],
-        )?;
-        self.project_by_id(&id)?
-            .ok_or_else(|| CortexError::NotFound(format!("project {id}")))
-    }
-
-    pub fn get_or_create_default_project(&self, name: &str) -> Result<Project> {
-        let id = format!("p_{}", short_hash(&[b"default", name.as_bytes()]));
-        if let Some(p) = self.project_by_id(&id)? {
-            return Ok(p);
-        }
-        let now = now_ms();
-        self.conn.execute(
-            "INSERT INTO projects(id, name, root_path, created_at, updated_at) VALUES (?1, ?2, NULL, ?3, ?3)",
-            params![id, name, now],
         )?;
         self.project_by_id(&id)?
             .ok_or_else(|| CortexError::NotFound(format!("project {id}")))
@@ -1333,7 +1515,7 @@ impl Store {
     // Nodes
     // ---------------------------------------------------------------------
 
-    fn row_to_node(row: &Row<'_>) -> rusqlite::Result<Node> {
+    pub(crate) fn row_to_node(row: &Row<'_>) -> rusqlite::Result<Node> {
         let kind_str: String = row.get(2)?;
         let kind = NodeKind::parse(&kind_str).unwrap_or(NodeKind::Note);
         let tags_json: String = row.get(11)?;
@@ -1367,7 +1549,7 @@ impl Store {
         })
     }
 
-    const NODE_COLS: &'static str = "id, project_id, kind, title, content, summary, status, confidence, source_url, file_path, content_hash, tags, meta, importance, access_count, created_at, updated_at, provenance, file_fingerprint, valid_from, valid_to";
+    pub(crate) const NODE_COLS: &'static str = "id, project_id, kind, title, content, summary, status, confidence, source_url, file_path, content_hash, tags, meta, importance, access_count, created_at, updated_at, provenance, file_fingerprint, valid_from, valid_to";
 
     pub fn get_node(&self, id: &str) -> Result<Option<Node>> {
         self.conn
@@ -1397,16 +1579,16 @@ impl Store {
             .require_project(project_id)
             .ok()
             .and_then(|p| p.root_path);
-        Self::node_file_stale_with_root(root.as_deref(), node)
+        self.node_file_stale_with_root(root.as_deref(), node)
     }
 
-    pub fn node_file_stale_with_root(root: Option<&str>, node: &Node) -> bool {
+    pub fn node_file_stale_with_root(&self, root: Option<&str>, node: &Node) -> bool {
         let (Some(file_path), Some(stored)) =
             (node.file_path.as_deref(), node.file_fingerprint.as_deref())
         else {
             return false;
         };
-        crate::provenance::file_changed(root, file_path, stored)
+        self.linked_file_changed(root, file_path, stored)
     }
 
     pub fn all_nodes(&self, project_id: &str) -> Result<Vec<Node>> {
@@ -1437,9 +1619,30 @@ impl Store {
         Ok(out)
     }
 
+    /// Newest current dead ends, decisions and open tasks, at most 60 of each
+    /// kind: many fresh notes must not push them out of a session brief.
+    pub(crate) fn brief_nodes(&self, project_id: &str) -> Result<Vec<Node>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM nodes WHERE project_id = ?1 AND kind = ?2 AND valid_to IS NULL
+             AND status NOT IN ('done', 'closed', 'completed')
+             AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
+             ORDER BY updated_at DESC, seq DESC LIMIT 60",
+            Self::NODE_COLS
+        ))?;
+        let mut out = Vec::new();
+        for kind in [NodeKind::DeadEnd, NodeKind::Decision, NodeKind::Task] {
+            let rows = stmt.query_map(params![project_id, kind.as_str()], Self::row_to_node)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Store a node with validation, secret redaction, deduplication, evidence
     /// links, embedding and automatic semantic ("similar_to") edges.
     pub fn remember(&self, project_id: &str, input: RememberInput) -> Result<RememberOutcome> {
+        let original = input.clone();
         let project = self.require_project(project_id)?;
         let kind = match input.kind.as_deref() {
             Some(k) => NodeKind::parse(k)?,
@@ -1450,7 +1653,8 @@ impl Store {
             }
         };
 
-        let mut title = input.title.trim().to_string();
+        // A title is one line; it is shown in lists.
+        let mut title = collapse_ws(&input.title);
         let mut content = input.content.trim().to_string();
         if title.is_empty() && content.is_empty() {
             return Err(CortexError::invalid("title or content is required"));
@@ -1572,7 +1776,8 @@ impl Store {
             .tags
             .iter()
             .map(|t| t.trim().to_lowercase())
-            .filter(|t| !t.is_empty())
+            // Only a person lets a memory out of its project.
+            .filter(|t| !t.is_empty() && t != crate::everywhere::EVERYWHERE)
             .collect();
         tags.sort();
         tags.dedup();
@@ -1619,6 +1824,25 @@ impl Store {
             }
             None => None,
         };
+        if title.chars().count() > MAX_TITLE_CHARS {
+            return Err(CortexError::validation(format!(
+                "title too long ({} chars, max {MAX_TITLE_CHARS}); keep titles short and put detail in content",
+                title.chars().count()
+            )));
+        }
+        if content.chars().count() > MAX_CONTENT_CHARS {
+            return Err(CortexError::validation(format!(
+                "content too long ({} chars, max {MAX_CONTENT_CHARS}); split into smaller focused nodes",
+                content.chars().count()
+            )));
+        }
+        if let Some(s) = &summary
+            && s.chars().count() > MAX_SUMMARY_CHARS
+        {
+            return Err(CortexError::validation(format!(
+                "summary too long (max {MAX_SUMMARY_CHARS} chars)"
+            )));
+        }
         let tags: Vec<String> = tags
             .into_iter()
             .map(|t| {
@@ -1627,6 +1851,11 @@ impl Store {
                 t2
             })
             .collect();
+        if tags.len() > 16 || tags.iter().any(|t| t.chars().count() > 40) {
+            return Err(CortexError::validation(
+                "at most 16 tags, each up to 40 characters",
+            ));
+        }
         let mut meta = input.meta.unwrap_or(Value::Object(Default::default()));
         if !meta.is_object() {
             return Err(CortexError::validation("meta must be a JSON object"));
@@ -1640,22 +1869,15 @@ impl Store {
             return Err(CortexError::validation("meta too large (max 16 KB)"));
         }
 
-        let content_hash = full_hash(
-            format!(
-                "{}\n{}\n{}",
-                kind.as_str(),
-                collapse_ws(&title.to_lowercase()),
-                collapse_ws(&content.to_lowercase())
-            )
-            .as_bytes(),
-        );
+        let content_hash = node_content_hash(kind.as_str(), &title, &content);
+        let legacy_hash = legacy_node_content_hash(kind.as_str(), &title, &content);
 
         // Deduplicate identical knowledge within the project.
         let existing: Option<String> = self
             .conn
             .query_row(
-                "SELECT id FROM nodes WHERE project_id = ?1 AND content_hash = ?2 LIMIT 1",
-                params![project_id, content_hash],
+                "SELECT id FROM nodes WHERE project_id = ?1 AND content_hash IN (?2, ?3) LIMIT 1",
+                params![project_id, content_hash, legacy_hash],
                 |r| r.get(0),
             )
             .optional()?;
@@ -1675,24 +1897,6 @@ impl Store {
                     review_state: existing_review,
                     locked: false,
                 });
-            }
-            let mut edges_added = 0usize;
-            for eid in &evidence_ids {
-                if self.insert_edge(project_id, eid, &existing_id, "supports", 1.0, None)? {
-                    edges_added += 1;
-                }
-            }
-            for cid in &contradicts_ids {
-                if self.insert_edge(
-                    project_id,
-                    &existing_id,
-                    cid,
-                    "contradicts",
-                    1.0,
-                    Some("marked by remember"),
-                )? {
-                    edges_added += 1;
-                }
             }
             // A deduplicated re-remember is how an existing hypothesis/claim gets
             // promoted once evidence arrives. Only change lifecycle fields when the
@@ -1751,13 +1955,51 @@ impl Store {
                     node: existing_node,
                     deduped: true,
                     redacted,
-                    edges_added,
+                    edges_added: 0,
                     similar: Vec::new(),
                     review_state: existing_review,
                     locked: !same,
                 });
             }
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let mut edges_added = 0usize;
+            for eid in &evidence_ids {
+                if self.insert_edge(project_id, eid, &existing_id, "supports", 1.0, None)? {
+                    edges_added += 1;
+                }
+            }
+            for cid in &contradicts_ids {
+                if self.insert_edge(
+                    project_id,
+                    &existing_id,
+                    cid,
+                    "contradicts",
+                    1.0,
+                    Some("marked by remember"),
+                )? {
+                    edges_added += 1;
+                }
+            }
             let now = now_ms();
+            if new_tags != existing_node.tags {
+                let embed_input = format!(
+                    "{}\n{}\n{}\n{}",
+                    existing_node.title,
+                    existing_node.summary.clone().unwrap_or_default(),
+                    existing_node.content,
+                    new_tags.join(" ")
+                );
+                let embed_input: String = embed_input.chars().take(12_000).collect();
+                let vector = embed_text(&embed_input);
+                self.conn.execute(
+                    "INSERT INTO embeddings(node_id, model, dim, vector, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(node_id) DO UPDATE SET model = excluded.model, dim = excluded.dim, vector = excluded.vector, created_at = excluded.created_at",
+                    params![&existing_id, EMBEDDING_MODEL, EMBEDDING_DIM as i64, encode_vec_quantized(&vector), now],
+                )?;
+            }
             let closed_valid_to =
                 status_is_invalid(&new_status).then(|| existing_node.valid_to.unwrap_or(now));
             let file_path_effective = existing_node.file_path.clone().or(file_path.clone());
@@ -1768,8 +2010,11 @@ impl Store {
             )
             .map(|p| serde_json::to_string(&p))
             .transpose()?;
+            // Whoever names the file again speaks about it as it is now. The same
+            // words without it must not make a stale memory look fresh.
             let file_fingerprint = file_path_effective
                 .as_deref()
+                .filter(|_| file_path.is_some() || existing_node.file_fingerprint.is_none())
                 .and_then(|fp| {
                     crate::provenance::memory_fingerprint(
                         project.root_path.as_deref(),
@@ -1797,6 +2042,8 @@ impl Store {
                     existing_id
                 ],
             )?;
+            self.touch_project(project_id)?;
+            tx.commit()?;
             let node = self
                 .get_node(&existing_id)?
                 .ok_or_else(|| CortexError::NotFound(existing_id.clone()))?;
@@ -1841,14 +2088,68 @@ impl Store {
         let vector = embed_text(&embed_input);
 
         // Find nearest neighbours before inserting so we can add semantic edges.
-        let existing_embeddings = self.load_embeddings(project_id)?;
-        let mut scored: Vec<(String, f32)> = existing_embeddings
-            .iter()
-            .map(|(nid, v)| (nid.clone(), cosine(&vector, v)))
-            .filter(|(_, s)| *s >= SEMANTIC_EDGE_THRESHOLD)
-            .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(SEMANTIC_MAX_EDGES);
+        // Stream embeddings as raw quantized blobs and keep a bounded top-k
+        // heap; avoids decoding every project embedding into a Vec<f32>.
+        let mut top: Vec<(String, f32)> = Vec::with_capacity(SEMANTIC_MAX_EDGES + 1);
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT e.node_id, e.dim, e.vector, n.tags FROM embeddings e
+                 JOIN nodes n ON n.id = e.node_id
+                 WHERE n.project_id = ?1 AND e.model = ?2 AND e.dim = ?3
+                   AND (n.valid_to IS NULL OR n.valid_to > ?4)
+                   AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = n.id AND ri.state <> 'approved')",
+            )?;
+            let rows = stmt.query_map(
+                params![project_id, EMBEDDING_MODEL, EMBEDDING_DIM as i64, now],
+                |row| {
+                    let nid: String = row.get(0)?;
+                    let dim: i64 = row.get(1)?;
+                    let bytes: Vec<u8> = row.get(2)?;
+                    Ok((nid, dim, bytes, row.get::<_, String>(3)?))
+                },
+            )?;
+            for r in rows {
+                let Ok((nid, dim, bytes, node_tags)) = r else {
+                    continue;
+                };
+                let Ok(dim) = usize::try_from(dim) else {
+                    continue;
+                };
+                let Some(score) = cosine_query_blob(&vector, &bytes, dim) else {
+                    continue;
+                };
+                if score < SEMANTIC_EDGE_THRESHOLD {
+                    continue;
+                }
+                // The answer names its neighbours; a secret one is never shown unasked.
+                let node_tags: Vec<String> = serde_json::from_str(&node_tags).unwrap_or_default();
+                if crate::model::tags_mark_secret(&node_tags) {
+                    continue;
+                }
+                if top.len() < SEMANTIC_MAX_EDGES {
+                    top.push((nid, score));
+                    if top.len() == SEMANTIC_MAX_EDGES {
+                        top.sort_by(|a, b| {
+                            a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                    }
+                    continue;
+                }
+                // top is sorted ascending: top[0] is the current worst.
+                if score > top[0].1 {
+                    top[0] = (nid, score);
+                    // Re-bubble the new value up to restore ascending order.
+                    let mut i = 0;
+                    while i + 1 < top.len() && top[i].1 > top[i + 1].1 {
+                        top.swap(i, i + 1);
+                        i += 1;
+                    }
+                }
+            }
+        }
+        // Sort descending by score for deterministic edge insertion.
+        top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let scored = top;
         let mut similar = Vec::new();
         for (nid, score) in &scored {
             if let Some(node) = self.get_node(nid)? {
@@ -1861,7 +2162,21 @@ impl Store {
             }
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        // Another process may have saved the same text since the check above.
+        let twin: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nodes WHERE project_id = ?1 AND content_hash IN (?2, ?3))",
+            params![project_id, content_hash, legacy_hash],
+            |r| r.get(0),
+        )?;
+        if twin {
+            // Now it is an ordinary duplicate; its evidence and status count.
+            drop(tx);
+            return self.remember(project_id, original);
+        }
         let seq: i64 = tx.query_row(
             "INSERT INTO nodes(id, seq, project_id, kind, title, content, summary, status, confidence, source_url, file_path, content_hash, tags, meta, importance, access_count, created_at, updated_at, provenance, file_fingerprint, valid_from, valid_to)
              VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM nodes), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?15, ?16, ?17, ?15, ?18)
@@ -2017,13 +2332,18 @@ impl Store {
             truncate_chars(&s, 500)
         });
         let now = now_ms();
-        let changed = self.conn.execute(
+        let known: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM edges WHERE from_id = ?1 AND to_id = ?2 AND relation = ?3)",
+            params![from_id, to_id, relation],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
             "INSERT INTO edges(project_id, from_id, to_id, relation, weight, note, created_at, pinned_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(from_id, to_id, relation) DO UPDATE SET weight = excluded.weight, note = COALESCE(excluded.note, edges.note), pinned_hash = excluded.pinned_hash",
             params![project_id, from_id, to_id, relation, weight.clamp(0.0, 1.0), note_clean, now, pinned_hash],
         )?;
-        Ok(changed > 0)
+        Ok(!known)
     }
 
     pub fn link(
@@ -2047,17 +2367,30 @@ impl Store {
         Ok(edge)
     }
 
-    pub fn all_edges(&self, project_id: &str) -> Result<Vec<Edge>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, from_id, to_id, relation, weight, note, created_at, pinned_hash
-             FROM edges WHERE project_id = ?1 ORDER BY id",
-        )?;
-        let rows = stmt.query_map(params![project_id], row_to_edge)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+    /// `new_id` replaces `old_id`: both are decisions, the new one holds, and
+    /// the old one was not edited by a person. Returns whether the old one
+    /// was closed; it stays readable but leaves recall.
+    pub fn supersede_decision(&self, project_id: &str, new_id: &str, old_id: &str) -> Result<bool> {
+        let new = self.get_node_scoped(project_id, new_id)?;
+        let old = self.get_node_scoped(project_id, old_id)?;
+        if new.id == old.id
+            || new.kind != NodeKind::Decision
+            || old.kind != NodeKind::Decision
+            || new.status != "accepted"
+            || status_is_invalid(&old.status)
+            || old.meta[HUMAN_EDITED] == true
+            || !crate::review::is_approved(&self.conn, &new.id)?
+            || !crate::review::is_approved(&self.conn, &old.id)?
+        {
+            return Ok(false);
         }
-        Ok(out)
+        let now = now_ms();
+        let changed = self.conn.execute(
+            "UPDATE nodes SET status = 'superseded', valid_to = ?1, updated_at = ?1
+             WHERE id = ?2 AND project_id = ?3 AND status = ?4",
+            params![now, old.id, project_id, old.status],
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn node_edges(&self, project_id: &str, node_id: &str) -> Result<Vec<Edge>> {
@@ -2094,8 +2427,24 @@ impl Store {
     /// Delete a node and its edges/FTS row/pack references. Snapshot blobs and
     /// checkpoints stay.
     pub fn delete_node(&self, project_id: &str, node_id: &str) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         self.get_node_scoped(project_id, node_id)?;
-        let tx = self.conn.unchecked_transaction()?;
+        self.delete_node_in(&tx, project_id, node_id)?;
+        self.touch_project(project_id)?;
+        tx.commit()?;
+        self.forget_meaning(project_id, node_id)
+    }
+
+    /// The rows of one node, inside the caller's transaction.
+    pub(crate) fn delete_node_in(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        project_id: &str,
+        node_id: &str,
+    ) -> Result<()> {
         let seq: i64 = tx.query_row(
             "SELECT seq FROM nodes WHERE id = ?1 AND project_id = ?2",
             params![node_id, project_id],
@@ -2111,11 +2460,11 @@ impl Store {
             "DELETE FROM nodes WHERE id = ?1 AND project_id = ?2",
             params![node_id, project_id],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
-    /// Update a node's mutable curatorial fields (GUI inspector).
+    /// Update a node's mutable curatorial fields (GUI inspector). Whether it
+    /// holds in every project stays as it is: only `set_everywhere` changes it.
     #[allow(clippy::too_many_arguments)]
     pub fn update_node(
         &self,
@@ -2127,10 +2476,30 @@ impl Store {
         confidence: Option<f64>,
         tags: Option<Vec<String>>,
     ) -> Result<Node> {
+        self.update_node_marked(
+            project_id, node_id, title, content, status, confidence, tags, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_node_marked(
+        &self,
+        project_id: &str,
+        node_id: &str,
+        title: Option<&str>,
+        content: Option<&str>,
+        status: Option<&str>,
+        confidence: Option<f64>,
+        tags: Option<Vec<String>>,
+        everywhere: Option<bool>,
+    ) -> Result<Node> {
+        // The whole row is written back, so nobody may change it in between.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let node = self.get_node_scoped(project_id, node_id)?;
-        let title = title
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let title = title.map(collapse_ws).filter(|s| !s.is_empty());
         let content = content
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -2165,36 +2534,49 @@ impl Store {
                 "confidence must be between 0 and 1",
             ));
         }
-        let mut redacted = false;
-        let (title_final, r) = match title {
+        let title_final = match title {
             Some(t) => {
                 if t.chars().count() > MAX_TITLE_CHARS {
                     return Err(CortexError::validation("title too long"));
                 }
-                let (s, r) = redact_secrets(&t);
-                (s, r)
+                let (clean, _) = redact_secrets(&t);
+                if clean.chars().count() > MAX_TITLE_CHARS {
+                    return Err(CortexError::validation("title too long"));
+                }
+                clean
             }
-            None => (node.title.clone(), false),
+            None => node.title.clone(),
         };
-        redacted |= r;
-        let (content_final, r) = match content {
+        let content_final = match content {
             Some(c) => {
                 if c.chars().count() > MAX_CONTENT_CHARS {
                     return Err(CortexError::validation("content too long"));
                 }
-                let (s, r) = redact_secrets(&c);
-                (s, r)
+                let (clean, _) = redact_secrets(&c);
+                if clean.chars().count() > MAX_CONTENT_CHARS {
+                    return Err(CortexError::validation("content too long"));
+                }
+                clean
             }
-            None => (node.content.clone(), false),
+            None => node.content.clone(),
         };
-        redacted |= r;
+        let mark = crate::everywhere::EVERYWHERE;
+        let is_marked = everywhere.unwrap_or(crate::everywhere::is_everywhere(&node));
         let tags_final: Vec<String> = match tags {
-            Some(t) => t
-                .into_iter()
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty())
-                .take(16)
-                .collect(),
+            Some(t) => {
+                let mut tags: Vec<String> = t
+                    .iter()
+                    .map(|s| redact_secrets(s.trim()).0.to_lowercase())
+                    .filter(|s| !s.is_empty() && s != mark)
+                    .collect();
+                tags.extend(is_marked.then(|| mark.to_string()));
+                if tags.len() > 16 || tags.iter().any(|t| t.chars().count() > 40) {
+                    return Err(CortexError::validation(
+                        "at most 16 tags of up to 40 characters",
+                    ));
+                }
+                tags
+            }
             None => node.tags.clone(),
         };
         let text_changed = title_final != node.title || content_final != node.content;
@@ -2203,16 +2585,18 @@ impl Store {
                 "changing title/content of a '{status_final}' node is not allowed in place with old evidence: first change status to a non-verified value (e.g. 'hypothesis' or 'unverified'), edit, then re-verify with fresh evidence — or record a new node with the new evidence"
             )));
         }
-        let summary_text = short_title(&content_final, 180);
-        let content_hash = full_hash(
-            format!(
-                "{}\n{}\n{}",
-                node.kind.as_str(),
-                collapse_ws(&title_final.to_lowercase()),
-                collapse_ws(&content_final.to_lowercase())
-            )
-            .as_bytes(),
-        );
+        // A summary somebody wrote stays true as long as the text does.
+        let summary_text = match &node.summary {
+            Some(summary) if content_final == node.content && !summary.trim().is_empty() => {
+                summary.clone()
+            }
+            _ => short_title(&content_final, 180),
+        };
+        let content_hash = if title_final == node.title && content_final == node.content {
+            node.content_hash.clone()
+        } else {
+            node_content_hash(node.kind.as_str(), &title_final, &content_final)
+        };
         let now = now_ms();
         let project = self.require_project(project_id)?;
         let provenance_json = crate::provenance::compute_provenance(
@@ -2230,12 +2614,11 @@ impl Store {
         // New content speaks about the file as it is now. A new title alone
         // must not make a stale memory look fresh.
         let rebind = content_final != node.content
-            || text_changed
-                && !Self::node_file_stale_with_root(project.root_path.as_deref(), &node);
+            || text_changed && !self.node_file_stale_with_root(project.root_path.as_deref(), &node);
         let file_fingerprint = node
             .file_path
             .as_deref()
-            .filter(|_| rebind && node.file_fingerprint.is_some())
+            .filter(|_| rebind || node.file_fingerprint.is_none())
             .and_then(|path| {
                 crate::provenance::memory_fingerprint(
                     project.root_path.as_deref(),
@@ -2244,7 +2627,6 @@ impl Store {
                 )
             })
             .or_else(|| node.file_fingerprint.clone());
-        let tx = self.conn.unchecked_transaction()?;
         let seq: i64 = tx.query_row(
             "SELECT seq FROM nodes WHERE id = ?1 AND project_id = ?2",
             params![node_id, project_id],
@@ -2286,8 +2668,8 @@ impl Store {
              ON CONFLICT(node_id) DO UPDATE SET model = excluded.model, dim = excluded.dim, vector = excluded.vector, created_at = excluded.created_at",
             params![node_id, EMBEDDING_MODEL, EMBEDDING_DIM as i64, encode_vec_quantized(&vector), now],
         )?;
+        self.touch_project(project_id)?;
         tx.commit()?;
-        let _ = redacted;
         self.get_node_scoped(project_id, node_id)
     }
 
@@ -2326,46 +2708,34 @@ impl Store {
 
     /// FTS5 BM25 search. Returns node ids ordered best-first. Query tokens are
     /// sanitized and OR-ed so natural-language questions still retrieve.
-    pub fn fts_candidates(&self, project_id: &str, query: &str, limit: usize) -> Vec<String> {
-        let tokens = query_tokens(query);
-        if tokens.is_empty() {
-            return Vec::new();
+    pub fn fts_candidates(
+        &self,
+        project_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let words = self.fts_words(project_id, query);
+        if words.is_empty() {
+            return Ok(Vec::new());
         }
-        let mut terms: Vec<String> = tokens
-            .iter()
-            .map(|t| format!("\"{}\"", t.replace('"', "")))
-            .collect();
-        // A word no memory contains may still be there in another form or in
-        // the other language. Words that do match are left alone, so exact
-        // queries keep their ranking.
-        let turkish = crate::skill_route::looks_turkish(query);
-        for i in 0..tokens.len() {
-            if !self.fts_has_match(project_id, &terms[i]) {
-                terms.extend(crate::skill_route::search_variants(&tokens[i], turkish));
-            }
-        }
+        let first = words.iter().map(|(_, forms)| &forms[..1]);
+        let other = words.iter().map(|(_, forms)| &forms[1..]);
+        let terms: Vec<&str> = first.chain(other).flatten().map(String::as_str).collect();
         let match_expr = terms.join(" OR ");
-        let mut stmt = match self.conn.prepare(
+        let mut stmt = self.conn.prepare(
             "SELECT nodes.id, bm25(node_fts) FROM node_fts JOIN nodes ON nodes.seq = node_fts.rowid
              WHERE node_fts MATCH ?1 AND nodes.project_id = ?2
                AND nodes.valid_from <= ?4 AND (nodes.valid_to IS NULL OR nodes.valid_to > ?4)
                AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
              ORDER BY bm25(node_fts) LIMIT ?3",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = stmt.query_map(
-            params![match_expr, project_id, limit as i64, now_ms()],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
-        );
-        let mut scored: Vec<(String, f64)> = match rows {
-            Ok(iter) => iter
-                .filter_map(|r| r.ok())
-                .filter(|(_, score)| score.is_finite())
-                .collect(),
-            Err(_) => return Vec::new(),
-        };
+        )?;
+        let mut scored: Vec<(String, f64)> = stmt
+            .query_map(
+                params![match_expr, project_id, limit as i64, now_ms()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        scored.retain(|(_, score)| score.is_finite());
         let mut magnitudes: Vec<f64> = scored
             .iter()
             .map(|(_, score)| score.abs())
@@ -2378,7 +2748,67 @@ impl Store {
             let floor = best * LEXICAL_BM25_RELATIVE_FLOOR;
             scored.retain(|(_, score)| score.abs() >= floor);
         }
-        scored.into_iter().map(|(id, _)| id).collect()
+        Ok(scored.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// The words of a query, each with the search terms that stand for it.
+    fn fts_words(&self, project_id: &str, query: &str) -> Vec<(String, Vec<String>)> {
+        // A word no memory contains may still be there in another form or in
+        // the other language. Words that do match are left alone, so exact
+        // queries keep their ranking.
+        let turkish = crate::skill_route::looks_turkish(query);
+        query_tokens(query)
+            .into_iter()
+            .map(|word| {
+                let mut forms = vec![format!("\"{}\"", word.replace('"', ""))];
+                if !self.fts_has_match(project_id, &forms[0]) {
+                    forms.extend(crate::skill_route::search_variants(&word, turkish));
+                }
+                (word, forms)
+            })
+            .collect()
+    }
+
+    /// Those of `ids` that share a single ordinary word with a query of four or
+    /// more: "best time to visit Kyoto" and a note about the visit time. An
+    /// identifier such as `new_billing` counts as a full match.
+    pub(crate) fn weak_matches(
+        &self,
+        project_id: &str,
+        query: &str,
+        ids: &[String],
+    ) -> Result<HashSet<String>> {
+        const MIN_WORDS: usize = 4;
+        let words = self.fts_words(project_id, query);
+        if words.len() < MIN_WORDS || ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut shared: HashMap<i64, (&str, usize)> = self
+            .conn
+            .prepare_cached(
+                "SELECT nodes.seq, j.key FROM json_each(?1) j JOIN nodes ON nodes.id = j.value",
+            )?
+            .query_map([serde_json::to_string(ids)?], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .map(|row| row.map(|(seq, at)| (seq, (ids[at as usize].as_str(), 0))))
+            .collect::<rusqlite::Result<_>>()?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT rowid FROM node_fts WHERE node_fts MATCH ?1")?;
+        for (word, forms) in &words {
+            let identifier = word.contains('_')
+                || word.chars().any(char::is_alphabetic)
+                    && word.chars().any(|c| c.is_ascii_digit());
+            let mut rows = stmt.query([forms.join(" OR ")])?;
+            while let Some(row) = rows.next()? {
+                if let Some((_, count)) = shared.get_mut(&row.get::<_, i64>(0)?) {
+                    *count += if identifier { 2 } else { 1 };
+                }
+            }
+        }
+        let weak = shared.into_values().filter(|(_, count)| *count == 1);
+        Ok(weak.map(|(id, _)| id.to_string()).collect())
     }
 
     /// True when a current, visible memory of the project matches `expr`.
@@ -2406,20 +2836,25 @@ impl Store {
     /// a typo fallback: spread trigrams per uncovered token, then keep only
     /// candidates with a word within one edit. Normal searches pay one index
     /// lookup; typo tolerance stays a narrow retry.
-    pub fn trigram_candidates(&self, project_id: &str, query: &str, limit: usize) -> Vec<String> {
+    pub fn trigram_candidates(
+        &self,
+        project_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
         let tokens: Vec<String> = query_tokens(query)
             .into_iter()
             .filter(|t| t.chars().count() >= 3)
             .collect();
         if tokens.is_empty() || limit == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let exact_expr = tokens
             .iter()
             .map(|t| format!("\"{}\"", t.replace('"', "")))
             .collect::<Vec<_>>()
             .join(" OR ");
-        let mut exact = self.trigram_fts_ids(project_id, &exact_expr, limit);
+        let mut exact = self.trigram_fts_ids(project_id, &exact_expr, limit)?;
         let exact_empty = exact.is_empty();
         retain_bm25_floor(&mut exact);
         let mut out: Vec<String> = exact.into_iter().map(|(id, _)| id).collect();
@@ -2427,14 +2862,11 @@ impl Store {
 
         let mut covered = vec![false; tokens.len()];
         if !exact_empty {
-            let mut text_stmt = match self.conn.prepare_cached(
+            let mut text_stmt = self.conn.prepare_cached(
                 "SELECT title, content, COALESCE(summary, '') FROM nodes WHERE id = ?1",
-            ) {
-                Ok(s) => s,
-                Err(_) => return out,
-            };
+            )?;
             for id in out.iter().take(25) {
-                let hay = self.trigram_node_text(&mut text_stmt, id);
+                let hay = self.trigram_node_text(&mut text_stmt, id)?;
                 for (i, token) in tokens.iter().enumerate() {
                     if !covered[i] && hay.contains(token.as_str()) {
                         covered[i] = true;
@@ -2452,7 +2884,7 @@ impl Store {
             .map(|(_, t)| t.chars().collect())
             .collect();
         if uncovered_chars.is_empty() || out.len() >= limit {
-            return out;
+            return Ok(out);
         }
         // Typo fallback: up to four spread trigrams per uncovered token.
         let mut tri_terms: Vec<String> = Vec::new();
@@ -2477,21 +2909,17 @@ impl Store {
             }
         }
         if tri_terms.is_empty() {
-            return out;
+            return Ok(out);
         }
         let tri_expr = tri_terms
             .iter()
             .map(|t| format!("\"{}\"", t.replace('"', "")))
             .collect::<Vec<_>>()
             .join(" OR ");
-        let raw = self.trigram_fts_ids(project_id, &tri_expr, limit);
-        let mut text_stmt = match self
-            .conn
-            .prepare_cached("SELECT title, content, COALESCE(summary, '') FROM nodes WHERE id = ?1")
-        {
-            Ok(s) => s,
-            Err(_) => return out,
-        };
+        let raw = self.trigram_fts_ids(project_id, &tri_expr, limit)?;
+        let mut text_stmt = self.conn.prepare_cached(
+            "SELECT title, content, COALESCE(summary, '') FROM nodes WHERE id = ?1",
+        )?;
         let mut typo: Vec<(String, f64)> = Vec::new();
         for (id, score) in raw {
             if out.len() + typo.len() >= limit {
@@ -2500,7 +2928,7 @@ impl Store {
             if seen.contains(&id) {
                 continue;
             }
-            let hay = self.trigram_node_text(&mut text_stmt, &id);
+            let hay = self.trigram_node_text(&mut text_stmt, &id)?;
             if hay_has_one_edit_word(&hay, &uncovered_chars) {
                 typo.push((id, score));
             }
@@ -2512,7 +2940,7 @@ impl Store {
             }
         }
         out.truncate(limit);
-        out
+        Ok(out)
     }
 
     fn trigram_fts_ids(
@@ -2520,41 +2948,58 @@ impl Store {
         project_id: &str,
         match_expr: &str,
         limit: usize,
-    ) -> Vec<(String, f64)> {
-        let mut stmt = match self.conn.prepare_cached(
-            "SELECT nodes.id, bm25(node_fts_tri) FROM node_fts_tri JOIN nodes ON nodes.seq = node_fts_tri.rowid
-             WHERE node_fts_tri MATCH ?1 AND nodes.project_id = ?2
-               AND nodes.valid_from <= ?4 AND (nodes.valid_to IS NULL OR nodes.valid_to > ?4)
-               AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
-             ORDER BY bm25(node_fts_tri) LIMIT ?3",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = stmt.query_map(
-            params![match_expr, project_id, limit as i64, now_ms()],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
-        );
-        match rows {
-            Ok(iter) => iter
-                .filter_map(|r| r.ok())
-                .filter(|(_, score)| score.is_finite())
-                .collect(),
-            Err(_) => Vec::new(),
+    ) -> Result<Vec<(String, f64)>> {
+        let mut attempt = 0u32;
+        loop {
+            let query = (|| -> Result<Vec<(String, f64)>> {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT nodes.id, bm25(node_fts_tri) FROM node_fts_tri JOIN nodes ON nodes.seq = node_fts_tri.rowid
+                     WHERE node_fts_tri MATCH ?1 AND nodes.project_id = ?2
+                       AND nodes.valid_from <= ?4 AND (nodes.valid_to IS NULL OR nodes.valid_to > ?4)
+                       AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
+                     ORDER BY bm25(node_fts_tri) LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![match_expr, project_id, limit as i64, now_ms()],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+                )?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (id, score) = row?;
+                    if score.is_finite() {
+                        out.push((id, score));
+                    }
+                }
+                Ok(out)
+            })();
+            match query {
+                Ok(rows) => return Ok(rows),
+                Err(CortexError::Database(e)) if is_busy_db_error(&e) && attempt < 10 => {
+                    sleep_db_backoff(attempt);
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
-    fn trigram_node_text(&self, stmt: &mut rusqlite::CachedStatement<'_>, id: &str) -> String {
-        stmt.query_row([id], |r| {
-            Ok(format!(
-                "{}\n{}\n{}",
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?
-            ))
-        })
-        .map(|text| fold_turkish(&text))
-        .unwrap_or_default()
+    fn trigram_node_text(
+        &self,
+        stmt: &mut rusqlite::CachedStatement<'_>,
+        id: &str,
+    ) -> Result<String> {
+        let text = stmt
+            .query_row([id], |r| {
+                Ok(format!(
+                    "{}\n{}\n{}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?
+                ))
+            })
+            .optional()?
+            .unwrap_or_default();
+        Ok(fold_turkish(&text))
     }
 
     /// Reciprocal-rank fusion of candidate lists without score calibration.
@@ -2581,19 +3026,19 @@ impl Store {
     /// or no-hit queries) are RRF-fused with the trigram list (top-100 each).
     /// Confident multi-hit BM25 queries keep their existing order, so the
     /// experiment cannot reshuffle the held-out/frozen exact-match baseline.
-    pub fn lexical_candidates(&self, project_id: &str, query: &str) -> Vec<String> {
-        let fts = self.fts_candidates(project_id, query, 250);
+    pub fn lexical_candidates(&self, project_id: &str, query: &str) -> Result<Vec<String>> {
+        let fts = self.fts_candidates(project_id, query, 250)?;
         if !self.setting_bool("retrieval.trigram") || fts.len() > 1 {
-            return fts;
+            return Ok(fts);
         }
         let tri = self
-            .trigram_candidates(project_id, query, 100)
+            .trigram_candidates(project_id, query, 100)?
             .into_iter()
             .take(100)
             .collect::<Vec<_>>();
         let fts_top = fts.into_iter().take(100).collect::<Vec<_>>();
         let k = self.setting_int("retrieval.rrf_k").clamp(1, 1000) as f32;
-        Self::rrf_fuse_lists(k, &[&fts_top, &tri])
+        Ok(Self::rrf_fuse_lists(k, &[&fts_top, &tri]))
     }
 
     /// Reciprocal Rank Fusion normalized to [0, 1] (both rank-1 gives 1.0).
@@ -2632,7 +3077,7 @@ impl Store {
         let rrf_enabled = self.setting_bool("retrieval.rrf");
         let rrf_k = self.setting_int("retrieval.rrf_k").clamp(1, 1000) as f32;
         let qvec = embed_text(query);
-        let fts_ids = self.lexical_candidates(project_id, query);
+        let fts_ids = self.lexical_candidates(project_id, query)?;
         let fts_len = fts_ids.len();
         let mut lexical: HashMap<&str, f32> = HashMap::new();
         let mut lex_ranks: HashMap<&str, usize> = HashMap::new();
@@ -2720,7 +3165,9 @@ impl Store {
         }
         let mut scored: Vec<(String, f32, f32, f32)> = Vec::with_capacity(raw.len());
         if rrf_enabled {
-            let mut order: Vec<usize> = (0..raw.len()).collect();
+            let mut order: Vec<usize> = (0..raw.len())
+                .filter(|&i| raw[i].2 >= SEMANTIC_ONLY_MIN)
+                .collect();
             order.sort_by(|&a, &b| {
                 raw[b]
                     .2
@@ -2778,7 +3225,7 @@ impl Store {
                     (Some(fp), Some(stored)) => {
                         let key = (fp.to_string(), stored.to_string());
                         let changed = *stale_cache.entry(key).or_insert_with(|| {
-                            crate::provenance::file_changed(root_path.as_deref(), fp, stored)
+                            self.linked_file_changed(root_path.as_deref(), fp, stored)
                         });
                         changed.then_some(true)
                     }
@@ -2831,6 +3278,7 @@ impl Store {
                 params![id, node_id, section, *tokens as i64, score],
             )?;
         }
+        self.touch_project(project_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -2864,12 +3312,6 @@ impl Store {
 
     pub fn stats(&self, project_id: &str) -> Result<ProjectStats> {
         self.require_project(project_id)?;
-        let total_nodes: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1
-             AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')",
-            params![project_id],
-            |r| r.get(0),
-        )?;
         let total_edges: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM edges e WHERE e.project_id = ?1
              AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = e.from_id AND ri.state <> 'approved')
@@ -2878,48 +3320,45 @@ impl Store {
             |r| r.get(0),
         )?;
 
+        // One scan of `nodes` grouped by (kind, status) so we can derive
+        // total_nodes, by_kind, by_status, claims_total and claims_verified.
+        let mut total_nodes = 0i64;
         let mut by_kind = BTreeMap::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT kind, COUNT(*) FROM nodes WHERE project_id = ?1
-                 AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
-                 GROUP BY kind ORDER BY kind",
-            )?;
-            let rows = stmt.query_map(params![project_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            })?;
-            for r in rows {
-                let (k, v) = r?;
-                by_kind.insert(k, v);
-            }
-        }
         let mut by_status = BTreeMap::new();
+        let mut claims_total = 0i64;
+        let mut claims_verified = 0i64;
         {
             let mut stmt = self.conn.prepare(
-                "SELECT status, COUNT(*) FROM nodes WHERE project_id = ?1
+                // The same rule as `node_has_trusted_support`: a link alone is not proof.
+                "SELECT kind, status, COUNT(*), SUM(status = 'verified' AND kind IN ('claim','fact') AND EXISTS (
+                     SELECT 1 FROM edges e JOIN nodes n ON n.id = e.from_id
+                     WHERE e.project_id = nodes.project_id AND e.to_id = nodes.id
+                       AND e.relation = 'supports' AND e.pinned_hash = n.content_hash
+                       AND n.status IN ('verified','derived','accepted','confirmed','retrieved','current')
+                       AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = n.id AND ri.state <> 'approved')))
+                 FROM nodes WHERE project_id = ?1
                  AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')
-                 GROUP BY status ORDER BY status",
+                 GROUP BY kind, status",
             )?;
             let rows = stmt.query_map(params![project_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
             })?;
             for r in rows {
-                let (k, v) = r?;
-                by_status.insert(k, v);
+                let (kind_str, status_str, cnt, proven) = r?;
+                total_nodes += cnt;
+                *by_kind.entry(kind_str.clone()).or_insert(0i64) += cnt;
+                *by_status.entry(status_str.clone()).or_insert(0i64) += cnt;
+                if kind_str == "claim" || kind_str == "fact" {
+                    claims_total += cnt;
+                    claims_verified += proven;
+                }
             }
         }
-        let claims_total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1 AND kind IN ('claim','fact')
-             AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')",
-            params![project_id],
-            |r| r.get(0),
-        )?;
-        let claims_verified: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM nodes WHERE project_id = ?1 AND kind IN ('claim','fact') AND status = 'verified'
-             AND NOT EXISTS (SELECT 1 FROM review_items ri WHERE ri.node_id = nodes.id AND ri.state <> 'approved')",
-            params![project_id],
-            |r| r.get(0),
-        )?;
         let (context_packs, context_tokens_served, context_tokens_naive): (i64, i64, i64) =
             self.conn.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(tokens_est),0), COALESCE(SUM(naive_tokens_est),0)
@@ -2984,6 +3423,30 @@ fn row_to_edge(row: &Row<'_>) -> rusqlite::Result<Edge> {
         created_at: row.get(7)?,
         pinned_hash: row.get(8)?,
     })
+}
+
+pub(crate) fn node_content_hash(kind: &str, title: &str, content: &str) -> String {
+    full_hash(
+        format!(
+            "{}\n{}\n{}",
+            kind,
+            collapse_ws(&fold_turkish(title)),
+            collapse_ws(&fold_turkish(content))
+        )
+        .as_bytes(),
+    )
+}
+
+fn legacy_node_content_hash(kind: &str, title: &str, content: &str) -> String {
+    full_hash(
+        format!(
+            "{}\n{}\n{}",
+            kind,
+            collapse_ws(&title.to_lowercase()),
+            collapse_ws(&content.to_lowercase())
+        )
+        .as_bytes(),
+    )
 }
 
 /// Status of a node that may serve as trusted evidence for a verified/derived
@@ -3182,7 +3645,7 @@ fn default_importance(kind: NodeKind, status: &str) -> f64 {
         NodeKind::File | NodeKind::Symbol => 0.55,
         NodeKind::Note => 0.45,
     };
-    if matches!(status, "verified" | "confirmed" | "accepted") {
+    if matches!(status, "verified" | "confirmed" | "accepted" | "validated") {
         (base + 0.05).min(1.0)
     } else {
         base
@@ -3287,6 +3750,15 @@ fn retain_bm25_floor(scored: &mut Vec<(String, f64)>) {
 /// Rust query tokenizer and FTS index rows so `kullanici` ↔ `kullanıcı` and
 /// `istanbul` ↔ `İSTANBUL` overlap without a schema change.
 pub fn fold_turkish(text: &str) -> String {
+    // ASCII fast path: no Turkish-specific letters means we only need to
+    // lowercase. Skip per-char matching and combining-mark filtering entirely.
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    // If no Turkish-specific letters appear in the source, just lowercase.
+    if !text.chars().any(|c| matches!(c, 'ı' | 'İ' | '\u{0307}')) {
+        return text.to_lowercase();
+    }
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -3324,6 +3796,10 @@ enum QueryLang {
 pub fn query_tokens(query: &str) -> Vec<String> {
     let folded = fold_turkish(query);
     let lang = detect_query_language(query);
+    if lang == QueryLang::Turkish {
+        // "when"; `zaman` alone stays, as in `zaman aşımı`.
+        return tokenize_query(&folded.replace("ne zaman", " "), Some(lang));
+    }
     tokenize_query(&folded, Some(lang))
 }
 
@@ -3360,11 +3836,17 @@ pub fn query_tokens_code(query: &str) -> Vec<String> {
 fn tokenize_query(folded: &str, lang: Option<QueryLang>) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
-    for ch in folded.chars() {
+    let turkish = lang == Some(QueryLang::Turkish);
+    let mut chars = folded.chars().peekable();
+    while let Some(ch) = chars.next() {
         if ch.is_alphanumeric() || ch == '_' {
             current.push(ch);
         } else if !current.is_empty() {
             push_token(&mut current, &mut tokens, lang);
+            // `Stripe'ın`, `API'de`: the ending would match the English "in".
+            if turkish && matches!(ch, '\'' | '’') {
+                while chars.next_if(|c| c.is_alphabetic()).is_some() {}
+            }
         }
     }
     push_token(&mut current, &mut tokens, lang);
@@ -3452,7 +3934,8 @@ fn detect_query_language(text: &str) -> QueryLang {
         return QueryLang::Turkish;
     }
     let lower = text.to_lowercase();
-    let words: Vec<&str> = lower
+    // Each word counts once: "How do I do this" is not Portuguese.
+    let words: HashSet<&str> = lower
         .split(|c: char| !c.is_alphabetic())
         .filter(|w| w.chars().count() >= 2)
         .collect();
@@ -4047,6 +4530,29 @@ fn is_turkish_stopword(token: &str) -> bool {
             | "yine"
             | "yok"
             | "zaten"
+            | "kac"
+            | "hangi"
+            | "hangisi"
+            | "hangisidir"
+            | "hangileri"
+            | "hangileridir"
+            | "neler"
+            | "nelerdir"
+            | "neresi"
+            | "neresidir"
+            | "uzerine"
+            | "uzerinde"
+            | "olur"
+            | "olmaz"
+            | "olmali"
+            | "yapilir"
+            | "yapilmaz"
+            | "yapilamaz"
+            | "yapilmali"
+            | "yapiliyor"
+            | "calisir"
+            | "calisiyor"
+            | "lutfen"
     )
 }
 
@@ -4922,12 +5428,24 @@ fn is_english_stopword(token: &str) -> bool {
             | "me"
             | "my"
             | "it"
+            | "do"
+            | "does"
+            | "did"
+            | "am"
+            | "been"
+            | "being"
+            | "so"
+            | "too"
+            | "very"
+            | "us"
+            | "he"
+            | "she"
+            | "him"
+            | "her"
+            | "his"
+            | "these"
+            | "those"
     )
-}
-
-/// Estimate tokens for a node's full content (used for naive baseline).
-pub fn node_tokens(node: &Node) -> usize {
-    estimate_tokens(&node.title) + estimate_tokens(&node.content)
 }
 
 /// Result of a purely local warm-up pass (no network, no provider pings).
@@ -5016,6 +5534,9 @@ pub struct StorageOptimizeReport {
     pub vacuumed: bool,
     /// True only when `PRAGMA wal_checkpoint(TRUNCATE)` reported `busy=0`.
     pub wal_truncated: bool,
+    /// The search tables did not match the records and were built again.
+    #[serde(default)]
+    pub search_index_rebuilt: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -5326,16 +5847,20 @@ impl Store {
     pub fn optimize_storage(&self) -> Result<StorageOptimizeReport> {
         let before = self.db_files_bytes();
         let (total, requantized) = self.requantize_embeddings()?;
-        let vacuumed = self.conn.execute_batch("VACUUM;").is_ok();
-        let mut wal_truncated = false;
-        if vacuumed {
-            wal_truncated = self
-                .conn
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                    Ok(r.get::<_, i64>(0)? == 0)
-                })
-                .unwrap_or(false);
+        let search_index_rebuilt = self.search_index_gap()? > 0;
+        if search_index_rebuilt {
+            let tx = self.conn.unchecked_transaction()?;
+            self.rebuild_node_fts_folded()?;
+            self.rebuild_code_fts()?;
+            tx.commit()?;
         }
+        self.conn.execute_batch("VACUUM;")?;
+        let vacuumed = true;
+        let wal_truncated = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok(r.get::<_, i64>(0)? == 0)
+            })?;
         let after = self.db_files_bytes();
         Ok(StorageOptimizeReport {
             embeddings_total: total,
@@ -5345,7 +5870,20 @@ impl Store {
             saved_bytes: before as i64 - after as i64,
             vacuumed,
             wal_truncated,
+            search_index_rebuilt,
         })
+    }
+
+    /// How many rows the search tables are away from the records they index.
+    /// Anything but 0 means search silently misses (or invents) records.
+    pub fn search_index_gap(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT abs((SELECT COUNT(*) FROM nodes) - (SELECT COUNT(*) FROM node_fts_docsize))
+                  + abs((SELECT COUNT(*) FROM nodes) - (SELECT COUNT(*) FROM node_fts_tri_docsize))
+                  + abs((SELECT COUNT(*) FROM code_symbols) - (SELECT COUNT(*) FROM code_fts_docsize))",
+            [],
+            |r| r.get(0),
+        )?)
     }
 }
 
@@ -5398,6 +5936,15 @@ mod tests {
         assert_eq!(query_tokens("size var"), vec!["size", "var"]);
         assert_eq!(query_tokens("size"), vec!["size"]);
         assert!(query_tokens("bu ve bir için nasıl").is_empty());
+        assert_eq!(query_tokens("How do I do this?"), Vec::<String>::new());
+        assert_eq!(
+            query_tokens("Stripe'ın ücreti kaç?"),
+            vec!["stripe", "ücreti"]
+        );
+        assert_eq!(
+            query_tokens("zaman aşımı ne zaman olur"),
+            vec!["zaman", "aşimi"]
+        );
     }
 
     #[test]

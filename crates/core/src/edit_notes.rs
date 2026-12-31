@@ -17,7 +17,7 @@ use crate::hints;
 use crate::model::Project;
 use crate::redact::sanitize_untrusted;
 use crate::store::Store;
-use crate::util::path_to_slash;
+use crate::util::{path_to_slash, truncate_words};
 
 /// A file before and after an edit.
 struct Edit {
@@ -94,6 +94,188 @@ pub(crate) fn after_edit(
             clean(&edit.rel),
             partners.join(" and ")
         )));
+    }
+    if store.setting_bool("hooks.related_tests")
+        && !crate::code_index::is_test_path(&edit.rel)
+        && let Some(note) = related_tests_note(store, project, &edit, input)?
+    {
+        return Ok(Some(note));
+    }
+    Ok(None)
+}
+
+/// Functions whose body changed between the old and new text of this edit.
+fn changed_function_names(edit: &Edit) -> Vec<String> {
+    let old = crate::code_index::function_bodies(&edit.rel, &edit.old);
+    let new = crate::code_index::function_bodies(&edit.rel, &edit.new);
+    let old_bodies: HashMap<(String, Option<String>), String> = old
+        .into_iter()
+        .map(|(name, parent, body)| ((name, parent), body))
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for (name, parent, body) in new {
+        if old_bodies
+            .get(&(name.clone(), parent))
+            .is_some_and(|old| old != &body)
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn related_tests_note(
+    store: &Store,
+    project: &Project,
+    edit: &Edit,
+    input: &Value,
+) -> Result<Option<String>> {
+    let key = format!("tests {}", edit.rel);
+    if !hints::open(store, input, &key) {
+        return Ok(None);
+    }
+    let changed = changed_function_names(edit);
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let candidates = store.likely_tests_for_names(&project.id, &edit.rel, &changed)?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    if !hints::take(store, input, &key) {
+        return Ok(None);
+    }
+    let mut names: Vec<String> = candidates
+        .iter()
+        .take(3)
+        .map(|t| {
+            let path = crate::redact::sanitize_line(&t.file_path).0;
+            let name = crate::redact::sanitize_line(&t.name).0;
+            format!("{path}::{name}")
+        })
+        .collect();
+    names.dedup();
+    let changed: Vec<String> = changed.iter().take(3).map(|n| clean(n)).collect();
+    let line = format!(
+        "Cortex: `{}` changed; likely tests: {}.",
+        changed.join("`, `"),
+        names.join(", ")
+    );
+    Ok(Some(crate::util::truncate_words(&line, 290)))
+}
+
+/// One decision or dead end recorded for the file just read or edited, once
+/// per session and file. Off by default (`hooks.file_notes`).
+pub(crate) fn post_tool_file_note(store: &Store, input: &Value) -> Result<Option<String>> {
+    let Some(tool) = input.get("tool_name").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if !matches!(tool, "Read" | "Edit" | "MultiEdit" | "Write") {
+        return Ok(None);
+    }
+    if !store.setting_bool("hooks.file_notes") {
+        return Ok(None);
+    }
+    let Some(file_path) = input
+        .pointer("/tool_input/file_path")
+        .and_then(Value::as_str)
+    else {
+        return Ok(None);
+    };
+    let Some(cwd) = crate::hooks::hook_cwd(input) else {
+        return Ok(None);
+    };
+    let path = Path::new(file_path);
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let full = crate::config::canonicalize_path(&full).unwrap_or(full);
+    let Some(dir) = full.parent() else {
+        return Ok(None);
+    };
+    let Some(project) = crate::hooks::project_for_dir(store, dir)? else {
+        return Ok(None);
+    };
+    let Ok(root) = crate::checkpoint::project_root(&project) else {
+        return Ok(None);
+    };
+    let Ok(rel) = full.strip_prefix(&root) else {
+        return Ok(None);
+    };
+    let rel = path_to_slash(rel);
+    if rel.is_empty() {
+        return Ok(None);
+    }
+    let Some((kind, title)) = file_memory(store, &project, &rel)? else {
+        return Ok(None);
+    };
+    if !hints::take(store, input, &format!("file {}:{rel}", project.id)) {
+        return Ok(None);
+    }
+    let label = if kind == "dead_end" {
+        "dead end"
+    } else {
+        "decision"
+    };
+    let (rel, _) = crate::redact::sanitize_line(&rel);
+    let (title, _) = crate::redact::sanitize_line(&title);
+    Ok(Some(format!(
+        "Cortex: {label} for `{}`: {}",
+        truncate_words(&rel, 80),
+        truncate_words(&title, 130)
+    )))
+}
+
+fn file_memory(store: &Store, project: &Project, rel: &str) -> Result<Option<(String, String)>> {
+    let rows = store.with_shared_memory(&project.id, |project_id| {
+        let mut stmt = store.conn().prepare_cached(
+            "SELECT n.kind, n.title, n.status, n.tags, n.file_fingerprint
+             FROM nodes n
+             WHERE n.project_id = ?1 AND n.file_path = ?2
+               AND n.kind IN ('decision', 'dead_end')
+               AND n.valid_to IS NULL
+               AND n.status NOT IN ('superseded', 'refuted', 'rejected', 'missing', 'done', 'closed', 'completed')
+               AND NOT EXISTS (SELECT 1 FROM review_items ri
+                               WHERE ri.node_id = n.id AND ri.state <> 'approved')
+             ORDER BY CASE n.kind WHEN 'dead_end' THEN 0 ELSE 1 END,
+                      n.updated_at DESC, n.seq DESC
+             LIMIT 50",
+        )?;
+        let rows = stmt.query_map(params![project_id, rel], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    })?;
+    let root = project.root_path.as_deref();
+    for (kind, title, status, tags_json, fingerprint) in rows {
+        if crate::model::status_is_invalid(&status)
+            || matches!(status.as_str(), "done" | "closed" | "completed")
+        {
+            continue;
+        }
+        let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        if crate::model::tags_mark_secret(&tags) {
+            continue;
+        }
+        if let Some(stored) = fingerprint.as_deref()
+            && store.linked_file_changed(root, rel, stored)
+        {
+            continue;
+        }
+        return Ok(Some((kind, title)));
     }
     Ok(None)
 }
@@ -206,6 +388,18 @@ const MIN_COPY_TOKENS: usize = 40;
 const COPY_SIMILARITY: f32 = 0.75;
 /// Functions of similar size compared with a new one.
 const MAX_COMPARED: i64 = 1_500;
+/// Most files read for them: the person waits for this hook.
+const MAX_COPY_FILES: usize = 200;
+
+/// `new` without the lines at its start and end that `old` has as well.
+fn changed_part(old: &str, new: &str) -> String {
+    let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let same = |a: &mut dyn Iterator<Item = (&&str, &&str)>| a.take_while(|(x, y)| x == y).count();
+    let head = same(&mut old.iter().zip(&new));
+    let room = old.len().min(new.len()) - head;
+    let tail = same(&mut old.iter().rev().zip(new.iter().rev())).min(room);
+    new[head..new.len() - tail].join("\n")
+}
 
 /// Groups of three tokens, with the function's own name left out.
 fn shingles(name: &str, body: &str) -> HashMap<[String; 3], u32> {
@@ -289,6 +483,11 @@ impl Store {
         if !self.setting_bool("code.enabled") || crate::code_index::is_test_path(&edit.rel) {
             return Ok(None);
         }
+        // Parsing both versions is the slow part of this hook, and a small
+        // change cannot hold a whole new function.
+        if crate::util::estimate_tokens(&changed_part(&edit.old, &edit.new)) < MIN_COPY_TOKENS {
+            return Ok(None);
+        }
         let known: HashSet<String> = crate::code_index::symbol_bodies(&edit.rel, &edit.old)
             .into_iter()
             .map(|(name, _, _)| name)
@@ -336,7 +535,9 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut best: Option<(f32, String)> = None;
             for (other, path, start, end, sha) in rows {
-                if crate::code_index::is_test_path(&path) {
+                if crate::code_index::is_test_path(&path)
+                    || files.len() >= MAX_COPY_FILES && !files.contains_key(&path)
+                {
                     continue;
                 }
                 // Lines of a file that changed since indexing would be wrong.
@@ -453,5 +654,19 @@ impl Store {
             crate::hooks::write_session_state(&path, &body);
         }
         Some(history)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changed_part;
+
+    #[test]
+    fn changed_part_is_the_middle() {
+        assert_eq!(changed_part("a\nb\nc", "a\nX\nY\nc"), "X\nY");
+        assert_eq!(changed_part("a\na\na", "a\na\na\na"), "a");
+        assert_eq!(changed_part("a\nb", "a\nb"), "");
+        assert_eq!(changed_part("a\nb\nc", "a"), "");
+        assert_eq!(changed_part("", "a\nb"), "a\nb");
     }
 }

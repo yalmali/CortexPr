@@ -2,7 +2,7 @@
 
 All numbers below were measured in this workspace on **18 December 2026** on Linux (14 GiB RAM, Rust 1.100.1, debug builds unless noted). They are engineering sanity checks on the prototype, not independent production benchmarks. Token figures are estimates (`ceil(chars/4)`) unless stated otherwise. Re-run with your own data before making cost decisions.
 
-**Historical sections 1–7 describe v0.1 (7 tools, 49 tests, f32 embeddings).** Phase 3 measurements are in **P3-1 … P3-7**; Phase 4 measurements (rolling context, optimization, security gate) are in **P4-1 … P4-5**; current Phase 5 measurements (decision register, multi-project graph tabs) are in **P5-1 … P5-4** at the end of this file.
+**Historical sections 1–7 describe v0.1 (7 tools, 49 tests, f32 embeddings).** Phase 3 measurements are in **P3-1 … P3-7**; Phase 4 measurements (rolling context, optimization, security gate) are in **P4-1 … P4-5**; Phase 5 measurements (decision register, multi-project graph tabs) are in **P5-1 … P5-4**. The newest numbers are in the last sections of this file (R19, Brain Map v2 and the 29 December audit).
 
 ## 1. MCP server end-to-end (debug binary, temp data dir)
 
@@ -10,7 +10,7 @@ Scenario: OpenCode-style MCP client spawns `cortex mcp` in a temp workspace; cal
 
 | Step | Latency | Result |
 |---|---|---|
-| `initialize` round-trip | **3.4 ms** | serverInfo `cortex 0.1.0`; `instructions` 170 chars in this v0.1 run (current R15 value: 458 chars); protocol version negotiation: 2025-11-25 (default), 2025-06-18, 2025-03-26, 2024-11-05; unknown requests fall back to 2025-11-25; `server/discover` returns -32601 so OpenCode falls back to `initialize` in the same process (verified live by R17) |
+| `initialize` round-trip | **3.4 ms** | serverInfo `cortex 0.1.0`; `instructions` 170 chars in this v0.1 run (current R15 value: 458 chars); protocol version negotiation: 2025-11-25 (default), 2025-06-18, 2025-03-26, 2024-11-05; unknown requests fall back to 2025-11-25; in that version `server/discover` returned -32601, so OpenCode falls back to `initialize` in the same process (verified live by R17) |
 | `tools/list` | **0.6 ms**; 4,170 bytes JSON (current compact schemas) | 7 tools; chars/4 ≈ 1,043; independent R17 measured **952 o200k tokens**. Earlier verbose schemas were 6,340 chars (~1,585 est. tokens). In OpenCode 2.5.0/2.6.3 live Code Mode handshake (independent R17) Cortex adds only ~9 / ~2 marginal tokens per request. |
 | `remember` source (first call, initializes SQLite) | 23.1 ms | saved node |
 | `remember` fact verified with source + evidence | 1.6 ms | saved; +2 edges; similar source edge score 0.53 |
@@ -329,3 +329,205 @@ Agent-side answers were observed in Claude Code 2.1.358 with a scripted fake mod
 | Prompt hook, p50 | 17–20 ms | about 21 ms |
 
 Unchanged and measured for the first time: memory search top 1 16/24 and top 5 19/24, with a memory returned for 2 of 8 unrelated questions; skill router 41/50 with the names-only shortlist on a 559-skill catalog and 14/18 on held-out prompts; undo recovered 43 of 50 destructive commands (not `dd of=`, `python -c`, `npm run clean`, `make clean`, `ln -sf`, `patch`, `git apply`); MCP server start 13–14 ms, 10 MB idle, 24 MB at most; first index 0.24 s (flask), 0.74 s (ripgrep), 1.5 s (zod).
+
+## Brain Map v2 — second brain FPS (28 Dec 2026)
+
+Protocol: Playwright Chromium, 179 `requestAnimationFrame` + `performance.now()` gaps with an injected `pointermove` every 250 ms so `ACTIVE_MS = 1200` idle throttling cannot skew the sample; 2.4 s intro-tween warm-up; Both layer default and Code layer focus. Raw R16 log: [`apps/desktop/tests/brain-perf-baseline.log`](../apps/desktop/tests/brain-perf-baseline.log) (reproduced from commit `c92d592` with `git archive HEAD apps/desktop` + identical measurement spec).
+
+| Layer | R16 baseline (`c92d592`, SwiftShader) | v2 SwiftShader | v2 hardware GPU |
+|---|---|---|---|
+| Both | 6.7 fps (avg 149.82 ms, p50 145.80, p95 179.60) | 24.0 fps (avg 41.69, p95 61.30) | **59.8 fps** (avg 16.72, p50 16.70, p95 17.30) |
+| Code | 6.8 fps (avg 147.47 ms, p50 147.40, p95 166.80) | 31.1 fps (avg 32.18, p95 35.40) | **59.3 fps** (avg 16.87, p50 16.70, p95 17.80) |
+| Occluder on / off | — | 28.4 / 28.5 fps | 59.9 / 59.9 fps |
+
+Hardware GPU (`npx playwright test tests/brain-perf.spec.ts --headed`, `DISPLAY=:0`): `ANGLE (AMD, AMD Radeon Graphics (radeonsi renoIr ACO), OpenGL ES 3.2)` (`glxinfo -B`: accelerated yes), `qualityTier=high`. ≥45 fps interactive / 30 fps floor gates closed on hardware; SwiftShader runs a documented ≥12 fps floor.
+
+**WebKitGTK 2.54.6 occluder gate (PASSED):** same 179-frame active-pointer rAF protocol inside a real `WebKit2.WebView` (GTK 3, `DISPLAY=:0`, hardware GL), `depthOccluderVisible: true`, `qualityTier: high`: **59.3 fps** (avg 16.86 ms, p50 17.00, p95 18.00), 19 draw calls, 1,798 triangles, `somaPoints: 46`, `satellitePoints: 468`, `ambientEdges: 84`, `ambientPulses: 84`, `atlasSource: nih-3d:3DPX-020960:2104502`. macOS WKWebView remains the only unmeasured tile-GPU target.
+
+Visual-defect pixel measurement (real GPU output): composer stale clear-color wash `[9,15,44]` → `[0,0,1]` after `scene.background`; occluder hull reduced to mid-radius `0.62×` support shell; Both layer lit pixels 2,704 → 68,714; max sun blob ≤52 px (98 px on selection). Lateral 3/4 resting camera `HOME_POS=(2.75,0.44,1.85)`, `HOME_TARGET=(-0.14,-0.03,0.15)`.
+
+Automated gates: Playwright 34/34 (21 pre-existing unchanged), `desktop_gate` 3/3, `docs_truth` 10/10, 67-command parity, build + smoke clean.
+
+## Whole-codebase optimization pass (28 Dec 2026, measured)
+
+Governing principle: most work with the fewest calls, lowest cost and fastest latency. Rust core optimizations applied without schema bump (v16) or new tools/commands: `fold_turkish`/`estimate_tokens` ASCII fast paths, `stats()` collapsed from 9 queries / 5 `nodes` scans into one `GROUP BY kind, status`, and `remember()` streaming raw quantized blobs via `cosine_query_blob` with a bounded top-6 heap instead of `load_embeddings` decoding every project embedding into a HashMap. Lazy trigram writes were **rejected**: existing tests assert `node_fts_tri` is populated even when `retrieval.trigram` is off (the flag gates query use, not writes).
+
+Measured with `cargo build --locked --release -p cortex-cli` + `./scripts/perf.sh --sizes 1000,10000 --runs 3 --code-files 20` (before = optimization research baseline on the same harness):
+
+| Metric (n=10,000 unless noted) | Before | After | Change |
+|---|---|---|---|
+| search median | 65.44 ms | **33.55 ms** | −48.7% |
+| pack median | 102.00 ms | **53.33 ms** | −47.7% |
+| code index first (20 files) | 12.165 ms | **7.164 ms** | −41.1% |
+| code index unchanged (20 files) | 6.362 ms | **4.766 ms** | −25.1% |
+
+`cargo test --locked --workspace`: **536 passed / 0 failed / 1 ignored**; `desktop_gate` 3/3; `docs_truth` 10/10.
+
+Frontend optimization pass (same day, `Muse Ember 1.1`): non-default views converted to `lazy()`; module-level LRU `(projectId, refreshKey)` cache for `graph` + `overview` with in-flight dedup and invalidation on review mutations (no refetch on layer toggle or view remount); `updateOverlay` scratch-object/rect pooling and change-only DOM style writes; `playwright.config.ts` reuses an existing local Vite server (`!process.env.CI`). Initial `index` chunk **525.59 kB / 148.67 kB gzip → 395.64 kB / 121.97 kB gzip (−26.70 kB gzip)**. Real AMD hardware GPU after: **60.0 fps**, `qualityTier=high`; Playwright 34/34, 67-command parity, build + smoke green.
+
+## R20 whole-project audit (29 Dec 2026)
+
+Old and new release builds took turns, 15 measured runs each, on two copies of the same real database (79 memories, 3,341 symbols). Compare the columns, not the absolute values. Output size was the same in every row but two (`status` one byte less, English search four bytes more).
+
+| Command | Before (median ms) | After (median ms) |
+|---|---:|---:|
+| Session start hook | 51.0 | 40.3 |
+| Prompt hook | 27.0 | 21.5 |
+| After-edit hook | 31.2 | 14.1 |
+| `status` | 34.5 | 15.0 |
+| `search`, English | 22.7 | 13.5 |
+| `search`, Turkish, code index up to date (9 runs, one build after the other) | 40.6 | 14.3 |
+| `search`, Turkish, a hit's file changed since indexing | 41.7 | 35.3 |
+| `pack --preview` | 81.7 | 22.8 |
+
+- `cortex` binary: 17,065,192 to 17,257,448 bytes (+1.1%).
+- Peak memory of `pack`: 25 to 15 MB; the other commands stayed at 15 to 17 MB.
+- Session-start text, `pack --preview` and the MCP tool list were byte-identical in three runs each.
+- MCP tool list: 12,171 to 12,301 bytes (about 3,076 tokens). Without `roll` 10,648 bytes. The list grew because two actions are now described.
+- Built-in retrieval test: 14 of 14 before and after. It is too easy to show a difference.
+- Rust tests: 523 passed before, 610 passed after, 1 ignored. The four new files `honest_answers`, `skill_edges`, `safety_edges` and `code_answers` (54 tests) were run on the old code: 52 fail there (one of them never ends), and two guard behaviour that was already right.
+- Not measured: the effect on a real model's bill or success rate.
+
+## R21 paired test: the same task with and without Cortex (29 Dec 2026)
+
+12 small tasks in one small Python project, 3 repeats, 36 pairs, 72 runs per test. Both arms used the same model (`deepseek-v4.1-flash` through OpenCode); the agent had no shell. The ranges are 95% intervals from resampling the tasks. Ratios are Cortex divided by no Cortex, so above 1 means Cortex used more.
+
+| | Before the R21 changes | After |
+|---|---|---|
+| Solved, without / with Cortex | 31 / 33 of 36 | 30 / 33 of 36 |
+| Cost | 1.19 (1.04–1.37) | 1.06 (0.96–1.17) |
+| Model calls | 1.19 (1.09–1.31) | 1.03 (0.97–1.09) |
+| Seconds | 1.28 (1.15–1.45) | 1.05 (0.92–1.21) |
+| New input tokens | 1.14 (0.95–1.38) | 1.08 (0.96–1.22) |
+| Output tokens | 1.20 (1.06–1.40) | 1.02 (0.89–1.16) |
+| Cost per solved task | 1.12 (0.85–1.37) | 0.96 (0.76–1.13) |
+
+After the changes, by kind of task: single tasks cost 0.98 (0.92–1.09), chains of tasks 1.09 (0.94–1.28) with 9 instead of 6 of 12 solved, tasks with an outdated memory 1.11 (1.02–1.20).
+
+What this does not show: that Cortex saves money, that it solves more tasks (the difference is 3 runs), or how it does on a large project or with another model. The changes were found on these same 12 tasks, so the second column is not an independent confirmation. A decision needs new tasks that were not used for tuning.
+
+### Skill router (same day)
+
+| Set | Wrong or right cards before | After |
+|---|---|---|
+| 40 ordinary requests, wrong card shown | 14 | 2 |
+| 22 held-out ordinary requests, wrong card shown | 12 | 2 |
+| 38 requests whose skill is not installed, wrong card shown | 18 | 3 |
+| 13 requests with a fitting skill, right card shown | 13 | 13 |
+| 13 held-out requests with a fitting skill, right card shown | 11 | 12 |
+
+### Unrelated questions (30 Dec 2026)
+
+`cargo test -p cortex-core --test unrelated_questions -- --nocapture`: 36 questions in English and Turkish that have nothing to do with the project, against the 60 memories of the hard retrieval set. Before: 13 brought a memory, all through filler words. After listing those words: 5, each through one ordinary word such as `dakika`. The answerable questions did not change (recall 1.000, MRR 0.933 and 0.967; held-out set 0.828). The misses of both halves were read while the words were chosen, so 5 of 36 is not an independent estimate.
+
+Two language models that did not know the rules then wrote new questions against the same memories (`evals/abstention.jsonl`). On the first 40 unrelated questions, 19 brought a memory: the 5 of 36 above had flattered the search. In nearly every case one ordinary word was shared. A context pack now stays empty when no memory shares more than one ordinary word with a task of four or more words, is named by file or is similar in meaning; it says how many it left out and that `search` shows them.
+
+| Questions | Pack brings a memory | Right memory in the pack |
+|---|---|---|
+| 40 unrelated, used to choose the rule | 0 (before: 19) | |
+| 50 unrelated, written afterwards | 1 | |
+| 50 answerable, written afterwards | | 50 |
+
+An explicit `search` keeps the weak matches: 21 of the 50 later unrelated questions still get one. Questions of one to three words are not covered by the rule. All of this is one set of 60 memories; a store with thousands shares more words with any question.
+
+### Code search (30 Dec 2026)
+
+`cargo test -p cortex-core --test code_search_eval -- --nocapture`: 40 questions about this repository in `evals/code_search.jsonl`, half used while tuning and half set aside.
+
+| Set | Right file in the first 3 | In the first 8 |
+|---|---|---|
+| Used while tuning | 13 to 17 of 20 | 15 to 19 of 20 |
+| Set aside | 8 to 15 of 20 | 13 to 15 of 20 |
+
+Since R22 the test leaves out `crates/server`, which came after the questions. With it, 29 of 40 are in the first three (15 and 14) and 34 of 40 in the first eight (19 and 15): the server has its own `secret` and `App`, which push the expected file down a place or two.
+
+All questions are about one repository and were written by the people who changed the search, so this does not show how it does in other projects.
+
+It does worse there. Two language models wrote 36 questions about tokio, the three.js sources and parts of the Python library: the right file was in the first three 16 times and in the first eight 24 times (67%; the goal is 87%). Most misses use other words than the code ("maximum time limit" for `timeout`) or ask in Turkish about English code. Eleven settings of two ideas, weighing rare words more and adding evidence from the whole file, were tried. The first three rose from 16 to between 17 and 20 of 36, but the first eight stayed at 23 or 24, the questions of the author used for choosing did not gain on both counts, and nearly all settings lost places on the set-aside questions here. Neither idea was kept. The other projects are not in this repository, so this measurement has no script.
+
+### Your own text model and the server program (30 Dec 2026, R22)
+
+Measured with `embeddinggemma:300m-qat-q8_0` (338 MB) in Ollama on a processor with 6 cores, without a graphics card. Cortex contains no model; these numbers are for somebody who connects one.
+
+| Right place found | By words | With the model |
+|---|---|---|
+| 30 memory questions in other words than the memory, among the first 5 | 4 | 15 |
+| 80 memory questions that share words with it, first | 76 | 79 |
+| 76 code questions, first | 34 | 44 |
+| the same, among the first 5 | 55 | 63 |
+| the same, among the first 8 | 56 | 68 |
+
+Of 90 questions without a fitting memory, 40 got one by words and 41 with the model. The code questions are the 40 of this repository and 36 about parts of the Python library, three.js and tokio. In the development half of this repository the model lost one place among the first 5.
+
+- *Limit.* A similarity counts when it is above 99 % of the unrelated built-in pairs. With the closest unrelated pair as limit, 8 instead of 15 of the 30 were found, because of one odd pair; at 97 % the code questions lost two places among the first 5. The 30 questions were written for this measurement and the limit was chosen with them, so other questions may gain less.
+- *Speed.* 6 to 11 texts per second, once per text: a project with 5,000 functions takes about 8 to 15 minutes in the background. Texts go in small batches when the model is slow, so a question waits 0.6 seconds at most meanwhile (measured), otherwise under 0.1. With 32 at once, questions gave up on the model. Memory: about 460 MB in Ollama.
+- *Again:* `crates/link/tests/real_model.rs` says how.
+
+Reasons on Brain Map links, on four real projects of 174 to 756 files: 4 to 10 % more data for the map, read in 53 to 74 ms in total. Links found by function name only: 510 of 1,259 in this repository, 1,184 of 2,339 in tokio, 388 of 3,004 in three.js and all 493 in the Python library.
+
+Python imports, followed since then: in the same Python library (174 files), 537 of the 540 imports between its files that Python's own parser finds, and none that is not there. 243 of its 780 links still come from a function name only.
+
+Chat, with `qwen3.5:4b` (3.3 GB, about 4 GB of memory, same computer): about 8 tokens per second. One sentence took 44 seconds while the model thought first; the server now asks it not to. Eight questions about six invented memories, twice each, judged once and without a second reader: with the text of the context pack 4 of 16 answers were wrong, among them a memory turned into its opposite; with plain notes 2; with plain notes and little randomness 1. A small model can still be wrong, so the page names the memories an answer got. One model and few questions: a direction, not a proof.
+
+Server program, release build: 4 MB, about 6 MB of memory while idle (measured before chat was added). The `.deb` was installed, started, stopped and removed in an Ubuntu 24.04 container without network. Tried without a desktop, as a temporary service, and in Chromium at 900 and 360 pixels width in both languages. The system commands for the start at boot were replaced by stand-ins in that trial, so one real restart of a computer is still to be tried.
+
+### Reproducing the numbers
+
+`scripts/measure.sh` prints the system, the retrieval and code search results, the sizes and the speed; `quality`, `sizes` or `speed` runs one part. Speed includes the start of the program for every call.
+
+## R22, end of the round (31 Dec 2026)
+
+`scripts/measure.sh`, all parts, release build, AMD Ryzen 5 4500U, Linux 7.4, Rust 1.100.1. The changes of the round did not make the answers worse or slower than on 30 December.
+
+| What | Result |
+|---|---|
+| Held-out memory questions | Recall@5 0.828, MRR 0.970, unchanged |
+| Hard set, set aside | Recall@5 1.000, MRR 0.967 |
+| Unrelated questions whose pack brings a memory | 0 of 40 chosen, 1 of 50 new; answers kept 50 of 50 |
+| Code search, right file in the top 8 | 19 of 20 (tuning), 16 of 20 (set aside) |
+| Program `cortex` | 23,501,672 bytes |
+| Tool list, default settings | 13 tools, 11,042 bytes |
+| Code index of this repository | 411 files, 7,653 symbols, 56,168 links in 2.0 s |
+| Search, median of 9, with program start | 8.2 ms (1,000 memories), 34.1 ms (10,000) |
+| Context pack, median of 9, with program start | 15.0 ms (1,000), 49.0 ms (10,000) |
+| Code index of 200 files | 33 ms first, 6 ms unchanged |
+| Tests | 1,019 Rust tests; 95 checks in a virtual machine (administrator helper and remote desktop) |
+
+Not measured: whether known errors, lasting instructions and memories for every project save work in real sessions. The second is off by default for that reason.
+
+## Standards for agents, cost and honest checks (31 Dec 2026)
+
+DeepSeek V4.1 Flash through its own API in OpenCode, no terminal for the agent, off-peak list prices. Eight small tasks on a Python project with 26 hidden tests for behaviour that the request does not name, three repeats each; intervals resample the tasks. The rules were written before the runs. All runs together cost about 2.9 dollars.
+
+| Arm (first build, 24 runs each) | Hidden tests for unsaid behaviour | Cost against no help | Lines added (median) |
+| --- | --- | --- | --- |
+| No help | 92% | 1.00 | 21 |
+| Short standard (name 3 to 8 behaviours first) | 94% | 1.11 (0.99 to 1.24) | 55 |
+| Strict standard (17 rules) | 94% | 1.44 (1.31 to 1.60) | 116 |
+| Cortex | 91% | 1.18 (1.05 to 1.32) | 24 |
+| Cortex + short standard | 94% | 1.33 (1.20 to 1.46) | 54 |
+| Cortex + strict standard | 96% | 1.81 (1.59 to 2.03) | 136 |
+
+No standard shows a proven gain in quality here; the tasks were too easy to show one (92% without help), so this does not prove that standards are useless. What they cost is clear. No standard is built in.
+
+- **Cost of Cortex, second build, 12 older tasks, 36 pairs:** 1.13 (1.03 to 1.26). Single tasks 1.21 (1.14 to 1.38), above the limit of 1.05 that was set before. Chains of tasks 1.09 (0.93 to 1.31), 9 instead of 7 of 12 solved; cost per solved chain 0.85 (0.32 to 1.31), not a proven saving.
+- **Checks that were never run:** in the first build 30 calls asked Cortex to run a check that nobody had allowed. Taking that option away raised untrue passes from 6 to 15 of 24 sessions. With `not_run` they were 11, and with the answer "Cortex saw no such run" and the way to take a pass back, 1. Then 24 of 24 agents told the user that the tests had not been run, against 9 of 24 without Cortex.
+
+### Which code depends on a record (31 Dec 2026)
+
+A larger Python project (81 files, 4,700 lines) in which other modules hold customer, product, supplier and order keys under other names (`buyer`, `account`, `article`, `vendor`). Seven tasks delete, rename or merge such a record, two have nothing hidden. The tasks name none of the dependent data. 108 runs, four for each task and arm, in folders that the arm had used before; DeepSeek V4.1 Flash, no terminal, off-peak prices, 0.90 dollars. The plan was written before the runs. The tasks were written by the makers of the note.
+
+| Arm | Hidden tests for unsaid behaviour, seven tasks | Cost against no help, all nine |
+| --- | --- | --- |
+| No help | 72% | 1.00 |
+| Cortex | 69% | 1.04 (0.96 to 1.15) |
+| Cortex + `code.dependents_note` | 95% | 1.22 (1.10 to 1.37) |
+
+- Against Cortex without the note: +26 points (+10 to +46) at 1.17 times the cost (1.06 to 1.26). In the two tasks with nothing hidden there was no extra cost.
+- In all 7 runs that still missed a hidden test with the note, the agent had kept the data on purpose and told the user.
+- The plan asked for a gain above 0 and a cost rise below 5%. The gain is there, the cost limit is missed. The note is on by default all the same, because a run with everything right became cheaper (below); this was decided after the results were known. `cortex settings set code.dependents_note false` turns it off.
+- **Limits:** one Python project and one model (DeepSeek V4.1 Flash), with tasks written by the makers of the note. Other languages, real projects and other models are not measured; the gain may be smaller there.
+- The note reads the index only: about 20 ms on 339 files. It says nothing when 25 or more files know the word.
+- In known project folders the extra cost of Cortex itself is 1.04 here; about half of the earlier 1.14 to 1.23 was the tool list, which a new folder pays once.
+- Seven tasks, everything right: 12 of 28 runs without help, 12 with Cortex, 21 with the note; cost for each such run 0.021, 0.022 and 0.015 dollars.
+- **Saving less at the end of a task:** four chains of two tasks, where the second needs what was said in the first, three runs each: 9 of 12 solved with the earlier wording and 9 with the new one, at 0.92 times the cost.

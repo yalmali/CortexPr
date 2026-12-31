@@ -29,7 +29,8 @@ pub struct FileChange {
 pub fn pi_dir(home: &Path) -> PathBuf {
     std::env::var("PI_CODING_AGENT_DIR")
         .ok()
-        .filter(|dir| !dir.trim().is_empty())
+        .map(|dir| dir.trim().to_string())
+        .filter(|dir| !dir.is_empty())
         .map_or_else(|| home.join(".pi").join("agent"), PathBuf::from)
 }
 
@@ -105,7 +106,8 @@ pub fn plan(dir: &Path, paths: &IntegrationPaths, install: bool) -> Result<Vec<F
 
 /// Write the planned changes. Returns the backups that were made.
 pub fn apply(dir: &Path, paths: &IntegrationPaths, install: bool) -> Result<Vec<PathBuf>> {
-    if let Some(e) = &paths.command_error {
+    // Removing writes no command.
+    if install && let Some(e) = &paths.command_error {
         return Err(CortexError::Config(e.clone()));
     }
     fs::create_dir_all(dir)?;

@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { CopyButton, PageHeader } from '../components/ui';
+import { ConfirmModal } from '../components/ConfirmModal';
 import { CodePanel } from '../components/p3/CodePanel';
 import { ExtensionsPanel } from '../components/p3/ExtensionsPanel';
 import { FeaturesPanel } from '../components/p3/FeaturesPanel';
@@ -28,7 +29,11 @@ import { RollingPanel } from '../components/p3/RollingPanel';
 import { useI18n, type Lang } from '../i18n';
 import { useToast } from '../toast';
 import type { Boot, DiagnosticsExportOutcome, Project, StorageOptimizeReport } from '../types';
-import { cx, formatBytes, formatNumber } from '../utils';
+import { cx, formatBytes, formatNumber, userError } from '../utils';
+
+// The licence asks for this credit where people can see it (see NOTICE).
+const BRAIN_CREDIT =
+  'Kristen Browne; Heidi Schlehlein. 2023. 3D Reference Organ for Brain, Male v1.3. https://doi.org/10.48539/HBM929.XKCL.339.';
 
 export type SettingsTab = 'general' | 'features' | 'skills' | 'code' | 'extensions' | 'rolling';
 const SETTINGS_TAB_KEY = 'cortex.settingsTab';
@@ -52,7 +57,10 @@ function GeneralPanel({
   const [diagBusy, setDiagBusy] = useState(false);
   const [diagOutcome, setDiagOutcome] = useState<DiagnosticsExportOutcome | null>(null);
 
+  const [resetOpen, setResetOpen] = useState(false);
+
   const handleReset = () => {
+    setResetOpen(false);
     onResetPreferences();
     toast('success', t('settings.resetDone'));
   };
@@ -64,7 +72,7 @@ function GeneralPanel({
       setStorageReport(rep);
       toast('success', t('p3.storage.done', { saved: formatBytes(Math.max(0, rep.savedBytes), lang) }));
     } catch (err) {
-      toast('error', err instanceof Error ? err.message : String(err));
+      toast('error', userError(err, t));
     } finally {
       setStorageBusy(false);
     }
@@ -77,7 +85,7 @@ function GeneralPanel({
       setDiagOutcome(outcome);
       toast('success', t('settings.diagnosticsDone', { file: outcome.fileName, bytes: formatBytes(outcome.bytes, lang) }));
     } catch (err) {
-      toast('error', err instanceof Error ? err.message : String(err));
+      toast('error', userError(err, t));
     } finally {
       setDiagBusy(false);
     }
@@ -175,10 +183,19 @@ function GeneralPanel({
                 <p className="section-subtitle">{t('settings.resetDesc')}</p>
               </div>
             </div>
-            <button type="button" className="btn btn-ghost" onClick={handleReset}>
+            <button type="button" className="btn btn-ghost" onClick={() => setResetOpen(true)}>
               <RotateCcw size={15} aria-hidden="true" />
               {t('settings.resetBtn')}
             </button>
+            <ConfirmModal
+              open={resetOpen}
+              title={t('settings.resetBtn')}
+              confirmLabel={t('settings.resetBtn')}
+              onConfirm={handleReset}
+              onCancel={() => setResetOpen(false)}
+            >
+              <p>{t('settings.resetDesc')}</p>
+            </ConfirmModal>
           </section>
         </div>
 
@@ -303,6 +320,7 @@ function GeneralPanel({
               <div>
                 <h2 className="section-title section-title-sm">{t('settings.about')}</h2>
                 <p className="section-subtitle">{t('settings.aboutDesc')}</p>
+                <p className="section-subtitle">{t('settings.credits', { credit: BRAIN_CREDIT })}</p>
               </div>
             </div>
             <div className="about-rows">

@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::checkpoint::{
-    FileEntry, RestoreState, capture_file, ensure_not_data_root, ensure_safe_workspace_root,
-    is_vcs_internal, list_workspace_files_excluding, path_has_symlink, project_root, restore_file,
-    validate_rel_path,
+    FileEntry, RestoreState, Written, capture_file, ensure_not_data_root,
+    ensure_safe_workspace_root, is_vcs_internal, list_workspace_files_excluding, path_has_symlink,
+    project_root, restore_file, share_blobs, validate_rel_path,
 };
 use crate::error::{CortexError, Result};
 use crate::ids::full_hash;
@@ -52,6 +52,9 @@ pub struct UndoRecord {
     finished: bool,
     /// Targets that could not be backed up, with the reason.
     pub not_saved: Vec<String>,
+    /// Recovery checkpoint this record still refers to, while conflicts remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_checkpoint_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,8 +78,9 @@ struct Danger {
     whole: bool,
     /// Also files git ignores (`git clean -x`).
     ignored: bool,
-    /// Named files, directories and globs with the directory they are relative to.
-    targets: Vec<(PathBuf, String)>,
+    /// Named files, directories and globs with the directory they are relative
+    /// to; `None` when that directory is unknown or outside the project.
+    targets: Vec<(Option<PathBuf>, String)>,
 }
 
 fn flag(words: &[String], short: char, long: &str) -> bool {
@@ -87,26 +91,80 @@ fn flag(words: &[String], short: char, long: &str) -> bool {
 
 fn danger(calls: &[Call], cwd: &Path) -> Danger {
     let mut out = Danger::default();
-    let mut dir = cwd.to_path_buf();
+    let mut dir: Option<PathBuf> = Some(cwd.to_path_buf());
     for call in calls {
         let program = call.words.first().map(|w| program_name(w));
         let args = call.words.get(1..).unwrap_or_default();
-        let files: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+        // After `--` every word is a file, `-odd-name` too.
+        let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        let files: Vec<&String> = args
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| *i > end || !a.starts_with('-'))
+            .map(|(_, a)| a)
+            .collect();
         let mut named: Vec<&String> = call.writes.iter().collect();
+        let mut extra_named: Vec<String> = Vec::new();
+        // PowerShell does not care about case.
+        let program = program.map(|p| p.to_ascii_lowercase());
         match program.as_deref().unwrap_or("") {
-            "cd" | "pushd" => {
-                if let Some(to) = files.first() {
+            "cd" | "pushd" => match files.first().copied() {
+                None => dir = None,
+                Some(to) => {
+                    let to = to.as_str();
                     if to.contains(['$', '`']) {
                         // Later relative paths are unknown.
                         out.whole |= calls.iter().any(destroys);
+                        dir = None;
+                    } else if to == "-"
+                        || to == "~"
+                        || to.starts_with("~/")
+                        || to.contains(['*', '?', '[', '{'])
+                    {
+                        dir = None;
+                    } else {
+                        dir = dir
+                            .and_then(|base| crate::config::canonicalize_path(&base.join(to)).ok());
                     }
-                    dir = dir.join(to);
+                }
+            },
+            "rm" | "unlink" | "shred" | "truncate" | "rmdir" | "mv" | "tee" | "del" | "rd"
+            | "remove-item" => named.extend(files),
+            "cp" | "install" => named.extend(files.last()),
+            "dd" => {
+                for arg in args {
+                    if let Some(of) = arg.strip_prefix("of=")
+                        && !of.is_empty()
+                    {
+                        extra_named.push(of.to_string());
+                    }
                 }
             }
-            "rm" | "unlink" | "shred" | "truncate" | "rmdir" | "mv" | "tee" | "del" | "rd"
-            | "Remove-Item" => named.extend(files),
-            "cp" | "install" => named.extend(files.last()),
+            "ln" if flag(args, 'f', "--force") => named.extend(files.last()),
             "sed" | "perl" if flag(args, 'i', "--in-place") => named.extend(files),
+            "patch" => {
+                if !args.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "--dry-run" | "--help" | "--version" | "-h" | "-v"
+                    )
+                }) {
+                    out.whole = true;
+                }
+            }
+            "python" | "python3" | "python2" => {
+                if let Some(at) = args.iter().position(|a| a == "-c")
+                    && let Some(code) = args.get(at + 1)
+                    && python_deletes(code)
+                {
+                    out.whole = true;
+                }
+            }
+            "npm" | "pnpm" | "yarn" | "bun" | "make" | "gmake" => {
+                if script_deletes(program.as_deref().unwrap_or(""), args) {
+                    out.whole = true;
+                }
+            }
             "git" => {
                 let mut rest = args;
                 // `git -C dir reset --hard`
@@ -114,18 +172,47 @@ fn danger(calls: &[Call], cwd: &Path) -> Danger {
                     let takes_value = matches!(first.as_str(), "-C" | "-c");
                     rest = rest.get(1 + usize::from(takes_value)..).unwrap_or_default();
                 }
+                let elsewhere = rest.len() < args.len();
                 let sub = rest.first().map(String::as_str).unwrap_or("");
+                // Git reads patterns its own way, so only plain names count.
+                let plain_names = |names: &[&String]| {
+                    !elsewhere
+                        && !names.is_empty()
+                        && !names
+                            .iter()
+                            .any(|n| n.starts_with(':') || n.contains(['*', '?', '[', '$', '`']))
+                };
                 match sub {
                     "reset" => out.whole |= rest.iter().any(|w| w == "--hard" || w == "--merge"),
-                    "restore" | "rm" => out.whole = true,
+                    // Only the index changes, no file does.
+                    "rm" if rest.iter().any(|w| w == "--cached") => {}
+                    "restore" if flag(rest, 'S', "--staged") && !flag(rest, 'W', "--worktree") => {}
+                    "restore" | "rm" => {
+                        let names: Vec<&String> = files.iter().skip(1).copied().collect();
+                        if plain_names(&names) {
+                            named.extend(names);
+                        } else {
+                            out.whole = true;
+                        }
+                    }
                     "checkout" | "switch" => {
                         let plain = rest.get(1..).unwrap_or_default();
+                        let after: Vec<&String> =
+                            plain.iter().skip_while(|w| *w != "--").skip(1).collect();
+                        if plain_names(&after) {
+                            named.extend(after);
+                            add_targets(&mut out, &dir, named);
+                            for target in &extra_named {
+                                add_target(&mut out, &dir, target);
+                            }
+                            continue;
+                        }
                         out.whole |= flag(plain, 'f', "--force")
                             || plain.iter().any(|w| {
                                 w == "--"
                                     || w == "."
                                     || w == "--discard-changes"
-                                    || dir.join(w).exists()
+                                    || dir.as_ref().is_some_and(|dir| dir.join(w).exists())
                             });
                     }
                     "clean" if !flag(rest, 'n', "--dry-run") => {
@@ -139,6 +226,21 @@ fn danger(calls: &[Call], cwd: &Path) -> Danger {
                             rest.get(1).map(String::as_str),
                             Some("list" | "show" | "drop" | "clear" | "apply" | "branch")
                         );
+                        out.ignored |= out.whole && flag(rest, 'a', "--all");
+                    }
+                    "apply" => {
+                        let apply_args = rest.get(1..).unwrap_or_default();
+                        let read_only = apply_args.iter().any(|w| {
+                            matches!(
+                                w.as_str(),
+                                "--check" | "--stat" | "--numstat" | "--summary" | "--help"
+                            )
+                        });
+                        let index_only = apply_args.iter().any(|w| w == "--cached")
+                            && !apply_args.iter().any(|w| w == "--index");
+                        if !read_only && !index_only {
+                            out.whole = true;
+                        }
                     }
                     _ => {}
                 }
@@ -152,15 +254,108 @@ fn danger(calls: &[Call], cwd: &Path) -> Danger {
             "xargs" => out.whole |= args.iter().any(|a| destructive(a)),
             _ => {}
         }
-        for target in named {
-            if target.contains(['$', '`']) {
-                out.whole = true;
-            } else {
-                out.targets.push((dir.clone(), target.clone()));
-            }
+        add_targets(&mut out, &dir, named);
+        for target in &extra_named {
+            add_target(&mut out, &dir, target);
         }
     }
     out
+}
+
+fn add_targets(out: &mut Danger, dir: &Option<PathBuf>, named: Vec<&String>) {
+    for target in named {
+        add_target(out, dir, target);
+    }
+}
+
+fn add_target(out: &mut Danger, dir: &Option<PathBuf>, target: &str) {
+    if target.contains(['$', '`']) {
+        out.whole = true;
+    } else {
+        out.targets.push((dir.clone(), target.to_string()));
+    }
+}
+
+fn python_deletes(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    [
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.removedirs",
+        "os.rename",
+        "os.replace",
+        "os.truncate",
+        "shutil.rmtree",
+        "shutil.move",
+        "rmtree(",
+        ".unlink(",
+        ".rmdir(",
+        ".rename(",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn is_delete_script(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| matches!(part, "clean" | "distclean" | "cleanup" | "reset" | "purge"))
+}
+
+/// `npm run clean`, `make distclean`, `yarn purge`: only names that clearly
+/// delete, never every script or build.
+fn script_deletes(program: &str, args: &[String]) -> bool {
+    match program {
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            for (index, arg) in args.iter().enumerate() {
+                if arg == "run" || arg == "run-script" {
+                    return args[index + 1..]
+                        .iter()
+                        .find(|a| !a.starts_with('-'))
+                        .is_some_and(|script| is_delete_script(script));
+                }
+            }
+            program != "npm"
+                && args
+                    .iter()
+                    .find(|a| !a.starts_with('-'))
+                    .is_some_and(|script| is_delete_script(script))
+        }
+        "make" | "gmake" => {
+            let mut index = 0usize;
+            while index < args.len() {
+                let arg = &args[index];
+                if arg == "--" {
+                    index += 1;
+                    return args[index..].iter().any(|target| is_delete_script(target));
+                }
+                if arg.starts_with('-') {
+                    let takes_value = matches!(
+                        arg.as_str(),
+                        "-C" | "-f"
+                            | "-I"
+                            | "-o"
+                            | "-W"
+                            | "--directory"
+                            | "--file"
+                            | "--include-dir"
+                            | "--old-file"
+                            | "--what-if"
+                            | "--makefile"
+                    );
+                    index += 1 + usize::from(takes_value);
+                    continue;
+                }
+                if !arg.contains('=') && is_delete_script(arg) {
+                    return true;
+                }
+                index += 1;
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn destructive(program: &str) -> bool {
@@ -266,11 +461,25 @@ impl Store {
         if danger.ignored {
             for entry in fs::read_dir(&root)?.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
+                if is_vcs_internal(&name) {
+                    continue;
+                }
                 extra(&name, &entry.path(), None)?;
             }
         }
         let mut outside = Vec::new();
         for (dir, target) in &danger.targets {
+            let Some(dir) = dir.as_deref() else {
+                if !matches!(
+                    target.as_str(),
+                    "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty" | "/dev/zero"
+                ) {
+                    outside.push(format!(
+                        "{target}: working directory unknown or outside the project"
+                    ));
+                }
+                continue;
+            };
             let glob_at = target.find(['*', '?', '[', '{']);
             let fixed = match glob_at {
                 Some(at) => target[..at].rsplit_once('/').map_or("", |(d, _)| d),
@@ -292,18 +501,32 @@ impl Store {
                         .map(|p| format!("/{p}"));
                     extra(target, &root.join(rel), pattern.as_deref())?;
                 }
-                None if dir.join(target).starts_with("/dev") => {}
+                None if matches!(
+                    dir.join(target).to_str(),
+                    Some("/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty" | "/dev/zero")
+                ) => {}
                 None => outside.push(format!("{target}: outside the project")),
             }
         }
         not_saved.extend(outside);
+        let _blobs_in_use = share_blobs(&self.paths().blobs_dir)?;
         let mut before = Vec::new();
         for path in paths {
             let Ok(rel) = path.strip_prefix(&root) else {
                 continue;
             };
+            let whole_name = rel.to_str().is_some();
             let rel = path_to_slash(rel);
-            match capture_file(&root, &self.paths().blobs_dir, &rel) {
+            if !whole_name {
+                not_saved.push(format!("{rel}: the name is not valid UTF-8"));
+                continue;
+            }
+            match capture_file(
+                &root,
+                &self.paths().blobs_dir,
+                &rel,
+                &mut Written::default(),
+            ) {
                 Ok(Some(entry)) => before.push(entry),
                 Ok(None) => {}
                 Err(e) => not_saved.push(truncate_chars(&format!("{rel}: {e}"), 200)),
@@ -312,10 +535,15 @@ impl Store {
         if before.is_empty() {
             return Ok(false);
         }
+        for item in &mut not_saved {
+            let cleaned = crate::redact::sanitize_line(item.as_str()).0;
+            *item = cleaned;
+        }
         not_saved.truncate(50);
+        let (command_clean, _) = crate::redact::redact_secrets(command);
         let record = UndoRecord {
             id: record_id(key),
-            command: truncate_chars(&crate::redact::redact_secrets(command).0, 500),
+            command: truncate_chars(&crate::redact::sanitize_line(&command_clean).0, 500),
             created_at: now_ms(),
             before,
             after: HashMap::new(),
@@ -323,6 +551,7 @@ impl Store {
             existing: self.file_names(&root),
             finished: false,
             not_saved,
+            recovery_checkpoint_id: None,
         };
         self.write_undo(project_id, &record)?;
         for old in self.list_undos(project_id)?.iter().skip(MAX_RECORDS) {
@@ -426,9 +655,13 @@ impl Store {
         for entry in &record.before {
             let rel = &entry.rel_path;
             let now = current_hash(&root, rel);
-            if is_vcs_internal(rel) || path_has_symlink(&root, &root.join(validate_rel_path(rel)?))
-            {
-                out.conflicts.push(format!("{rel}: a link is in the way"));
+            if is_vcs_internal(rel) {
+                out.conflicts
+                    .push(format!("{rel}: version control data; refusing to restore"));
+            } else if path_has_symlink(&root, &root.join(validate_rel_path(rel)?)) {
+                out.conflicts.push(format!(
+                    "{rel}: a link is in the way; remove it and undo again"
+                ));
             } else if Some(&now) != record.after.get(rel) {
                 if now.as_deref() != Some(entry.blob_hash.as_str()) {
                     out.conflicts
@@ -452,9 +685,11 @@ impl Store {
         if !apply {
             out.restored = restore.iter().map(|e| e.rel_path.clone()).collect();
             out.removed = remove;
+            sanitize_outcome(&mut out);
             return Ok(out);
         }
         if restore.is_empty() && remove.is_empty() {
+            sanitize_outcome(&mut out);
             return Ok(out);
         }
         // The undo itself must be reversible.
@@ -465,7 +700,7 @@ impl Store {
             .collect();
         let recovery =
             self.create_checkpoint_for(project_id, Some("before undo"), "undo-recovery", &touched)?;
-        out.recovery_checkpoint_id = Some(recovery.id);
+        out.recovery_checkpoint_id = Some(recovery.id.clone());
         for entry in restore {
             let rel = &entry.rel_path;
             let expected = record.after.get(rel).cloned().flatten();
@@ -486,16 +721,80 @@ impl Store {
         for rel in remove {
             let path = root.join(validate_rel_path(&rel)?);
             if current_hash(&root, &rel).as_ref() == record.created.get(&rel)
-                && fs::remove_file(&path).is_ok()
+                && crate::beneath::remove(&root, &path).is_ok()
             {
                 out.removed.push(rel);
             } else {
                 out.conflicts.push(format!("{rel}: could not be removed"));
             }
         }
-        let _ = fs::remove_file(self.undo_path(project_id, &record.id));
+        // The record holds the only copy of what could not be put back yet.
+        if out.conflicts.is_empty() {
+            let _ = fs::remove_file(self.undo_path(project_id, &record.id));
+        } else {
+            record.recovery_checkpoint_id = Some(recovery.id);
+            self.write_undo(project_id, &record)?;
+        }
+        sanitize_outcome(&mut out);
         Ok(out)
     }
+
+    /// Checkpoint ids and blob hashes still needed by undo records in any
+    /// project.
+    pub(crate) fn undo_references(&self) -> Result<(HashSet<String>, HashSet<String>)> {
+        let mut checkpoints = HashSet::new();
+        let mut blobs = HashSet::new();
+        let dir = match fs::read_dir(self.paths().root.join("undo")) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((checkpoints, blobs));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        for project in dir.flatten() {
+            if !project.path().is_dir() {
+                continue;
+            }
+            for file in fs::read_dir(project.path())?.flatten() {
+                let path = file.path();
+                if path.extension().is_none_or(|e| e != "json") {
+                    continue;
+                }
+                // What an unreadable record still needs is unknown, and its
+                // blobs may be the only copy of the user's files.
+                let record: UndoRecord = fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+                    .map_err(|e| {
+                        CortexError::validation(format!(
+                            "nothing was deleted: the undo record {} cannot be read ({e}); delete that file if you no longer need its undo",
+                            path.display()
+                        ))
+                    })?;
+                if let Some(id) = record.recovery_checkpoint_id {
+                    checkpoints.insert(id);
+                }
+                for entry in record.before {
+                    blobs.insert(entry.blob_hash);
+                }
+            }
+        }
+        Ok((checkpoints, blobs))
+    }
+}
+
+fn sanitize_list(items: &mut [String]) {
+    for item in items {
+        let cleaned = crate::redact::sanitize_line(item.as_str()).0;
+        *item = cleaned;
+    }
+}
+
+fn sanitize_outcome(out: &mut UndoOutcome) {
+    sanitize_list(&mut out.restored);
+    sanitize_list(&mut out.removed);
+    sanitize_list(&mut out.conflicts);
+    sanitize_list(&mut out.not_saved);
 }
 
 /// File name safe id for the host's tool call id.

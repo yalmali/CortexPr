@@ -39,6 +39,7 @@ use cortex_core::skills::{
     SkillCategoryNode, SkillHit, SkillMutationReport, SkillRecord, SkillStats, SkillSyncReport,
 };
 use cortex_core::store::{StorageOptimizeReport, Store};
+use cortex_link::settings;
 use tauri::State;
 
 struct AppState {
@@ -112,6 +113,16 @@ where
     result
 }
 
+/// Bring the code index up to date before a read. When that fails (a moved
+/// folder, a busy database) the saved index is still worth showing; only an
+/// empty one makes it an error.
+fn refresh_code(store: &Store, project: &str) -> Result<(), String> {
+    match store.auto_refresh_code(project) {
+        Err(e) if store.code_stats(project).map_or(true, |s| s.files == 0) => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
 #[tauri::command]
 async fn bootstrap(state: State<'_, AppState>) -> Result<Boot, String> {
     run_store_named(state, "bootstrap", |store| {
@@ -130,8 +141,11 @@ async fn open_project(state: State<'_, AppState>, path: String) -> Result<Projec
         return Err("Folder path is too long.".into());
     }
     run_store_named(state, "open_project", move |store| {
-        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
-            cortex_core::config::home_dir().join(rest)
+        let home = trimmed
+            .strip_prefix('~')
+            .filter(|rest| rest.is_empty() || rest.starts_with(std::path::is_separator));
+        let expanded = if let Some(rest) = home {
+            cortex_core::config::home_dir().join(rest.trim_start_matches(std::path::is_separator))
         } else {
             std::path::PathBuf::from(&trimmed)
         };
@@ -223,12 +237,13 @@ async fn search_hits(
 ) -> Result<Vec<SearchHit>, String> {
     run_store_named(state, "search_hits", move |store| {
         store
-            .hybrid_search(
+            .find_memories(
                 &project,
                 &query,
                 None,
                 limit.unwrap_or(8).clamp(1, 30) as usize,
             )
+            .map(|found| found.hits)
             .map_err(|e| e.to_string())
     })
     .await
@@ -498,7 +513,7 @@ async fn integration_revoke(
 #[tauri::command]
 async fn settings_list(state: State<'_, AppState>) -> Result<Vec<SettingItem>, String> {
     run_store_named(state, "settings_list", |store| {
-        store.list_settings().map_err(|e| e.to_string())
+        settings::list(store).map_err(|e| e.to_string())
     })
     .await
 }
@@ -509,11 +524,15 @@ async fn settings_set(
     key: String,
     value: serde_json::Value,
 ) -> Result<Vec<SettingItem>, String> {
-    run_store_named(state, "settings_set", move |store| {
-        store
-            .set_setting_auto(&key, &value)
-            .map_err(|e| e.to_string())?;
-        store.list_settings().map_err(|e| e.to_string())
+    let is_model = key.starts_with("model.");
+    let save = move |store: &Store| settings::save(store, &key, &value).map_err(|e| e.to_string());
+    if !is_model {
+        return run_store_named(state, "settings_set", save).await;
+    }
+    // Asking a model can take long; the rest of the app must not wait for it.
+    offload_named("settings_set", move || {
+        let store = Store::open(&CorePaths::from_env()).map_err(|e| e.to_string())?;
+        save(&store)
     })
     .await
 }
@@ -524,8 +543,7 @@ async fn settings_reset(
     key: String,
 ) -> Result<Vec<SettingItem>, String> {
     run_store_named(state, "settings_reset", move |store| {
-        store.reset_setting(&key).map_err(|e| e.to_string())?;
-        store.list_settings().map_err(|e| e.to_string())
+        settings::reset(store, &key).map_err(|e| e.to_string())
     })
     .await
 }
@@ -676,15 +694,16 @@ async fn code_search(
     limit: Option<u32>,
 ) -> Result<Vec<CodeHit>, String> {
     run_store_named(state, "code_search", move |store| {
-        let _ = store.auto_refresh_code(&project);
+        refresh_code(store, &project)?;
         store
-            .search_code(
+            .find_code(
                 &project,
                 &query,
                 kind.as_deref(),
                 path.as_deref(),
                 limit.unwrap_or(12).clamp(1, 30) as usize,
             )
+            .map(|found| found.hits)
             .map_err(|e| e.to_string())
     })
     .await
@@ -698,7 +717,7 @@ async fn code_outline(
     limit: Option<u32>,
 ) -> Result<String, String> {
     run_store_named(state, "code_outline", move |store| {
-        let _ = store.auto_refresh_code(&project);
+        refresh_code(store, &project)?;
         store
             .code_outline(
                 &project,
@@ -743,7 +762,7 @@ async fn code_refs(
     limit: Option<u32>,
 ) -> Result<String, String> {
     run_store_named(state, "code_refs", move |store| {
-        let _ = store.auto_refresh_code(&project);
+        refresh_code(store, &project)?;
         store
             .code_references(&project, &ident, limit.unwrap_or(40).clamp(1, 120) as usize)
             .map_err(|e| e.to_string())
@@ -1120,11 +1139,16 @@ async fn review_reject(
     project: String,
     id: String,
     reason: String,
+    // Take the last decision back instead: the capture waits for review again.
+    undo: Option<bool>,
 ) -> Result<ReviewItem, String> {
     run_store_named(app_state, "review_reject", move |store| {
-        store
-            .review_reject(&project, &id, &reason)
-            .map_err(|e| e.to_string())
+        if undo == Some(true) {
+            store.review_reopen(&project, &id)
+        } else {
+            store.review_reject(&project, &id, &reason)
+        }
+        .map_err(|e| e.to_string())
     })
     .await
 }
@@ -1135,7 +1159,9 @@ async fn skill_text(state: State<'_, AppState>) -> Result<String, String> {
 }
 
 pub fn run() {
+    cortex_core::meaning::set_connector(cortex_link::connect);
     let paths = CorePaths::from_env();
+    cortex_link::keys::keep_in(&paths.root);
     let store = match Store::open(&paths) {
         Ok(s) => s,
         Err(e) => {
@@ -1146,6 +1172,7 @@ pub fn run() {
             std::process::exit(1);
         }
     };
+    cortex_link::keep_ready(paths, None);
     tauri::Builder::default()
         .manage(AppState {
             store: Arc::new(Mutex::new(store)),

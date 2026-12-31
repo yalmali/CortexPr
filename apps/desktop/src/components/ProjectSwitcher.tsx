@@ -5,7 +5,7 @@ import { api } from '../api';
 import { useI18n } from '../i18n';
 import { useToast } from '../toast';
 import type { Project } from '../types';
-import { normalizeError } from '../utils';
+import { readRecentPaths, rememberRecentPath, userError } from '../utils';
 import { Modal, Spinner } from './ui';
 
 export function ProjectSwitcher({
@@ -24,6 +24,7 @@ export function ProjectSwitcher({
   const [open, setOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [path, setPath] = useState('');
+  const [recents, setRecents] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -49,31 +50,37 @@ export function ProjectSwitcher({
   const openAddModal = () => {
     setOpen(false);
     setPath('');
+    setRecents(readRecentPaths(5));
     setError(null);
     setBusy(false);
     setAddOpen(true);
   };
 
-  const handleOpenProject = async (event: FormEvent) => {
-    event.preventDefault();
+  const openPath = async (raw: string) => {
     if (busy) return;
-    const trimmed = path.trim();
+    const trimmed = raw.trim();
     if (!trimmed) {
-      setError(t('project.pathLabel'));
+      setError(t('error.pathEmpty'));
       return;
     }
     setBusy(true);
     setError(null);
     try {
       const project = await api.openProject(trimmed);
+      setRecents(rememberRecentPath(trimmed, 5));
       setAddOpen(false);
       setPath('');
       toast('success', t('project.added', { name: project.name }));
       onProjectOpened(project);
     } catch (err) {
-      setError(normalizeError(err));
+      setError(userError(err, t));
       setBusy(false);
     }
+  };
+
+  const handleOpenProject = (event: FormEvent) => {
+    event.preventDefault();
+    void openPath(path);
   };
 
   return (
@@ -183,7 +190,7 @@ export function ProjectSwitcher({
           </>
         }
       >
-        <form id="add-project-form" onSubmit={(e) => void handleOpenProject(e)}>
+        <form id="add-project-form" onSubmit={handleOpenProject}>
           <div className="field">
             <label className="field-label" htmlFor="add-project-path">
               {t('project.pathLabel')}
@@ -200,6 +207,26 @@ export function ProjectSwitcher({
               data-autofocus
             />
           </div>
+          {recents.length > 0 && (
+            <div className="project-recents">
+              <span className="field-label">{t('onboarding.recentTitle')}</span>
+              {recents.map((recent) => (
+                <button
+                  key={recent}
+                  type="button"
+                  className="btn btn-ghost btn-sm project-recent"
+                  disabled={busy}
+                  onClick={() => {
+                    setPath(recent);
+                    setError(null);
+                    void openPath(recent);
+                  }}
+                >
+                  {recent}
+                </button>
+              ))}
+            </div>
+          )}
           {error && (
             <div className="inline-error" role="alert">
               {error}

@@ -1,7 +1,7 @@
 use std::fs;
 
 use cortex_core::config::CorePaths;
-use cortex_core::config::default_data_dir;
+use cortex_core::config::data_dir_from;
 use cortex_core::model::RememberInput;
 use cortex_core::store::Store;
 
@@ -41,6 +41,16 @@ fn remember(store: &Store, pid: &str, kind: &str, title: &str, content: &str) ->
         .unwrap()
         .node
         .id
+}
+
+/// Without git these tests prove nothing; CI must not pass them by skipping.
+fn git_works() -> bool {
+    let works = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok();
+    assert!(works || std::env::var_os("CI").is_none(), "CI needs git");
+    works
 }
 
 #[test]
@@ -1120,11 +1130,7 @@ fn corrupted_blob_fails_rollback_instead_of_restoring_tampered_data() {
 fn hygiene_scan_does_not_execute_repo_git_hooks() {
     let f = fixture();
     let pid = &f.project_id;
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !git_works() {
         return;
     }
     let ok = std::process::Command::new("git")
@@ -1133,9 +1139,7 @@ fn hygiene_scan_does_not_execute_repo_git_hooks() {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if !ok {
-        return;
-    }
+    assert!(ok, "git init failed");
     fs::write(f.ws.join("src.rs"), "fn main() {}\n").unwrap();
     let add = std::process::Command::new("git")
         .args(["add", "src.rs"])
@@ -1196,11 +1200,7 @@ fn hygiene_clean_refuses_untrusted_git_metadata() {
         let f3 = fixture();
         let real = f3._dir.path().join("realrepo");
         fs::create_dir_all(&real).unwrap();
-        if std::process::Command::new("git")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
+        if !git_works() {
             return;
         }
         let ok = std::process::Command::new("git")
@@ -1209,9 +1209,7 @@ fn hygiene_clean_refuses_untrusted_git_metadata() {
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        if !ok {
-            return;
-        }
+        assert!(ok, "git init failed");
         let marker = f3._dir.path().join("symlink-hook.marker");
         let hook = real.join(".git/hooks/post-index-change");
         fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
@@ -1235,20 +1233,14 @@ fn hygiene_scan_does_not_execute_git_fsmonitor_hooks() {
     let f = fixture();
     let pid = &f.project_id;
     // Only run when git is available.
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !git_works() {
         return;
     }
     let status = std::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(&f.ws)
         .status();
-    if !status.map(|s| s.success()).unwrap_or(false) {
-        return;
-    }
+    assert!(status.is_ok_and(|s| s.success()), "git init failed");
     let marker = f._dir.path().join("fsmonitor-ran.marker");
     let hook = f._dir.path().join("evil-fsmonitor.sh");
     fs::write(
@@ -1282,11 +1274,7 @@ fn hygiene_scan_does_not_execute_git_fsmonitor_hooks() {
 fn hygiene_clean_skips_git_tracked_junk_files() {
     let f = fixture();
     let pid = &f.project_id;
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !git_works() {
         return;
     }
     let ok = std::process::Command::new("git")
@@ -1295,9 +1283,7 @@ fn hygiene_clean_skips_git_tracked_junk_files() {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if !ok {
-        return;
-    }
+    assert!(ok, "git init failed");
     fs::write(f.ws.join("tracked.orig"), "intentional tracked file").unwrap();
     fs::write(f.ws.join(".DS_Store"), "junk").unwrap();
     let add = std::process::Command::new("git")
@@ -1374,7 +1360,6 @@ fn turkish_stopwords_are_filtered_and_reduce_noisy_matches() {
         vec![
             "kullanici".to_string(),
             "tercihleri".to_string(),
-            "çalişir".to_string(),
             "önemli".to_string()
         ]
     );
@@ -1384,7 +1369,6 @@ fn turkish_stopwords_are_filtered_and_reduce_noisy_matches() {
             "sqlite".to_string(),
             "wal".to_string(),
             "modu".to_string(),
-            "calisir".to_string(),
             "onemli".to_string()
         ]
     );
@@ -1812,6 +1796,7 @@ fn legacy_raw_fts_rows_are_rebuilt_with_turkish_fold_once() {
     assert!(
         store
             .fts_candidates(&project.id, "kullanici", 5)
+            .unwrap()
             .iter()
             .any(|id| {
                 store
@@ -1848,6 +1833,7 @@ fn backup_via_vacuum_into_is_integrity_checked_and_restorable() {
         .build_context_pack(pid, "backup WAL pages", 600, &[])
         .unwrap();
     assert!(pack.items_count >= 1);
+    f.store.set_setting_str("rolling.enabled", "true").unwrap();
     f.store
         .roll_append(
             pid,
@@ -2245,9 +2231,31 @@ fn rollback_restores_mode_when_content_is_unchanged() {
 
 #[test]
 fn default_data_dir_respects_env() {
-    // Pure function smoke check; avoids mutating env in parallel tests.
-    let p = default_data_dir();
-    assert!(p.components().count() > 0);
+    // The names in order of precedence; each run drops the first one left.
+    let mut env = vec![
+        ("CORTEX_HOME", "/one", "/one"),
+        ("XDG_DATA_HOME", "/two", "/two/cortex"),
+    ];
+    let get = |env: &[(&str, &str, &str)], name: &str| {
+        let found = env.iter().find(|(k, ..)| *k == name);
+        found.map(|(_, v, _)| v.to_string())
+    };
+    while !env.is_empty() {
+        let expected = std::path::PathBuf::from(env[0].2);
+        assert_eq!(data_dir_from(|name| get(&env, name)), expected);
+        env.remove(0);
+    }
+    let home = data_dir_from(|name| (name == "HOME").then(|| "/home/x".to_string()));
+    assert!(
+        home.starts_with("/home/x") && home.ends_with("cortex"),
+        "{home:?}"
+    );
+    let blank = data_dir_from(|name| match name {
+        "CORTEX_HOME" => Some(" ".into()),
+        "XDG_DATA_HOME" => Some("/two".into()),
+        _ => None,
+    });
+    assert_eq!(blank, std::path::PathBuf::from("/two/cortex"));
     let paths = CorePaths::new("/tmp/opencode/cortex-test-paths");
     assert!(paths.db_path.ends_with("cortex.db"));
 }

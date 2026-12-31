@@ -40,7 +40,7 @@ impl CorePaths {
     }
 }
 
-fn ensure_private_dir(path: &Path) -> Result<()> {
+pub fn ensure_private_dir(path: &Path) -> Result<()> {
     use std::io::ErrorKind;
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(CortexError::security(format!(
@@ -106,32 +106,32 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
 /// 3. `APPDATA/cortex` (Windows)
 /// 4. `HOME/.local/share/cortex` (Linux) or `HOME/Library/Application Support/cortex` (macOS)
 pub fn default_data_dir() -> PathBuf {
-    if let Ok(v) = std::env::var("CORTEX_HOME") {
+    data_dir_from(|name| std::env::var(name).ok())
+}
+
+/// [`default_data_dir`] with the environment as an argument.
+pub fn data_dir_from(var: impl Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(v) = var("CORTEX_HOME") {
         let v = v.trim();
         if !v.is_empty() {
             return PathBuf::from(v);
         }
     }
-    if let Ok(v) = std::env::var("XDG_DATA_HOME") {
+    if let Some(v) = var("XDG_DATA_HOME") {
         let v = v.trim();
         if !v.is_empty() {
             return PathBuf::from(v).join("cortex");
         }
     }
     if cfg!(windows)
-        && let Ok(v) = std::env::var("APPDATA")
+        && let Some(v) = var("APPDATA")
         && !v.trim().is_empty()
     {
         return PathBuf::from(v).join("cortex");
     }
-    let home = std::env::var("HOME")
-        .ok()
+    let home = var("HOME")
         .filter(|h| !h.trim().is_empty())
-        .or_else(|| {
-            std::env::var("USERPROFILE")
-                .ok()
-                .filter(|h| !h.trim().is_empty())
-        })
+        .or_else(|| var("USERPROFILE").filter(|h| !h.trim().is_empty()))
         .or_else(windows_home_from_drive);
     let Some(home) = home else {
         // Never silently write into the current directory (which may be a repo).
@@ -189,7 +189,9 @@ pub fn home_dir() -> PathBuf {
     if let Some(home) = windows_home_from_drive() {
         return PathBuf::from(home);
     }
-    PathBuf::from(".")
+    // Never the current folder: files of a repository would count as the user's
+    // own skills and settings.
+    PathBuf::from("/nonexistent")
 }
 
 /// Best-effort directory permissions. Never fails the caller on non-Unix.

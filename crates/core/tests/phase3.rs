@@ -21,6 +21,7 @@ fn fixture() -> Fixture {
     let ws = dir.path().join("workspace");
     fs::create_dir_all(&ws).unwrap();
     let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+    store.set_setting_str("rolling.enabled", "true").unwrap();
     let p = store.ensure_project_at(&ws).unwrap();
     Fixture {
         _dir: dir,
@@ -156,24 +157,33 @@ fn dynamic_catalog_settings_and_batch_remember() {
     assert_eq!(batch["isError"], false, "{}", text_of(&batch));
     let out = text_of(&batch);
     assert!(
-        out.starts_with("batch: saved 2/3 item(s) in one call, 1 failed"),
+        out.starts_with("batch: saved 3/3 item(s) in one call"),
         "{out}"
     );
     // FLOW-1 (integration): batch lines are compact `id title` rows (no per-item
-    // verbose "saved [n_…]" block); the header and per-item ERROR lines are above.
+    // verbose "saved [n_…]" block). A claim without evidence is kept, but never as
+    // verified.
     assert!(out.contains("n_"), "{out}");
-    assert!(out.contains("ERROR:"), "{out}");
+    assert!(
+        out.contains("saved as 'hypothesis': 'verified' needs"),
+        "{out}"
+    );
     let stats = f.store.stats(&f.pid).unwrap();
-    assert_eq!(stats.total_nodes, 2);
+    assert_eq!(stats.total_nodes, 3);
 
-    // Single-item top-level form still works and enforces evidence.
-    let bad = call(
+    // Single-item top-level form still works; proof is not taken on trust.
+    let unproven = call(
         &f.store,
         &f.pid,
         "remember",
         json!({"kind":"claim","content":"x","status":"verified"}),
     );
-    assert_eq!(bad["isError"], true);
+    assert_eq!(unproven["isError"], false);
+    assert!(
+        text_of(&unproven).contains("needs source_url or evidence_ids"),
+        "{}",
+        text_of(&unproven)
+    );
     let single = call(
         &f.store,
         &f.pid,

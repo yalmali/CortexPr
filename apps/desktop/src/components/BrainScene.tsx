@@ -5,10 +5,46 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
+import { brainAtlas, brainOccluder } from '../brain/atlas';
+import { HRA_ENVELOPE } from '../brain/world';
+import {
+  LAYOUT_VERSION,
+  mulberry32,
+  SCAFFOLD_DENSE_ITEMS,
+  scaffoldPositions,
+  somaSatelliteLayout,
+  type SomaSatelliteLayout,
+} from '../brain/layout';
+import {
+  ambientPulseEdges,
+  ambientWebEdges,
+  focusEdges,
+  selectionCascade,
+} from '../brain/edges';
+import {
+  BLOOM_BUDGET,
+  TONE_MAPPING,
+  createEdgeLineMaterial,
+  createPulseMaterial,
+  createPulseUniforms,
+  createSomaMaterial,
+  createSomaUniforms,
+  type PulseUniforms,
+  type SomaUniforms,
+} from '../brain/materials';
+import {
+  installBrainDebug,
+  removeBrainDebug,
+  type BrainCameraDebug,
+  type BrainDebugState,
+  type BrainQualityTier,
+} from '../brain/debug';
 import { useI18n } from '../i18n';
-import { FLOW_COLOR, REGIONS, REGION_ANCHOR, REGION_COLOR, relationColor, statusTone } from '../theme';
+import { REGIONS, REGION_ANCHOR, REGION_COLOR, relationColor, statusTone } from '../theme';
 import type { GraphEdge, GraphNode, Region } from '../types';
-import { clamp, normalizeError } from '../utils';
+import { clamp, formatPercent, normalizeError } from '../utils';
 
 export interface SceneLabels {
   regionNames: Record<Region, string>;
@@ -19,6 +55,10 @@ export interface SceneLabels {
   memoryCount: (count: number) => string;
 }
 
+/** Named camera presets (Views dock menu). Every preset frames the whole HRA
+ *  envelope inside the panel-safe area; layer switches never touch them. */
+export type BrainViewPreset = 'fit' | 'lateral-l' | 'lateral-r' | 'anterior' | 'superior';
+
 export interface BrainSceneProps {
   nodes: GraphNode[];
   edges: GraphEdge[];
@@ -27,12 +67,20 @@ export interface BrainSceneProps {
   showSemantic: boolean;
   showLabels: boolean;
   autoRotate: boolean;
+  /** X-ray: hide the depth-only shell so deep memories behind it show. */
+  xray?: boolean;
   highlightIds: Set<string> | null;
   labels: SceneLabels;
   focusNonce: number;
   resetNonce: number;
-  /** Both mode: frame a linked memory + module pair in the area left of the Inspector. */
+  /** Both mode: linked memory + module pair (drives the linked label only). */
   framePair?: [string, string] | null;
+  /** Camera preset request from the Views dock menu (nonce changes fire it). */
+  preset?: { name: BrainViewPreset; nonce: number } | null;
+  /** Turn (radians) or zoom (factor) by a button press; a new nonce fires it. */
+  nudge?: { turn: number; zoom: number; nonce: number } | null;
+  /** Bump when the Inspector opens/closes: refit the lane, keep orientation. */
+  laneNonce?: number;
   /** Links shown only while one of their ends is hovered or focused. */
   lensEdges?: GraphEdge[];
   /** Lets list rows outside the canvas highlight a node without a re-render. */
@@ -46,8 +94,13 @@ export interface BrainSceneProps {
 // Constants & pure helpers
 // ---------------------------------------------------------------------------
 
-const HOME_POS = new THREE.Vector3(0.26, 0.38, 3.42);
-const HOME_TARGET = new THREE.Vector3(0, -0.03, -0.06);
+// Lateral ¾ canonical view direction: a front-on camera hides the brain's
+// depth and makes the silhouette read as a flat blob; three-quarter framing
+// shows frontal volume, temporal/occipital profile and the cerebellum at
+// once. The exact distance and target are NOT hardcoded — laneFit() computes
+// them for the current panel layout (navigator left, Inspector right, dock
+// bottom) so the whole HRA silhouette always sits in the panel-free lane.
+const FIT_DIR = new THREE.Vector3(2.75, 0.44, 1.85);
 const INTRO_POS = new THREE.Vector3(1.72, 1.12, 5.45);
 const FOV = 40;
 
@@ -66,327 +119,6 @@ function easeInOutCubic(t: number): number {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }
 
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-const BRAIN_VERT = /* glsl */ `
-  uniform float uTime;
-  uniform float uPixelRatio;
-  uniform float uOpacity;
-  attribute float aSize;
-  attribute vec3 aColor;
-  attribute float aSeed;
-  varying vec3 vColor;
-  varying float vAlpha;
-  void main() {
-    vec3 p = position;
-    float breath = 1.0 + 0.013 * sin(uTime * 0.8 + aSeed * 6.2831) + 0.007 * sin(uTime * 0.45 + p.y * 2.4);
-    p *= breath;
-    vec4 mv = modelViewMatrix * vec4(p, 1.0);
-    gl_Position = projectionMatrix * mv;
-    float twinkle = 0.62 + 0.38 * sin(uTime * 1.15 + aSeed * 43.0);
-    gl_PointSize = aSize * uPixelRatio * (4.2 / max(0.6, -mv.z));
-    vColor = aColor;
-    vAlpha = uOpacity * (0.5 + 0.5 * twinkle);
-  }
-`;
-
-const BRAIN_FRAG = /* glsl */ `
-  varying vec3 vColor;
-  varying float vAlpha;
-  void main() {
-    vec2 uv = gl_PointCoord - 0.5;
-    float d = length(uv);
-    if (d > 0.5) discard;
-    float a = smoothstep(0.5, 0.03, d);
-    float core = smoothstep(0.22, 0.0, d);
-    gl_FragColor = vec4(vColor + vec3(core * 0.2), a * vAlpha);
-  }
-`;
-
-const HALO_VERT = /* glsl */ `
-  uniform float uTime;
-  uniform float uPixelRatio;
-  attribute float aSize;
-  attribute float aAlpha;
-  attribute float aSeed;
-  attribute vec3 aColor;
-  varying vec3 vColor;
-  varying float vAlpha;
-  void main() {
-    vec4 mv = modelViewMatrix * vec4(position, 1.0);
-    gl_Position = projectionMatrix * mv;
-    float pulse = 0.88 + 0.12 * sin(uTime * 2.1 + aSeed * 23.0);
-    gl_PointSize = aSize * pulse * uPixelRatio * (4.2 / max(0.6, -mv.z));
-    vColor = aColor;
-    vAlpha = aAlpha;
-  }
-`;
-
-const HALO_FRAG = /* glsl */ `
-  varying vec3 vColor;
-  varying float vAlpha;
-  void main() {
-    vec2 uv = gl_PointCoord - 0.5;
-    float d = length(uv);
-    if (d > 0.5) discard;
-    float core = smoothstep(0.5, 0.0, d);
-    float glow = pow(core, 2.5) * 0.48 + pow(core, 6.0) * 0.55;
-    gl_FragColor = vec4(vColor + vec3(pow(core, 9.0) * 0.22), glow * vAlpha);
-  }
-`;
-
-const PULSE_VERT = /* glsl */ `
-  uniform float uTime;
-  uniform float uPixelRatio;
-  attribute vec3 aControl;
-  attribute vec3 aEnd;
-  attribute vec3 aColor;
-  attribute float aPhase;
-  attribute float aSpeed;
-  attribute float aSize;
-  varying vec3 vColor;
-  varying float vAlpha;
-  void main() {
-    float t = fract(aPhase + uTime * aSpeed);
-    float u = 1.0 - t;
-    vec3 p = u * u * position + 2.0 * u * t * aControl + t * t * aEnd;
-    vec4 mv = modelViewMatrix * vec4(p, 1.0);
-    gl_Position = projectionMatrix * mv;
-    float edgeFade = smoothstep(0.0, 0.12, t) * smoothstep(1.0, 0.86, t);
-    gl_PointSize = aSize * uPixelRatio * edgeFade * (5.0 / max(0.6, -mv.z));
-    vColor = aColor;
-    vAlpha = edgeFade;
-  }
-`;
-
-const PULSE_FRAG = /* glsl */ `
-  varying vec3 vColor;
-  varying float vAlpha;
-  void main() {
-    vec2 uv = gl_PointCoord - 0.5;
-    float d = length(uv);
-    if (d > 0.5) discard;
-    float a = smoothstep(0.5, 0.0, d);
-    gl_FragColor = vec4(vColor + vec3(0.08), a * a * vAlpha);
-  }
-`;
-
-interface CloudData {
-  positions: Float32Array;
-  colors: Float32Array;
-  sizes: Float32Array;
-  seeds: Float32Array;
-}
-
-/** Procedural glowing brain silhouette: two hemispheres, cerebellum, brainstem. */
-function buildBrainCloud(): CloudData {
-  const rand = mulberry32(20261218);
-  const positions: number[] = [];
-  const colors: number[] = [];
-  const sizes: number[] = [];
-  const seeds: number[] = [];
-
-  const deepBlue = new THREE.Color('#2f5df0');
-  const violet = new THREE.Color('#7a5cff');
-  const cyan = new THREE.Color('#25b8f5');
-  const magenta = new THREE.Color('#a855f7');
-  const tmp = new THREE.Color();
-
-  const push = (x: number, y: number, z: number, c: THREE.Color, size: number) => {
-    positions.push(x, y, z);
-    colors.push(c.r, c.g, c.b);
-    sizes.push(size);
-    seeds.push(rand());
-  };
-
-  // --- cerebrum: two folded hemispheres
-  for (const side of [-1, 1]) {
-    const count = 1020;
-    for (let i = 0; i < count; i++) {
-      const u = rand() * 2 - 1;
-      const th = rand() * Math.PI * 2;
-      const sp = Math.sqrt(Math.max(0, 1 - u * u));
-      const dx = sp * Math.cos(th);
-      const dy = u;
-      const dz = sp * Math.sin(th);
-      const fold =
-        1 +
-        0.042 * Math.sin(6.1 * (dx + dz) + 2.1 * dy) * Math.cos(5.2 * (dy - dz * 0.55)) +
-        0.026 * Math.sin(7.8 * dz + 3.1 * dx);
-      const interior = rand() < 0.12 ? 0.82 + rand() * 0.1 : 0.9 + rand() * 0.1;
-      const r = interior * fold;
-      let x = dx * 0.8 * r;
-      const rawY = dy * 0.6 * r;
-      let y = rawY < -0.2 ? -0.2 + (rawY + 0.2) * 0.72 : rawY;
-      const z = dz * 0.93 * r * (0.98 + 0.04 * rand());
-      x = side * (0.045 + Math.abs(x) * 0.94);
-      y += 0.14;
-      const lift = clamp(0.5 + side * dx * 0.42 + dz * 0.28, 0, 1);
-      tmp.copy(deepBlue).lerp(violet, lift);
-      if (rand() < 0.14) tmp.lerp(cyan, 0.35);
-      if (rand() < 0.06) tmp.lerp(magenta, 0.5);
-      const spark = rand() < 0.045;
-      push(
-        x,
-        y,
-        z - 0.02,
-        tmp.clone().multiplyScalar(0.85 + 0.45 * rand()),
-        spark ? 2.1 + rand() * 0.7 : 0.95 + rand() * 0.85,
-      );
-    }
-  }
-
-  // --- cerebellum: two foliated lobes under the occipital area
-  for (const side of [-1, 1]) {
-    const cx = side * 0.27;
-    const cy = -0.53;
-    const cz = -0.66;
-    for (let i = 0; i < 140; i++) {
-      const u = rand() * 2 - 1;
-      const th = rand() * Math.PI * 2;
-      const sp = Math.sqrt(Math.max(0, 1 - u * u));
-      const dx = sp * Math.cos(th);
-      const dy = u;
-      const dz = sp * Math.sin(th);
-      const folia = 1 + 0.055 * Math.sin(17 * dy + 1.1);
-      const r = (0.9 + 0.1 * rand()) * folia;
-      tmp.copy(deepBlue).lerp(violet, 0.5 + 0.35 * rand());
-      push(cx + dx * 0.27 * r, cy + dy * 0.2 * r, cz + dz * 0.3 * r, tmp.multiplyScalar(0.9), 1.0 + rand() * 0.75);
-    }
-  }
-
-  // --- brainstem: tapered tube
-  for (let i = 0; i < 130; i++) {
-    const t = rand();
-    const ang = rand() * Math.PI * 2;
-    const rad = (0.06 + 0.042 * (1 - t)) * (0.82 + 0.3 * rand());
-    const x = Math.cos(ang) * rad;
-    const y = -0.27 - t * 0.58;
-    const z = -0.3 - t * 0.12 + Math.sin(ang) * rad * 0.85;
-    tmp.copy(violet).lerp(deepBlue, 0.35 + 0.4 * rand()).multiplyScalar(0.8);
-    push(x, y, z, tmp, 1.0 + rand() * 0.7);
-  }
-
-  return {
-    positions: new Float32Array(positions),
-    colors: new Float32Array(colors),
-    sizes: new Float32Array(sizes),
-    seeds: new Float32Array(seeds),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Atmosphere helpers
-// ---------------------------------------------------------------------------
-
-/** Deterministic wide starfield behind the brain for depth and parallax. */
-function buildStarfield(): CloudData {
-  const rand = mulberry32(20261220);
-  const count = 520;
-  const positions = new Float32Array(count * 3);
-  const colors = new Float32Array(count * 3);
-  const sizes = new Float32Array(count);
-  const seeds = new Float32Array(count);
-  const palette = [
-    new THREE.Color('#8b5cf6'),
-    new THREE.Color('#22d3ee'),
-    new THREE.Color('#60a5fa'),
-    new THREE.Color('#f0abfc'),
-    new THREE.Color('#e2e8f0'),
-  ];
-  const c = new THREE.Color();
-  for (let i = 0; i < count; i++) {
-    const r = 2.15 + rand() * 5.4;
-    const u = rand() * 2 - 1;
-    const th = rand() * Math.PI * 2;
-    const sp = Math.sqrt(Math.max(0, 1 - u * u));
-    positions[i * 3] = sp * Math.cos(th) * r;
-    positions[i * 3 + 1] = u * r * 0.74;
-    positions[i * 3 + 2] = sp * Math.sin(th) * r;
-    c.copy(palette[Math.floor(rand() * palette.length)]).multiplyScalar(0.34 + rand() * 0.42);
-    colors[i * 3] = c.r;
-    colors[i * 3 + 1] = c.g;
-    colors[i * 3 + 2] = c.b;
-    sizes[i] = 0.62 + rand() * 1.05;
-    seeds[i] = rand();
-  }
-  return { positions, colors, sizes, seeds };
-}
-
-/** Sparse, deterministic local connections between nearby brain-cloud points. */
-function buildBrainWeb(cloud: CloudData): { positions: Float32Array; colors: Float32Array } | null {
-  const count = cloud.positions.length / 3;
-  if (count < 2) return null;
-  const rand = mulberry32(20261221);
-  const positions: number[] = [];
-  const colors: number[] = [];
-  const maxLines = 190;
-  const maxDist = 0.24;
-  let tries = 0;
-  while (positions.length / 6 < maxLines && tries < maxLines * 45) {
-    tries++;
-    const i = Math.floor(rand() * count);
-    const j = Math.floor(rand() * count);
-    if (i === j) continue;
-    const ax = cloud.positions[i * 3];
-    const ay = cloud.positions[i * 3 + 1];
-    const az = cloud.positions[i * 3 + 2];
-    const bx = cloud.positions[j * 3];
-    const by = cloud.positions[j * 3 + 1];
-    const bz = cloud.positions[j * 3 + 2];
-    const d2 = (ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2;
-    if (d2 > maxDist * maxDist || d2 < 0.0006) continue;
-    positions.push(ax, ay, az, bx, by, bz);
-    for (const idx of [i, j]) {
-      colors.push(
-        cloud.colors[idx * 3] * 0.58,
-        cloud.colors[idx * 3 + 1] * 0.58,
-        cloud.colors[idx * 3 + 2] * 0.58,
-      );
-    }
-  }
-  return { positions: new Float32Array(positions), colors: new Float32Array(colors) };
-}
-
-/** Soft radial nebula sprite texture (generated locally, no image asset). */
-function makeGlowTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    const g = ctx.createRadialGradient(128, 128, 0, 128, 128, 128);
-    g.addColorStop(0, 'rgba(165, 180, 255, 0.9)');
-    g.addColorStop(0.24, 'rgba(99, 102, 241, 0.36)');
-    g.addColorStop(0.55, 'rgba(34, 211, 238, 0.12)');
-    g.addColorStop(1, 'rgba(0, 0, 0, 0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, 256, 256);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-// ---------------------------------------------------------------------------
-// Engine
-// ---------------------------------------------------------------------------
-
-interface EngineCallbacks {
-  onSelect: (id: string | null) => void;
-  onAutoRotatePause: () => void;
-  onError: (message: string) => void;
-}
-
 interface NodeLabel {
   id: string;
   el: HTMLButtonElement;
@@ -402,11 +134,44 @@ interface LabelRect {
   y2: number;
 }
 
+/** Scratch candidate collected in updateOverlay (object reused across frames). */
+interface OverlayCandidate {
+  el: HTMLButtonElement;
+  node: GraphNode;
+  x: number;
+  y: number;
+  priority: number;
+  forced: boolean;
+}
+
+/** Nearby anchor offsets tried for module labels when the home spot collides. */
+const MODULE_OFFSETS: Array<[number, number]> = [
+  [0, 0],
+  [0, 50],
+  [-54, 0],
+  [54, 0],
+  [-38, 50],
+  [38, 50],
+  [0, -28],
+  [0, 78],
+];
+
 /** Labels kept in the DOM; at most `MAX_FILE_LABELS` of them are visible. */
 const MAX_LABEL_ELEMENTS = 96;
 const MAX_FILE_LABELS = 24;
 /** Full frame rate is kept this long after the last movement or change. */
 const ACTIVE_MS = 1200;
+/** Ambient web line style: legible connectivity — 1.5 px wide, 0.68 opacity;
+ *  dimmed to AMBIENT_LINE_DIMMED while a hover lens is active. */
+const AMBIENT_LINE_WIDTH = 1.5;
+const AMBIENT_LINE_OPACITY = 0.68;
+const AMBIENT_LINE_DIMMED = 0.18;
+
+/** Adaptive quality ladder. The cold-start tier sniffs the GL renderer string
+ *  so software rasterization (SwiftShader/llvmpipe) never begins at full cost;
+ *  runtime frame measurement drops real GPUs down when they are slow. */
+const QUALITY_TIERS: BrainQualityTier[] = ['high', 'medium', 'low', 'low-power'];
+const SOFTWARE_GL = /swiftshader|llvmpipe|softpipe|software rasterizer/i;
 
 interface CameraTween {
   start: number;
@@ -417,9 +182,20 @@ interface CameraTween {
   toTarget: THREE.Vector3;
 }
 
+/** Preset view directions (unit): Fit keeps the familiar lateral-¾ framing,
+ *  the others are clinical orientations (+z is anterior, ±x the hemispheres,
+ *  +y superior). */
+const PRESET_DIRS: Record<BrainViewPreset, THREE.Vector3> = {
+  fit: new THREE.Vector3(2.75, 0.44, 1.85).normalize(),
+  'lateral-l': new THREE.Vector3(-1, 0.08, 0.14).normalize(),
+  'lateral-r': new THREE.Vector3(1, 0.08, 0.14).normalize(),
+  anterior: new THREE.Vector3(0.08, 0.2, 1).normalize(),
+  superior: new THREE.Vector3(0, 1, 0.22).normalize(),
+};
+
 class BrainEngine {
   private container: HTMLDivElement;
-  private cb: EngineCallbacks;
+  private cb: { onSelect: (id: string | null) => void; onAutoRotatePause: () => void };
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
   private camera: THREE.PerspectiveCamera;
@@ -440,8 +216,18 @@ class BrainEngine {
   private pixelRatio = 1.75;
   private frameAccum = 0;
   private frameCount = 0;
-  private perfChecks = 0;
+  private fastChecks = 0;
   private reducedMotion = false;
+  private qualityTier: BrainQualityTier = 'high';
+  /** GL_RENDERER string, recorded in the debug state next to FPS. */
+  private glRendererString = '';
+  /** Bloomless tiers render straight to the canvas (in-shader ACES via the
+   *  tonemapping/colorspace chunks) — one full-screen pass fewer, which is
+   *  what software rasterizers need. */
+  private directRender = false;
+  /** Satellite visual scale for the current tier (count always stays 9–12). */
+  private satelliteScale = 1;
+  private scaffoldStride = 1;
 
   // overlay DOM
   private regionEls = new Map<Region, HTMLDivElement>();
@@ -456,38 +242,46 @@ class BrainEngine {
   private tooltipTitle: HTMLDivElement;
   private tooltipStatus: HTMLSpanElement;
 
-  // scene objects
-  private brainPoints: THREE.Points;
-  private brainUniforms: { uTime: { value: number }; uPixelRatio: { value: number }; uOpacity: { value: number } };
-  private starPoints: THREE.Points;
-  private starUniforms: { uTime: { value: number }; uPixelRatio: { value: number }; uOpacity: { value: number } };
-  private brainWeb: THREE.LineSegments | null = null;
-  private orbitRings: THREE.Mesh[] = [];
-  private glowSprites: THREE.Sprite[] = [];
-  private glowTexture: THREE.CanvasTexture | null = null;
-  private pulsePoints: THREE.Points | null = null;
-  private pulseUniforms: { uTime: { value: number }; uPixelRatio: { value: number } } | null = null;
-  private neurons: THREE.InstancedMesh | null = null;
-  private neuronGeo: THREE.BufferGeometry | null = null;
-  private neuronMat: THREE.MeshBasicMaterial | null = null;
-  private haloPoints: THREE.Points | null = null;
-  private haloGeo: THREE.BufferGeometry | null = null;
-  private haloMat: THREE.ShaderMaterial | null = null;
-  private haloUniforms: { uTime: { value: number }; uPixelRatio: { value: number } } | null = null;
-  private haloSizeAttr: THREE.BufferAttribute | null = null;
-  private haloAlphaAttr: THREE.BufferAttribute | null = null;
-  private haloColorAttr: THREE.BufferAttribute | null = null;
-  private explicitLines: THREE.LineSegments | null = null;
-  private codeLines: THREE.LineSegments | null = null;
-  private semanticLines: THREE.LineSegments | null = null;
-  private ring: THREE.Mesh | null = null;
-  private ringMat: THREE.MeshBasicMaterial | null = null;
-  private lensLines: THREE.LineSegments | null = null;
+  // scene objects — the brain IS the nodes: one point cloud (somas +
+  // satellites), the dim atlas scaffold for sparse graphs, LineSegments2 for
+  // the ambient web / focus / hover lens, and capped travelling pulses.
+  private pointCloud: THREE.Points | null = null;
+  private pointGeo: THREE.BufferGeometry | null = null;
+  private somaUniforms: SomaUniforms;
+  private sizeAttr: THREE.BufferAttribute | null = null;
+  private alphaAttr: THREE.BufferAttribute | null = null;
+  private colorAttr: THREE.BufferAttribute | null = null;
+  private satBaseSizes: Float32Array = new Float32Array(0);
+  private scaffoldPoints: THREE.Points | null = null;
+  private ambientLines: LineSegments2 | null = null;
+  private ambientLineMat: ReturnType<typeof createEdgeLineMaterial> | null = null;
+  private ambientPulsePoints: THREE.Points | null = null;
+  private ambientPulseUniforms: PulseUniforms | null = null;
+  private focusLines: LineSegments2 | null = null;
+  private focusLineMat: ReturnType<typeof createEdgeLineMaterial> | null = null;
+  private cascadePoints: THREE.Points | null = null;
+  private cascadeUniforms: PulseUniforms | null = null;
+  private cascadeStart = -1;
+  private lensLines: LineSegments2 | null = null;
+  private lensLineMat: ReturnType<typeof createEdgeLineMaterial> | null = null;
   private nodeLabels: NodeLabel[] = [];
+  /** Selection emphasis: the selected soma redrawn in front of the depth-only
+   *  shell (depthTest false, renderOrder 6) so a search-selected deep or
+   *  back-hemisphere node is never buried by the occluder. */
+  private selectionMarker: THREE.Points | null = null;
+  private selectionMarkerGeo: THREE.BufferGeometry | null = null;
+  /** P1 depth-only occluder: mid-radius HRA-derived shell (colorWrite:false)
+   *  that hides the deep interior + back hemisphere; x-ray turns it off. */
+  private occluderMesh: THREE.Mesh | null = null;
+  private xray = false;
+  /** True while the scene shows the memory brain (no code file nodes). */
+  private memoryLayer = false;
 
   // graph state
   private nodes: GraphNode[] = [];
   private edges: GraphEdge[] = [];
+  private atlas = brainAtlas();
+  private layout: SomaSatelliteLayout | null = null;
   /** Links revealed only while one of their ends is hovered or focused. */
   private lensEdges: GraphEdge[] = [];
   private lensIds: Set<string> | null = null;
@@ -515,7 +309,10 @@ class BrainEngine {
   private lastActive = 0;
   private lastRender = 0;
   private tween: CameraTween | null = null;
-  private dummy = new THREE.Object3D();
+  /** True once the first resize armed the lane-fitted intro/home view. */
+  private introDone = false;
+  /** Debounce handle for the post-resize lane refit. */
+  private laneRefitTimer = 0;
   private tmpColor = new THREE.Color();
   private tmpNodeColor = new THREE.Color();
   private whiteColor = new THREE.Color(0xffffff);
@@ -528,7 +325,25 @@ class BrainEngine {
   private linkedId: string | null = null;
   private safeCheckedAt = -1;
 
-  constructor(container: HTMLDivElement, cb: EngineCallbacks) {
+  // updateOverlay scratch reused across frames (no per-frame allocation).
+  // `projectOut` is returned by the local project() helper and is only read
+  // by callers before the next project() call, so sharing one object is safe.
+  private tmpProjectVec = new THREE.Vector3();
+  private projectOut = { x: 0, y: 0, visible: false };
+  private trialRect: LabelRect = { x1: 0, y1: 0, x2: 0, y2: 0 };
+  private placedRects: LabelRect[] = [];
+  private placedRectPool: LabelRect[] = [];
+  private reservedRects: LabelRect[] = [];
+  private reservedRectPool: LabelRect[] = [];
+  private overlayCandidates: OverlayCandidate[] = [];
+  private overlayCandidatePool: OverlayCandidate[] = [];
+
+  // debug state (window.__brainDebug)
+  private frameTimes = new Float32Array(60);
+  private frameTimesCount = 0;
+  private state: BrainDebugState;
+
+  constructor(container: HTMLDivElement, cb: { onSelect: (id: string | null) => void; onAutoRotatePause: () => void }) {
     this.container = container;
     this.cb = cb;
     this.reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -540,16 +355,46 @@ class BrainEngine {
       stencil: false,
     });
     this.renderer.setClearColor(0x03040c, 1);
-    this.renderer.toneMapping = THREE.NoToneMapping;
+    // Composer-path fix: RenderPass's explicit clear() uses the GL clear state
+    // left by the previous frame's OutputPass (rendered to screen, so the clear
+    // color was converted to sRGB) — which would wash the HalfFloat HDR buffer
+    // ~10× too bright and double-encode through ACES. A scene background makes
+    // WebGLBackground re-set the clear per target (linear for RTs, sRGB for the
+    // canvas) and force-clear inside renderer.render, so every tier gets the
+    // correct background.
+    this.scene.background = new THREE.Color(0x03040c);
+    // BRAIN-V2 §4: HDR linear + ACES; the composer's OutputPass applies the
+    // renderer tone mapping when it writes to the canvas.
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.info.autoReset = false;
     this.maxPixelRatio = Math.min(1.75, window.devicePixelRatio || 1);
     this.pixelRatio = this.maxPixelRatio;
+
+    // Cold-start quality: software rasterizers never begin at full cost. The
+    // masked gl.RENDERER string is useless ("WebKit WebGL"); the unmasked
+    // string from WEBGL_debug_renderer_info names the real device.
+    let glRenderer = '';
+    try {
+      const gl = this.renderer.getContext();
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      glRenderer = String(
+        ext
+          ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)
+          : gl.getParameter(gl.RENDERER),
+      );
+    } catch {
+      /* renderer string unavailable */
+    }
+    this.glRendererString = glRenderer;
+    const startTier = SOFTWARE_GL.test(glRenderer) ? 'low-power' : 'high';
+
     this.renderer.setPixelRatio(this.pixelRatio);
     this.renderer.domElement.className = 'brain-canvas';
     this.renderer.domElement.setAttribute('aria-hidden', 'true');
     container.appendChild(this.renderer.domElement);
 
     this.camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 80);
-    this.camera.position.copy(this.reducedMotion ? HOME_POS : INTRO_POS);
+    this.camera.position.copy(INTRO_POS);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
@@ -560,20 +405,14 @@ class BrainEngine {
     this.controls.minDistance = 1.45;
     this.controls.maxDistance = 9;
     this.controls.autoRotateSpeed = 0.55;
-    this.controls.target.copy(HOME_TARGET);
-    this.controls.enabled = this.reducedMotion;
+    this.controls.target.set(
+      HRA_ENVELOPE.center[0],
+      HRA_ENVELOPE.center[1],
+      HRA_ENVELOPE.center[2],
+    );
     this.controls.update();
-
-    if (!this.reducedMotion) {
-      this.tween = {
-        start: performance.now(),
-        dur: 2000,
-        fromPos: INTRO_POS.clone(),
-        toPos: HOME_POS.clone(),
-        fromTarget: HOME_TARGET.clone(),
-        toTarget: HOME_TARGET.clone(),
-      };
-    }
+    // The intro tween / initial snap is armed by the first resize(), once the
+    // mount size (and therefore the panel-safe lane) is known.
 
     // Overlay: region labels, selected chip, hover tooltip (HTML, no React re-renders).
     this.overlay = document.createElement('div');
@@ -583,6 +422,7 @@ class BrainEngine {
     for (const region of REGIONS) {
       const el = document.createElement('div');
       el.className = 'brain-region-label';
+      el.setAttribute('aria-hidden', 'true');
       const dot = document.createElement('span');
       dot.className = 'brain-region-dot';
       dot.style.background = REGION_COLOR[region];
@@ -600,6 +440,7 @@ class BrainEngine {
 
     this.selectedChip = document.createElement('div');
     this.selectedChip.className = 'brain-selected-chip';
+    this.selectedChip.setAttribute('aria-hidden', 'true');
     this.selectedChipDot = document.createElement('span');
     this.selectedChipDot.className = 'brain-selected-dot';
     this.selectedChipText = document.createElement('span');
@@ -610,6 +451,7 @@ class BrainEngine {
 
     this.tooltip = document.createElement('div');
     this.tooltip.className = 'brain-tooltip';
+    this.tooltip.setAttribute('aria-hidden', 'true');
     const tooltipTop = document.createElement('div');
     tooltipTop.className = 'brain-tooltip-top';
     this.tooltipDot = document.createElement('span');
@@ -628,134 +470,91 @@ class BrainEngine {
     this.tooltip.style.display = 'none';
     this.overlay.appendChild(this.tooltip);
 
-    // Brain point cloud (static geometry, breathing in the vertex shader).
-    const cloud = buildBrainCloud();
-    const cloudGeo = new THREE.BufferGeometry();
-    cloudGeo.setAttribute('position', new THREE.BufferAttribute(cloud.positions, 3));
-    cloudGeo.setAttribute('aColor', new THREE.BufferAttribute(cloud.colors, 3));
-    cloudGeo.setAttribute('aSize', new THREE.BufferAttribute(cloud.sizes, 1));
-    cloudGeo.setAttribute('aSeed', new THREE.BufferAttribute(cloud.seeds, 1));
-    this.brainUniforms = {
-      uTime: { value: 0 },
-      uPixelRatio: { value: this.pixelRatio },
-      uOpacity: { value: this.reducedMotion ? 0.32 : 0.42 },
-    };
-    const brainMat = new THREE.ShaderMaterial({
-      vertexShader: BRAIN_VERT,
-      fragmentShader: BRAIN_FRAG,
-      uniforms: this.brainUniforms,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    });
-    this.brainPoints = new THREE.Points(cloudGeo, brainMat);
-    this.brainPoints.frustumCulled = false;
-    this.brainPoints.renderOrder = 0;
-    this.scene.add(this.brainPoints);
-
-    REGIONS.forEach((r) => this.regionColors.set(r, new THREE.Color(REGION_COLOR[r])));
-
-    // Deep-space dust field behind and around the brain.
-    const stars = buildStarfield();
-    const starGeo = new THREE.BufferGeometry();
-    starGeo.setAttribute('position', new THREE.BufferAttribute(stars.positions, 3));
-    starGeo.setAttribute('aColor', new THREE.BufferAttribute(stars.colors, 3));
-    starGeo.setAttribute('aSize', new THREE.BufferAttribute(stars.sizes, 1));
-    starGeo.setAttribute('aSeed', new THREE.BufferAttribute(stars.seeds, 1));
-    this.starUniforms = {
-      uTime: { value: 0 },
-      uPixelRatio: { value: this.pixelRatio },
-      uOpacity: { value: this.reducedMotion ? 0.32 : 0.58 },
-    };
-    const starMat = new THREE.ShaderMaterial({
-      vertexShader: BRAIN_VERT,
-      fragmentShader: BRAIN_FRAG,
-      uniforms: this.starUniforms,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    });
-    this.starPoints = new THREE.Points(starGeo, starMat);
-    this.starPoints.frustumCulled = false;
-    this.starPoints.renderOrder = -2;
-    this.scene.add(this.starPoints);
-
-    // Faint synaptic web inside the silhouette.
-    const web = buildBrainWeb(cloud);
-    if (web) {
-      const webGeo = new THREE.BufferGeometry();
-      webGeo.setAttribute('position', new THREE.BufferAttribute(web.positions, 3));
-      webGeo.setAttribute('color', new THREE.BufferAttribute(web.colors, 3));
-      const webMat = new THREE.LineBasicMaterial({
-        vertexColors: true,
-        transparent: true,
-        opacity: 0.16,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        toneMapped: false,
-      });
-      this.brainWeb = new THREE.LineSegments(webGeo, webMat);
-      this.brainWeb.frustumCulled = false;
-      this.brainWeb.renderOrder = -1;
-      this.scene.add(this.brainWeb);
-    }
-
-    // Soft nebula sprites behind the brain volume.
-    this.glowTexture = makeGlowTexture();
-    const makeGlow = (color: number, opacity: number, x: number, y: number, z: number, scale: number) => {
-      const mat = new THREE.SpriteMaterial({
-        map: this.glowTexture,
-        color,
-        transparent: true,
-        opacity,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        depthTest: false,
-        toneMapped: false,
-      });
-      const sprite = new THREE.Sprite(mat);
-      sprite.position.set(x, y, z);
-      sprite.scale.setScalar(scale);
-      sprite.renderOrder = -3;
-      sprite.userData.baseOpacity = opacity;
-      this.scene.add(sprite);
-      this.glowSprites.push(sprite);
-    };
-    makeGlow(0x6d5cff, 0.3, -0.05, 0.12, -1.1, 4.6);
-    makeGlow(0x22d3ee, 0.14, 0.85, -0.3, -1.4, 2.8);
-
-    // Two tilted orbital energy rings that slowly breathe around the brain.
-    const ringSpecs: Array<{ radius: number; tube: number; color: number; opacity: number; rot: [number, number, number]; speed: number }> = [
-      { radius: 1.12, tube: 0.003, color: 0x7c8cff, opacity: 0.16, rot: [1.14, 0.16, 0.28], speed: 0.22 },
-      { radius: 1.32, tube: 0.002, color: 0x22d3ee, opacity: 0.09, rot: [-0.96, -0.32, -0.42], speed: -0.15 },
-    ];
-    ringSpecs.forEach((spec, idx) => {
-      const mat = new THREE.MeshBasicMaterial({
-        color: spec.color,
-        transparent: true,
-        opacity: spec.opacity,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        toneMapped: false,
-      });
-      const ring = new THREE.Mesh(new THREE.TorusGeometry(spec.radius, spec.tube, 8, 160), mat);
-      ring.position.set(0, 0.02, -0.04);
-      ring.rotation.set(spec.rot[0], spec.rot[1], spec.rot[2]);
-      ring.userData.baseRot = spec.rot;
-      ring.userData.phase = idx * 1.7;
-      ring.userData.speed = spec.speed;
-      ring.renderOrder = 1;
-      this.scene.add(ring);
-      this.orbitRings.push(ring);
-    });
-
-    // Post-processing: bloom + output.
+    // Post-processing: HDR linear render → bloom (budget: strength 0.32,
+    // radius 0.5, threshold 0.9) → ACES output. Bloom is disabled only by the
+    // adaptive low-power tier.
     this.composer = new EffectComposer(this.renderer);
     this.composer.setPixelRatio(this.pixelRatio);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.5, 0.42, 0.3);
+    this.bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(1, 1),
+      BLOOM_BUDGET.strength,
+      BLOOM_BUDGET.radius,
+      BLOOM_BUDGET.threshold,
+    );
     this.composer.addPass(this.bloomPass);
     this.composer.addPass(new OutputPass());
+
+    this.somaUniforms = createSomaUniforms(this.pixelRatio, this.reducedMotion ? 0 : 1);
+
+    REGIONS.forEach((r) => this.regionColors.set(r, new THREE.Color(REGION_COLOR[r])));
+
+    // P1 depth-only occluder, built once from the generated CBRD shell. It is
+    // opaque (renders in the opaque pass before every transparent point/line)
+    // and writes depth only. The shell is mid-radius (0.62× the cloud's
+    // support), so its front cap hides the deep interior and the back
+    // hemisphere while the surface cloud — front hemisphere and silhouette
+    // ring — stays fully visible; x-ray turns it off to reveal deep points.
+    const occluder = brainOccluder();
+    const occluderGeo = new THREE.BufferGeometry();
+    occluderGeo.setAttribute('position', new THREE.BufferAttribute(occluder.positions, 3));
+    occluderGeo.setIndex(new THREE.BufferAttribute(occluder.indices, 1));
+    const occluderMat = new THREE.MeshBasicMaterial({ colorWrite: false });
+    this.occluderMesh = new THREE.Mesh(occluderGeo, occluderMat);
+    this.occluderMesh.frustumCulled = false;
+    this.occluderMesh.renderOrder = -2;
+    this.occluderMesh.visible = false;
+    this.scene.add(this.occluderMesh);
+
+    // Selection marker: one point-sprite clone of the selected soma that
+    // ignores depth, so the selection is always visible above the shell.
+    const markerGeo = new THREE.BufferGeometry();
+    markerGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3), 3));
+    markerGeo.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(1), 1));
+    markerGeo.setAttribute('aAlpha', new THREE.BufferAttribute(new Float32Array(1), 1));
+    markerGeo.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(3), 3));
+    markerGeo.setAttribute('aCore', new THREE.BufferAttribute(new Float32Array([1]), 1));
+    markerGeo.setAttribute('aSeed', new THREE.BufferAttribute(new Float32Array([0]), 1));
+    const markerMat = createSomaMaterial(this.somaUniforms);
+    markerMat.depthTest = false;
+    this.selectionMarkerGeo = markerGeo;
+    this.selectionMarker = new THREE.Points(markerGeo, markerMat);
+    this.selectionMarker.frustumCulled = false;
+    this.selectionMarker.renderOrder = 6;
+    this.selectionMarker.visible = false;
+    this.scene.add(this.selectionMarker);
+
+    this.state = this.freshDebugState();
+    installBrainDebug({
+      getState: () => ({ ...this.state }),
+      getCamera: (): BrainCameraDebug => ({
+        position: this.camera.position.toArray() as [number, number, number],
+        target: this.controls.target.toArray() as [number, number, number],
+        quaternion: this.camera.quaternion.toArray() as [number, number, number, number],
+        matrixWorld: this.camera.matrixWorld.toArray(),
+        matrixWorldInverse: this.camera.matrixWorldInverse.toArray(),
+        projectionMatrix: this.camera.projectionMatrix.toArray(),
+        width: this.width,
+        height: this.height,
+        fov: FOV,
+      }),
+      getWorldAnchors: () => {
+        const out: Record<string, [number, number, number]> = {};
+        for (const node of this.nodes) out[node.id] = [node.pos[0], node.pos[1], node.pos[2]];
+        return out;
+      },
+      getDrawnPoints: () => {
+        const attr = this.pointGeo?.getAttribute('position') as THREE.BufferAttribute | undefined;
+        return attr ? Array.from(attr.array as Float32Array) : [];
+      },
+      getScaffoldPoints: () => {
+        const attr = this.scaffoldPoints?.geometry.getAttribute(
+          'position',
+        ) as THREE.BufferAttribute | undefined;
+        return attr ? Array.from(attr.array as Float32Array) : [];
+      },
+    });
+    this.applyQualityTier(startTier);
 
     // Events
     const dom = this.renderer.domElement;
@@ -791,74 +590,70 @@ class BrainEngine {
     this.disposeGraphObjects();
 
     if (nodes.length > 0) {
-      // Neuron cores (instanced, raycastable).
-      this.neuronGeo = new THREE.IcosahedronGeometry(1, 2);
-      this.neuronMat = new THREE.MeshBasicMaterial({ toneMapped: false });
-      const neurons = new THREE.InstancedMesh(this.neuronGeo, this.neuronMat, nodes.length);
-      neurons.count = nodes.length;
-      neurons.frustumCulled = false;
-      neurons.renderOrder = 3;
-      this.scene.add(neurons);
-      this.neurons = neurons;
+      // One soma per real item + 9–12 seeded satellites per soma, anchored to
+      // atlas gyral slots. Satellites are visual branching, never records.
+      this.layout = somaSatelliteLayout(nodes, this.atlas);
+      const somaCount = nodes.length;
+      const satCount = this.layout.satellites.length / 3;
+      const total = somaCount + satCount;
 
-      // Glow halos (point sprites, additive).
-      const n = nodes.length;
-      const pos = new Float32Array(n * 3);
-      const col = new Float32Array(n * 3);
-      const size = new Float32Array(n);
-      const alpha = new Float32Array(n);
-      const seed = new Float32Array(n);
-      nodes.forEach((node, i) => {
-        pos[i * 3] = node.pos[0];
-        pos[i * 3 + 1] = node.pos[1];
-        pos[i * 3 + 2] = node.pos[2];
-        col[i * 3] = 1;
-        col[i * 3 + 1] = 1;
-        col[i * 3 + 2] = 1;
-        seed[i] = (i * 0.6180339887) % 1;
-      });
-      this.haloGeo = new THREE.BufferGeometry();
-      this.haloGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      this.haloColorAttr = new THREE.BufferAttribute(col, 3);
-      this.haloSizeAttr = new THREE.BufferAttribute(size, 1);
-      this.haloAlphaAttr = new THREE.BufferAttribute(alpha, 1);
-      this.haloGeo.setAttribute('aColor', this.haloColorAttr);
-      this.haloGeo.setAttribute('aSize', this.haloSizeAttr);
-      this.haloGeo.setAttribute('aAlpha', this.haloAlphaAttr);
-      this.haloGeo.setAttribute('aSeed', new THREE.BufferAttribute(seed, 1));
-      this.haloUniforms = {
-        uTime: { value: 0 },
-        uPixelRatio: { value: this.pixelRatio },
-      };
-      this.haloMat = new THREE.ShaderMaterial({
-        vertexShader: HALO_VERT,
-        fragmentShader: HALO_FRAG,
-        uniforms: this.haloUniforms,
-        transparent: true,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      });
-      const halos = new THREE.Points(this.haloGeo, this.haloMat);
-      halos.frustumCulled = false;
-      halos.renderOrder = 4;
-      this.scene.add(halos);
-      this.haloPoints = halos;
+      const positions = new Float32Array(total * 3);
+      positions.set(this.layout.soma, 0);
+      positions.set(this.layout.satellites, somaCount * 3);
 
-      // Selection ring.
-      this.ringMat = new THREE.MeshBasicMaterial({
-        color: 0xffffff,
-        transparent: true,
-        opacity: 0.85,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        depthTest: false,
-        toneMapped: false,
+      const sizes = new Float32Array(total);
+      const alphas = new Float32Array(total);
+      const colors = new Float32Array(total * 3);
+      const cores = new Float32Array(total);
+      const seeds = new Float32Array(total);
+      const satBase = new Float32Array(satCount);
+
+      nodes.forEach((_, i) => {
+        seeds[i] = (i * 0.6180339887) % 1;
+        cores[i] = 1;
       });
-      this.ring = new THREE.Mesh(new THREE.TorusGeometry(1, 0.06, 8, 56), this.ringMat);
-      this.ring.renderOrder = 6;
-      this.ring.visible = false;
-      this.scene.add(this.ring);
+      const ringRand = mulberry32(0x5a7e11e5);
+      for (let s = 0; s < satCount; s++) {
+        const gi = somaCount + s;
+        seeds[gi] = ringRand();
+        cores[gi] = 0;
+        // 3.2–4.6: micro-points that read as dendritic branching around the
+        // soma, never as separate records.
+        satBase[s] = 3.2 + ringRand() * 1.4;
+      }
+      this.satBaseSizes = satBase;
+
+      const geo = new THREE.BufferGeometry();
+      this.sizeAttr = new THREE.BufferAttribute(sizes, 1);
+      this.alphaAttr = new THREE.BufferAttribute(alphas, 1);
+      this.colorAttr = new THREE.BufferAttribute(colors, 3);
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute('aSize', this.sizeAttr);
+      geo.setAttribute('aAlpha', this.alphaAttr);
+      geo.setAttribute('aColor', this.colorAttr);
+      geo.setAttribute('aCore', new THREE.BufferAttribute(cores, 1));
+      geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
+      this.pointGeo = geo;
+
+      const points = new THREE.Points(geo, createSomaMaterial(this.somaUniforms));
+      points.frustumCulled = false;
+      points.renderOrder = 1;
+      this.scene.add(points);
+      this.pointCloud = points;
+
+      // Dim anatomical scaffold — ALWAYS on; rebuildScaffold picks the
+      // sparse/dense tuning from the visible item count.
+      this.rebuildScaffold();
+    } else {
+      this.layout = null;
     }
+
+    this.state.realItems = nodes.length;
+    this.state.somaPoints = nodes.length;
+    this.state.satellitePoints = this.layout ? this.layout.satellites.length / 3 : 0;
+    this.state.atlasSource = this.atlas.manifest.source;
+    this.state.atlasHash = this.atlas.manifest.sha256;
+    this.state.layoutVersion = LAYOUT_VERSION;
 
     this.rebuildNodeLabels();
     this.applyStyle();
@@ -881,10 +676,11 @@ class BrainEngine {
     this.selectedId = id;
     this.refreshSafeBounds();
     this.wake();
-    // Selection affects node cores/halos, ring and chip; line geometry/colors
-    // deliberately do not depend on selection so clicking never rebuilds 16k
-    // line segments on a large code graph.
-    this.applyStyle(false);
+    // One clean 1-hop cascade per selection change (outgoing cyan, incoming
+    // pink); the focus lines then stay put. No moving pulses under
+    // prefers-reduced-motion — the uniforms gate motion, not the geometry.
+    if (id) this.cascadeStart = performance.now();
+    this.applyStyle();
   }
 
   setHiddenRegions(regions: Set<Region>): void {
@@ -922,7 +718,7 @@ class BrainEngine {
   setShowSemantic(show: boolean): void {
     this.wake();
     this.showSemantic = show;
-    if (this.semanticLines) this.semanticLines.visible = show;
+    this.updateLines();
   }
 
   setShowLabels(show: boolean): void {
@@ -933,6 +729,14 @@ class BrainEngine {
   setAutoRotate(enabled: boolean): void {
     this.autoRotate = enabled;
     this.controls.autoRotate = enabled && !this.tween;
+  }
+
+  /** X-ray: hide the depth-only shell so deep memories behind it show. */
+  setXray(on: boolean): void {
+    if (this.xray === on) return;
+    this.xray = on;
+    this.updateOccluderVisibility();
+    this.wake();
   }
 
   setLabels(labels: SceneLabels): void {
@@ -954,15 +758,108 @@ class BrainEngine {
     if (this.selectedId) this.focusNode(this.selectedId);
   }
 
+  /** Default view: the canonical ¾ direction, distance and target fitted to
+   *  the current panel-safe lane (never a hardcoded pose). */
   resetView(): void {
     if (this.disposed) return;
-    this.startTween(HOME_POS, HOME_TARGET, this.reducedMotion ? 1 : 850);
+    const { pos, target } = this.laneFit(FIT_DIR.clone().normalize());
+    this.startTween(pos, target, this.reducedMotion ? 1 : 850);
+  }
+
+  /** Refit the CURRENT view direction to the panel-safe lane: distance and
+   *  target offset only — the orientation (and any chosen preset) is
+   *  preserved. Runs when the Inspector opens/closes or the canvas resizes,
+   *  so the whole HRA silhouette and every DOM label stay between the
+   *  navigator and the Inspector. */
+  refitLane(dur = 500): void {
+    if (this.disposed) return;
+    const dir = this.camera.position.clone().sub(this.controls.target);
+    if (dir.lengthSq() < 1e-6) dir.copy(FIT_DIR);
+    dir.normalize();
+    const { pos, target } = this.laneFit(dir);
+    this.startTween(pos, target, this.reducedMotion ? 1 : dur);
+  }
+
+  /** Fit `dir` so the entire HRA envelope projects inside the panel-safe
+   *  rectangle: distance from the ellipsoid support extents, target shifted
+   *  so the brain centers in the lane (navigator left, Inspector right,
+   *  header top, dock/hint bottom). */
+  private laneFit(dir: THREE.Vector3): { pos: THREE.Vector3; target: THREE.Vector3 } {
+    this.refreshSafeBounds();
+    const w = Math.max(1, this.width);
+    const h = Math.max(1, this.height);
+    const { center, radii } = HRA_ENVELOPE;
+    const camRight = new THREE.Vector3().crossVectors(this.camera.up, dir).normalize();
+    const camUp = new THREE.Vector3().crossVectors(dir, camRight).normalize();
+    // Support function of the axis-aligned HRA ellipsoid along one unit axis.
+    const halfAlong = (u: THREE.Vector3) =>
+      Math.hypot(radii[0] * u.x, radii[1] * u.y, radii[2] * u.z);
+    const hw = halfAlong(camRight);
+    const hh = halfAlong(camUp);
+    const tanHalfY = Math.tan((FOV * Math.PI) / 360);
+    const tanHalfX = tanHalfY * (w / h);
+    const safeW = Math.max(140, this.safe.right - this.safe.left);
+    const safeH = Math.max(140, this.safe.bottom - this.safe.top);
+    const distance = clamp(
+      Math.max((hw * w) / (safeW * tanHalfX), (hh * h) / (safeH * tanHalfY)) * 1.07,
+      this.controls.minDistance + 0.3,
+      this.controls.maxDistance,
+    );
+    const s = h / (2 * tanHalfY * distance); // px per world unit at target depth
+    const target = new THREE.Vector3(center[0], center[1], center[2])
+      .addScaledVector(camRight, -((this.safe.left + this.safe.right) / 2 - w / 2) / s)
+      .addScaledVector(camUp, -(h / 2 - (this.safe.top + this.safe.bottom) / 2) / s);
+    const pos = target.clone().add(dir.clone().multiplyScalar(distance));
+    return { pos, target };
+  }
+
+  /** Initial framing, armed by the first resize() once the lane is known. */
+  private applyHomeView(): void {
+    const { pos, target } = this.laneFit(FIT_DIR.clone().normalize());
+    if (this.reducedMotion) {
+      this.camera.position.copy(pos);
+      this.controls.target.copy(target);
+      this.controls.update();
+    } else {
+      this.startTween(pos, target, 2000);
+    }
+  }
+
+  /** Debounced lane refit after a canvas resize (skipped mid-tween/drag). */
+  private scheduleLaneRefit(): void {
+    window.clearTimeout(this.laneRefitTimer);
+    this.laneRefitTimer = window.setTimeout(() => {
+      if (this.disposed || this.dragging || this.tween || !this.introDone) return;
+      this.refitLane(360);
+    }, 220);
+  }
+
+  /** Named camera preset: the preset's direction, fitted to the lane. */
+  applyPreset(name: BrainViewPreset): void {
+    if (this.disposed) return;
+    const { pos, target } = this.laneFit(PRESET_DIRS[name].clone());
+    this.startTween(pos, target, this.reducedMotion ? 1 : 640);
+  }
+
+  /** The same turn and zoom as dragging and the wheel, for buttons and keys. */
+  nudge(turn: number, zoom: number): void {
+    if (this.disposed) return;
+    // A second press continues from where the first one is heading.
+    const target = (this.tween?.toTarget ?? this.controls.target).clone();
+    const from = this.tween?.toPos ?? this.camera.position;
+    const offset = from.clone().sub(target).applyAxisAngle(this.camera.up, turn);
+    offset.setLength(
+      clamp(offset.length() * zoom, this.controls.minDistance, this.controls.maxDistance),
+    );
+    this.startTween(target.clone().add(offset), target, this.reducedMotion ? 1 : 260);
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    removeBrainDebug();
     cancelAnimationFrame(this.raf);
+    window.clearTimeout(this.laneRefitTimer);
     this.timer.dispose();
     this.resizeObs.disconnect();
     const dom = this.renderer.domElement;
@@ -976,32 +873,20 @@ class BrainEngine {
     this.controls.removeEventListener('change', this.wake);
     this.controls.dispose();
     this.disposeGraphObjects();
-    // Brain cloud + atmosphere
-    this.scene.remove(this.brainPoints);
-    this.brainPoints.geometry.dispose();
-    (this.brainPoints.material as THREE.Material).dispose();
-    this.scene.remove(this.starPoints);
-    this.starPoints.geometry.dispose();
-    (this.starPoints.material as THREE.Material).dispose();
-    if (this.brainWeb) {
-      this.scene.remove(this.brainWeb);
-      this.brainWeb.geometry.dispose();
-      (this.brainWeb.material as THREE.Material).dispose();
-      this.brainWeb = null;
+    this.disposeScaffold();
+    if (this.occluderMesh) {
+      this.scene.remove(this.occluderMesh);
+      this.occluderMesh.geometry.dispose();
+      (this.occluderMesh.material as THREE.Material).dispose();
+      this.occluderMesh = null;
     }
-    for (const ring of this.orbitRings) {
-      this.scene.remove(ring);
-      ring.geometry.dispose();
-      (ring.material as THREE.Material).dispose();
+    if (this.selectionMarker) {
+      this.scene.remove(this.selectionMarker);
+      this.selectionMarkerGeo?.dispose();
+      (this.selectionMarker.material as THREE.Material).dispose();
+      this.selectionMarker = null;
+      this.selectionMarkerGeo = null;
     }
-    this.orbitRings = [];
-    for (const sprite of this.glowSprites) {
-      this.scene.remove(sprite);
-      (sprite.material as THREE.SpriteMaterial).dispose();
-    }
-    this.glowSprites = [];
-    this.glowTexture?.dispose();
-    this.glowTexture = null;
     this.bloomPass.dispose();
     this.composer.dispose();
     this.renderer.dispose();
@@ -1015,6 +900,116 @@ class BrainEngine {
   }
 
   // -------------------------------------------------------------- internals
+
+  private freshDebugState(): BrainDebugState {
+    return {
+      rendererVersion: THREE.REVISION,
+      ready: false,
+      realItems: 0,
+      somaPoints: 0,
+      satellitePoints: 0,
+      ambientEdges: 0,
+      focusEdges: 0,
+      ambientPulses: 0,
+      focusPulses: 0,
+      selectedId: null,
+      selectionHop: 0,
+      fps: 0,
+      frameMs: 0,
+      pixelRatio: this.pixelRatio,
+      qualityTier: this.qualityTier,
+      bloom: { ...BLOOM_BUDGET, enabled: true },
+      toneMapping: TONE_MAPPING,
+      atlasSource: this.atlas.manifest.source,
+      atlasHash: this.atlas.manifest.sha256,
+      rendererString: this.glRendererString,
+      drawCalls: 0,
+      triangles: 0,
+      reducedMotion: this.reducedMotion,
+      layoutVersion: LAYOUT_VERSION,
+      depthOccluderVisible: false,
+    };
+  }
+
+  /** Apply a quality tier: satellites lose visual weight first, then DPR,
+   *  then bloom — geometry (soma count, satellite count) is never cut, so the
+   *  "9–12 satellites per soma" invariant holds at every tier. Software
+   *  rasterizers (SwiftShader/llvmpipe) also render below DPR 1 and with a
+   *  thinned scaffold: fragment cost dominates there, not geometry. */
+  private applyQualityTier(tier: BrainQualityTier): void {
+    this.qualityTier = tier;
+    this.satelliteScale = tier === 'high' ? 1 : tier === 'medium' ? 0.62 : 0.45;
+    this.scaffoldStride = tier === 'high' || tier === 'medium' ? 1 : tier === 'low' ? 2 : 4;
+    const dprCap =
+      tier === 'high'
+        ? this.maxPixelRatio
+        : tier === 'medium'
+          ? this.maxPixelRatio * 0.85
+          : tier === 'low'
+            ? 1
+            : 0.75;
+    this.bloomPass.enabled = tier !== 'low-power';
+    this.directRender = tier === 'low' || tier === 'low-power';
+    this.applyPixelRatio(Math.min(this.maxPixelRatio, dprCap));
+    this.state.qualityTier = tier;
+    this.state.bloom = { ...BLOOM_BUDGET, enabled: this.bloomPass.enabled };
+    this.rebuildScaffold();
+    if (this.pointCloud) this.applyNodes();
+  }
+
+  private rebuildScaffold(): void {
+    this.disposeScaffold();
+    const visible = this.visibleFlags.length
+      ? this.visibleFlags.filter(Boolean).length
+      : this.nodes.length;
+    const positions = scaffoldPositions(this.atlas, this.scaffoldStride);
+    const count = positions.length / 3;
+    // A clearly legible dim brain silhouette: the atlas slots must read as a
+    // brain made of points (never a solid membrane) even at the lowest
+    // adaptive tiers, so size/alpha/tint stay above the visibility floor.
+    // Dense graphs (>= SCAFFOLD_DENSE_ITEMS real items) dim the anatomy
+    // further (alpha 0.26, tint 0.55) so the reference form stays visible
+    // behind real somas/satellites without competing with them; sparse
+    // graphs keep the brighter 0.36/0.67 tuning.
+    const dense = visible >= SCAFFOLD_DENSE_ITEMS;
+    const sizes = new Float32Array(count).fill(3.4);
+    const alphas = new Float32Array(count).fill(dense ? 0.26 : 0.36);
+    const cores = new Float32Array(count);
+    const seeds = new Float32Array(count);
+    const colors = new Float32Array(count * 3);
+    const tint = new THREE.Color();
+    const tintScale = dense ? 0.55 : 0.67;
+    for (let i = 0; i < count; i++) {
+      seeds[i] = (i * 0.6180339887) % 1;
+      // Atlas region ids index REGIONS in the same order the generator used.
+      const regionIndex = this.atlas.regionIds[i * this.scaffoldStride] ?? 0;
+      const name = REGIONS[regionIndex] ?? 'prefrontal';
+      tint.set(REGION_COLOR[name]).multiplyScalar(tintScale);
+      colors[i * 3] = tint.r;
+      colors[i * 3 + 1] = tint.g;
+      colors[i * 3 + 2] = tint.b;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+    geo.setAttribute('aAlpha', new THREE.BufferAttribute(alphas, 1));
+    geo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+    geo.setAttribute('aCore', new THREE.BufferAttribute(cores, 1));
+    geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
+    const points = new THREE.Points(geo, createSomaMaterial(this.somaUniforms));
+    points.frustumCulled = false;
+    points.renderOrder = -1;
+    this.scene.add(points);
+    this.scaffoldPoints = points;
+  }
+
+  private disposeScaffold(): void {
+    if (!this.scaffoldPoints) return;
+    this.scene.remove(this.scaffoldPoints);
+    this.scaffoldPoints.geometry.dispose();
+    (this.scaffoldPoints.material as THREE.Material).dispose();
+    this.scaffoldPoints = null;
+  }
 
   private clearNodeLabels(): void {
     for (const label of this.nodeLabels) label.el.remove();
@@ -1098,59 +1093,54 @@ class BrainEngine {
   private disposeGraphObjects(): void {
     this.clearNodeLabels();
     this.disposeLens();
-    if (this.codeLines) {
-      this.scene.remove(this.codeLines);
-      this.codeLines.geometry.dispose();
-      (this.codeLines.material as THREE.Material).dispose();
-      this.codeLines = null;
+    this.disposeLines();
+    if (this.pointCloud) {
+      this.scene.remove(this.pointCloud);
+      (this.pointCloud.material as THREE.Material).dispose();
+      this.pointCloud = null;
     }
-    if (this.neurons) {
-      this.scene.remove(this.neurons);
-      this.neurons.dispose();
-      this.neurons = null;
+    this.pointGeo?.dispose();
+    this.pointGeo = null;
+    this.sizeAttr = null;
+    this.alphaAttr = null;
+    this.colorAttr = null;
+  }
+
+  private disposeLines(): void {
+    const drop = (obj: LineSegments2 | null, mat: THREE.Material | null) => {
+      if (obj) {
+        this.scene.remove(obj);
+        obj.geometry.dispose();
+      }
+      mat?.dispose();
+    };
+    drop(this.ambientLines, this.ambientLineMat);
+    this.ambientLines = null;
+    this.ambientLineMat = null;
+    drop(this.focusLines, this.focusLineMat);
+    this.focusLines = null;
+    this.focusLineMat = null;
+    drop(this.lensLines, this.lensLineMat);
+    this.lensLines = null;
+    this.lensLineMat = null;
+    if (this.ambientPulsePoints) {
+      this.scene.remove(this.ambientPulsePoints);
+      this.ambientPulsePoints.geometry.dispose();
+      (this.ambientPulsePoints.material as THREE.Material).dispose();
+      this.ambientPulsePoints = null;
     }
-    this.neuronGeo?.dispose();
-    this.neuronGeo = null;
-    this.neuronMat?.dispose();
-    this.neuronMat = null;
-    if (this.haloPoints) {
-      this.scene.remove(this.haloPoints);
-      this.haloPoints = null;
+    this.ambientPulseUniforms = null;
+    if (this.cascadePoints) {
+      this.scene.remove(this.cascadePoints);
+      this.cascadePoints.geometry.dispose();
+      (this.cascadePoints.material as THREE.Material).dispose();
+      this.cascadePoints = null;
     }
-    this.haloGeo?.dispose();
-    this.haloGeo = null;
-    this.haloMat?.dispose();
-    this.haloMat = null;
-    this.haloUniforms = null;
-    this.haloSizeAttr = null;
-    this.haloAlphaAttr = null;
-    this.haloColorAttr = null;
-    if (this.explicitLines) {
-      this.scene.remove(this.explicitLines);
-      this.explicitLines.geometry.dispose();
-      (this.explicitLines.material as THREE.Material).dispose();
-      this.explicitLines = null;
-    }
-    if (this.semanticLines) {
-      this.scene.remove(this.semanticLines);
-      this.semanticLines.geometry.dispose();
-      (this.semanticLines.material as THREE.Material).dispose();
-      this.semanticLines = null;
-    }
-    if (this.pulsePoints) {
-      this.scene.remove(this.pulsePoints);
-      this.pulsePoints.geometry.dispose();
-      (this.pulsePoints.material as THREE.Material).dispose();
-      this.pulsePoints = null;
-    }
-    this.pulseUniforms = null;
-    if (this.ring) {
-      this.scene.remove(this.ring);
-      this.ring.geometry.dispose();
-      this.ringMat?.dispose();
-      this.ring = null;
-      this.ringMat = null;
-    }
+    this.cascadeUniforms = null;
+    this.state.ambientEdges = 0;
+    this.state.focusEdges = 0;
+    this.state.ambientPulses = 0;
+    this.state.focusPulses = 0;
   }
 
   private isHidden(node: GraphNode): boolean {
@@ -1158,6 +1148,23 @@ class BrainEngine {
     // BrainMap; the anatomical region toggles only hide memory nodes.
     if (node.layer === 'code' || node.layer === 'module') return false;
     return this.hiddenRegions.has(node.region);
+  }
+
+  /** The memory brain is on screen when memory nodes are drawn without code
+   *  files. In Both one selected file may stand next to the folder dots; the
+   *  brain stays. updateOverlay uses the same condition for region labels. */
+  private computeMemoryLayer(): boolean {
+    const has = (layer: string) => this.nodes.some((node) => node.layer === layer);
+    return (
+      this.nodes.some((node) => node.layer !== 'code' && node.layer !== 'module') &&
+      (!has('code') || has('module'))
+    );
+  }
+
+  private updateOccluderVisibility(): void {
+    const visible = this.memoryLayer && !this.xray && this.nodes.length > 0;
+    if (this.occluderMesh) this.occluderMesh.visible = visible;
+    this.state.depthOccluderVisible = visible;
   }
 
   private nodeColor(node: GraphNode): THREE.Color {
@@ -1181,30 +1188,22 @@ class BrainEngine {
     return Math.sqrt((node.fileCount ?? 1) / this.largestModule);
   }
 
-  private nodeRadius(node: GraphNode): number {
-    if (node.layer === 'module') {
-      return 0.016 + 0.026 * this.moduleShare(node);
-    }
-    if (node.layer === 'code') {
-      return 0.013 + 0.007 * clamp(node.importance, 0, 1);
-    }
-    return 0.007 + 0.0105 * Math.sqrt(clamp(node.importance, 0, 1)) + 0.001 * Math.min(node.degree, 10);
+  /** Soma sprite size in shader units — fine crisp points, not suns: memory
+   *  8–14, code 7–12, module 10–17, with modest importance/degree scaling
+   *  (the vertex shader multiplies by uPixelRatio × 4.2/−mv.z). */
+  private somaSize(node: GraphNode): number {
+    if (node.layer === 'module') return 10 + 7 * this.moduleShare(node);
+    if (node.layer === 'code') return 7 + clamp(node.importance, 0, 1) * 5;
+    return 8 + clamp(node.importance, 0, 1) * 4.5 + Math.min(node.degree, 10) * 0.15;
   }
 
-  private haloBaseSize(node: GraphNode): number {
-    if (node.layer === 'module') {
-      return 11 + 13 * this.moduleShare(node);
-    }
-    if (node.layer === 'code') {
-      return 10 + clamp(node.importance, 0, 1) * 8;
-    }
-    return 14 + clamp(node.importance, 0, 1) * 15 + Math.min(node.degree, 10) * 0.75;
-  }
-
+  /** Restyle somas + satellites in place: sizes, alphas, colors. Positions are
+   *  untouched — filtering never moves anything. */
   private applyNodes(): void {
     const nodes = this.nodes;
     this.visibleFlags = nodes.map((node) => !this.isHidden(node));
-    if (!this.neurons || !this.haloSizeAttr || !this.haloAlphaAttr || !this.haloColorAttr) return;
+    if (!this.sizeAttr || !this.alphaAttr || !this.colorAttr || !this.layout) return;
+    const somaCount = nodes.length;
 
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i];
@@ -1212,129 +1211,149 @@ class BrainEngine {
       const lit = this.isLit(node);
       const selected = node.id === this.selectedId;
       const hovered = node.id === this.hoveredId;
-      const isIndexed = node.layer === 'code' || node.layer === 'module';
       const regionColor = this.nodeColor(node);
 
-      // Neuron core
-      let scale = this.nodeRadius(node);
-      if (hidden) scale = 0;
-      else {
-        if (!lit) scale *= 0.72;
-        if (selected) scale *= 1.32;
-        if (hovered) scale *= 1.16;
-      }
-      this.dummy.position.set(node.pos[0], node.pos[1], node.pos[2]);
-      this.dummy.scale.setScalar(scale);
-      this.dummy.rotation.set(0, 0, 0);
-      this.dummy.updateMatrix();
-      this.neurons.setMatrixAt(i, this.dummy.matrix);
-
-      this.tmpColor.copy(regionColor);
-      if (!lit) this.tmpColor.multiplyScalar(0.22);
-      else this.tmpColor.multiplyScalar(0.86 + 0.22 * node.importance);
-      if (selected) this.tmpColor.lerp(this.whiteColor, 0.24);
-      this.neurons.setColorAt(i, this.tmpColor);
-
-      // Halo — code/module neurons use a softer halo so they feel at home in
-      // the brain cloud without outshining memory nodes.
-      let hSize = this.haloBaseSize(node);
-      let hAlpha = isIndexed ? 0.32 + 0.2 * node.importance : 0.44 + 0.26 * node.importance;
+      // Soma
+      let size = this.somaSize(node);
+      let alpha = 0.66 + 0.3 * clamp(node.importance, 0, 1);
       if (hidden) {
-        hSize = 0;
-        hAlpha = 0;
+        size = 0;
+        alpha = 0;
       } else {
         if (!lit) {
-          hSize *= 0.55;
-          hAlpha *= 0.22;
+          size *= 0.66;
+          alpha *= 0.28;
         }
         if (selected) {
-          hSize *= 1.55;
-          hAlpha = isIndexed ? 0.78 : 0.96;
+          size *= 1.45;
+          alpha = 1;
         } else if (hovered) {
-          hSize *= 1.25;
-          hAlpha = isIndexed ? 0.68 : 0.82;
+          size *= 1.2;
+          alpha = Math.min(1, alpha * 1.25);
         }
       }
-      this.haloSizeAttr.setX(i, hSize);
-      this.haloAlphaAttr.setX(i, hAlpha);
+      this.sizeAttr.setX(i, size);
+      this.alphaAttr.setX(i, alpha);
       this.tmpColor.copy(regionColor);
-      if (!lit) this.tmpColor.multiplyScalar(0.35);
-      else if (selected) this.tmpColor.lerp(this.whiteColor, 0.25);
-      this.haloColorAttr.setXYZ(i, this.tmpColor.r, this.tmpColor.g, this.tmpColor.b);
+      if (!lit) this.tmpColor.multiplyScalar(0.3);
+      else this.tmpColor.multiplyScalar(0.84 + 0.24 * clamp(node.importance, 0, 1));
+      if (selected) this.tmpColor.lerp(this.whiteColor, 0.22);
+      this.colorAttr.setXYZ(i, this.tmpColor.r, this.tmpColor.g, this.tmpColor.b);
+
+      // Satellites: visual branching — same state as their soma, always far
+      // smaller and dimmer, never pickable.
+      const ring = this.layout.rings[i];
+      if (!hidden) {
+        this.tmpColor.copy(regionColor);
+        if (!lit) this.tmpColor.multiplyScalar(0.34);
+        else this.tmpColor.multiplyScalar(0.8);
+      }
+      for (let j = 0; j < ring.count; j++) {
+        const gi = somaCount + ring.start + j;
+        const base = this.satBaseSizes[ring.start + j] ?? 3;
+        if (hidden) {
+          this.sizeAttr.setX(gi, 0);
+          this.alphaAttr.setX(gi, 0);
+        } else {
+          const dim = !lit ? 0.35 : selected || hovered ? 1 : 0.78;
+          this.sizeAttr.setX(gi, base * this.satelliteScale * (selected ? 1.25 : 1));
+          // Effective alpha ≈ 0.56 lit / 0.72 selected / 0.25 unlit: branching
+          // that is clearly visible next to its soma.
+          this.alphaAttr.setX(gi, 0.72 * dim);
+        }
+        this.colorAttr.setXYZ(gi, this.tmpColor.r, this.tmpColor.g, this.tmpColor.b);
+      }
     }
-    this.neurons.instanceMatrix.needsUpdate = true;
-    if (this.neurons.instanceColor) this.neurons.instanceColor.needsUpdate = true;
-    this.haloSizeAttr.needsUpdate = true;
-    this.haloAlphaAttr.needsUpdate = true;
-    this.haloColorAttr.needsUpdate = true;
+    this.sizeAttr.needsUpdate = true;
+    this.alphaAttr.needsUpdate = true;
+    this.colorAttr.needsUpdate = true;
+  }
+
+  /** Redraw the depth-ignoring selection marker over the selected soma. */
+  private updateSelectionMarker(): void {
+    if (!this.selectionMarker || !this.selectionMarkerGeo) return;
+    const idx = this.selectedId ? this.nodeIndex.get(this.selectedId) : undefined;
+    const node = idx !== undefined ? this.nodes[idx] : undefined;
+    const visible = Boolean(node && !this.isHidden(node));
+    this.selectionMarker.visible = visible;
+    if (!visible || !node) return;
+    const pos = this.selectionMarkerGeo.getAttribute('position') as THREE.BufferAttribute;
+    pos.setXYZ(0, node.pos[0], node.pos[1], node.pos[2]);
+    pos.needsUpdate = true;
+    (this.selectionMarkerGeo.getAttribute('aSize') as THREE.BufferAttribute).setX(
+      0,
+      this.somaSize(node) * 1.5,
+    );
+    (this.selectionMarkerGeo.getAttribute('aAlpha') as THREE.BufferAttribute).setX(0, 1);
+    const color = this.nodeColor(node).clone().lerp(this.whiteColor, 0.3);
+    (this.selectionMarkerGeo.getAttribute('aColor') as THREE.BufferAttribute).setXYZ(
+      0,
+      color.r,
+      color.g,
+      color.b,
+    );
+    this.selectionMarkerGeo.getAttribute('aSize').needsUpdate = true;
+    this.selectionMarkerGeo.getAttribute('aAlpha').needsUpdate = true;
+    this.selectionMarkerGeo.getAttribute('aColor').needsUpdate = true;
   }
 
   private applyStyle(rebuildLines = true): void {
     if (this.disposed) return;
+    this.memoryLayer = this.computeMemoryLayer();
+    this.updateOccluderVisibility();
     this.applyNodes();
+    this.updateSelectionMarker();
     if (rebuildLines) this.updateLines();
     this.refreshSelectedChip();
     this.refreshTooltip();
   }
 
-  /** Append one code link as a curve that brightens from its source towards its
-   *  target, so direction stays readable without arrowheads. */
-  private pushCodeCurve(edge: GraphEdge, a: GraphNode, b: GraphNode, pos: number[], col: number[]): void {
-    const [ax, ay, az] = a.pos;
-    const [bx, by, bz] = b.pos;
-    const wobble = Math.sin(edge.id * 1.618 + 0.7);
-    const cx = (ax + bx) * 0.42 + 0.05 * wobble;
-    const cy = (ay + by) * 0.42 + 0.06 * Math.cos(edge.id * 0.77);
-    const cz = (az + bz) * 0.42 + 0.05 * wobble;
-    const base = new THREE.Color(edge.flow ? FLOW_COLOR[edge.flow] : relationColor(edge.relation));
-    base.multiplyScalar(0.5 + 0.5 * clamp(edge.weight, 0, 1));
-    const SEGMENTS = 8;
-    const at = (t: number): [number, number, number] => {
-      const u = 1 - t;
-      return [
-        u * u * ax + 2 * u * t * cx + t * t * bx,
-        u * u * ay + 2 * u * t * cy + t * t * by,
-        u * u * az + 2 * u * t * cz + t * t * bz,
-      ];
-    };
-    let prev = at(0);
-    let prevShade = 0.3;
-    for (let s = 1; s <= SEGMENTS; s++) {
-      const t = s / SEGMENTS;
-      const next = at(t);
-      const shade = 0.3 + 0.8 * t;
-      pos.push(...prev, ...next);
-      col.push(base.r * prevShade, base.g * prevShade, base.b * prevShade);
-      col.push(base.r * shade, base.g * shade, base.b * shade);
-      prev = next;
-      prevShade = shade;
-    }
+  // ---------------------------------------------------------------- lines
+
+  /** Straight LineSegments2 segment payload for one edge with a subtle
+   *  brighten-towards-target gradient (direction without arrowheads). */
+  private edgeSegment(
+    edge: GraphEdge,
+    a: GraphNode,
+    b: GraphNode,
+    pos: number[],
+    col: number[],
+    brightness = 1,
+  ): void {
+    pos.push(a.pos[0], a.pos[1], a.pos[2], b.pos[0], b.pos[1], b.pos[2]);
+    const base = this.tmpColor
+      .set(edge.flow ? (edge.flow === 'out' ? '#38bdf8' : '#f472b6') : relationColor(edge.relation))
+      .clone();
+    base.multiplyScalar((0.5 + 0.5 * clamp(edge.weight, 0, 1)) * 0.78 * brightness);
+    const end = base.clone().multiplyScalar(1.35);
+    col.push(base.r, base.g, base.b, end.r, end.g, end.b);
   }
 
-  private buildCodeLines(pos: number[], col: number[]): THREE.LineSegments {
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
-    geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(col), 3));
-    const mat = new THREE.LineBasicMaterial({
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.92,
-      blending: THREE.NormalBlending,
-      depthWrite: false,
-      toneMapped: false,
-    });
-    const lines = new THREE.LineSegments(geo, mat);
+  private buildLineSegments(
+    pos: number[],
+    col: number[],
+    widthPx: number,
+    opacity: number,
+    renderOrder: number,
+  ): { lines: LineSegments2; mat: ReturnType<typeof createEdgeLineMaterial> } {
+    const geo = new LineSegmentsGeometry();
+    geo.setPositions(new Float32Array(pos));
+    geo.setColors(new Float32Array(col));
+    const mat = createEdgeLineMaterial(widthPx, opacity);
+    mat.resolution.set(this.width, this.height);
+    const lines = new LineSegments2(geo, mat);
     lines.frustumCulled = false;
-    lines.renderOrder = 2;
+    lines.renderOrder = renderOrder;
     this.scene.add(lines);
-    return lines;
+    return { lines, mat };
   }
 
   private disposeLens(): void {
     if (!this.lensLines) return;
     this.scene.remove(this.lensLines);
     this.lensLines.geometry.dispose();
-    (this.lensLines.material as THREE.Material).dispose();
+    this.lensLineMat?.dispose();
+    this.lensLineMat = null;
     this.lensLines = null;
   }
 
@@ -1356,24 +1375,22 @@ class BrainEngine {
         const b = this.nodes[this.nodeIndex.get(edge.target) ?? -1];
         if (!a || !b || this.isHidden(a) || this.isHidden(b)) continue;
         const flow = edge.layer === 'code' ? (edge.source === id ? 'out' : 'in') : undefined;
-        this.pushCodeCurve({ ...edge, flow }, a, b, pos, col);
+        this.edgeSegment({ ...edge, flow }, a, b, pos, col, 1.15);
         ids.add(a.id);
         ids.add(b.id);
       }
       if (pos.length > 0) {
-        this.lensLines = this.buildCodeLines(pos, col);
+        const built = this.buildLineSegments(pos, col, 1.6, 0.92, 2);
+        this.lensLines = built.lines;
+        this.lensLineMat = built.mat;
         // Hovering a memory only reveals its file link; it never fades the brain.
         if (node.layer === 'module' || node.layer === 'code') this.lensIds = ids;
       }
     }
     const faded = this.lensIds !== null;
-    if (this.codeLines) (this.codeLines.material as THREE.LineBasicMaterial).opacity = faded ? 0.14 : 0.92;
-    if (this.pulsePoints) this.pulsePoints.visible = !faded;
-    if (this.explicitLines) {
-      const mat = this.explicitLines.material as THREE.LineBasicMaterial;
-      mat.userData.fullOpacity ??= mat.opacity;
-      mat.opacity = (mat.userData.fullOpacity as number) * (faded ? 0.25 : 1);
-    }
+    if (this.ambientLineMat) this.ambientLineMat.opacity = faded ? AMBIENT_LINE_DIMMED : AMBIENT_LINE_OPACITY;
+    if (this.ambientPulsePoints) this.ambientPulsePoints.visible = !faded;
+    if (this.focusLineMat) this.focusLineMat.opacity = faded ? 0.3 : 0.95;
     return hadLens || faded;
   }
 
@@ -1399,198 +1416,174 @@ class BrainEngine {
     // The slow turn looks the same at 30 fps for half the work.
     if (this.autoRotate) return focused ? 33 : 66;
     if (!focused) return 125;
-    return this.pulsePoints ? 33 : 66;
+    return this.ambientPulsePoints ? 33 : 66;
   }
 
+  /** Rebuild the drawn link layer: ambient web (≤600 + module arcs), focus
+   *  edges (≤28), the ≤24-pulse selection cascade and ≤96 ambient pulses. */
   private updateLines(): void {
-    // Dispose previous line objects.
-    if (this.explicitLines) {
-      this.scene.remove(this.explicitLines);
-      this.explicitLines.geometry.dispose();
-      (this.explicitLines.material as THREE.Material).dispose();
-      this.explicitLines = null;
-    }
-    if (this.codeLines) {
-      this.scene.remove(this.codeLines);
-      this.codeLines.geometry.dispose();
-      (this.codeLines.material as THREE.Material).dispose();
-      this.codeLines = null;
-    }
-    if (this.semanticLines) {
-      this.scene.remove(this.semanticLines);
-      this.semanticLines.geometry.dispose();
-      (this.semanticLines.material as THREE.Material).dispose();
-      this.semanticLines = null;
-    }
-    if (this.pulsePoints) {
-      this.scene.remove(this.pulsePoints);
-      this.pulsePoints.geometry.dispose();
-      (this.pulsePoints.material as THREE.Material).dispose();
-      this.pulsePoints = null;
-    }
-    this.pulseUniforms = null;
+    this.disposeLines();
     if (this.nodes.length === 0) return;
 
-    const explicitPos: number[] = [];
-    const explicitCol: number[] = [];
-    const codePos: number[] = [];
-    const codeCol: number[] = [];
-    const semPos: number[] = [];
-    const semCol: number[] = [];
-    const pulsePos: number[] = [];
-    const pulseControl: number[] = [];
-    const pulseEnd: number[] = [];
-    const pulseColor: number[] = [];
-    const pulsePhase: number[] = [];
-    const pulseSpeed: number[] = [];
-    const pulseSize: number[] = [];
-    const MAX_PULSES = 720;
-    const baseColor = new THREE.Color();
-    const semBase = new THREE.Color(relationColor('similar_to'));
-    const hl = this.highlightIds;
+    const visibleItems = this.visibleFlags.filter(Boolean).length;
+    const edgeVisible = (edge: GraphEdge) => {
+      const a = this.nodes[this.nodeIndex.get(edge.source) ?? -1];
+      const b = this.nodes[this.nodeIndex.get(edge.target) ?? -1];
+      return Boolean(a && b && !this.isHidden(a) && !this.isHidden(b));
+    };
+    const pool = this.edges.filter((e) => edgeVisible(e) && (this.showSemantic || !e.semantic));
+    const ambient = ambientWebEdges(pool, visibleItems);
 
-    for (const edge of this.edges) {
-      const ai = this.nodeIndex.get(edge.source);
-      const bi = this.nodeIndex.get(edge.target);
-      if (ai === undefined || bi === undefined) continue;
-      const a = this.nodes[ai];
-      const b = this.nodes[bi];
-      if (this.isHidden(a) || this.isHidden(b)) continue;
-
-      const ax = a.pos[0];
-      const ay = a.pos[1];
-      const az = a.pos[2];
-      const bx = b.pos[0];
-      const by = b.pos[1];
-      const bz = b.pos[2];
-      const mx = (ax + bx) * 0.5;
-      const my = (ay + by) * 0.5;
-      const mz = (az + bz) * 0.5;
-      const wobble = Math.sin(edge.id * 1.618 + 0.7);
-      const cx = mx * 0.84 + 0.05 * wobble;
-      const cy = my * 0.84 + 0.06 * Math.cos(edge.id * 0.77);
-      const cz = mz * 0.84 + 0.05 * wobble;
-
-      // Code links are an opt-in lens, drawn as crisp solid lines with normal
-      // blending and no pulses so 746 links cannot bloom into a white cloud.
-      if (edge.layer === 'code') {
-        this.pushCodeCurve(edge, a, b, codePos, codeCol);
-        continue;
+    if (ambient.length > 0) {
+      const pos: number[] = [];
+      const col: number[] = [];
+      for (const edge of ambient) {
+        const a = this.nodes[this.nodeIndex.get(edge.source) ?? -1];
+        const b = this.nodes[this.nodeIndex.get(edge.target) ?? -1];
+        if (!a || !b) continue;
+        this.edgeSegment(edge, a, b, pos, col);
       }
-
-      const bothHighlighted = Boolean(hl && hl.has(a.id) && hl.has(b.id));
-      const litEdge = !hl || bothHighlighted;
-      const dim = !litEdge;
-
-      if (edge.semantic) {
-        baseColor.copy(semBase);
-        let factor = dim ? 0.16 : 0.5;
-        if (bothHighlighted) factor = 0.95;
-        baseColor.multiplyScalar(factor);
-        semPos.push(ax, ay, az, bx, by, bz);
-        for (let k = 0; k < 2; k++) semCol.push(baseColor.r, baseColor.g, baseColor.b);
-        continue;
-      }
-
-      baseColor.set(relationColor(edge.relation));
-      let factor = dim ? 0.22 : 0.82 + 0.25 * clamp(edge.weight, 0, 1);
-      if (bothHighlighted) factor = 1.2;
-      baseColor.multiplyScalar(factor);
-
-      if (pulsePos.length / 3 < MAX_PULSES) {
-        pulsePos.push(ax, ay, az);
-        pulseControl.push(cx, cy, cz);
-        pulseEnd.push(bx, by, bz);
-        const pc = baseColor.clone().lerp(this.whiteColor, 0.06);
-        pulseColor.push(pc.r, pc.g, pc.b);
-        pulsePhase.push(((edge.id * 0.6180339887) % 1 + 1) % 1);
-        pulseSpeed.push(0.09 + 0.13 * clamp(edge.weight, 0, 1) + 0.04 * ((edge.id * 0.37) % 1));
-        pulseSize.push(8 + 5 * clamp(edge.weight, 0, 1));
-      }
-      let px = ax;
-      let py = ay;
-      let pz = az;
-      for (let s = 1; s <= 10; s++) {
-        const t = s / 10;
-        const u = 1 - t;
-        const qx = u * u * ax + 2 * u * t * cx + t * t * bx;
-        const qy = u * u * ay + 2 * u * t * cy + t * t * by;
-        const qz = u * u * az + 2 * u * t * cz + t * t * bz;
-        explicitPos.push(px, py, pz, qx, qy, qz);
-        const arc = Math.sin(Math.PI * t);
-        const col = this.tmpColor.copy(baseColor).lerp(this.whiteColor, 0.04 + 0.12 * arc).multiplyScalar(0.74 + 0.3 * arc);
-        explicitCol.push(col.r, col.g, col.b, col.r, col.g, col.b);
-        px = qx;
-        py = qy;
-        pz = qz;
+      if (pos.length > 0) {
+        const built = this.buildLineSegments(
+          pos,
+          col,
+          AMBIENT_LINE_WIDTH,
+          AMBIENT_LINE_OPACITY,
+          0,
+        );
+        this.ambientLines = built.lines;
+        this.ambientLineMat = built.mat;
       }
     }
+    this.state.ambientEdges = ambient.length;
 
-    if (explicitPos.length > 0) {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(explicitPos), 3));
-      geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(explicitCol), 3));
-      const mat = new THREE.LineBasicMaterial({
-        vertexColors: true,
-        transparent: true,
-        opacity: 0.68,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        toneMapped: false,
+    // Focus edges of the current selection (≤28, 1-hop).
+    const focus = focusEdges(pool, this.selectedId);
+    if (focus.length > 0) {
+      const pos: number[] = [];
+      const col: number[] = [];
+      for (const edge of focus) {
+        const a = this.nodes[this.nodeIndex.get(edge.source) ?? -1];
+        const b = this.nodes[this.nodeIndex.get(edge.target) ?? -1];
+        if (!a || !b) continue;
+        this.edgeSegment(edge, a, b, pos, col, 1.3);
+      }
+      if (pos.length > 0) {
+        const built = this.buildLineSegments(pos, col, 2, 0.95, 2);
+        // Focus edges of the selection ignore depth: they must stay visible
+        // over the depth-only shell (back-hemisphere selections included).
+        built.mat.depthTest = false;
+        this.focusLines = built.lines;
+        this.focusLineMat = built.mat;
+      }
+    }
+    this.state.focusEdges = focus.length;
+    this.state.selectionHop = this.selectedId ? 1 : 0;
+    this.state.selectedId = this.selectedId;
+
+    // Ambient traffic: ≤96 looping pulses along the strongest ambient edges.
+    const carriers = ambientPulseEdges(ambient);
+    if (carriers.length > 0) {
+      const count = carriers.length;
+      const positions = new Float32Array(count * 3);
+      const control = new Float32Array(count * 3);
+      const end = new Float32Array(count * 3);
+      const colors = new Float32Array(count * 3);
+      const phase = new Float32Array(count);
+      const speed = new Float32Array(count);
+      const size = new Float32Array(count);
+      const delay = new Float32Array(count);
+      carriers.forEach((edge, i) => {
+        const a = this.nodes[this.nodeIndex.get(edge.source) ?? -1];
+        const b = this.nodes[this.nodeIndex.get(edge.target) ?? -1];
+        if (!a || !b) return;
+        positions.set(a.pos, i * 3);
+        end.set(b.pos, i * 3);
+        const wobble = Math.sin(edge.id * 1.618 + 0.7);
+        control[i * 3] = (a.pos[0] + b.pos[0]) * 0.42 + 0.05 * wobble;
+        control[i * 3 + 1] = (a.pos[1] + b.pos[1]) * 0.42 + 0.06 * Math.cos(edge.id * 0.77);
+        control[i * 3 + 2] = (a.pos[2] + b.pos[2]) * 0.42 + 0.05 * wobble;
+        const c = this.tmpColor.set(relationColor(edge.relation)).multiplyScalar(0.9);
+        colors.set([c.r, c.g, c.b], i * 3);
+        phase[i] = ((edge.id * 0.6180339887) % 1 + 1) % 1;
+        speed[i] = 0.09 + 0.13 * clamp(edge.weight, 0, 1);
+        size[i] = 7 + 5 * clamp(edge.weight, 0, 1);
       });
-      this.explicitLines = new THREE.LineSegments(geo, mat);
-      this.explicitLines.frustumCulled = false;
-      this.explicitLines.renderOrder = 2;
-      this.scene.add(this.explicitLines);
-    }
-
-    if (codePos.length > 0) this.codeLines = this.buildCodeLines(codePos, codeCol);
-
-    if (pulsePos.length > 0) {
       const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pulsePos), 3));
-      geo.setAttribute('aControl', new THREE.BufferAttribute(new Float32Array(pulseControl), 3));
-      geo.setAttribute('aEnd', new THREE.BufferAttribute(new Float32Array(pulseEnd), 3));
-      geo.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(pulseColor), 3));
-      geo.setAttribute('aPhase', new THREE.BufferAttribute(new Float32Array(pulsePhase), 1));
-      geo.setAttribute('aSpeed', new THREE.BufferAttribute(new Float32Array(pulseSpeed), 1));
-      geo.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(pulseSize), 1));
-      this.pulseUniforms = {
-        uTime: { value: this.elapsed },
-        uPixelRatio: { value: this.pixelRatio },
-      };
-      const mat = new THREE.ShaderMaterial({
-        vertexShader: PULSE_VERT,
-        fragmentShader: PULSE_FRAG,
-        uniforms: this.pulseUniforms,
-        transparent: true,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      });
-      this.pulsePoints = new THREE.Points(geo, mat);
-      this.pulsePoints.frustumCulled = false;
-      this.pulsePoints.renderOrder = 3;
-      this.scene.add(this.pulsePoints);
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute('aControl', new THREE.BufferAttribute(control, 3));
+      geo.setAttribute('aEnd', new THREE.BufferAttribute(end, 3));
+      geo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+      geo.setAttribute('aPhase', new THREE.BufferAttribute(phase, 1));
+      geo.setAttribute('aSpeed', new THREE.BufferAttribute(speed, 1));
+      geo.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
+      geo.setAttribute('aDelay', new THREE.BufferAttribute(delay, 1));
+      this.ambientPulseUniforms = createPulseUniforms(
+        this.pixelRatio,
+        this.reducedMotion ? 0 : 1,
+        true,
+      );
+      const points = new THREE.Points(geo, createPulseMaterial(this.ambientPulseUniforms));
+      points.frustumCulled = false;
+      points.renderOrder = 3;
+      this.scene.add(points);
+      this.ambientPulsePoints = points;
     }
+    this.state.ambientPulses = this.reducedMotion ? 0 : carriers.length;
 
-    if (semPos.length > 0) {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(semPos), 3));
-      geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(semCol), 3));
-      const mat = new THREE.LineBasicMaterial({
-        vertexColors: true,
-        transparent: true,
-        opacity: 0.42,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        toneMapped: false,
+    // One-shot 1-hop selection cascade: outgoing cyan, incoming pink.
+    const cascade = selectionCascade(pool, this.selectedId);
+    if (cascade.length > 0) {
+      const count = cascade.length;
+      const positions = new Float32Array(count * 3);
+      const control = new Float32Array(count * 3);
+      const end = new Float32Array(count * 3);
+      const colors = new Float32Array(count * 3);
+      const phase = new Float32Array(count);
+      const speed = new Float32Array(count);
+      const size = new Float32Array(count);
+      const delay = new Float32Array(count);
+      cascade.forEach((pulse, i) => {
+        const sourceId = pulse.flow === 'out' ? pulse.edge.source : pulse.edge.target;
+        const targetId = pulse.flow === 'out' ? pulse.edge.target : pulse.edge.source;
+        const a = this.nodes[this.nodeIndex.get(sourceId) ?? -1];
+        const b = this.nodes[this.nodeIndex.get(targetId) ?? -1];
+        if (!a || !b) return;
+        positions.set(a.pos, i * 3);
+        end.set(b.pos, i * 3);
+        control[i * 3] = (a.pos[0] + b.pos[0]) * 0.5;
+        control[i * 3 + 1] = (a.pos[1] + b.pos[1]) * 0.5;
+        control[i * 3 + 2] = (a.pos[2] + b.pos[2]) * 0.5;
+        const c = this.tmpColor.set(pulse.color).multiplyScalar(1.05);
+        colors.set([c.r, c.g, c.b], i * 3);
+        speed[i] = 0.85;
+        size[i] = 9 + 4 * clamp(pulse.edge.weight, 0, 1);
+        delay[i] = i * 0.045;
       });
-      this.semanticLines = new THREE.LineSegments(geo, mat);
-      this.semanticLines.frustumCulled = false;
-      this.semanticLines.renderOrder = 1;
-      this.semanticLines.visible = this.showSemantic;
-      this.scene.add(this.semanticLines);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute('aControl', new THREE.BufferAttribute(control, 3));
+      geo.setAttribute('aEnd', new THREE.BufferAttribute(end, 3));
+      geo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+      geo.setAttribute('aPhase', new THREE.BufferAttribute(phase, 1));
+      geo.setAttribute('aSpeed', new THREE.BufferAttribute(speed, 1));
+      geo.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
+      geo.setAttribute('aDelay', new THREE.BufferAttribute(delay, 1));
+      this.cascadeUniforms = createPulseUniforms(
+        this.pixelRatio,
+        this.reducedMotion ? 0 : 1,
+        false,
+      );
+      const points = new THREE.Points(geo, createPulseMaterial(this.cascadeUniforms));
+      points.frustumCulled = false;
+      points.renderOrder = 4;
+      // The selection cascade rides the focus edges: also never buried by the
+      // depth-only shell.
+      (points.material as THREE.ShaderMaterial).depthTest = false;
+      this.scene.add(points);
+      this.cascadePoints = points;
     }
+    this.state.focusPulses = this.reducedMotion ? 0 : cascade.length;
     this.updateLens();
   }
 
@@ -1626,7 +1619,7 @@ class BrainEngine {
               labels.fileCount(node.fileCount ?? 0),
               ...(node.memoryCount ? [labels.memoryCount(node.memoryCount)] : []),
             ].join(' · ')
-          : `${labels.kindName(node.kind)} · ${Math.round(node.confidence * 100)}%`;
+          : `${labels.kindName(node.kind)} · ${formatPercent(node.confidence, document.documentElement.lang)}`;
     this.tooltipTitle.textContent = node.title;
     this.tooltipStatus.textContent = labels.statusName(node.status);
     this.tooltipStatus.style.color = TONE_COLOR[statusTone(node.status)] ?? '#8b94b0';
@@ -1656,16 +1649,20 @@ class BrainEngine {
     dir.normalize();
     // Code/module layouts are 3D lobes: keep the camera far enough to show the
     // whole local cluster instead of zooming onto a single dot. In Both mode a
-    // memory focus also keeps the outer module ring in view so the single
-    // touches bridge remains visible.
+    // memory focus also keeps the module cloud in view so the touches bridge
+    // remains visible.
     const hasModules = this.nodes.some((n) => n.layer === 'module');
     const distance =
       node.layer === 'code' || node.layer === 'module' ? 3.05 : hasModules ? 2.9 : 1.85;
-    // The Inspector covers the right side while a file is open: aim slightly to
-    // its right so the lens sits in the free area between the two panels.
-    if (node.layer === 'code') {
-      target.add(new THREE.Vector3().crossVectors(this.camera.up, dir).normalize().multiplyScalar(0.1));
-    }
+    // Aim the focused node at the CENTER of the panel-safe lane (Inspector
+    // right, navigator left) so the lens never sits under a panel.
+    this.refreshSafeBounds();
+    const s = this.height / (2 * Math.tan((FOV * Math.PI) / 360) * distance);
+    const camRight = new THREE.Vector3().crossVectors(this.camera.up, dir).normalize();
+    target.addScaledVector(
+      camRight,
+      -((this.safe.left + this.safe.right) / 2 - this.width / 2) / s,
+    );
     const toPos = target.clone().add(dir.multiplyScalar(distance));
     this.startTween(toPos, target, this.reducedMotion ? 1 : 720);
   }
@@ -1676,54 +1673,17 @@ class BrainEngine {
     this.wake();
   }
 
-  /** Both mode: frame two linked nodes (memory + touched module) inside the
-   *  visible canvas between the left navigator and the right Inspector. */
-  framePair(ids: [string, string]): void {
-    if (this.disposed) return;
-    const p1 = this.nodes[this.nodeIndex.get(ids[0]) ?? -1];
-    const p2 = this.nodes[this.nodeIndex.get(ids[1]) ?? -1];
-    if (!p1 || !p2) return;
-    const w = Math.max(1, this.width);
-    const h = Math.max(1, this.height);
-    this.refreshSafeBounds();
-    // `safe` holds canvas coordinates of the free rectangle, not insets.
-    const { left, right, top, bottom } = this.safe;
-    const safeW = Math.max(140, right - left);
-    const safeH = Math.max(140, bottom - top);
-    // Measure and shift along the camera's own axes, so a rotated view frames too.
-    const dir = this.camera.position.clone().sub(this.controls.target);
-    if (dir.lengthSq() < 1e-6) dir.set(0.074, 0.116, 0.99);
-    dir.normalize();
-    const camRight = new THREE.Vector3().crossVectors(this.camera.up, dir).normalize();
-    const camUp = new THREE.Vector3().crossVectors(dir, camRight);
-    const a = new THREE.Vector3(...p1.pos);
-    const b = new THREE.Vector3(...p2.pos);
-    const span = b.clone().sub(a);
-    const dx = Math.abs(span.dot(camRight));
-    const dy = Math.abs(span.dot(camUp));
-    const tanHalf = Math.tan((FOV * Math.PI) / 360);
-    const homeDist = HOME_POS.distanceTo(HOME_TARGET);
-    const sHome = h / (2 * tanHalf * homeDist);
-    // Reserve room for the memory chip and module label on each side.
-    const sFitX = Math.max(60, safeW - 230) / Math.max(0.05, dx);
-    const sFitY = Math.max(60, safeH - 90) / Math.max(0.05, dy);
-    const fit = Math.max(80, Math.min(sHome, sFitX, sFitY));
-    const distance = clamp(h / (2 * tanHalf * fit), 2.6, 8.6);
-    const s = h / (2 * tanHalf * distance);
-    // Shift the camera target so the pair midpoint lands at the safe-area center.
-    const target = a
-      .add(b)
-      .multiplyScalar(0.5)
-      .addScaledVector(camRight, -((left + right) / 2 - w / 2) / s)
-      .addScaledVector(camUp, -(h / 2 - (top + bottom) / 2) / s);
-    const toPos = target.clone().add(dir.multiplyScalar(distance));
-    this.startTween(toPos, target, this.reducedMotion ? 1 : 720);
-  }
+  // NOTE: Both-mode pair framing no longer tweens the camera. Panning a pair
+  // into the lane pushed the rest of the brain under the left navigator (the
+  // "...NTAL" clipped-label defect). The camera is owned by the lane refit
+  // (Inspector open/close) + applyPreset + focusNode; the linked module keeps
+  // its label priority through setLinked above.
 
   /** Screen-space picking with a generous 18 px slop: forgiving on desktop
-   *  and reliable when nodes overlap in a 3D perspective projection. */
+   *  and reliable when nodes overlap in a 3D perspective projection. Only
+   *  somas are pickable — satellites are never data records. */
   private pickAt(clientX: number, clientY: number): string | null {
-    if (!this.neurons || this.nodes.length === 0) return null;
+    if (this.nodes.length === 0) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return null;
     const x = clientX - rect.left;
@@ -1828,7 +1788,19 @@ class BrainEngine {
     this.renderer.setSize(w, h, false);
     this.composer.setSize(w, h);
     this.bloomPass.setSize(w, h);
+    // Fat lines compute their screen-space width from the canvas resolution.
+    this.ambientLineMat?.resolution.set(w, h);
+    this.focusLineMat?.resolution.set(w, h);
+    this.lensLineMat?.resolution.set(w, h);
     this.safeCheckedAt = -1;
+    if (!this.introDone) {
+      // First sizing: arm the lane-fitted intro/home view.
+      this.introDone = true;
+      this.applyHomeView();
+    } else {
+      // Later resizes: refit the current orientation to the new lane.
+      this.scheduleLaneRefit();
+    }
   }
 
   /** Measure actual overlay panels so labels/chips never sit underneath them. */
@@ -1892,10 +1864,10 @@ class BrainEngine {
     this.composer.setPixelRatio(pr);
     this.composer.setSize(this.width, this.height);
     this.bloomPass.setSize(this.width, this.height);
-    this.brainUniforms.uPixelRatio.value = pr;
-    this.starUniforms.uPixelRatio.value = pr;
-    if (this.haloUniforms) this.haloUniforms.uPixelRatio.value = pr;
-    if (this.pulseUniforms) this.pulseUniforms.uPixelRatio.value = pr;
+    this.somaUniforms.uPixelRatio.value = pr;
+    if (this.ambientPulseUniforms) this.ambientPulseUniforms.uPixelRatio.value = pr;
+    if (this.cascadeUniforms) this.cascadeUniforms.uPixelRatio.value = pr;
+    this.state.pixelRatio = pr;
   }
 
   private frame = (nowMs: number): void => {
@@ -1906,6 +1878,7 @@ class BrainEngine {
     if (gap > 0 && nowMs - this.lastRender < gap - 5) return;
     this.lastRender = nowMs;
 
+    this.renderer.info.reset();
     this.timer.update(nowMs);
     const dt = clamp(this.timer.getDelta(), 0, gap > 0 ? 0.13 : 0.05);
     this.elapsed += dt * (this.reducedMotion ? 0.45 : 1);
@@ -1918,7 +1891,6 @@ class BrainEngine {
       this.controls.target.lerpVectors(this.tween.fromTarget, this.tween.toTarget, e);
       if (t >= 1) {
         this.tween = null;
-        this.controls.enabled = true;
         this.controls.autoRotate = this.autoRotate;
       }
     } else if (this.autoRotate && !this.controls.autoRotate) {
@@ -1931,74 +1903,96 @@ class BrainEngine {
     if (this.hoverDirty && !this.dragging && nowMs - this.lastHoverPick >= 50) {
       this.hoverDirty = false;
       this.lastHoverPick = nowMs;
-      const id = this.pickAt(
-        this.renderer.domElement.getBoundingClientRect().left + this.pointerClient.x,
-        this.renderer.domElement.getBoundingClientRect().top + this.pointerClient.y,
-      );
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      const id = this.pickAt(rect.left + this.pointerClient.x, rect.top + this.pointerClient.y);
       this.hoverFromUi = false;
       this.setHovered(id);
       this.renderer.domElement.style.cursor = id ? 'pointer' : 'grab';
     }
 
-    // Shader clocks + slow atmospheric motion
-    this.brainUniforms.uTime.value = this.elapsed;
-    this.starUniforms.uTime.value = this.elapsed * 0.6;
-    if (this.haloUniforms) this.haloUniforms.uTime.value = this.elapsed;
-    if (this.pulseUniforms) this.pulseUniforms.uTime.value = this.elapsed;
-    for (const ring of this.orbitRings) {
-      const base = ring.userData.baseRot as [number, number, number];
-      const phase = ring.userData.phase as number;
-      const speed = ring.userData.speed as number;
-      ring.rotation.x = base[0] + Math.sin(this.elapsed * speed + phase) * 0.045;
-      ring.rotation.y = base[1] + Math.cos(this.elapsed * speed * 0.8 + phase) * 0.07;
-    }
-    for (const sprite of this.glowSprites) {
-      const baseOpacity = (sprite.userData.baseOpacity as number) ?? 0.2;
-      const mat = sprite.material as THREE.SpriteMaterial;
-      mat.opacity = baseOpacity * (0.86 + 0.14 * Math.sin(this.elapsed * 0.45 + sprite.position.x * 3));
-    }
-
-    // Selection ring pulse
-    if (this.ring && this.ringMat) {
-      const node = this.selectedId ? this.nodes[this.nodeIndex.get(this.selectedId) ?? -1] : undefined;
-      if (node && !this.isHidden(node)) {
-        this.ring.visible = true;
-        this.ring.position.set(node.pos[0], node.pos[1], node.pos[2]);
-        this.ring.quaternion.copy(this.camera.quaternion);
-        const base = Math.max(0.05, this.nodeRadius(node) * 2.9);
-        const pulse = 1 + 0.06 * Math.sin(this.elapsed * 3.1);
-        this.ring.scale.setScalar(base * pulse);
-        if (node.color) this.ringMat.color.set(node.color);
-        else {
-          const c = this.regionColors.get(node.region);
-          if (c) this.ringMat.color.copy(c);
-        }
-        this.ringMat.color.lerp(this.whiteColor, 0.35);
-        this.ringMat.opacity = 0.55 + 0.15 * Math.sin(this.elapsed * 3.1);
-      } else {
-        this.ring.visible = false;
-      }
+    // Shader clocks. Under reduced motion every moving primitive is frozen:
+    // uMotion = 0 keeps pulses and twinkle invisible/still.
+    this.somaUniforms.uTime.value = this.elapsed;
+    if (this.ambientPulseUniforms) this.ambientPulseUniforms.uTime.value = this.elapsed;
+    if (this.cascadeUniforms) {
+      this.cascadeUniforms.uTime.value = this.elapsed;
+      this.cascadeUniforms.uProgress.value =
+        this.cascadeStart >= 0 ? (nowMs - this.cascadeStart) / 1000 : 0;
     }
 
     this.updateOverlay();
 
-    this.composer.render(dt);
+    // Composer (HDR buffer → bloom → OutputPass) on the rich tiers; a single
+    // direct pass with in-shader ACES on the bloomless tiers.
+    if (this.directRender) {
+      this.renderer.render(this.scene, this.camera);
+    } else {
+      this.composer.render(dt);
+    }
 
-    // Adaptive quality: drop pixel ratio a notch if the frame budget is exceeded.
-    // Deliberately slow idle frames say nothing about the GPU.
+    // Debug state: renderer counters + rolling 60-frame FPS.
+    this.state.drawCalls = this.renderer.info.render.calls;
+    this.state.triangles = this.renderer.info.render.triangles;
+    this.frameTimes[this.frameTimesCount % 60] = dt * 1000;
+    this.frameTimesCount++;
+    const filled = Math.min(60, this.frameTimesCount);
+    let sum = 0;
+    for (let i = 0; i < filled; i++) sum += this.frameTimes[i];
+    this.state.frameMs = dt * 1000;
+    this.state.fps = filled === 60 ? 1000 / (sum / filled) : 0;
+    this.state.ready = true;
+
+    // Adaptive quality: drop satellites' visual weight, then DPR, then bloom
+    // when the frame budget is exceeded. Deliberately slow idle frames say
+    // nothing about the GPU. Soma/satellite COUNTS are never cut.
     if (gap > 0) return;
     this.frameAccum += dt;
     this.frameCount++;
-    if (this.frameCount >= 50) {
+    // The first two checks are fast (cold start on an unexpectedly slow GPU);
+    // afterwards the R16 cadence applies (≈50 frames).
+    const checkAt = this.fastChecks < 2 ? 16 : 50;
+    if (this.frameCount >= checkAt) {
       const avg = this.frameAccum / this.frameCount;
       this.frameAccum = 0;
       this.frameCount = 0;
-      if (avg > 0.028 && this.pixelRatio > 1 && this.perfChecks < 3) {
-        this.perfChecks++;
-        this.applyPixelRatio(Math.max(1, this.pixelRatio - 0.25));
+      this.fastChecks++;
+      const tierIndex = QUALITY_TIERS.indexOf(this.qualityTier);
+      if (avg > 0.028 && tierIndex < QUALITY_TIERS.length - 1) {
+        this.applyQualityTier(QUALITY_TIERS[tierIndex + 1]);
       }
     }
   };
+
+  /** Reused-rectangle pool: hands out (and appends) the pool rect at the
+   *  active array's current length, creating it on first use. */
+  private allocRect(active: LabelRect[], pool: LabelRect[]): LabelRect {
+    const index = active.length;
+    let rect = pool[index];
+    if (!rect) {
+      rect = { x1: 0, y1: 0, x2: 0, y2: 0 };
+      pool[index] = rect;
+    }
+    active.push(rect);
+    return rect;
+  }
+
+  /** Append a copy of `src` (usually the trial rect) to the placed list. */
+  private pushPlacedRect(src: LabelRect): void {
+    const rect = this.allocRect(this.placedRects, this.placedRectPool);
+    rect.x1 = src.x1;
+    rect.y1 = src.y1;
+    rect.x2 = src.x2;
+    rect.y2 = src.y2;
+  }
+
+  /** DOM writes only when the value actually changes (idle frames are cheap). */
+  private setDisplay(el: HTMLElement, display: string): void {
+    if (el.style.display !== display) el.style.display = display;
+  }
+
+  private setTransform(el: HTMLElement, transform: string): void {
+    if (el.style.transform !== transform) el.style.transform = transform;
+  }
 
   private updateOverlay(): void {
     const w = this.width;
@@ -2009,26 +2003,30 @@ class BrainEngine {
       this.refreshSafeBounds();
     }
     const safe = this.safe;
-    const v = new THREE.Vector3();
+    const v = this.tmpProjectVec;
 
+    // Returns the shared projectOut scratch: callers read x/y/visible before
+    // the next project() call (never retained across calls).
     const project = (pos: [number, number, number] | THREE.Vector3): { x: number; y: number; visible: boolean } => {
       if (Array.isArray(pos)) v.set(pos[0], pos[1], pos[2]);
       else v.copy(pos);
       v.project(this.camera);
-      const x = (v.x * 0.5 + 0.5) * w;
-      const y = (-v.y * 0.5 + 0.5) * h;
-      const visible = v.z > -1 && v.z < 1 && x > -30 && x < w + 30 && y > -20 && y < h + 20;
-      return { x, y, visible };
+      const out = this.projectOut;
+      out.x = (v.x * 0.5 + 0.5) * w;
+      out.y = (-v.y * 0.5 + 0.5) * h;
+      out.visible = v.z > -1 && v.z < 1 && out.x > -30 && out.x < w + 30 && out.y > -20 && out.y < h + 20;
+      return out;
     };
 
-    const placed: LabelRect[] = [];
+    const placed = this.placedRects;
+    placed.length = 0;
 
     // Selected chip
     const selNode = this.selectedId ? this.nodes[this.nodeIndex.get(this.selectedId) ?? -1] : undefined;
     if (selNode && !this.isHidden(selNode)) {
       const p = project(selNode.pos);
       if (p.visible) {
-        this.selectedChip.style.display = 'flex';
+        this.setDisplay(this.selectedChip, 'flex');
         const chipMaxStyle = `${Math.max(72, Math.floor(safe.right - safe.left))}px`;
         if (this.selectedChip.style.maxWidth !== chipMaxStyle) {
           this.selectedChip.style.maxWidth = chipMaxStyle;
@@ -2040,63 +2038,103 @@ class BrainEngine {
         const [cw, ch] = this.chipSize;
         const chipX = clamp(p.x, safe.left + cw / 2, Math.max(safe.left + cw / 2, safe.right - cw / 2));
         const chipY = clamp(p.y, safe.top + ch * 1.9 + 4, Math.max(safe.top + ch * 1.9 + 4, safe.bottom));
-        this.selectedChip.style.transform = `translate3d(${chipX.toFixed(1)}px, ${chipY.toFixed(1)}px, 0) translate(-50%, -190%)`;
-        placed.push({ x1: chipX - cw / 2, y1: chipY - ch * 1.9, x2: chipX + cw / 2, y2: chipY - ch * 0.9 });
+        this.setTransform(
+          this.selectedChip,
+          `translate3d(${chipX.toFixed(1)}px, ${chipY.toFixed(1)}px, 0) translate(-50%, -190%)`,
+        );
+        const chipRect = this.allocRect(placed, this.placedRectPool);
+        chipRect.x1 = chipX - cw / 2;
+        chipRect.y1 = chipY - ch * 1.9;
+        chipRect.x2 = chipX + cw / 2;
+        chipRect.y2 = chipY - ch * 0.9;
       } else {
-        this.selectedChip.style.display = 'none';
+        this.setDisplay(this.selectedChip, 'none');
       }
     } else {
-      this.selectedChip.style.display = 'none';
+      this.setDisplay(this.selectedChip, 'none');
     }
 
     // Region names give way to the selected memory and the folder it is about.
-    const reserved: LabelRect[] = [...placed];
+    const reserved = this.reservedRects;
+    reserved.length = 0;
+    for (const r of placed) reserved.push(r);
     const linkedNode = this.linkedId ? this.nodes[this.nodeIndex.get(this.linkedId) ?? -1] : undefined;
     if (linkedNode && this.showLabels) {
       const p = project(linkedNode.pos);
-      if (p.visible) reserved.push({ x1: p.x - 90, y1: p.y - 40, x2: p.x + 90, y2: p.y - 10 });
+      if (p.visible) {
+        const linkedRect = this.allocRect(reserved, this.reservedRectPool);
+        linkedRect.x1 = p.x - 90;
+        linkedRect.y1 = p.y - 40;
+        linkedRect.x2 = p.x + 90;
+        linkedRect.y2 = p.y - 10;
+      }
     }
 
     // Region labels belong to the memory brain; around a focused file the few
     // linked memories are satellites, not anatomy.
-    const hasMemory =
-      this.nodes.some((node) => node.layer !== 'code' && node.layer !== 'module') &&
-      !this.nodes.some((node) => node.layer === 'code');
+    const hasMemory = this.memoryLayer;
 
     for (const region of REGIONS) {
       const el = this.regionEls.get(region);
       if (!el) continue;
       if (!hasMemory || !this.showLabels || this.hiddenRegions.has(region)) {
-        el.style.display = 'none';
+        this.setDisplay(el, 'none');
         continue;
       }
       const p = project(REGION_ANCHOR[region]);
       if (!p.visible) {
-        el.style.display = 'none';
+        this.setDisplay(el, 'none');
         continue;
       }
       const half = 18 + (this.labels?.regionNames[region].length ?? 8) * 4.2;
-      const rect = { x1: p.x - half, y1: p.y - 32, x2: p.x + half, y2: p.y - 9 };
-      if (reserved.some((r) => rect.x2 > r.x1 && rect.x1 < r.x2 && rect.y2 > r.y1 && rect.y1 < r.y2)) {
-        el.style.display = 'none';
-        continue;
+      const rectAt = (x: number, y: number) => {
+        const r = this.trialRect;
+        r.x1 = x - half;
+        r.y1 = y - 32;
+        r.x2 = x + half;
+        r.y2 = y - 9;
+        return r;
+      };
+      // Region labels obey the same lane rules as node labels: never under a
+      // panel (navigator/Inspector/header/dock) — clamp into the safe lane,
+      // hide when nothing fits.
+      const hitsPanel = (r: LabelRect) =>
+        this.avoidRects.some(
+          (a) => !(r.x2 < a.x1 || r.x1 > a.x2 || r.y2 < a.y1 || r.y1 > a.y2),
+        );
+      const bad = (r: LabelRect) =>
+        reserved.some(
+          (o) => r.x2 > o.x1 && r.x1 < o.x2 && r.y2 > o.y1 && r.y1 < o.y2,
+        ) ||
+        hitsPanel(r) ||
+        r.x1 < 4 ||
+        r.x2 > w - 4;
+      let lx = p.x;
+      let ly = p.y;
+      let rect = rectAt(lx, ly);
+      if (bad(rect)) {
+        lx = clamp(lx, safe.left + half, Math.max(safe.left + half, safe.right - half));
+        ly = clamp(ly, safe.top + 36, Math.max(safe.top + 36, safe.bottom + 14));
+        rect = rectAt(lx, ly);
+        if (bad(rect)) {
+          this.setDisplay(el, 'none');
+          continue;
+        }
       }
-      el.style.display = 'flex';
-      el.style.transform = `translate3d(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px, 0) translate(-50%, -140%)`;
-      placed.push(rect);
+      this.setDisplay(el, 'flex');
+      this.setTransform(
+        el,
+        `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0) translate(-50%, -140%)`,
+      );
+      this.pushPlacedRect(rect);
     }
 
     // 2D clickable DOM labels for code/module nodes. Priority-first placement
     // with rectangle collision culling; file labels are capped so a focused
     // folder never becomes a wall of text.
-    const candidates: Array<{
-      el: HTMLButtonElement;
-      node: GraphNode;
-      x: number;
-      y: number;
-      priority: number;
-      forced: boolean;
-    }> = [];
+    const candidates = this.overlayCandidates;
+    candidates.length = 0;
+    let candidateCount = 0;
     for (const label of this.nodeLabels) {
       const node = this.nodes[this.nodeIndex.get(label.id) ?? -1];
       if (
@@ -2106,20 +2144,38 @@ class BrainEngine {
         node.id === this.selectedId ||
         !this.labelLayer.contains(label.el)
       ) {
-        label.el.style.display = 'none';
+        this.setDisplay(label.el, 'none');
         continue;
       }
       const p = project(node.pos);
       if (!p.visible || p.x < 6 || p.x > w - 6 || p.y < 8 || p.y > h - 8) {
-        label.el.style.display = 'none';
+        this.setDisplay(label.el, 'none');
         continue;
       }
       const hovered = node.id === this.hoveredId;
       const highlighted = Boolean(this.highlightIds?.has(node.id)) || node.id === this.linkedId;
       const inLens = Boolean(this.lensIds?.has(node.id));
-      label.el.classList.toggle('is-dim', this.lensIds !== null && !inLens);
-      const priority = hovered || highlighted ? 0 : inLens ? 1 : node.layer === 'code' ? 3 : 2;
-      candidates.push({ el: label.el, node, x: p.x, y: p.y, priority, forced: hovered || highlighted });
+      const dim = this.lensIds !== null && !inLens;
+      if (label.el.classList.contains('is-dim') !== dim) {
+        label.el.classList.toggle('is-dim', dim);
+      }
+      // Label LOD: the selected node's chip (always drawn, clamped into the
+      // safe lane) leads, then search hits, hover, the hover lens, then plain
+      // importance ordering (modules before files before memories).
+      const priority = highlighted ? 0 : hovered ? 1 : inLens ? 2 : node.layer === 'module' ? 3 : node.layer === 'code' ? 4 : 5;
+      let candidate = this.overlayCandidatePool[candidateCount];
+      if (!candidate) {
+        candidate = { el: label.el, node, x: 0, y: 0, priority: 0, forced: false };
+        this.overlayCandidatePool[candidateCount] = candidate;
+      }
+      candidateCount++;
+      candidate.el = label.el;
+      candidate.node = node;
+      candidate.x = p.x;
+      candidate.y = p.y;
+      candidate.priority = priority;
+      candidate.forced = hovered || highlighted;
+      candidates.push(candidate);
     }
     candidates.sort(
       (a, b) =>
@@ -2131,24 +2187,17 @@ class BrainEngine {
       placed.some(
         (r) => !(rect.x2 + 4 < r.x1 || rect.x1 - 4 > r.x2 || rect.y2 + 4 < r.y1 || rect.y1 - 4 > r.y2),
       );
+    const hitsPanel = (r: LabelRect) =>
+      this.avoidRects.some((a) => !(r.x2 < a.x1 || r.x1 > a.x2 || r.y2 < a.y1 || r.y1 > a.y2));
     // In the 3D cloud neighbouring folders can project near each other, so try a
-    // few nearby anchor offsets. When none is free the label is hidden rather than
-    // stacked on another one; hovering the neuron or its list row brings it back.
-    const MODULE_OFFSETS: Array<[number, number]> = [
-      [0, 0],
-      [0, 50],
-      [-54, 0],
-      [54, 0],
-      [-38, 50],
-      [38, 50],
-      [0, -28],
-      [0, 78],
-    ];
+    // few nearby anchor offsets (MODULE_OFFSETS). When none is free the label is
+    // hidden rather than stacked on another one; hovering the neuron or its
+    // list row brings it back.
     let shownFileLabels = 0;
     for (const candidate of candidates) {
       const isModule = candidate.node.layer === 'module';
       if (!isModule && !candidate.forced && shownFileLabels >= MAX_FILE_LABELS) {
-        candidate.el.style.display = 'none';
+        this.setDisplay(candidate.el, 'none');
         continue;
       }
       const name = candidate.node.shortName ?? candidate.node.title;
@@ -2162,20 +2211,23 @@ class BrainEngine {
         42,
         252,
       );
-      const bh = isModule ? 26 : 22;
+      const bh = isModule ? 26 : 24;
+      // Trial rect is shared scratch: copy it into the placed list (via
+      // pushPlacedRect) before the next rectAt call overwrites it.
       const rectAt = (dx: number, dy: number) => {
         const x = candidate.x + dx;
         const y = candidate.y + dy;
-        return { x1: x - bw / 2, y1: y - 12 - bh, x2: x + bw / 2, y2: y - 12 };
+        const r = this.trialRect;
+        r.x1 = x - bw / 2;
+        r.y1 = y - 12 - bh;
+        r.x2 = x + bw / 2;
+        r.y2 = y - 12;
+        return r;
       };
       let dx = 0;
       let dy = 0;
       let rect = rectAt(0, 0);
       if (isModule) {
-        const hitsPanel = (r: LabelRect) =>
-          this.avoidRects.some(
-            (a) => !(r.x2 < a.x1 || r.x1 > a.x2 || r.y2 < a.y1 || r.y1 > a.y2),
-          );
         const fits = (r: LabelRect) =>
           r.x1 >= 4 && r.x2 <= w - 4 && r.y1 >= 4 && r.y2 <= h - 4 && !hitsPanel(r);
         const option = MODULE_OFFSETS.find(([ox, oy]) => {
@@ -2187,10 +2239,10 @@ class BrainEngine {
           dy = option[1];
           rect = rectAt(dx, dy);
         } else if (!candidate.forced) {
-          candidate.el.style.display = 'none';
+          this.setDisplay(candidate.el, 'none');
           continue;
         } else if (bw > safe.right - safe.left + 1) {
-          candidate.el.style.display = 'none';
+          this.setDisplay(candidate.el, 'none');
           continue;
         } else {
           // A forced label (hover/linked module) is clamped into the safe lane
@@ -2208,12 +2260,8 @@ class BrainEngine {
           dy = ny - candidate.y;
           rect = rectAt(dx, dy);
         }
-        placed.push(rect);
+        this.pushPlacedRect(rect);
       } else {
-        const hitsPanel = (r: LabelRect) =>
-          this.avoidRects.some(
-            (a) => !(r.x2 < a.x1 || r.x1 > a.x2 || r.y2 < a.y1 || r.y1 > a.y2),
-          );
         const bad =
           collidesWithPlaced(rect) ||
           hitsPanel(rect) ||
@@ -2224,7 +2272,7 @@ class BrainEngine {
         if (bad && !candidate.forced) {
           const half = bw / 2;
           if (bw > safe.right - safe.left + 1) {
-            candidate.el.style.display = 'none';
+            this.setDisplay(candidate.el, 'none');
             continue;
           }
           const nx = clamp(candidate.x, safe.left + half, Math.max(safe.left + half, safe.right - half));
@@ -2242,24 +2290,27 @@ class BrainEngine {
             next.y1 < 4 ||
             next.y2 > h - 4;
           if (nextBad) {
-            candidate.el.style.display = 'none';
+            this.setDisplay(candidate.el, 'none');
             continue;
           }
           dx = nx - candidate.x;
           dy = ny - candidate.y;
           rect = next;
         }
-        placed.push(rect);
+        this.pushPlacedRect(rect);
       }
-      candidate.el.style.display = 'inline-flex';
-      candidate.el.style.transform = `translate3d(${(candidate.x + dx).toFixed(1)}px, ${(candidate.y + dy).toFixed(1)}px, 0) translate(-50%, -140%)`;
+      this.setDisplay(candidate.el, 'inline-flex');
+      this.setTransform(
+        candidate.el,
+        `translate3d(${(candidate.x + dx).toFixed(1)}px, ${(candidate.y + dy).toFixed(1)}px, 0) translate(-50%, -140%)`,
+      );
       if (!isModule) shownFileLabels++;
     }
 
     // Hover tooltip
     const hoverNode = !this.dragging && !this.hoverFromUi && this.hoveredId ? this.nodes[this.nodeIndex.get(this.hoveredId) ?? -1] : undefined;
     if (hoverNode && hoverNode.id !== this.selectedId) {
-      this.tooltip.style.display = 'block';
+      this.setDisplay(this.tooltip, 'block');
       const tw = this.tooltip.offsetWidth || 220;
       const th = this.tooltip.offsetHeight || 64;
       let x = this.pointerClient.x + 18;
@@ -2268,9 +2319,9 @@ class BrainEngine {
       if (y < safe.top) y = this.pointerClient.y + 20;
       x = clamp(x, safe.left, Math.max(safe.left, safe.right - tw));
       y = clamp(y, safe.top, Math.max(safe.top, safe.bottom - th));
-      this.tooltip.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+      this.setTransform(this.tooltip, `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`);
     } else {
-      this.tooltip.style.display = 'none';
+      this.setDisplay(this.tooltip, 'none');
     }
   }
 }
@@ -2305,7 +2356,6 @@ export function BrainScene(props: BrainSceneProps) {
       engine = new BrainEngine(mount, {
         onSelect: (id) => callbacksRef.current.onSelect(id),
         onAutoRotatePause: () => callbacksRef.current.onAutoRotatePause(),
-        onError: () => setFailed(true),
       });
       engineRef.current = engine;
       if (hoverRef) hoverRef.current = (id) => engineRef.current?.setUiHover(id);
@@ -2350,12 +2400,28 @@ export function BrainScene(props: BrainSceneProps) {
   }, [autoRotate]);
 
   useEffect(() => {
+    engineRef.current?.setXray(props.xray ?? false);
+  }, [props.xray]);
+
+  useEffect(() => {
     engineRef.current?.setHighlight(highlightIds);
   }, [highlightIds]);
 
   useEffect(() => {
     engineRef.current?.setLabels(labels);
   }, [labels]);
+
+  // Inspector open/close (any panel-layout change BrainMap flags): refit the
+  // current orientation to the new lane. Declared BEFORE the focus effect so
+  // a deliberate focus zoom fired in the same commit wins the tween.
+  const firstLane = useRef(true);
+  useEffect(() => {
+    if (firstLane.current) {
+      firstLane.current = false;
+      return;
+    }
+    engineRef.current?.refitLane();
+  }, [props.laneNonce]);
 
   const firstFocus = useRef(true);
   useEffect(() => {
@@ -2375,19 +2441,28 @@ export function BrainScene(props: BrainSceneProps) {
     engineRef.current?.resetView();
   }, [resetNonce]);
 
-  // Both: frame the selected memory + linked module pair; clearing the
-  // selection restores the full brain + orbit view.
-  const framePairKey = framePair ? framePair.join('|') : null;
-  const prevFramePair = useRef<string | null>(null);
+  // Camera presets from the Views dock menu. The nonce pattern avoids
+  // re-firing when BrainMap re-renders with the same preset object.
+  const lastPresetNonce = useRef(0);
   useEffect(() => {
-    engineRef.current?.setLinked(framePair?.[1] ?? null);
-    if (framePairKey && framePair) {
-      engineRef.current?.framePair(framePair);
-    } else if (prevFramePair.current) {
-      engineRef.current?.resetView();
-    }
-    prevFramePair.current = framePairKey;
-    // framePair is represented by framePairKey; avoid re-tweening on new arrays.
+    if (!props.preset || props.preset.nonce === lastPresetNonce.current) return;
+    lastPresetNonce.current = props.preset.nonce;
+    engineRef.current?.applyPreset(props.preset.name);
+  }, [props.preset]);
+
+  const lastNudge = useRef(0);
+  useEffect(() => {
+    if (!props.nudge || props.nudge.nonce === lastNudge.current) return;
+    lastNudge.current = props.nudge.nonce;
+    engineRef.current?.nudge(props.nudge.turn, props.nudge.zoom);
+  }, [props.nudge]);
+
+  // Both: track the linked memory + module pair. The linked module keeps its
+  // label priority; the camera is owned by the lane refit (Inspector
+  // open/close) — pair framing must never pan the brain under the navigator.
+  const framePairKey = framePair ? framePair.join('|') : null;
+  useEffect(() => {
+    engineRef.current?.setLinked(framePair ? framePair[1] : null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [framePairKey]);
 

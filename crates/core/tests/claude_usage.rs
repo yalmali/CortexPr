@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use cortex_core::usage::{PriceTable, read_claude_usage};
+use cortex_core::{CorePaths, Store};
 use serde_json::{Value, json};
 
 fn reply(id: &str, model: &str, cwd: &Path, usage: Value) -> Value {
@@ -149,4 +150,46 @@ fn a_missing_transcript_folder_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let prices = PriceTable::builtin().unwrap();
     assert!(read_claude_usage(&dir.path().join("none"), None, &prices).is_err());
+}
+
+#[test]
+fn each_day_has_its_sum_and_the_month_its_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("projects/p");
+    std::fs::create_dir_all(&project).unwrap();
+    let now = cortex_core::util::now_iso();
+    let line = |id: &str, time: &str| {
+        let usage = json!({"input_tokens": 1_000_000, "output_tokens": 0});
+        let message = json!({"id": id, "model": "claude-opus-5-6", "usage": usage});
+        json!({"type": "assistant", "sessionId": "s", "cwd": "/p", "timestamp": time, "message": message})
+            .to_string()
+    };
+    // Noon is the same day in most time zones, and a whole day apart in all.
+    let lines = [
+        line("a", "2025-03-01T12:00:00.000Z"),
+        line("b", "2025-03-02T12:00:00.000Z"),
+        line("c", "2025-03-02T12:01:00.000Z"),
+        line("d", &now),
+    ];
+    std::fs::write(project.join("s.jsonl"), lines.join("\n")).unwrap();
+    let prices = PriceTable::builtin().unwrap();
+    let report = read_claude_usage(&dir.path().join("projects"), None, &prices).unwrap();
+    let counts: Vec<u64> = report.days.iter().map(|d| d.messages).collect();
+    assert_eq!(counts, [1, 2, 1]);
+    let one = report.days[2].cost_usd;
+    assert!(one > 0.0 && (report.days[1].cost_usd - 2.0 * one).abs() < 1e-9);
+
+    let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+    let state = |limit: String| {
+        store
+            .set_setting_str("usage.month_limit_usd", &limit)
+            .unwrap();
+        let month = store.month_budget(&report.days).unwrap();
+        assert!((month.spent_usd - one).abs() < 1e-9 && month.expected_usd >= one);
+        month.state()
+    };
+    assert_eq!(state("0".into()), "none");
+    assert_eq!(state("1".into()), "over");
+    assert_eq!(state(format!("{}", (one * 1.1).ceil())), "near");
+    assert_eq!(state("100000".into()), "ok");
 }

@@ -52,20 +52,27 @@ fn handler_list_manifest_capability_and_docs_are_synced() {
 
     let cap: serde_json::Value =
         serde_json::from_str(&read("crates/gui/capabilities/default.json")).unwrap();
-    let permissions: BTreeSet<String> = cap["permissions"]
-        .as_array()
-        .expect("permissions array")
+    let raw_permissions = cap["permissions"].as_array().expect("permissions array");
+    let permissions: BTreeSet<String> = raw_permissions
         .iter()
         .filter_map(|p| p.as_str())
         .filter_map(|p| p.strip_prefix("allow-"))
         .map(|p| p.replace('-', "_"))
         .collect();
+    let allow_count = raw_permissions
+        .iter()
+        .filter_map(|p| p.as_str())
+        .filter(|p| p.starts_with("allow-"))
+        .count();
+    assert_eq!(
+        allow_count,
+        permissions.len(),
+        "duplicate allow-* permission in capability"
+    );
     let expected: BTreeSet<String> = commands_txt.iter().cloned().collect();
     assert_eq!(permissions, expected, "capability allow-* list drift");
     assert!(
-        cap["permissions"]
-            .as_array()
-            .unwrap()
+        raw_permissions
             .iter()
             .any(|p| p.as_str() == Some("core:default"))
     );
@@ -143,6 +150,13 @@ fn tauri_security_config_versions_icons_and_updater_gate() {
     }
 }
 
+static EGRESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"\bfetch\s*\(|XMLHttpRequest|\bWebSocket\b|EventSource|sendBeacon|url\(\s*.?https?:|@import",
+    )
+    .unwrap()
+});
+
 #[test]
 fn zero_telemetry_and_zero_egress_static_gate() {
     // Frontend source must not contain network/telemetry primitives.
@@ -150,27 +164,18 @@ fn zero_telemetry_and_zero_egress_static_gate() {
     let mut checked = 0usize;
     fn walk(dir: &std::path::Path, checked: &mut usize) {
         for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            // A link could lead around in a circle.
+            if entry.file_type().unwrap().is_dir() {
                 walk(&path, checked);
             } else if matches!(
                 path.extension().and_then(|e| e.to_str()),
-                Some("ts" | "tsx" | "js" | "jsx")
+                Some("ts" | "tsx" | "js" | "jsx" | "css" | "html")
             ) {
                 let text = fs::read_to_string(&path).unwrap();
-                for banned in [
-                    "fetch(",
-                    "XMLHttpRequest",
-                    "new WebSocket",
-                    "EventSource",
-                    "sendBeacon",
-                ] {
-                    assert!(
-                        !text.contains(banned),
-                        "{banned} found in {}",
-                        path.display()
-                    );
-                }
+                let found = EGRESS.find(&text).map(|m| m.as_str());
+                assert_eq!(found, None, "in {}", path.display());
                 *checked += 1;
             }
         }

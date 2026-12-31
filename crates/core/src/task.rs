@@ -10,6 +10,8 @@ use std::process::Output;
 
 use serde::{Deserialize, Serialize};
 
+use rusqlite::OptionalExtension;
+
 use crate::checkpoint::{Verification, project_root};
 use crate::context::{
     ContextPackOptions, DEFAULT_CONTEXT_BUDGET, MAX_CONTEXT_BUDGET, MIN_CONTEXT_BUDGET,
@@ -19,12 +21,13 @@ use crate::hygiene::format_report_compact;
 use crate::model::RememberInput;
 use crate::redact::{redact_secrets, sanitize_untrusted, strip_control_chars};
 use crate::store::Store;
-use crate::util::{truncate_chars, truncate_words};
+use crate::util::{collapse_ws, iso_from_ms, now_ms, truncate_chars, truncate_words};
 
-const PENDING_REVIEW_LIMIT: usize = 500;
 const MAX_ERROR_CHARS: usize = 240;
 const MAX_GIT_LOG_LINES: usize = 3;
 const MAX_DISPLAY_LINES: usize = 24;
+const MAX_DONE_WHEN: usize = 8;
+const MAX_DONE_WHEN_CHARS: usize = 300;
 
 /// Input for the composite `task start` operation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -37,6 +40,9 @@ pub struct TaskStartOptions {
     pub budget_tokens: usize,
     #[serde(default)]
     pub focus_files: Vec<String>,
+    /// Up to eight short "done when" lines stored in the task memory's meta.
+    #[serde(default)]
+    pub done_when: Vec<String>,
     /// Preview keeps the pack out of analytics and savings events.
     #[serde(default)]
     pub preview: bool,
@@ -83,6 +89,15 @@ pub struct TaskFinishOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TaskAcceptanceItem {
+    pub item: String,
+    /// Id and name of a passing check since the start whose text mentions the
+    /// item. A hint for the reader, not a proof.
+    pub matching_check: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskFinishReport {
     pub text: String,
     pub verification_id: Option<String>,
@@ -94,6 +109,8 @@ pub struct TaskFinishReport {
     pub hygiene_summary: Option<String>,
     /// What changed, in words for somebody who does not read code.
     pub summary: Option<String>,
+    #[serde(default)]
+    pub acceptance: Vec<TaskAcceptanceItem>,
     pub sections_failed: Vec<String>,
 }
 
@@ -114,6 +131,125 @@ fn safe_text(raw: &str, max_chars: usize) -> String {
 
 fn safe_error(err: &CortexError) -> String {
     safe_text(&err.to_string(), MAX_ERROR_CHARS)
+}
+
+fn clean_done_when(lines: &[String]) -> Result<Vec<String>> {
+    if lines.len() > MAX_DONE_WHEN {
+        return Err(CortexError::validation(format!(
+            "at most {MAX_DONE_WHEN} done-when lines"
+        )));
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    for raw in lines {
+        let collapsed = collapse_ws(raw.trim());
+        if collapsed.is_empty() {
+            return Err(CortexError::validation("done-when line must not be empty"));
+        }
+        if collapsed.chars().count() > MAX_DONE_WHEN_CHARS {
+            return Err(CortexError::validation(format!(
+                "done-when line too long (max {MAX_DONE_WHEN_CHARS} chars)"
+            )));
+        }
+        let clean = safe_text(&collapsed, MAX_DONE_WHEN_CHARS);
+        if clean.is_empty() {
+            return Err(CortexError::validation("done-when line must not be empty"));
+        }
+        out.push(clean);
+    }
+    Ok(out)
+}
+
+/// Stored as `doneWhen` in the meta of a task memory.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DoneWhen {
+    started_at: i64,
+    items: Vec<String>,
+}
+
+const MATCH_STOP_WORDS: &[&str] = &[
+    "the",
+    "a",
+    "an",
+    "to",
+    "of",
+    "and",
+    "or",
+    "is",
+    "are",
+    "be",
+    "been",
+    "being",
+    "when",
+    "done",
+    "it",
+    "this",
+    "that",
+    "with",
+    "for",
+    "on",
+    "in",
+    "at",
+    "by",
+    "from",
+    "as",
+    "run",
+    "runs",
+    "pass",
+    "passes",
+    "passed",
+    "passing",
+    "succeed",
+    "succeeds",
+    "success",
+    "successfully",
+    "work",
+    "works",
+    "working",
+];
+
+fn match_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            current.push(ch.to_ascii_lowercase());
+        } else if !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words.retain(|w| w.chars().count() >= 2 && !MATCH_STOP_WORDS.contains(&w.as_str()));
+    words
+}
+
+fn same_word(a: &str, b: &str) -> bool {
+    a == b
+        || (a.chars().count() >= 3
+            && b.chars().count() >= 3
+            && (a.starts_with(b) || b.starts_with(a)))
+}
+
+fn check_mentions_item(item: &str, check: &str) -> bool {
+    let item_words = match_words(item);
+    if item_words.is_empty() {
+        return false;
+    }
+    let check_words = match_words(check);
+    item_words
+        .iter()
+        .all(|word| check_words.iter().any(|other| same_word(word, other)))
+}
+
+fn check_text(verification: &Verification) -> String {
+    format!(
+        "{} {} {} pass",
+        verification.name,
+        verification.command.as_deref().unwrap_or(""),
+        verification.notes.as_deref().unwrap_or("")
+    )
 }
 
 fn run_git(root: &Path, args: &[&str]) -> std::io::Result<Output> {
@@ -229,9 +365,8 @@ impl Store {
         let project = self.require_project(project_id)?;
         let root = project_root(&project)?;
         let task = opts.task.trim().to_string();
-        if task.is_empty() {
-            return Err(CortexError::invalid("task must not be empty"));
-        }
+        let done_when = clean_done_when(&opts.done_when)?;
+        let started_at = now_ms();
         let budget = if opts.budget_tokens == 0 {
             DEFAULT_CONTEXT_BUDGET
         } else {
@@ -275,6 +410,14 @@ impl Store {
             }
         }
 
+        match self.everywhere_lines() {
+            Ok(lines) => text.push_str(&lines),
+            Err(e) => {
+                push_failed(&mut sections_failed, "everywhere");
+                errors.push(("everywhere".into(), safe_error(&e)));
+            }
+        }
+
         // --- context pack ---------------------------------------------------
         let mut pack_tokens_est = 0usize;
         let mut pack_items = 0usize;
@@ -284,10 +427,16 @@ impl Store {
             record: !opts.preview,
             ..Default::default()
         };
-        match self.with_shared_memory(project_id, |id| {
-            self.build_context_pack_with(id, &task, budget, &opts.focus_files, &pack_opts)
-        }) {
-            Ok(pack) => {
+        // Without a task there is nothing to choose memories by, but the state
+        // of the project is still worth an answer.
+        let pack = (!task.is_empty()).then(|| {
+            self.with_shared_memory(project_id, |id| {
+                self.build_context_pack_with(id, &task, budget, &opts.focus_files, &pack_opts)
+            })
+        });
+        match pack.transpose() {
+            Ok(None) => {}
+            Ok(Some(pack)) => {
                 pack_tokens_est = pack.tokens_est;
                 pack_items = pack.items_count;
                 pack_omitted = pack.omitted_count;
@@ -342,16 +491,10 @@ impl Store {
 
         // --- pending review count (no payloads) -----------------------------
         let mut pending_review = 0usize;
-        let review_line = match self.with_shared_memory(project_id, |id| {
-            self.review_queue(id, Some("pending"), None, PENDING_REVIEW_LIMIT)
-        }) {
-            Ok(items) => {
-                pending_review = items.len();
-                if pending_review >= PENDING_REVIEW_LIMIT {
-                    format!("pending review: {pending_review} (capped at {PENDING_REVIEW_LIMIT})")
-                } else {
-                    format!("pending review: {pending_review}")
-                }
+        let review_line = match self.with_shared_memory(project_id, |id| self.review_counts(id)) {
+            Ok(counts) => {
+                pending_review = counts.pending.max(0) as usize;
+                format!("pending review: {pending_review}")
             }
             Err(e) => {
                 push_failed(&mut sections_failed, "review");
@@ -379,6 +522,38 @@ impl Store {
             }
         }
 
+        // --- task memory with acceptance lines ----------------------------
+        // A preview writes nothing.
+        if !task.is_empty() && !done_when.is_empty() && !opts.preview {
+            let title = safe_text(&task, 160);
+            let content = format!(
+                "{task}\n\nDone when:\n{}\n\nStarted: {}",
+                done_when
+                    .iter()
+                    .map(|line| format!("- {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                iso_from_ms(started_at)
+            );
+            let input = RememberInput {
+                kind: Some("task".into()),
+                title,
+                content,
+                status: Some("in_progress".into()),
+                meta: Some(serde_json::json!({
+                    "doneWhen": DoneWhen { started_at, items: done_when.clone() }
+                })),
+                ..Default::default()
+            };
+            match self.with_shared_memory(project_id, |id| self.remember(id, input)) {
+                Ok(_) => text.push_str(&format!("done when: {} line(s)\n", done_when.len())),
+                Err(e) => {
+                    push_failed(&mut sections_failed, "task");
+                    errors.push(("task".into(), safe_error(&e)));
+                }
+            }
+        }
+
         if let Some(line) = &code_line {
             text.push_str(line);
             text.push('\n');
@@ -397,8 +572,21 @@ impl Store {
                 text.push_str(pack.trim_end());
                 text.push('\n');
             }
+            None if task.is_empty() => {
+                text.push_str("context pack: none, because no task text was given\n");
+            }
             None => {
                 text.push_str(&format!("context pack: unavailable (budget {budget})\n"));
+            }
+        }
+        if self.setting_bool("code.enabled") && self.setting_bool(crate::dependents::SETTING) {
+            match self.dependents_note(project_id, &task) {
+                Ok(Some(note)) => text.push_str(&format!("{note}\n")),
+                Ok(None) => {}
+                Err(e) => {
+                    push_failed(&mut sections_failed, "code_index");
+                    errors.push(("code_index".into(), safe_error(&e)));
+                }
             }
         }
         if !errors.is_empty() {
@@ -407,7 +595,9 @@ impl Store {
                 text.push_str(&format!("- {section}: {message}\n"));
             }
         }
-        text.push_str("\nhint: use code action=plan, then edit and verify, then task finish.");
+        text.push_str(
+            "\nhint: end with one task action=finish: the check you ran, and items[] only for what the code does not show.",
+        );
 
         Ok(TaskStartReport {
             text,
@@ -423,6 +613,63 @@ impl Store {
             pending_review,
             sections_failed,
         })
+    }
+
+    /// The newest open task memory with "done when" lines: its id, its title
+    /// and, per line, a passing check since the start whose text mentions it.
+    fn task_acceptance(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<(String, String, Vec<TaskAcceptanceItem>)>> {
+        let found = self.with_shared_memory(project_id, |id| {
+            let mut stmt = self.conn().prepare_cached(
+                "SELECT id, title, json_extract(meta, '$.doneWhen') FROM nodes
+                 WHERE project_id = ?1 AND kind = 'task' AND valid_to IS NULL
+                   AND status IN ('open', 'in_progress', 'active')
+                   AND json_extract(meta, '$.doneWhen.startedAt') IS NOT NULL
+                 ORDER BY json_extract(meta, '$.doneWhen.startedAt') DESC, seq DESC LIMIT 1",
+            )?;
+            Ok(stmt
+                .query_row([id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .optional()?)
+        })?;
+        let Some((id, title, meta)) = found else {
+            return Ok(None);
+        };
+        let done_when: DoneWhen = serde_json::from_str(&meta)?;
+        let checks = self.list_verifications(project_id, 200)?;
+        let passing: Vec<&Verification> = checks
+            .iter()
+            .filter(|v| v.result == "pass" && v.created_at >= done_when.started_at)
+            .collect();
+        let items = done_when
+            .items
+            .into_iter()
+            .map(|item| {
+                let matching_check = passing
+                    .iter()
+                    .find(|check| check_mentions_item(&item, &check_text(check)))
+                    .map(|check| {
+                        let seen = if crate::checks::was_observed(check) {
+                            ""
+                        } else {
+                            " (reported, not seen by Cortex)"
+                        };
+                        format!("{} {}{seen}", check.id, safe_text(&check.name, 80))
+                    });
+                TaskAcceptanceItem {
+                    item,
+                    matching_check,
+                }
+            })
+            .collect();
+        Ok(Some((id, title, items)))
     }
 
     /// Run the composite task-finish loop: optional verification (with the
@@ -441,12 +688,28 @@ impl Store {
         // --- verification ---------------------------------------------------
         let mut verification_id = None;
         let mut verification_result = None;
-        let verification_section = if let Some(result) = opts.result.as_deref() {
-            let name = opts.name.as_deref().unwrap_or("");
+        let was_not_run = opts
+            .result
+            .as_deref()
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case(crate::checks::NOT_RUN));
+        let verification_section = if was_not_run {
+            format!(
+                "verification: {}",
+                self.note_not_run(project_id, opts.name.as_deref(), opts.command.as_deref())?
+            )
+        } else if let Some(result) = opts.result.as_deref() {
+            // A result without a name is not worth another round trip.
+            let given = |text: &Option<String>| {
+                let text = collapse_ws(text.as_deref()?);
+                (!text.is_empty()).then(|| truncate_chars(&text, 80))
+            };
+            let name = given(&opts.name)
+                .or_else(|| given(&opts.command))
+                .unwrap_or_else(|| "task check".into());
             match self.record_verification(
                 project_id,
                 opts.checkpoint_id.as_deref(),
-                name,
+                &name,
                 opts.command.as_deref(),
                 result,
                 opts.notes.as_deref(),
@@ -462,6 +725,9 @@ impl Store {
                         safe_text(&v.name, 100),
                         v.id
                     );
+                    if v.result == "pass" && !crate::checks::was_observed(&v) {
+                        section.push_str(&format!("\n{}", crate::checks::UNSEEN_PASS));
+                    }
                     if let Some(cp) = v
                         .checkpoint_id
                         .as_deref()
@@ -516,6 +782,16 @@ impl Store {
             let mut item = input.clone();
             item.capture = review_setting || item.capture;
             match self.with_shared_memory(project_id, |id| self.remember(id, item)) {
+                // A person refused this text before; it stays hidden.
+                Ok(outcome) if outcome.review_state == "rejected" => {
+                    remember_failed += 1;
+                    let message = format!(
+                        "item #{}: rejected in the review queue before ([{}]), so it stays hidden",
+                        idx + 1,
+                        outcome.node.id
+                    );
+                    errors.push(("remember".into(), message));
+                }
                 Ok(outcome) => {
                     remembered += 1;
                     if outcome.review_state == "pending" {
@@ -553,17 +829,9 @@ impl Store {
         let hygiene_section = if opts.skip_hygiene {
             "hygiene: skipped".to_string()
         } else {
-            match self.hygiene_scan(project_id) {
-                Ok(mut report) => {
-                    // Old findings elsewhere would come back after every task.
-                    let all = report.issues.len();
-                    if let Some(changed) = project_root(&project)
-                        .ok()
-                        .and_then(|r| crate::hooks::changed_files(&r))
-                    {
-                        report.issues.retain(|i| changed.contains(&i.path));
-                    }
-                    let older = all - report.issues.len();
+            match self.hygiene_scan_split(project_id) {
+                // Old findings elsewhere would come back after every task.
+                Ok((report, older)) => {
                     let mut summary = if report.issues.is_empty() && older > 0 {
                         String::from("nothing in the changed files\n")
                     } else {
@@ -594,7 +862,53 @@ impl Store {
                 None
             });
 
-        let nothing_to_do = opts.result.is_none() && opts.memories.is_empty() && opts.skip_hygiene;
+        // --- "done when" lines of the open task ---------------------------
+        let mut acceptance = Vec::new();
+        let mut acceptance_section = String::new();
+        match self.task_acceptance(project_id) {
+            Ok(None) => {}
+            Ok(Some((id, title, items))) => {
+                acceptance_section = format!("done when ({}):\n", safe_text(&title, 80));
+                for item in items.iter() {
+                    let text = safe_text(&item.item, MAX_DONE_WHEN_CHARS);
+                    if let Some(check) = &item.matching_check {
+                        acceptance_section.push_str(&format!("- {text}: passing check {check}\n"));
+                    }
+                }
+                // The agent wrote these lines itself: name them once, together.
+                let open: Vec<String> = items
+                    .iter()
+                    .filter(|item| item.matching_check.is_none())
+                    .map(|item| safe_text(&item.item, MAX_DONE_WHEN_CHARS))
+                    .collect();
+                if !open.is_empty() {
+                    acceptance_section
+                        .push_str(&format!("- no passing check covers: {}\n", open.join("; ")));
+                }
+                // Closed only when every line has a check; otherwise it stays
+                // open and shows up at the next finish.
+                if verification_result.as_deref() == Some("pass")
+                    && items.iter().all(|item| item.matching_check.is_some())
+                    && let Err(e) = self.with_shared_memory(project_id, |project| {
+                        self.update_node(project, &id, None, None, Some("done"), None, None)
+                    })
+                {
+                    push_failed(&mut sections_failed, "acceptance");
+                    errors.push(("acceptance".into(), safe_error(&e)));
+                }
+                acceptance = items;
+            }
+            Err(e) => {
+                push_failed(&mut sections_failed, "acceptance");
+                errors.push(("acceptance".into(), safe_error(&e)));
+            }
+        }
+
+        let nothing_to_do = opts.result.is_none()
+            && opts.memories.is_empty()
+            && opts.skip_hygiene
+            && acceptance.is_empty();
+
         let text = if nothing_to_do {
             "Cortex task finish: nothing to do (no result, no memories, hygiene skipped)."
                 .to_string()
@@ -603,6 +917,10 @@ impl Store {
             out.push_str("Cortex task finish\n");
             out.push_str(&verification_section);
             out.push('\n');
+            if !acceptance_section.is_empty() {
+                out.push_str(&acceptance_section);
+                out.push('\n');
+            }
             if opts.memories.is_empty() {
                 out.push_str("remembered: none provided\n");
             } else {
@@ -621,7 +939,7 @@ impl Store {
                     ));
                 }
                 if remember_pending > 0 {
-                    out.push_str("pending review: captures are hidden from recall until a human approves them (cortex review approve <id> --reason ... --evidence test --ref ...)\n");
+                    out.push_str("pending review: captures stay hidden from recall until the user approves them; nothing for you to do\n");
                 }
             }
             out.push_str(&hygiene_section);
@@ -656,6 +974,7 @@ impl Store {
             memory_ids,
             hygiene_summary,
             summary,
+            acceptance,
             sections_failed,
         })
     }

@@ -32,10 +32,12 @@ import {
   formatDateTime,
   formatRelative,
   normalizeError,
+  onTabListKey,
   truncate,
+  userError,
 } from '../utils';
 
-type WsTab = 'all' | 'secret' | 'junk' | 'untracked';
+type WsTab = 'all' | 'secret' | 'risk' | 'junk' | 'untracked';
 
 const SEVERITY_TONE: Record<string, string> = {
   high: 'tone-danger',
@@ -54,6 +56,12 @@ const KIND_KEY: Record<string, TKey> = {
 
 function isSecretCategory(issue: HygieneIssue): boolean {
   return issue.kind === 'secret' || issue.kind === 'sensitive_file';
+}
+
+/** A task that runs on opening the folder, a table anyone can read, or a
+ *  kind this version does not know yet: never dropped from the list. */
+function isRiskCategory(issue: HygieneIssue): boolean {
+  return !isSecretCategory(issue) && issue.kind !== 'junk' && issue.kind !== 'untracked';
 }
 
 function issueIcon(issue: HygieneIssue): React.ReactNode {
@@ -127,7 +135,6 @@ export function WorkspaceView({
       setError(null);
       setTab('all');
       setCleaned(null);
-      setCleaned(null);
       setCleanOpen(false);
       setCleaning(false);
       setCleanError(null);
@@ -149,7 +156,7 @@ export function WorkspaceView({
     return {
       scanned: report.scannedFiles,
       junk: report.junkCount,
-      secrets: report.secretCount,
+      secrets: report.issues.filter(isSecretCategory).length,
       untracked: report.untrackedCount,
     };
   }, [report]);
@@ -160,6 +167,7 @@ export function WorkspaceView({
     () => ({
       all: issues.length,
       secret: issues.filter(isSecretCategory).length,
+      risk: issues.filter(isRiskCategory).length,
       junk: issues.filter((i) => i.kind === 'junk').length,
       untracked: issues.filter((i) => i.kind === 'untracked').length,
     }),
@@ -171,6 +179,7 @@ export function WorkspaceView({
   const filtered = useMemo(() => {
     if (tab === 'all') return issues;
     if (tab === 'secret') return issues.filter(isSecretCategory);
+    if (tab === 'risk') return issues.filter(isRiskCategory);
     if (tab === 'junk') return issues.filter((i) => i.kind === 'junk');
     return issues.filter((i) => i.kind === 'untracked');
   }, [issues, tab]);
@@ -187,7 +196,7 @@ export function WorkspaceView({
       await scan();
       onRefresh();
     } catch (err) {
-      setCleanError(normalizeError(err));
+      setCleanError(userError(err, t));
     } finally {
       setCleaning(false);
     }
@@ -196,12 +205,14 @@ export function WorkspaceView({
   const tabs: Array<{ id: WsTab; label: string }> = [
     { id: 'all', label: t('workspace.tab.all') },
     { id: 'secret', label: t('workspace.tab.secret') },
+    { id: 'risk', label: t('workspace.tab.risk') },
     { id: 'junk', label: t('workspace.tab.junk') },
     { id: 'untracked', label: t('workspace.tab.untracked') },
   ];
 
-  const groups: Array<{ id: 'secret' | 'junk' | 'untracked'; title: string; items: HygieneIssue[] }> = [
+  const groups: Array<{ id: Exclude<WsTab, 'all'>; title: string; items: HygieneIssue[] }> = [
     { id: 'secret', title: t('workspace.groupSecret'), items: issues.filter(isSecretCategory) },
+    { id: 'risk', title: t('workspace.groupRisk'), items: issues.filter(isRiskCategory) },
     { id: 'junk', title: t('workspace.groupJunk'), items: issues.filter((i) => i.kind === 'junk') },
     { id: 'untracked', title: t('workspace.groupUntracked'), items: issues.filter((i) => i.kind === 'untracked') },
   ];
@@ -274,7 +285,10 @@ export function WorkspaceView({
 
       <div className="ws-notice">
         <Info size={15} aria-hidden="true" />
-        <span>{t('workspace.notice')}</span>
+        <div>
+          <span>{t('workspace.notice')}</span>
+          <p className="ws-severity-legend">{t('workspace.severityLegend')}</p>
+        </div>
       </div>
 
       {hasRoot && error && !report && (
@@ -386,13 +400,14 @@ export function WorkspaceView({
 
           <section className="glass panel-card ws-issues-card">
             <div className="truth-toolbar">
-              <div className="tabs" role="tablist" aria-label={t('workspace.title')}>
+              <div className="tabs" role="tablist" aria-label={t('workspace.title')} onKeyDown={onTabListKey}>
                 {tabs.map((item) => (
                   <button
                     key={item.id}
                     type="button"
                     role="tab"
                     aria-selected={tab === item.id}
+                    tabIndex={tab === item.id ? 0 : -1}
                     className={cx('tab', tab === item.id && 'is-active')}
                     onClick={() => setTab(item.id)}
                   >
@@ -418,15 +433,19 @@ export function WorkspaceView({
               <EmptyState
                 icon={<CheckCircle2 size={22} aria-hidden="true" />}
                 title={t('workspace.emptyFiltered')}
-              />
+              >
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setTab('all')}>
+                  {t('workspace.showAll')}
+                </button>
+              </EmptyState>
             ) : tab === 'all' ? (
               <div className="ws-groups">
                 {groups.map((group) =>
                   group.items.length === 0 ? null : (
                     <div className="ws-group" key={group.id}>
                       <h3 className="ws-group-title">
-                        <span className={`ws-group-icon tone-${group.id === 'secret' ? 'danger' : group.id === 'junk' ? 'warn' : 'info'}`}>
-                          {group.id === 'secret' ? (
+                        <span className={`ws-group-icon tone-${group.id === 'secret' || group.id === 'risk' ? 'danger' : group.id === 'junk' ? 'warn' : 'info'}`}>
+                          {group.id === 'secret' || group.id === 'risk' ? (
                             <ShieldAlert size={14} aria-hidden="true" />
                           ) : group.id === 'junk' ? (
                             <Trash2 size={14} aria-hidden="true" />

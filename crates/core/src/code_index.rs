@@ -19,13 +19,20 @@ use tree_sitter::{Node, Parser};
 use crate::checkpoint::{list_workspace_files_excluding, path_has_symlink, project_root};
 use crate::error::{CortexError, Result};
 use crate::ids::{full_hash, short_hash};
+use crate::provenance::Definition;
 use crate::redact::sanitize_untrusted;
 use crate::store::{Store, normalize_file_path};
 use crate::util::{collapse_ws, estimate_tokens, iso_from_ms, now_ms, truncate_chars};
 
+/// Definitions of one file in the answer to a question.
+pub(crate) const MAX_HITS_PER_FILE: usize = 3;
+/// Less than a word in the name (0.3), so a definition stays ahead of a mention.
+const TEXT_WORD_WEIGHT: f32 = 0.25;
 pub const CODE_MAX_FILES: usize = 5000;
 pub const CODE_MAX_BLOCK_LINES: usize = 300;
 pub const CODE_MAX_EDIT_FILES: usize = 12;
+/// References read to count them; an answer lists at most 60.
+const MAX_REFERENCES: i64 = 5000;
 pub const CODE_MAX_EDIT_CHARS: usize = 32_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,10 +42,51 @@ pub struct CodeIndexReport {
     pub unchanged_files: usize,
     pub removed_files: usize,
     pub skipped_files: usize,
+    /// The first skipped files, each with the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedFile>,
     pub symbols: usize,
     pub edges: usize,
     pub truncated: bool,
     pub duration_ms: u64,
+}
+
+/// A source file the index left out: code search cannot find what is in it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedFile {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Skipped files named in a report.
+const SKIPPED_MAX: usize = 50;
+
+impl CodeIndexReport {
+    fn skip(&mut self, path: &str, reason: impl Into<String>) {
+        self.skipped_files += 1;
+        if self.skipped.len() < SKIPPED_MAX {
+            self.skipped.push(SkippedFile {
+                path: path.to_string(),
+                reason: reason.into(),
+            });
+        }
+    }
+
+    /// `path (reason)` of the first skipped files; empty when there are none.
+    pub fn skipped_line(&self) -> String {
+        const SHOWN: usize = 5;
+        let mut names: Vec<String> = self
+            .skipped
+            .iter()
+            .take(SHOWN)
+            .map(|s| format!("{} ({})", sanitize_untrusted(&s.path).0, s.reason))
+            .collect();
+        if self.skipped_files > names.len() && !names.is_empty() {
+            names.push(format!("+{} more", self.skipped_files - names.len()));
+        }
+        names.join(", ")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +126,10 @@ pub struct CodeHit {
     /// The file changed after it was indexed, so the lines may have moved.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changed: bool,
+    /// The comment that matched, when neither name, file nor signature shows
+    /// why this is an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +146,10 @@ pub struct CodeBlock {
     pub body: String,
     pub file_sha: String,
     pub file_tokens: usize,
+    /// Last line of the file when nobody asked for a range and the block ends
+    /// before it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continues_to: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -236,13 +292,13 @@ struct PlanCaller {
 }
 
 #[derive(Debug, Clone)]
-struct PlanTestCandidate {
-    id: String,
-    file_path: String,
-    name: String,
-    kind: String,
-    start_line: u32,
-    direct: bool,
+pub(crate) struct PlanTestCandidate {
+    pub(crate) id: String,
+    pub(crate) file_path: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) start_line: u32,
+    pub(crate) direct: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -379,6 +435,7 @@ fn ext_lang(path: &Path) -> Option<&'static str> {
         "tsx" => Some("tsx"),
         "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
         "py" | "pyi" => Some("python"),
+        "go" => Some("go"),
         _ => None,
     }
 }
@@ -391,6 +448,7 @@ fn parser_for(lang: &str) -> Option<Parser> {
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "javascript" => tree_sitter_javascript::LANGUAGE.into(),
         "python" => tree_sitter_python::LANGUAGE.into(),
+        "go" => tree_sitter_go::LANGUAGE.into(),
         _ => return None,
     };
     p.set_language(&language).ok()?;
@@ -432,8 +490,73 @@ fn definition_kind(lang: &str, kind: &str, in_container: bool) -> Option<&'stati
             "class_definition" => Some("class"),
             _ => None,
         },
+        // Methods and types: see `visit_go`.
+        "go" => match kind {
+            "function_declaration" => Some("function"),
+            "method_elem" => Some("method"),
+            "const_spec" => Some("constant"),
+            "var_spec" => Some("variable"),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+/// Go says to which type a method belongs in the method itself, and what kind
+/// of type it is one level below the name. Tells whether that was done here.
+fn visit_go(
+    node: Node<'_>,
+    src: &[u8],
+    project_id: &str,
+    rel_path: &str,
+    out: &mut Vec<ExtractedSymbol>,
+) -> bool {
+    match node.kind() {
+        "method_declaration" => {
+            let receiver = node.child_by_field_name("receiver");
+            // `(s *Server)`, `(Server)`, `(l *List[T])`
+            let owner = receiver.map(|r| node_text(r, src)).unwrap_or_default();
+            let owner = owner.trim_matches(['(', ')']).split('[').next();
+            let owner = owner.and_then(|o| o.split([' ', '*']).rfind(|part| !part.is_empty()));
+            if let Some(name) = get_name(node, src) {
+                push_fields(node, &name, "method", src, owner, project_id, rel_path, out);
+            }
+        }
+        "type_declaration" => {
+            let mut cursor = node.walk();
+            let specs: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+            let is_single = specs.iter().filter(|s| s.kind() != "comment").count() == 1;
+            for spec in specs {
+                let Some(name) = get_name(spec, src) else {
+                    continue;
+                };
+                let body = spec.child_by_field_name("type");
+                let kind = match body.map(|b| b.kind()) {
+                    Some("struct_type") => "struct",
+                    Some("interface_type") => "interface",
+                    _ => "type",
+                };
+                // Its comment stands above the word `type`.
+                let whole = if is_single { node } else { spec };
+                push_fields(whole, &name, kind, src, None, project_id, rel_path, out);
+                if let Some(body) = body.filter(|_| kind == "interface") {
+                    let mut cursor = body.walk();
+                    for method in body.named_children(&mut cursor) {
+                        if method.kind() == "method_elem"
+                            && let Some(called) = get_name(method, src)
+                        {
+                            let owner = Some(name.as_str());
+                            push_fields(
+                                method, &called, "method", src, owner, project_id, rel_path, out,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn is_container(lang: &str, kind: &str) -> bool {
@@ -518,6 +641,11 @@ fn qualified(parent: Option<&str>, name: &str) -> String {
     }
 }
 
+/// Nesting below this is not searched for definitions. The walk is recursive,
+/// so without a limit one hostile file overflows the stack.
+const MAX_SYNTAX_DEPTH: usize = 400;
+
+#[allow(clippy::too_many_arguments)]
 fn visit_node(
     node: Node<'_>,
     src: &[u8],
@@ -525,15 +653,19 @@ fn visit_node(
     parent: Option<&str>,
     project_id: &str,
     rel_path: &str,
+    depth: usize,
     out: &mut Vec<ExtractedSymbol>,
 ) {
+    if depth > MAX_SYNTAX_DEPTH {
+        return;
+    }
     let kind = node.kind();
 
     // Transparent wrappers: export / decorators.
     if kind == "export_statement" {
         let mut c = node.walk();
         for ch in node.named_children(&mut c) {
-            visit_node(ch, src, lang, parent, project_id, rel_path, out);
+            visit_node(ch, src, lang, parent, project_id, rel_path, depth + 1, out);
         }
         return;
     }
@@ -543,9 +675,29 @@ fn visit_node(
         for ch in node.named_children(&mut c) {
             if definition_kind(lang, ch.kind(), parent.is_some()).is_some() {
                 push_symbol(node, ch, src, lang, parent, project_id, rel_path, out);
+                if is_container(lang, ch.kind()) {
+                    let name = get_name(ch, src).unwrap_or_default();
+                    let mut inner = ch.walk();
+                    for member in ch.named_children(&mut inner) {
+                        visit_node(
+                            member,
+                            src,
+                            lang,
+                            Some(&name),
+                            project_id,
+                            rel_path,
+                            depth + 1,
+                            out,
+                        );
+                    }
+                }
                 break;
             }
         }
+        return;
+    }
+
+    if lang == "go" && visit_go(node, src, project_id, rel_path, out) {
         return;
     }
 
@@ -554,7 +706,16 @@ fn visit_node(
         let ty = impl_type_name(node, src);
         let mut c = node.walk();
         for ch in node.named_children(&mut c) {
-            visit_node(ch, src, lang, ty.as_deref(), project_id, rel_path, out);
+            visit_node(
+                ch,
+                src,
+                lang,
+                ty.as_deref(),
+                project_id,
+                rel_path,
+                depth + 1,
+                out,
+            );
         }
         return;
     }
@@ -621,6 +782,7 @@ fn visit_node(
                     Some(&out.last().map(|s| s.name.clone()).unwrap_or_default()),
                     project_id,
                     rel_path,
+                    depth + 1,
                     out,
                 );
             }
@@ -631,7 +793,7 @@ fn visit_node(
     // Default: descend into named children.
     let mut c = node.walk();
     for ch in node.named_children(&mut c) {
-        visit_node(ch, src, lang, parent, project_id, rel_path, out);
+        visit_node(ch, src, lang, parent, project_id, rel_path, depth + 1, out);
     }
 }
 
@@ -673,6 +835,34 @@ fn push_symbol_from_node(
     push_fields(
         node, &name, def_kind, src, parent, project_id, rel_path, out,
     );
+}
+
+/// The comment part of an indexed text, which ends where the definition starts.
+fn comment_before<'a>(text: &'a str, signature: &str) -> Option<&'a str> {
+    let head: String = signature.chars().take(24).collect();
+    let end = text.find(head.trim_end())?;
+    Some(text[..end].trim()).filter(|comment| !comment.is_empty())
+}
+
+fn shown_comment(comment: &str) -> String {
+    let clean = crate::redact::sanitize_line(comment).0;
+    crate::util::truncate_words(&clean, 100)
+}
+
+/// The comment or docstring at the top of a file.
+fn file_doc(root: Node<'_>, src: &[u8]) -> String {
+    let mut lines = Vec::new();
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor) {
+        let text = node_text(node, src);
+        let docstring = node.kind() == "expression_statement" && text.starts_with(['"', '\'']);
+        if !node.kind().contains("comment") && !docstring {
+            break;
+        }
+        lines.push(text);
+    }
+    let text = lines.join(" ").replace(['/', '*', '!', '#', '"'], " ");
+    truncate_chars(&collapse_ws(&text), 400)
 }
 
 /// First words of the comment right above a definition: often the only place
@@ -733,7 +923,12 @@ fn push_fields(
         ),
         snippet_hash: full_hash(body_text.as_bytes()),
         tokens: estimate_tokens(body_text) as i64,
-        calls: extract_calls(body_text, name),
+        // A class does not call what its methods call, and `def run(` is no call.
+        calls: if matches!(def_kind, "class" | "trait" | "interface" | "module") {
+            Vec::new()
+        } else {
+            extract_calls(body_text, name)
+        },
     });
 }
 
@@ -758,7 +953,7 @@ fn symbol_id(
 
 fn calls_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").expect("valid regex"))
+    RE.get_or_init(|| Regex::new(r"\b([\p{L}_][\p{L}\p{N}_]*)\s*\(").expect("valid regex"))
 }
 
 fn extract_calls(text: &str, own_name: &str) -> Vec<String> {
@@ -803,6 +998,14 @@ fn extract_imports(lang: &str, text: &str) -> Vec<String> {
         "rust" => {
             for line in text.lines() {
                 let t = line.trim();
+                // `pub use x;` and `pub(crate) use x;` bring the file in as well.
+                let t = match t.strip_prefix("pub") {
+                    Some(rest) if rest.starts_with('(') => {
+                        rest.split_once(')').map_or(t, |(_, r)| r.trim_start())
+                    }
+                    Some(rest) => rest.trim_start(),
+                    None => t,
+                };
                 if let Some(rest) = t.strip_prefix("use ") {
                     let rest = rest.trim_end_matches(';');
                     // use a::b::{c, d}; -> keep a::b; also capture braced names crudely.
@@ -821,17 +1024,47 @@ fn extract_imports(lang: &str, text: &str) -> Vec<String> {
             }
         }
         "python" => {
+            let mut names = Vec::new();
             for line in text.lines() {
-                let t = line.trim();
+                let t = line.split('#').next().unwrap_or_default().trim();
                 if let Some(rest) = t.strip_prefix("from ") {
-                    if let Some((m, _)) = rest.split_once(" import ") {
+                    if let Some((m, imported)) = rest.split_once(" import ") {
                         add(m);
+                        let dot = if m.trim().ends_with('.') { "" } else { "." };
+                        for part in imported.split(['(', ',', ')']) {
+                            let name = part.trim().split(" as ").next().unwrap_or("");
+                            if !name.is_empty() && name != "*" {
+                                names.push(format!("{}{dot}{name}", m.trim()));
+                            }
+                        }
                     }
                 } else if let Some(rest) = t.strip_prefix("import ") {
                     for part in rest.split(',') {
                         add(part.split(" as ").next().unwrap_or(part));
                     }
                 }
+            }
+            // A name can be a module of its own. Last, so that the limit cuts
+            // these and not the modules.
+            names.iter().for_each(|n| add(n));
+        }
+        "go" => {
+            let mut in_list = false;
+            for line in text.lines() {
+                let t = line.trim();
+                let rest = match t.strip_prefix("import") {
+                    Some(rest) if !in_list && rest.starts_with([' ', '(', '"']) => rest.trim(),
+                    _ if in_list => t,
+                    // Imports stand before everything else.
+                    _ if t.starts_with("func ") => break,
+                    _ => continue,
+                };
+                in_list |= rest.starts_with('(');
+                // `name "path" // why`
+                if let Some(path) = rest.split('"').nth(1) {
+                    add(path);
+                }
+                in_list &= !rest.starts_with(')');
             }
         }
         "typescript" | "tsx" | "javascript" => {
@@ -853,7 +1086,15 @@ fn extract_imports(lang: &str, text: &str) -> Vec<String> {
 /// Files modified this recently are re-hashed even when size and mtime match.
 const RECENT_MTIME_MS: i64 = 3_000;
 
-fn file_mtime_ms(meta: &fs::Metadata) -> i64 {
+/// Whether an unchanged size and time prove an unchanged file.
+pub(crate) fn stamp_is_reliable(mtime: i64) -> bool {
+    // A time in the future says nothing about how old the edit is, and would
+    // be re-hashed for ever.
+    let recent = (0..RECENT_MTIME_MS).contains(&crate::util::now_ms().saturating_sub(mtime));
+    !cfg!(windows) && !recent
+}
+
+pub(crate) fn file_mtime_ms(meta: &fs::Metadata) -> i64 {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -876,10 +1117,22 @@ impl Store {
         let max_bytes = (self.setting_int("code.max_file_kb").clamp(16, 2048) as u64) * 1024;
         let all_files =
             list_workspace_files_excluding(&root, std::slice::from_ref(&self.paths.root));
+        // The walk leaves the data directory out unless the project is inside it.
+        let in_data_root = crate::workspace::resolve_with_missing(&root)
+            .starts_with(crate::workspace::resolve_with_missing(&self.paths.root));
 
         let mut current: Vec<(String, &'static str, PathBuf, u64, i64, u64)> = Vec::new();
-        let mut skipped_files = 0usize;
-        let mut truncated = false;
+        let mut report = CodeIndexReport {
+            indexed_files: 0,
+            unchanged_files: 0,
+            removed_files: 0,
+            skipped_files: 0,
+            skipped: Vec::new(),
+            symbols: 0,
+            edges: 0,
+            truncated: false,
+            duration_ms: 0,
+        };
         for path in all_files {
             let Some(lang) = ext_lang(&path) else {
                 continue;
@@ -888,23 +1141,43 @@ impl Store {
                 continue;
             };
             let rel_slash = crate::util::path_to_slash(rel);
-            if rel_slash.is_empty() || rel_slash.contains("..") {
-                skipped_files += 1;
+            if rel_slash.is_empty() || rel_slash.split('/').any(|part| part == "..") {
+                report.skip(&rel_slash, "path contains '..'");
+                continue;
+            }
+            // Answers print one path per line; a line break could forge another.
+            if rel_slash.chars().any(char::is_control) {
+                report.skip(
+                    &crate::redact::strip_control_chars(&rel_slash),
+                    "control character in the name",
+                );
+                continue;
+            }
+            if in_data_root && refuse_data_root(&root, &rel_slash, &self.paths.root).is_err() {
+                report.skip(&rel_slash, "inside the Cortex data directory");
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else {
-                skipped_files += 1;
+                report.skip(&rel_slash, "cannot be read");
                 continue;
             };
             if !meta.is_file() || meta.file_type().is_symlink() {
                 continue;
             }
-            if meta.len() > max_bytes || meta.len() == 0 {
-                skipped_files += 1;
+            if meta.len() > max_bytes {
+                let limit = max_bytes / 1024;
+                report.skip(
+                    &rel_slash,
+                    format!("larger than {limit} KB, see code.max_file_kb"),
+                );
+                continue;
+            }
+            if meta.len() == 0 {
+                report.skip(&rel_slash, "empty");
                 continue;
             }
             if current.len() >= CODE_MAX_FILES {
-                truncated = true;
+                report.truncated = true;
                 break;
             }
             let mtime = file_mtime_ms(&meta);
@@ -947,7 +1220,6 @@ impl Store {
 
         let mut indexed_files = 0usize;
         let mut unchanged_files = 0usize;
-        let mut total_symbols = 0usize;
         for (rel, lang, full_path, size, mtime, _) in current {
             let mut skip_unchanged = false;
             if let Some(prev) = existing.get(&rel)
@@ -957,8 +1229,7 @@ impl Store {
                 // Timestamp ticks can coalesce rapid same-size writes (ms
                 // resolution here, coarser on Windows/FAT); for recently
                 // modified files verify the content hash before skipping.
-                let recent = crate::util::now_ms().saturating_sub(mtime) < RECENT_MTIME_MS;
-                if !cfg!(windows) && !recent {
+                if stamp_is_reliable(mtime) {
                     skip_unchanged = true;
                 } else {
                     skip_unchanged = fs::read(&full_path).is_ok_and(|bytes| {
@@ -973,14 +1244,16 @@ impl Store {
             let bytes = match fs::read(&full_path) {
                 Ok(b) => b,
                 Err(_) => {
-                    skipped_files += 1;
+                    report.skip(&rel, "cannot be read");
+                    removed_files += self.forget_code_file(project_id, &rel, &existing)?;
                     continue;
                 }
             };
             let text = match String::from_utf8(bytes) {
                 Ok(t) => t,
                 Err(_) => {
-                    skipped_files += 1;
+                    report.skip(&rel, "not UTF-8 text");
+                    removed_files += self.forget_code_file(project_id, &rel, &existing)?;
                     continue;
                 }
             };
@@ -989,8 +1262,7 @@ impl Store {
             let imports = extract_imports(lang, &text);
             let file_tokens = estimate_tokens(&text) as i64;
             let lines = text.lines().count() as i64;
-            let symbol_count = symbols.len();
-            let edges = self.replace_code_file(
+            self.replace_code_file(
                 project_id,
                 &rel,
                 lang,
@@ -1002,9 +1274,7 @@ impl Store {
                 &symbols,
                 &imports,
             )?;
-            let _ = edges;
             indexed_files += 1;
-            total_symbols += symbol_count;
         }
         // Resolve lexical call/import edges to symbol ids only when the
         // workspace changed; skip the whole rewrite on unchanged refreshes
@@ -1027,24 +1297,35 @@ impl Store {
             params![project_id],
             |r| r.get(0),
         )?;
-        let _ = total_symbols;
+        let symbols: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM code_symbols WHERE project_id = ?1",
+            params![project_id],
+            |r| r.get(0),
+        )?;
         Ok(CodeIndexReport {
             indexed_files,
             unchanged_files,
             removed_files,
-            skipped_files,
-            symbols: {
-                let n: i64 = self.conn.query_row(
-                    "SELECT COUNT(*) FROM code_symbols WHERE project_id = ?1",
-                    params![project_id],
-                    |r| r.get(0),
-                )?;
-                n as usize
-            },
+            symbols: symbols as usize,
             edges: edges_count as usize,
-            truncated,
             duration_ms: started.elapsed().as_millis() as u64,
+            ..report
         })
+    }
+
+    /// Symbols of a file that can no longer be read would be answers about
+    /// text that is gone.
+    fn forget_code_file(
+        &self,
+        project_id: &str,
+        rel_path: &str,
+        existing: &HashMap<String, IndexedFileStat>,
+    ) -> Result<usize> {
+        if !existing.contains_key(rel_path) {
+            return Ok(0);
+        }
+        self.delete_code_file(project_id, rel_path)?;
+        Ok(1)
     }
 
     fn delete_code_file(&self, project_id: &str, rel_path: &str) -> Result<()> {
@@ -1129,7 +1410,16 @@ impl Store {
                 // Use the code_symbols rowid as the FTS rowid so per-file
                 // deletes can target it directly instead of scanning FTS.
                 let rid = tx.last_insert_rowid();
-                fts_stmt.execute(params![rid, s.id, s.name, s.signature, s.preview, rel_path])?;
+                // The tokenizer keeps `ı`, while a query is folded to `i`.
+                let fold = |text: &str| text.replace('ı', "i");
+                fts_stmt.execute(params![
+                    rid,
+                    s.id,
+                    fold(&s.name),
+                    fold(&s.signature),
+                    fold(&s.preview),
+                    rel_path
+                ])?;
             }
         }
         {
@@ -1269,9 +1559,9 @@ impl Store {
         let named = crate::code_names::identifiers(q);
         let wants_tests = q.to_lowercase().contains("test");
         let mut raw_hits: Vec<(CodeSymbol, f32, String, i64)> = Vec::new();
+        let mut comments: HashMap<String, String> = HashMap::new();
         let kind_filter = kind.map(str::trim).filter(|s| !s.is_empty());
-        let path_norm =
-            path_prefix.map(|p| p.trim().trim_start_matches("./").trim_end_matches('/'));
+        let path_norm = path_prefix.map(index_path);
 
         if !tokens.is_empty() {
             // A question is matched by its words, stems and translations; words
@@ -1289,7 +1579,7 @@ impl Store {
             }
             .join(" OR ");
             let sql = "SELECT s.id, s.file_path, s.name, s.kind, s.parent, s.start_line, s.end_line, s.signature, s.tokens, s.snippet_hash,
-                              f.sha, f.tokens, bm25(code_fts)
+                              f.sha, f.tokens, substr(s.preview, 1, 900)
                        FROM code_fts JOIN code_symbols s ON s.rowid = code_fts.rowid
                        JOIN code_files f ON f.project_id = s.project_id AND f.path = s.file_path
                        WHERE code_fts MATCH ?1 AND s.project_id = ?2
@@ -1315,13 +1605,13 @@ impl Store {
                         },
                         r.get::<_, String>(10)?,
                         r.get::<_, i64>(11)?,
-                        r.get::<_, f64>(12)?,
+                        r.get::<_, String>(12)?,
                     ))
                 },
             )?;
             let q_low = q.to_lowercase();
             for (idx, row) in rows.enumerate() {
-                let (sym, sha, ftok, _rank) = row?;
+                let (sym, sha, ftok, text) = row?;
                 let mut score = 1.0 - (idx as f32 / 80.0) * 0.45;
                 let name_l = sym.name.to_lowercase();
                 if name_l == q_low {
@@ -1337,13 +1627,39 @@ impl Store {
                     // The name says what a symbol is for; a long body or a test
                     // that mentions the words does not.
                     let parts = crate::code_names::segments(&sym.name);
-                    let found = words.used_in(&parts).len().min(4) as f32;
+                    let in_name = words.used_in(&parts);
+                    let found = in_name.len().min(4) as f32;
+                    // Its comment and first lines, for words the name lacks.
+                    let in_text = words.used_in(&crate::code_names::segments(&text));
+                    score += TEXT_WORD_WEIGHT * in_text.difference(&in_name).count() as f32;
                     score += 0.3 * found + 0.2 * found / parts.len().max(1) as f32;
                     let in_tests = sym.parent.as_deref() == Some("tests")
                         || sym.file_path.contains("benches/")
                         || is_test_path(&sym.file_path);
                     if !wants_tests && in_tests {
                         score -= 0.5;
+                    }
+                    // A file named after the subject is where it lives.
+                    let stem = Path::new(&sym.file_path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default();
+                    let in_path = words.used_in(&crate::code_names::segments(stem)).len();
+                    score += 0.3 * in_path.min(2) as f32;
+                    // `mod x;` only points at the file that holds the answer.
+                    if sym.kind == "module" && sym.start_line == sym.end_line {
+                        score -= 0.6;
+                    }
+                    let in_signature = words.used_in(&crate::code_names::segments(&sym.signature));
+                    if in_name.is_empty()
+                        && in_path == 0
+                        && in_signature.is_empty()
+                        && let Some(comment) = comment_before(&text, &sym.signature)
+                        && !words
+                            .used_in(&crate::code_names::segments(comment))
+                            .is_empty()
+                    {
+                        comments.insert(sym.id.clone(), shown_comment(comment));
                     }
                 }
                 raw_hits.push((sym, score, sha, ftok));
@@ -1356,39 +1672,32 @@ impl Store {
                               f.sha, f.tokens
                        FROM code_symbols s JOIN code_files f ON f.project_id = s.project_id AND f.path = s.file_path
                        WHERE s.project_id = ?1 AND (s.name LIKE ?2 ESCAPE '\\' OR s.signature LIKE ?2 ESCAPE '\\' OR s.file_path LIKE ?2 ESCAPE '\\')
+                         AND (?4 IS NULL OR s.kind = ?4)
+                         AND (?5 IS NULL OR s.file_path = ?5 OR substr(s.file_path, 1, length(?5) + 1) = ?5 || '/')
                        ORDER BY CASE WHEN lower(s.name) = lower(?3) THEN 0 ELSE 1 END, s.name LIMIT 60";
             let mut stmt = self.conn.prepare(sql)?;
-            let rows = stmt.query_map(params![project_id, like, q], |r| {
-                Ok((
-                    CodeSymbol {
-                        id: r.get(0)?,
-                        file_path: r.get(1)?,
-                        name: r.get(2)?,
-                        kind: r.get(3)?,
-                        parent: r.get(4)?,
-                        start_line: r.get::<_, i64>(5)? as u32,
-                        end_line: r.get::<_, i64>(6)? as u32,
-                        signature: r.get(7)?,
-                        tokens: r.get(8)?,
-                        snippet_hash: r.get(9)?,
-                    },
-                    r.get::<_, String>(10)?,
-                    r.get::<_, i64>(11)?,
-                ))
-            })?;
+            let rows =
+                stmt.query_map(params![project_id, like, q, kind_filter, path_norm], |r| {
+                    Ok((
+                        CodeSymbol {
+                            id: r.get(0)?,
+                            file_path: r.get(1)?,
+                            name: r.get(2)?,
+                            kind: r.get(3)?,
+                            parent: r.get(4)?,
+                            start_line: r.get::<_, i64>(5)? as u32,
+                            end_line: r.get::<_, i64>(6)? as u32,
+                            signature: r.get(7)?,
+                            tokens: r.get(8)?,
+                            snippet_hash: r.get(9)?,
+                        },
+                        r.get::<_, String>(10)?,
+                        r.get::<_, i64>(11)?,
+                    ))
+                })?;
             let q_low = q.to_lowercase();
             for row in rows {
                 let (sym, sha, ftok) = row?;
-                if let Some(k) = kind_filter
-                    && sym.kind != k
-                {
-                    continue;
-                }
-                if let Some(pp) = path_norm
-                    && !(sym.file_path == pp || sym.file_path.starts_with(&format!("{pp}/")))
-                {
-                    continue;
-                }
                 let name_l = sym.name.to_lowercase();
                 let score = if name_l == q_low {
                     1.4
@@ -1408,6 +1717,7 @@ impl Store {
         });
         let mut seen = HashSet::new();
         let mut same_name: HashMap<String, usize> = HashMap::new();
+        let mut same_file: HashMap<String, usize> = HashMap::new();
         let mut out = Vec::new();
         for (sym, score, sha, ftok) in raw_hits {
             // Eight `error` functions answer a question no better than two.
@@ -1416,13 +1726,21 @@ impl Store {
             if words.is_some() && *count > 2 {
                 continue;
             }
+            // One file must not fill the answer; its outline shows the rest.
+            let in_file = same_file.entry(sym.file_path.clone()).or_default();
+            if words.is_some() && path_norm.is_none() && *in_file >= MAX_HITS_PER_FILE {
+                continue;
+            }
+            *in_file += 1;
             if seen.insert(sym.id.clone()) {
+                let sym_id = sym.id.clone();
                 out.push(CodeHit {
                     symbol: sym,
                     score,
                     file_sha: sha,
                     file_tokens: ftok,
                     changed: false,
+                    why: comments.remove(&sym_id),
                 });
             }
             if out.len() >= limit {
@@ -1446,7 +1764,7 @@ impl Store {
     }
 
     /// Mark hits whose file on disk is not the indexed one. One look per file.
-    fn mark_changed_files(&self, project_id: &str, hits: &mut [CodeHit]) -> Result<()> {
+    pub(crate) fn mark_changed_files(&self, project_id: &str, hits: &mut [CodeHit]) -> Result<()> {
         let project = self.require_project(project_id)?;
         let Some(root) = project.root_path.as_deref() else {
             return Ok(());
@@ -1588,6 +1906,7 @@ impl Store {
                     signature: s.signature,
                     file_sha: current_sha,
                     file_tokens: file_tokens.max(0) as usize,
+                    continues_to: None,
                 });
             }
             return Err(CortexError::validation(format!(
@@ -1607,6 +1926,7 @@ impl Store {
             body,
             file_sha: current_sha,
             file_tokens: file_tokens.max(0) as usize,
+            continues_to: None,
         })
     }
 
@@ -1627,7 +1947,17 @@ impl Store {
         if total == 0 {
             return Err(CortexError::validation("file is empty"));
         }
-        let (start, end) = match (start_line, end_line) {
+        // One end is enough: the other is the block limit, or the file's edge.
+        let default_lines = 120;
+        let range = match (start_line, end_line) {
+            (Some(s), None) => (
+                Some(s),
+                Some(s.saturating_add(default_lines - 1).min(total.max(s))),
+            ),
+            (None, Some(e)) => (Some(e.saturating_sub(default_lines - 1).max(1)), Some(e)),
+            both => both,
+        };
+        let (start, end) = match range {
             (Some(s), Some(e)) => {
                 if s == 0 || e < s || e.saturating_sub(s) >= CODE_MAX_BLOCK_LINES as u32 {
                     return Err(CortexError::validation(format!(
@@ -1635,19 +1965,14 @@ impl Store {
                         CODE_MAX_BLOCK_LINES
                     )));
                 }
-                if e > total {
+                if s > total {
                     return Err(CortexError::validation(format!(
-                        "range {s}-{e} exceeds file length {total}"
+                        "line {s} is after the end of the file ({total} lines)"
                     )));
                 }
-                (s, e)
+                (s, e.min(total))
             }
-            (None, None) => (1, total.min(120)),
-            _ => {
-                return Err(CortexError::validation(
-                    "provide both start_line and end_line",
-                ));
-            }
+            _ => (1, total.min(default_lines)),
         };
         let body = slice_lines(&text, start, end)?;
         let sha = full_hash(text.as_bytes());
@@ -1673,6 +1998,7 @@ impl Store {
             body,
             file_sha: sha,
             file_tokens: tokens.max(0) as usize,
+            continues_to: (end_line.is_none() && end < total).then_some(total),
         })
     }
 
@@ -1685,7 +2011,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<CodeHit>> {
         self.require_project(project_id)?;
-        let file = file.trim().trim_start_matches("./");
+        let file = index_path(file);
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.file_path, s.name, s.kind, s.parent, s.start_line, s.end_line, s.signature, s.tokens, s.snippet_hash,
                     f.sha, f.tokens
@@ -1709,6 +2035,7 @@ impl Store {
                 },
                 score: 1.0,
                 changed: false,
+                why: None,
                 file_sha: r.get(10)?,
                 file_tokens: r.get(11)?,
             })
@@ -1729,10 +2056,9 @@ impl Store {
     ) -> Result<String> {
         self.require_project(project_id)?;
         let limit = limit.clamp(1, 200);
-        let pp = path_prefix.map(|p| p.trim().trim_start_matches("./").trim_end_matches('/'));
         let mut out = String::new();
-        if let Some(prefix) = pp {
-            let like = format!("{}/%", escape_like(prefix));
+        if let Some(prefix) = path_prefix.map(index_path) {
+            let like = format!("{}/%", escape_like(&prefix));
             let total: i64 = self.conn.query_row(
                 "SELECT COUNT(*) FROM code_symbols
                  WHERE project_id = ?1 AND (file_path = ?2 OR file_path LIKE ?3 ESCAPE '\\')",
@@ -1799,10 +2125,23 @@ impl Store {
                     r.get::<_, i64>(4)?,
                 ))
             })?;
+            let mut shown = 0;
             for row in rows {
                 let (path, lang, lines, tokens, syms) = row?;
+                shown += 1;
                 out.push_str(&format!(
                     "{path} [{lang}] {lines} lines ~{tokens} tok · {syms} symbols\n"
+                ));
+            }
+            let total: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM code_files WHERE project_id = ?1",
+                params![project_id],
+                |r| r.get(0),
+            )?;
+            if total > shown {
+                out.push_str(&format!(
+                    "… {} more file(s); raise limit (max 200) or give a path\n",
+                    total - shown
                 ));
             }
             if out.is_empty() {
@@ -1840,12 +2179,7 @@ impl Store {
              ORDER BY e.relation, e.file_path LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            params![
-                project_id,
-                target_id,
-                target_name,
-                limit.clamp(1, 60) as i64
-            ],
+            params![project_id, target_id, target_name, MAX_REFERENCES,],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1863,10 +2197,16 @@ impl Store {
             "evidence: {}\n",
             self.name_evidence(project_id, &target_name)?
         ));
-        let mut count = 0;
+        let mut listed: HashSet<String> = HashSet::new();
+        let limit = limit.clamp(1, 60);
+        let mut found = 0;
         for row in rows {
             let (relation, file, from_sym, kind, name, line, sha) = row?;
-            count += 1;
+            found += 1;
+            listed.insert(from_sym.clone());
+            if found > limit {
+                continue;
+            }
             match (kind, name, line) {
                 (Some(k), Some(n), Some(l)) => {
                     out.push_str(&format!(
@@ -1883,8 +2223,36 @@ impl Store {
                 }
             }
         }
-        if count == 0 {
-            out.push_str("no callers/importers found in the lexical graph");
+        let uses: Vec<_> = self
+            .name_uses(project_id, &[&target_name])?
+            .into_iter()
+            .flatten()
+            .filter(|u| u.from.as_ref().is_none_or(|f| !listed.contains(&f.id)))
+            .collect();
+        let room = limit.saturating_sub(found);
+        for u in uses.iter().take(room) {
+            let by = match &u.from {
+                Some(f) => format!("by {} {} [{}] ", f.kind, f.name, f.id),
+                None => String::new(),
+            };
+            let (text, _) = sanitize_untrusted(&truncate_chars(&u.text, 100));
+            out.push_str(&format!(
+                "- used {by}in {}:{} (sha {}): `{text}`\n",
+                u.file_path,
+                u.line,
+                &u.file_sha[..8.min(u.file_sha.len())]
+            ));
+        }
+        let hidden = (found + uses.len()).saturating_sub(limit);
+        if hidden > 0 {
+            out.push_str(&format!(
+                "… and {hidden} more; raise limit (max 60) to see them\n"
+            ));
+        }
+        if found == 0 && uses.is_empty() {
+            out.push_str(
+                "no use of this name in the indexed files (matched by name; calls built at run time and skipped files are not seen)",
+            );
         }
         Ok(out)
     }
@@ -2066,6 +2434,154 @@ impl Store {
         Ok(out)
     }
 
+    fn plan_test_candidates(
+        &self,
+        project_id: &str,
+        target_sym_ids: &HashSet<String>,
+        caller_from_ids: &HashSet<String>,
+        target_terms: &[String],
+        gaps: &mut Vec<String>,
+    ) -> Result<Vec<PlanTestCandidate>> {
+        let mut test_candidates: Vec<PlanTestCandidate> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, file_path, name, kind, start_line FROM code_symbols
+                 WHERE project_id = ?1 ORDER BY file_path, start_line, id LIMIT 5001",
+            )?;
+            let rows = stmt.query_map(params![project_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)? as u32,
+                ))
+            })?;
+            let mut scanned = 0usize;
+            for row in rows {
+                scanned += 1;
+                if scanned > 5000 {
+                    gaps.push(
+                        "symbol scan capped at 5000; test candidates may be incomplete".to_string(),
+                    );
+                    break;
+                }
+                let (id, file_path, name, kind, start_line) = row?;
+                if target_sym_ids.contains(&id) {
+                    continue;
+                }
+                let test_location = is_test_path(&file_path) || is_test_symbol(&name);
+                if !test_location {
+                    continue;
+                }
+                let direct = caller_from_ids.contains(&id);
+                let name_l = name.to_ascii_lowercase();
+                let file_l = file_path.to_ascii_lowercase();
+                let related = direct
+                    || target_terms
+                        .iter()
+                        .any(|term| name_l.contains(term) || file_l.contains(term));
+                if !related {
+                    continue;
+                }
+                test_candidates.push(PlanTestCandidate {
+                    id,
+                    file_path,
+                    name,
+                    kind,
+                    start_line,
+                    direct,
+                });
+            }
+        }
+        test_candidates.sort_by(|a, b| {
+            b.direct
+                .cmp(&a.direct)
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.start_line.cmp(&b.start_line))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if test_candidates.is_empty() {
+            gaps.push("no test candidate found (heuristic only)".to_string());
+        }
+        Ok(test_candidates)
+    }
+
+    /// Likely test candidates for functions whose bodies just changed in
+    /// `rel`, using the same graph and heuristic as `code plan`.
+    pub(crate) fn likely_tests_for_names(
+        &self,
+        project_id: &str,
+        rel: &str,
+        names: &[String],
+    ) -> Result<Vec<PlanTestCandidate>> {
+        if names.is_empty() || !self.setting_bool("code.enabled") {
+            return Ok(Vec::new());
+        }
+        let mut target_terms: Vec<String> = Vec::new();
+        for name in names {
+            let lower = name.to_ascii_lowercase();
+            if !lower.is_empty() && !target_terms.contains(&lower) {
+                target_terms.push(lower);
+            }
+        }
+        let stem = file_stem_lower(rel);
+        if stem.chars().count() >= 2 && !target_terms.contains(&stem) {
+            target_terms.push(stem);
+        }
+        let mut target_sym_ids: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, name FROM code_symbols WHERE project_id = ?1 AND file_path = ?2",
+            )?;
+            let rows = stmt.query_map(params![project_id, rel], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, name) = row?;
+                if names.iter().any(|n| n == &name) {
+                    target_sym_ids.insert(id);
+                }
+            }
+        }
+        let mut caller_from_ids: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT DISTINCT e.from_symbol FROM code_edges e
+                 WHERE e.project_id = ?1 AND e.from_symbol IS NOT NULL AND e.from_symbol <> ''
+                   AND (e.to_name = ?2 OR e.to_symbol IN
+                        (SELECT id FROM code_symbols WHERE project_id = ?1 AND name = ?2))",
+            )?;
+            for name in names {
+                let rows = stmt.query_map(params![project_id, name], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let id = row?;
+                    if !target_sym_ids.contains(&id) {
+                        caller_from_ids.insert(id);
+                    }
+                }
+            }
+        }
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        for uses in self.name_uses(project_id, &name_refs)? {
+            for u in uses {
+                if let Some(from) = u.from
+                    && !target_sym_ids.contains(&from.id)
+                {
+                    caller_from_ids.insert(from.id);
+                }
+            }
+        }
+        let mut gaps = Vec::new();
+        self.plan_test_candidates(
+            project_id,
+            &target_sym_ids,
+            &caller_from_ids,
+            &target_terms,
+            &mut gaps,
+        )
+    }
+
     /// Read-only change plan for a symbol or file target. Resolves the indexed
     /// target, reverse lexical call/import edges, heuristic test candidates and
     /// approved non-secret related memories. Never edits files, writes the DB
@@ -2088,7 +2604,6 @@ impl Store {
         let mut primary_symbols: Vec<CodeSymbol> = Vec::new();
         let mut target_files: Vec<PlanFileInfo> = Vec::new();
         let mut requested_files: Vec<String> = Vec::new();
-        let mut unresolved_files: Vec<String> = Vec::new();
         let mut gaps: Vec<String> = Vec::new();
         let mut input_seen = false;
 
@@ -2179,9 +2694,6 @@ impl Store {
                     }
                 }
                 None => {
-                    if !unresolved_files.contains(&path) {
-                        unresolved_files.push(path.clone());
-                    }
                     if ext_lang(Path::new(&path)).is_some() {
                         gaps.push(format!(
                             "target file '{path}' not indexed (run code action=index)"
@@ -2304,6 +2816,35 @@ impl Store {
             callers.truncate(500);
             gaps.push("caller scan capped at 500 lexical edges".to_string());
         }
+        // Uses the graph does not store: aliases, functions passed as values.
+        let names: Vec<&str> = primary_symbols
+            .iter()
+            .take(10)
+            .map(|s| s.name.as_str())
+            .collect();
+        for (name, uses) in names.iter().zip(self.name_uses(project_id, &names)?) {
+            for u in uses {
+                let from = u.from.as_ref();
+                let known = from.is_some_and(|f| {
+                    callers
+                        .iter()
+                        .any(|c| c.from_symbol == f.id && c.to_name == *name)
+                });
+                if known || callers.len() >= 500 {
+                    continue;
+                }
+                callers.push(PlanCaller {
+                    relation: "uses".to_string(),
+                    file_path: u.file_path,
+                    from_symbol: from.map(|f| f.id.clone()).unwrap_or_default(),
+                    from_kind: from.map(|f| f.kind.clone()),
+                    from_name: from.map(|f| f.name.clone()),
+                    line: Some(from.map_or(u.line, |f| f.start_line)),
+                    sha: u.file_sha,
+                    to_name: name.to_string(),
+                });
+            }
+        }
         callers.sort_by(|a, b| {
             a.file_path
                 .cmp(&b.file_path)
@@ -2348,68 +2889,13 @@ impl Store {
                 target_terms.push(name);
             }
         }
-        let mut test_candidates: Vec<PlanTestCandidate> = Vec::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, file_path, name, kind, start_line FROM code_symbols
-                 WHERE project_id = ?1 ORDER BY file_path, start_line, id LIMIT 5001",
-            )?;
-            let rows = stmt.query_map(params![project_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)? as u32,
-                ))
-            })?;
-            let mut scanned = 0usize;
-            for row in rows {
-                scanned += 1;
-                if scanned > 5000 {
-                    gaps.push(
-                        "symbol scan capped at 5000; test candidates may be incomplete".to_string(),
-                    );
-                    break;
-                }
-                let (id, file_path, name, kind, start_line) = row?;
-                if target_sym_ids.contains(&id) {
-                    continue;
-                }
-                let test_location = is_test_path(&file_path) || is_test_symbol(&name);
-                if !test_location {
-                    continue;
-                }
-                let direct = caller_from_ids.contains(&id);
-                let name_l = name.to_ascii_lowercase();
-                let file_l = file_path.to_ascii_lowercase();
-                let related = direct
-                    || target_terms
-                        .iter()
-                        .any(|term| name_l.contains(term) || file_l.contains(term));
-                if !related {
-                    continue;
-                }
-                test_candidates.push(PlanTestCandidate {
-                    id,
-                    file_path,
-                    name,
-                    kind,
-                    start_line,
-                    direct,
-                });
-            }
-        }
-        test_candidates.sort_by(|a, b| {
-            b.direct
-                .cmp(&a.direct)
-                .then_with(|| a.file_path.cmp(&b.file_path))
-                .then_with(|| a.start_line.cmp(&b.start_line))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        if test_candidates.is_empty() {
-            gaps.push("no test candidate found (heuristic only)".to_string());
-        }
+        let test_candidates = self.plan_test_candidates(
+            project_id,
+            &target_sym_ids,
+            &caller_from_ids,
+            &target_terms,
+            &mut gaps,
+        )?;
 
         // --- Related approved non-secret memories --------------------------
         let mut memory_paths: Vec<String> = Vec::new();
@@ -2456,7 +2942,7 @@ impl Store {
             }
             let stale = match (raw.file_path.as_deref(), raw.file_fingerprint.as_deref()) {
                 (Some(path), Some(stored)) => {
-                    crate::provenance::file_changed(project.root_path.as_deref(), path, stored)
+                    self.linked_file_changed(project.root_path.as_deref(), path, stored)
                 }
                 _ => false,
             };
@@ -2517,7 +3003,7 @@ impl Store {
                 "file: {} [{}] sha {} indexed {}",
                 info.path,
                 info.lang,
-                info.sha,
+                &info.sha[..8.min(info.sha.len())],
                 iso_from_ms(info.indexed_at)
             ));
             if *stale {
@@ -2693,6 +3179,36 @@ impl Store {
     /// across files as far as the in-memory validation is concerned.
     pub fn edit_code(&self, project_id: &str, edits: &[CodeEditInput]) -> Result<CodeEditReport> {
         self.edit_code_checked(project_id, edits, false, None)
+    }
+
+    /// The edit that replaces the only occurrence of `old` in `file`. The text
+    /// itself shows that the agent knows the current file, so it needs no line
+    /// numbers and no sha.
+    pub(crate) fn edit_of_text(
+        &self,
+        project_id: &str,
+        file: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<CodeEditInput> {
+        let root = project_root(&self.require_project(project_id)?)?;
+        let rel = normalize_file_path(file, Some(&root.to_string_lossy()))?;
+        let text = read_workspace_text(&root, &rel, &self.paths.root)?;
+        let (start, end, new_text) = lines_of_text(&text, old, new).map_err(|found| {
+            CortexError::validation(if found == 0 || old.is_empty() {
+                format!("old_text was not found in {rel}; read the file again")
+            } else {
+                format!("old_text occurs {found} times in {rel}; add lines around it")
+            })
+        })?;
+        Ok(CodeEditInput {
+            id: None,
+            file: Some(rel),
+            start_line: Some(start),
+            end_line: Some(end),
+            sha: Some(full_hash(text.as_bytes())),
+            new_text,
+        })
     }
 
     /// Apply code edits, or validate them without writing when `preview` is
@@ -3075,8 +3591,17 @@ fn extract_symbols(
         None,
         project_id,
         rel_path,
+        0,
         &mut out,
     );
+    // What the whole file is for stands in its first comment. It is searched
+    // with the first definition, so the question finds the file.
+    let about = file_doc(tree.root_node(), src);
+    if !about.is_empty()
+        && let Some(first) = out.iter_mut().find(|s| s.end_line > s.start_line)
+    {
+        first.preview = format!("{about} {}", first.preview);
+    }
     // Deduplicate ids defensively (e.g., parser quirks).
     let mut seen = HashSet::new();
     out.retain(|s| seen.insert(s.id.clone()));
@@ -3121,19 +3646,80 @@ pub(crate) fn doc_sentence(text: &str, start: usize) -> Option<String> {
 /// Every definition in `text` as (name, parent, body), in source order.
 /// Trailing whitespace is ignored so a formatter touching line ends changes
 /// nothing.
-pub(crate) fn symbol_bodies(rel_path: &str, text: &str) -> Vec<(String, Option<String>, String)> {
+pub(crate) fn symbol_bodies(rel_path: &str, text: &str) -> Vec<Definition> {
     let Some(lang) = ext_lang(std::path::Path::new(rel_path)) else {
         return Vec::new();
     };
-    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
-    extract_symbols("", rel_path, lang, text)
+    let found = extract_symbols("", rel_path, lang, text)
         .into_iter()
-        .filter_map(|s| {
-            let start = (s.start_line as usize).checked_sub(1)?;
-            let body = lines.get(start..(s.end_line as usize).min(lines.len()))?;
-            Some((s.name, s.parent, body.join("\n")))
+        .map(|s| (s.name, s.parent, s.start_line as i64, s.end_line as i64));
+    with_bodies(found, text)
+}
+
+/// Function and method bodies only, for edit-time test hints.
+pub(crate) fn function_bodies(rel_path: &str, text: &str) -> Vec<Definition> {
+    let Some(lang) = ext_lang(std::path::Path::new(rel_path)) else {
+        return Vec::new();
+    };
+    let found = extract_symbols("", rel_path, lang, text)
+        .into_iter()
+        .filter(|s| matches!(s.kind, "function" | "method"))
+        .map(|s| (s.name, s.parent, s.start_line as i64, s.end_line as i64));
+    with_bodies(found, text)
+}
+
+fn with_bodies(
+    found: impl Iterator<Item = (String, Option<String>, i64, i64)>,
+    text: &str,
+) -> Vec<Definition> {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    found
+        .filter_map(|(name, parent, start, end)| {
+            let start = usize::try_from(start).ok()?.checked_sub(1)?;
+            let body = lines.get(start..usize::try_from(end).ok()?.min(lines.len()))?;
+            Some((name, parent, body.join("\n")))
         })
         .collect()
+}
+
+impl Store {
+    /// What [`symbol_bodies`] would find, read from the index. `None` when the
+    /// index does not hold exactly this text.
+    pub(crate) fn indexed_definitions(
+        &self,
+        rel_path: &str,
+        sha: &str,
+        text: &str,
+    ) -> Option<Vec<Definition>> {
+        // A memory shared between projects may name a file of another one; the
+        // same path with the same hash has the same definitions.
+        let project: String = self
+            .conn()
+            .query_row(
+                // Size -1 marks a file that an older parser indexed.
+                "SELECT project_id FROM code_files
+                 WHERE path = ?1 AND sha = ?2 AND size >= 0 LIMIT 1",
+                params![rel_path, sha],
+                |r| r.get(0),
+            )
+            .ok()?;
+        // Rows were inserted in source order.
+        let mut stmt = self
+            .conn()
+            .prepare_cached(
+                "SELECT name, parent, start_line, end_line FROM code_symbols
+                 WHERE project_id = ?1 AND file_path = ?2 ORDER BY rowid",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![project, rel_path], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .ok()?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .ok()?;
+        Some(with_bodies(rows.into_iter(), text))
+    }
 }
 
 /// Refuse code-brain access to the Cortex data root (which may sit inside a
@@ -3182,8 +3768,17 @@ pub(crate) fn read_workspace_text(root: &Path, rel: &str, data_root: &Path) -> R
     if meta.len() > 2 * 1024 * 1024 {
         return Err(CortexError::validation("file too large (max 2 MiB)"));
     }
-    let bytes = fs::read(&full)?;
+    let bytes = crate::beneath::read(root, &full, meta.len())
+        .ok_or_else(|| CortexError::validation(format!("cannot read {rel}")))?;
     String::from_utf8(bytes).map_err(|_| CortexError::validation("file is not valid UTF-8"))
+}
+
+/// A path as the index stores it: relative, with `/`.
+pub(crate) fn index_path(path: &str) -> String {
+    let path = path.trim().replace('\\', "/");
+    path.trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
 }
 
 fn escape_like(input: &str) -> String {
@@ -3214,6 +3809,35 @@ fn slice_lines(text: &str, start_line: u32, end_line: u32) -> Result<String> {
     Ok(lines[(start_line as usize - 1)..(end_line as usize)].join("\n"))
 }
 
+/// The line edit that replaces the only occurrence of `old` in `text`:
+/// first line, last line and the new content of those lines.
+fn lines_of_text(
+    text: &str,
+    old: &str,
+    new: &str,
+) -> std::result::Result<(u32, u32, String), usize> {
+    let text = text.replace("\r\n", "\n");
+    let old = old.replace("\r\n", "\n");
+    let mut found = text.match_indices(&old).map(|(at, _)| at);
+    let (Some(at), None) = (found.next().filter(|_| !old.is_empty()), found.next()) else {
+        return Err(text.matches(&old).count());
+    };
+    let end = at + old.len();
+    let from = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let head = format!("{}{}", &text[from..at], new.replace("\r\n", "\n"));
+    // Whole lines stay whole: nothing of the next line is touched.
+    let whole = text[..end].ends_with('\n')
+        && (head.is_empty() || head.ends_with('\n') || end == text.len());
+    let to = if whole {
+        end
+    } else {
+        text[end..].find('\n').map_or(text.len(), |i| end + i)
+    };
+    let line = |upto: usize| text[..upto].matches('\n').count() as u32;
+    let last = if whole { line(end) } else { line(to) + 1 };
+    Ok((line(from) + 1, last, format!("{head}{}", &text[end..to])))
+}
+
 fn replace_lines(text: &str, start: u32, end: u32, new_text: &str) -> Result<String> {
     let has_trailing_nl = text.ends_with('\n');
     let crlf = text.contains("\r\n");
@@ -3242,7 +3866,7 @@ fn replace_lines(text: &str, start: u32, end: u32, new_text: &str) -> Result<Str
     }
     let nl = if crlf { "\r\n" } else { "\n" };
     let mut out = lines.join(nl);
-    if has_trailing_nl {
+    if has_trailing_nl && !lines.is_empty() {
         out.push_str(nl);
     }
     Ok(out)
@@ -3268,7 +3892,7 @@ fn replace_if_current(
     };
     #[cfg(not(unix))]
     let mode = None;
-    crate::config::atomic_replace(&path, next.as_bytes(), mode)
+    crate::beneath::replace(root, &path, next.as_bytes(), mode)
 }
 
 /// First line of a definition without its decorators, or all lines up to the
@@ -3330,6 +3954,9 @@ fn append_code_hit(out: &mut String, hit: &CodeHit, continuation: bool) {
         )
     }
     .unwrap();
+    if let Some(why) = &hit.why {
+        write!(out, " — comment: {why}").unwrap();
+    }
     if hit.changed && !continuation {
         out.push_str(" (file changed since indexing; lines may have moved)");
     }
@@ -3356,12 +3983,18 @@ pub(crate) fn format_code_hits(hits: &[CodeHit]) -> String {
 pub fn format_code_block(block: &CodeBlock, max_chars: usize) -> String {
     let sha8 = &block.file_sha[..8.min(block.file_sha.len())];
     let mut body = truncate_chars(&block.body, max_chars);
-    if body.len() < block.body.len() {
+    if body != block.body {
         // Say where to go on, or the reader takes the part for the whole.
         let next = block.start_line as usize + body.lines().count().saturating_sub(1);
         body.push_str(&format!(
             "\n[cut; go on with file={} start_line={next} end_line={}]",
             block.file_path, block.end_line
+        ));
+    }
+    if let Some(last) = block.continues_to {
+        body.push_str(&format!(
+            "\n[the file goes on: start_line={} end_line={last}]",
+            block.end_line + 1
         ));
     }
     if block.id.is_empty() {
@@ -3387,6 +4020,66 @@ pub fn format_code_block(block: &CodeBlock, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_edit_becomes_the_lines_it_touches() {
+        let apply = |text: &str, old: &str, new: &str| {
+            let (start, end, lines) = lines_of_text(text, old, new).unwrap();
+            replace_lines(text, start, end, &lines).unwrap()
+        };
+        let text = "one\ntwo two2\nthree\n";
+        for (old, new) in [
+            ("two2", "x"),
+            ("two two2\n", "x\n"),
+            ("two two2\n", ""),
+            ("two two2\n", "x"),
+            ("two two2", "x\ny"),
+            ("e\ntwo", "E T"),
+            ("one\n", ""),
+            ("three\n", "last\n"),
+        ] {
+            assert_eq!(
+                apply(text, old, new),
+                text.replace(old, new),
+                "{old:?} {new:?}"
+            );
+        }
+        assert_eq!(apply("a\r\nb\r\n", "a\nb", "c\nb"), "c\r\nb\r\n");
+        assert_eq!(lines_of_text("a\na\n", "a", "b"), Err(2));
+        assert_eq!(lines_of_text("a\n", "z", "b"), Err(0));
+        assert!(lines_of_text("a\n", "", "b").is_err());
+    }
+
+    /// One file of a downloaded project must not end the whole program.
+    #[test]
+    fn deeply_nested_files_do_not_overflow_the_stack() {
+        let nest = |open: &str, close: &str, n: usize| open.repeat(n) + "1" + &close.repeat(n);
+        for (lang, file, text) in [
+            (
+                "python",
+                "a.py",
+                format!("def ok(): pass\nx = {}\n", nest("(", ")", 60_000)),
+            ),
+            (
+                "python",
+                "b.py",
+                format!("def ok(): pass\nx = {}\n", nest("f(", ")", 40_000)),
+            ),
+            (
+                "javascript",
+                "a.js",
+                format!("function ok(){{}}\nx = {}\n", nest("!", "", 100_000)),
+            ),
+            (
+                "rust",
+                "a.rs",
+                format!("fn ok(){{}}\n{}", nest("mod a{", "}", 5_000)),
+            ),
+        ] {
+            let found = extract_symbols("p", file, lang, &text);
+            assert!(found.iter().any(|s| s.name == "ok"), "{file}");
+        }
+    }
     use crate::config::CorePaths;
 
     #[test]
@@ -3408,6 +4101,7 @@ mod tests {
             score: 1.0,
             file_tokens: 50,
             changed: false,
+            why: None,
         };
         let hits = [
             hit("read", "src/cache.rs", "deadbeef01", 1),
@@ -3441,6 +4135,42 @@ mod tests {
         let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
         let project = store.ensure_project_at(&ws).unwrap();
         (dir, store, project.id, ws)
+    }
+
+    /// Memories are bound to hashes of definitions, so both ways of finding
+    /// them must agree to the letter and in the same order.
+    #[test]
+    fn indexed_definitions_equal_parsed_ones() {
+        let (_dir, store, pid, ws) = setup();
+        let files = [
+            (
+                "src/lib.rs",
+                "struct A;\nimpl A {\n    fn new() -> A { A }  \n    fn run(&self) {}\n}\nstruct B;\nimpl B {\n    fn new() -> B { B }\n}\nmod m {\n    fn run() {}\n}\n",
+            ),
+            (
+                "src/ç.ts",
+                "export class K {\r\n  m() { return 1 }\r\n}\r\nexport const f = () => 2\r\n",
+            ),
+            (
+                "src/a.py",
+                "class P:\n    def go(self):\n        return 1\n\ndef go():\n    return 2\n",
+            ),
+        ];
+        for (rel, text) in files {
+            fs::write(ws.join(rel), text).unwrap();
+        }
+        store.index_code(&pid).unwrap();
+        for (rel, text) in files {
+            let sha = full_hash(text.as_bytes());
+            let parsed = symbol_bodies(rel, text);
+            assert!(parsed.len() >= 2, "{rel}: {parsed:?}");
+            assert_eq!(
+                store.indexed_definitions(rel, &sha, text),
+                Some(parsed),
+                "{rel}"
+            );
+            assert_eq!(store.indexed_definitions(rel, "other", text), None);
+        }
     }
 
     #[test]
@@ -3482,6 +4212,7 @@ mod tests {
             "A\r\nb\r\n"
         );
         assert_eq!(replace_lines("a\nb", 1, 2, "").unwrap(), "");
+        assert_eq!(replace_lines("a\nb\n", 1, 2, "").unwrap(), "");
         assert!(replace_lines("a\nb", 3, 2, "x").is_err());
         assert!(replace_lines("a\nb", 1, 3, "x").is_err());
         assert_eq!(slice_lines("a\nb\nc", 1, 2).unwrap(), "a\nb");

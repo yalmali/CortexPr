@@ -1,30 +1,27 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
   Brain,
   Code2,
+  Crosshair,
   FileCode2,
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import { useI18n, kindNameKey, statusNameKey, type TKey } from '../i18n';
+import { useI18n, kindNameKey, statusNameKey } from '../i18n';
+import { linkCounts, linkNames } from '../linkReason';
 import { langColor, REGION_COLOR } from '../theme';
 import type { CodeGraphData, CodeGraphFile, GraphNode } from '../types';
-import { cx, formatNumber, normalizeError } from '../utils';
+import { cx, formatNumber, normalizeError, parseOutline } from '../utils';
 import { InlineError, Spinner } from './ui';
 
 interface NeighborRow {
   file: CodeGraphFile;
   calls: number;
   imports: number;
-}
-
-function edgeCountLabel(calls: number, imports: number, t: (k: TKey, vars?: Record<string, string | number>) => string): string {
-  const parts: string[] = [];
-  if (calls > 0) parts.push(t('code.edgeCalls', { count: calls }));
-  if (imports > 0) parts.push(t('code.edgeImports', { count: imports }));
-  return parts.join(' · ');
+  names: string[];
+  nameCount: number;
 }
 
 export function CodeInspector({
@@ -36,6 +33,8 @@ export function CodeInspector({
   onSelectFile,
   onSelectMemory,
   onOpenCode,
+  onLocate,
+  why,
 }: {
   projectId: string;
   file: CodeGraphFile;
@@ -45,6 +44,10 @@ export function CodeInspector({
   onSelectFile: (id: string) => void;
   onSelectMemory: (id: string) => void;
   onOpenCode: () => void;
+  /** Brain Map: frame this item in the 3D brain without changing layer. */
+  onLocate?: () => void;
+  /** Brain Map: "Why is this here?" provenance disclosure. */
+  why?: React.ReactNode;
 }) {
   const { t, lang } = useI18n();
   const [outline, setOutline] = useState<string | null>(null);
@@ -55,6 +58,12 @@ export function CodeInspector({
     out: false,
     in: false,
   });
+
+  // Like the memory inspector: opening moves the keyboard into the panel.
+  const panelRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    panelRef.current?.focus({ preventScroll: true });
+  }, []);
 
   useEffect(() => {
     const onDocKey = (event: KeyboardEvent) => {
@@ -92,27 +101,17 @@ export function CodeInspector({
   const byId = useMemo(() => new Map(code.files.map((f) => [f.id, f])), [code.files]);
 
   const { outgoing, incoming, outgoingTotal, incomingTotal } = useMemo(() => {
-    const out = new Map<string, NeighborRow>();
-    const inc = new Map<string, NeighborRow>();
+    const out: NeighborRow[] = [];
+    const inc: NeighborRow[] = [];
+    // One edge per pair of files and direction.
     for (const edge of code.edges) {
-      if (edge.source === file.id) {
-        const target = byId.get(edge.target);
-        if (!target) continue;
-        const row = out.get(target.id) ?? { file: target, calls: 0, imports: 0 };
-        row.calls += edge.calls;
-        row.imports += edge.imports;
-        out.set(target.id, row);
-      } else if (edge.target === file.id) {
-        const source = byId.get(edge.source);
-        if (!source) continue;
-        const row = inc.get(source.id) ?? { file: source, calls: 0, imports: 0 };
-        row.calls += edge.calls;
-        row.imports += edge.imports;
-        inc.set(source.id, row);
-      }
+      if (edge.source !== file.id && edge.target !== file.id) continue;
+      const own = edge.source === file.id;
+      const other = byId.get(own ? edge.target : edge.source);
+      if (other) (own ? out : inc).push({ ...edge, file: other });
     }
-    const sortRows = (m: Map<string, NeighborRow>) =>
-      [...m.values()].sort(
+    const sortRows = (rows: NeighborRow[]) =>
+      rows.sort(
         (a, b) =>
           b.calls + b.imports - (a.calls + a.imports) ||
           a.file.path.localeCompare(b.file.path),
@@ -164,8 +163,16 @@ export function CodeInspector({
                 <span className="code-insp-row-main">
                   <span className="code-insp-row-path">{row.file.path}</span>
                   <span className="code-insp-row-meta">
-                    {edgeCountLabel(row.calls, row.imports, t)}
+                    {linkCounts(row.calls, row.imports, t, lang)}
                   </span>
+                  {row.names.length > 0 && (
+                    <span className="code-insp-row-why">
+                      {linkNames(row.names, row.nameCount, t, lang)}
+                    </span>
+                  )}
+                  {row.imports === 0 && (
+                    <span className="code-insp-row-meta">{t('code.linkByName')}</span>
+                  )}
                 </span>
               </button>
             </li>
@@ -189,25 +196,47 @@ export function CodeInspector({
     );
   };
 
-  const outlineLines = useMemo(() => {
-    const text = outline?.trim() ?? '';
-    if (!text) return [];
-    const lines = text.split('\n');
-    if (lines.length === 1 && /^no indexed symbols\b/i.test(lines[0])) return [];
-    return lines;
-  }, [outline]);
+  const { lines: outlineLines, omitted: outlineOmitted } = useMemo(
+    () => parseOutline(outline ?? ''),
+    [outline],
+  );
+  const lineText = t(file.lines === 1 ? 'code.lineCountOne' : 'code.lineCount', {
+    count: formatNumber(file.lines, lang),
+  });
+  const symbolText = t(file.symbols === 1 ? 'code.symbolCountOne' : 'code.symbolCount', {
+    count: formatNumber(file.symbols, lang),
+  });
+  const tokenText = t(file.tokens === 1 ? 'code.tokenCountOne' : 'code.tokenCount', {
+    count: formatNumber(file.tokens, lang),
+  });
 
   return (
     <aside
+      ref={panelRef}
+      tabIndex={-1}
       className="detail-panel glass brain-inspector code-inspector"
       aria-label={t('code.inspector')}
     >
       <header className="detail-head">
         <span className="detail-eyebrow">{t('code.inspector')}</span>
-        <button type="button" className="icon-btn" onClick={onClose} aria-label={t('common.close')}>
-          <X size={17} aria-hidden="true" />
-        </button>
+        <span className="detail-head-actions">
+          {onLocate && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onLocate}
+              aria-label={t('brain.locate')}
+              title={t('brain.locate')}
+            >
+              <Crosshair size={16} aria-hidden="true" />
+            </button>
+          )}
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('common.close')}>
+            <X size={17} aria-hidden="true" />
+          </button>
+        </span>
       </header>
+      {why}
 
       <div className="detail-scroll">
         <div className="detail-badges">
@@ -215,18 +244,14 @@ export function CodeInspector({
             <FileCode2 size={12} aria-hidden="true" />
             {file.lang}
           </span>
-          <span className="p3-stat-chip"><b>{formatNumber(file.lines, lang)}</b> {t('p3.code.statLines')}</span>
-          <span className="p3-stat-chip"><b>{formatNumber(file.symbols, lang)}</b> {t('p3.code.statSymbols')}</span>
-          <span className="p3-stat-chip"><b>{formatNumber(file.tokens, lang)}</b> {t('p3.code.statTokens')}</span>
+          <span className="p3-stat-chip">{lineText}</span>
+          <span className="p3-stat-chip">{symbolText}</span>
+          <span className="p3-stat-chip">{tokenText}</span>
         </div>
 
         <h2 className="detail-title code-insp-path">{file.path}</h2>
         <p className="detail-summary">
-          {t('code.stats', {
-            lines: formatNumber(file.lines, lang),
-            symbols: formatNumber(file.symbols, lang),
-            tokens: formatNumber(file.tokens, lang),
-          })}
+          {lineText} · {symbolText} · {tokenText}
         </p>
 
         <div className="code-insp-actions">
@@ -267,7 +292,14 @@ export function CodeInspector({
               ))}
             </ul>
           )}
-          {!outlineLoading && !outlineError && outlineLines.length === 0 && (
+          {!outlineLoading && !outlineError && outlineOmitted > 0 && (
+            <p className="detail-no-links code-insp-omitted">
+              {t(outlineOmitted === 1 ? 'code.outlineNotShownOne' : 'code.outlineNotShown', {
+                count: formatNumber(outlineOmitted, lang),
+              })}
+            </p>
+          )}
+          {!outlineLoading && !outlineError && outlineLines.length === 0 && outlineOmitted === 0 && (
             <p className="detail-no-links">{t('code.noSymbols')}</p>
           )}
         </section>

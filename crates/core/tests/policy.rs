@@ -103,7 +103,7 @@ fn policy_settings_defaults_validation_and_persistence() {
     let paths = CorePaths::new(dir.path().join("data"));
     let store = Store::open(&paths).unwrap();
 
-    assert!(store.policy_write_globs().is_empty());
+    assert!(store.policy_write_globs().unwrap().is_empty());
     assert!(store.policy_path_allowed("anything/at/all.rs"));
     assert!(store.policy_path_allowed("./src\\lib.rs"));
     assert!(store.policy_rollback_dry_run());
@@ -113,7 +113,7 @@ fn policy_settings_defaults_validation_and_persistence() {
         .set_setting_str("policy.write_globs", "src/**, ./docs/*.md")
         .unwrap();
     assert_eq!(
-        store.policy_write_globs(),
+        store.policy_write_globs().unwrap(),
         vec!["src/**".to_string(), "docs/*.md".to_string()]
     );
     assert!(store.policy_path_allowed("src/lib.rs"));
@@ -151,7 +151,7 @@ fn policy_settings_defaults_validation_and_persistence() {
         .set_setting_str("policy.write_globs", "src\\**\n*.py")
         .unwrap();
     assert_eq!(
-        store.policy_write_globs(),
+        store.policy_write_globs().unwrap(),
         vec!["src/**".to_string(), "*.py".to_string()]
     );
     assert!(store.policy_path_allowed("src/lib.rs"));
@@ -170,11 +170,37 @@ fn policy_settings_defaults_validation_and_persistence() {
     drop(store);
     let store = Store::open(&paths).unwrap();
     assert_eq!(
-        store.policy_write_globs(),
+        store.policy_write_globs().unwrap(),
         vec!["src/**".to_string(), "*.py".to_string()]
     );
     assert!(!store.policy_rollback_dry_run());
     assert!(store.policy_require_preview());
+}
+
+#[test]
+fn policy_write_globs_fails_closed_on_invalid_stored_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+    store
+        .set_setting_str("policy.write_globs", "src/**")
+        .unwrap();
+    let raw = |value: &str| {
+        store
+            .conn()
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'policy.write_globs'",
+                [value],
+            )
+            .unwrap();
+    };
+    raw(r#""../escape,src/**""#);
+    assert!(store.policy_write_globs().is_err());
+    assert!(!store.policy_path_allowed("src/lib.rs"));
+    for broken in ["{not json", "123"] {
+        raw(broken);
+        assert!(store.policy_write_globs().is_err(), "{broken}");
+        assert!(!store.policy_path_allowed("src/lib.rs"), "{broken}");
+    }
 }
 
 #[test]

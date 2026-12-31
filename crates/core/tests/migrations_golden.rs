@@ -15,6 +15,7 @@ fn v13_rolling_archive_survives_migration_and_rebase() {
     let workspace = dir.path().join("work");
     fs::create_dir(&workspace).unwrap();
     let store = Store::open(&paths).unwrap();
+    store.set_setting_str("rolling.enabled", "true").unwrap();
     let project = store.ensure_project_at(&workspace).unwrap().id;
     for text in ["first archived task", "second archived task"] {
         store
@@ -215,7 +216,7 @@ fn v15_database_upgrades_to_v16_with_trigram_backfill() {
         .unwrap();
     assert_eq!(tri_rows, 1, "trigram index must be backfilled on migration");
     let pid = store.list_projects().unwrap()[0].id.clone();
-    let hits = store.trigram_candidates(&pid, "busy_timout", 5);
+    let hits = store.trigram_candidates(&pid, "busy_timout", 5).unwrap();
     assert_eq!(hits.len(), 1, "backfilled trigram must match typo");
 }
 

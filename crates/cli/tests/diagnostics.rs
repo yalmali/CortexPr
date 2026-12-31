@@ -185,3 +185,121 @@ fn cli_diagnostics_export_is_private_and_cli_commands_are_recorded() {
         "exports must not overwrite each other"
     );
 }
+
+#[test]
+fn diagnostics_export_refuses_symlink_and_never_overwrites_existing_files() {
+    let iso = isolated();
+    fs::create_dir_all(&iso.out).unwrap();
+
+    let target_dir = iso.out.join("dir");
+    fs::create_dir_all(&target_dir).unwrap();
+    let out = run(
+        &iso,
+        &[
+            "diagnostics",
+            "export",
+            "--out",
+            target_dir.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "directory export failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let outcome = parse_json(&out);
+    assert!(Path::new(outcome["path"].as_str().unwrap()).starts_with(&target_dir));
+
+    let victim = iso.out.join("victim.json");
+    fs::write(&victim, "KEEP-EXISTING").unwrap();
+    let out = run(
+        &iso,
+        &[
+            "diagnostics",
+            "export",
+            "--out",
+            victim.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "existing-file export failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let outcome = parse_json(&out);
+    let written = outcome["path"].as_str().unwrap();
+    assert_ne!(written, victim.to_str().unwrap());
+    assert!(Path::new(written).exists());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP-EXISTING");
+
+    let blocker = iso.out.join("blocker");
+    fs::write(&blocker, "KEEP-BLOCKER").unwrap();
+    let nested = blocker.join("nested.json");
+    let out = run(
+        &iso,
+        &[
+            "diagnostics",
+            "export",
+            "--out",
+            nested.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(!out.status.success(), "export below a file must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("error: "), "{stderr}");
+    assert_eq!(fs::read_to_string(&blocker).unwrap(), "KEEP-BLOCKER");
+    assert!(!nested.exists());
+
+    #[cfg(unix)]
+    {
+        let target = iso.out.join("symlink-victim.json");
+        fs::write(&target, "KEEP-SYMLINK").unwrap();
+        let link = iso.out.join("link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let out = run(
+            &iso,
+            &[
+                "diagnostics",
+                "export",
+                "--out",
+                link.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(!out.status.success(), "symlink export must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.starts_with("error: "), "{stderr}");
+        assert!(stderr.contains("symlink"), "{stderr}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "KEEP-SYMLINK");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!iso.out.join("link-2.json").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reader_that_stops_early_is_no_error() {
+    let iso = isolated();
+    run(&iso, &["init"]);
+    let mut child = Command::new(&iso.cli)
+        .args(["settings", "list"])
+        .current_dir(&iso.repo)
+        .env("HOME", &iso.home)
+        .env("CORTEX_HOME", &iso.data)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let ended = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&ended.stderr).to_string();
+    assert!(!said.contains("panicked"), "{said}");
+}

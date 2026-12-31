@@ -130,12 +130,31 @@ pub(crate) struct FileEntry {
     pub mode: Option<i64>,
 }
 
+const NEW_FILES_KEY: &str = "newFiles";
+const NEW_BYTES_KEY: &str = "newBytes";
+
 struct SnapshotScan {
     entries: Vec<FileEntry>,
     skipped_large: usize,
     skipped_paths: Vec<String>,
     truncated: bool,
     total_bytes: i64,
+    /// Copies this snapshot had to write; the rest were there already.
+    written: Written,
+}
+
+/// Copies written to disk, with their compressed size.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Written {
+    files: usize,
+    bytes: u64,
+}
+
+impl Written {
+    fn add(&mut self, size: Option<u64>) {
+        self.files += usize::from(size.is_some());
+        self.bytes += size.unwrap_or(0);
+    }
 }
 
 /// Refuse to operate when the workspace root is the Cortex data directory
@@ -220,6 +239,15 @@ pub struct RollbackPreview {
     pub would_restore: Vec<String>,
     pub would_remove: Vec<String>,
     pub retained: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointPruneReport {
+    pub applied: bool,
+    pub checkpoints: Vec<CheckpointInfo>,
+    pub blob_count: usize,
+    pub blob_bytes: u64,
 }
 
 enum NewFileVerdict {
@@ -313,10 +341,12 @@ impl Store {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| {
-                let (clean, _) = redact_secrets(s);
+                let (clean, _) = crate::redact::sanitize_line(s);
                 truncate_chars(&clean, 120)
             })
             .unwrap_or_else(|| "checkpoint".to_string());
+        // Held until the rows that name the blobs are committed.
+        let _blobs_in_use = share_blobs(&self.paths.blobs_dir)?;
         let mut scan = scan_workspace(&root, &self.paths.blobs_dir, &self.paths.root)?;
         let scanned = scan.entries.len();
         let absent = capture_touched(&root, &self.paths.blobs_dir, &mut scan, touched)?;
@@ -326,6 +356,8 @@ impl Store {
             "skippedLarge": scan.skipped_large,
             "truncated": scan.truncated,
         });
+        meta[NEW_FILES_KEY] = scan.written.files.into();
+        meta[NEW_BYTES_KEY] = scan.written.bytes.into();
         if !absent.is_empty() {
             meta[ABSENT_PATHS_KEY] = serde_json::json!(absent);
         }
@@ -397,6 +429,161 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Bytes on disk of all file copies, of every project in this data folder.
+    pub fn copies_on_disk(&self) -> u64 {
+        fs::read_dir(&self.paths.blobs_dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok()?.metadata().ok())
+            .filter(fs::Metadata::is_file)
+            .map(|meta| meta.len())
+            .sum()
+    }
+
+    /// Delete old checkpoints and the blobs only they used. Always keeps the
+    /// newest checkpoint, checkpoints an undo record or verification refers
+    /// to, and every blob still used by another checkpoint or undo record.
+    pub fn prune_checkpoints(
+        &self,
+        project_id: &str,
+        keep: Option<usize>,
+        older_than_days: Option<u64>,
+        apply: bool,
+    ) -> Result<CheckpointPruneReport> {
+        self.require_project(project_id)?;
+        if keep.is_none() && older_than_days.is_none() {
+            return Err(CortexError::validation(
+                "checkpoint prune needs --keep N or --older-than DAYS",
+            ));
+        }
+        if keep == Some(0) {
+            return Err(CortexError::validation("--keep must be at least 1"));
+        }
+        // From reading what is in use to the last deletion no other program
+        // may start to rely on a blob that is about to go.
+        let _blobs_locked = apply
+            .then(|| -> Result<fs::File> {
+                let lock = open_blob_lock(&self.paths.blobs_dir)?;
+                lock.lock()?;
+                Ok(lock)
+            })
+            .transpose()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, label, kind, created_at, file_count, byte_count, meta
+             FROM checkpoints WHERE project_id = ?1 ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let all = stmt
+            .query_map(params![project_id], row_to_checkpoint)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        if all.is_empty() {
+            return Ok(CheckpointPruneReport {
+                applied: apply,
+                checkpoints: Vec::new(),
+                blob_count: 0,
+                blob_bytes: 0,
+            });
+        }
+        let mut referenced: HashSet<String> = HashSet::new();
+        let mut vstmt = self.conn.prepare(
+            "SELECT DISTINCT checkpoint_id FROM verifications WHERE checkpoint_id IS NOT NULL",
+        )?;
+        for row in vstmt.query_map([], |r| r.get::<_, String>(0))? {
+            referenced.insert(row?);
+        }
+        drop(vstmt);
+        let (undo_checkpoints, undo_blobs) = self.undo_references()?;
+        referenced.extend(undo_checkpoints);
+        let cutoff = older_than_days.map(|days| {
+            let ms = i64::try_from(days.saturating_mul(86_400_000)).unwrap_or(i64::MAX);
+            now_ms().saturating_sub(ms)
+        });
+        let mut candidates: Vec<CheckpointInfo> = Vec::new();
+        for (index, cp) in all.iter().enumerate() {
+            if index == 0
+                || keep.is_some_and(|n| index < n)
+                || referenced.contains(&cp.id)
+                || cutoff.is_some_and(|c| cp.created_at > c)
+            {
+                continue;
+            }
+            candidates.push(cp.clone());
+        }
+        if candidates.is_empty() {
+            return Ok(CheckpointPruneReport {
+                applied: apply,
+                checkpoints: Vec::new(),
+                blob_count: 0,
+                blob_bytes: 0,
+            });
+        }
+        let candidate_ids: HashSet<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+        let mut candidate_blobs: HashSet<String> = HashSet::new();
+        let mut remaining_refs: HashSet<String> = HashSet::new();
+        let mut fstmt = self
+            .conn
+            .prepare("SELECT checkpoint_id, blob_hash FROM checkpoint_files")?;
+        for row in fstmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (checkpoint_id, hash) = row?;
+            if candidate_ids.contains(checkpoint_id.as_str()) {
+                candidate_blobs.insert(hash);
+            } else {
+                remaining_refs.insert(hash);
+            }
+        }
+        drop(fstmt);
+        drop(candidate_ids);
+        let mut blobs: Vec<(String, u64)> = Vec::new();
+        for hash in candidate_blobs {
+            if remaining_refs.contains(&hash) || undo_blobs.contains(&hash) {
+                continue;
+            }
+            if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let path = self.paths.blobs_dir.join(format!("{hash}.zst"));
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => blobs.push((hash, meta.len())),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let blob_bytes: u64 = blobs.iter().map(|(_, bytes)| bytes).sum();
+        if apply {
+            let tx = self.conn.unchecked_transaction()?;
+            for cp in &candidates {
+                tx.execute(
+                    "DELETE FROM checkpoint_skipped_files WHERE checkpoint_id = ?1",
+                    params![cp.id],
+                )?;
+                tx.execute(
+                    "DELETE FROM checkpoint_files WHERE checkpoint_id = ?1",
+                    params![cp.id],
+                )?;
+                tx.execute(
+                    "DELETE FROM checkpoints WHERE id = ?1 AND project_id = ?2",
+                    params![cp.id, project_id],
+                )?;
+            }
+            tx.commit()?;
+            for (hash, _) in &blobs {
+                let path = self.paths.blobs_dir.join(format!("{hash}.zst"));
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(CheckpointPruneReport {
+            applied: apply,
+            checkpoints: candidates,
+            blob_count: blobs.len(),
+            blob_bytes,
+        })
     }
 
     fn checkpoint_entries(&self, checkpoint_id: &str) -> Result<Vec<FileEntry>> {
@@ -485,19 +672,29 @@ impl Store {
         let (target_files, absent) = self.rollback_state(&target)?;
         let mut protected: HashSet<String> =
             target_files.iter().map(|f| f.rel_path.clone()).collect();
-        protected.extend(self.checkpoint_skipped_paths(checkpoint_id)?);
+        let skipped = self.checkpoint_skipped_paths(checkpoint_id)?;
+        let not_captured = target.meta["skippedLarge"].as_i64().unwrap_or(0) > skipped.len() as i64
+            || target.meta["truncated"].as_bool().unwrap_or(false);
+        protected.extend(skipped);
         let mut would_restore = Vec::new();
+        let mut would_remove = Vec::new();
+        let mut retained = Vec::new();
         for entry in &target_files {
             let Ok(rel) = validate_rel_path(&entry.rel_path) else {
                 continue;
             };
-            let current = fs::read(root.join(rel)).ok().map(|b| full_hash(&b));
-            if current.as_deref() != Some(entry.blob_hash.as_str()) {
+            let full = root.join(rel);
+            if path_has_symlink(&root, &full) {
+                retained.push(format!("{}: symlink in path", entry.rel_path));
+                continue;
+            }
+            let current = fs::read(&full).ok().map(|b| full_hash(&b));
+            if current.as_deref() != Some(entry.blob_hash.as_str())
+                || mode_differs(&full, entry.mode)
+            {
                 would_restore.push(entry.rel_path.clone());
             }
         }
-        let mut would_remove = Vec::new();
-        let mut retained = Vec::new();
         for path in list_workspace_files_excluding(&root, std::slice::from_ref(&self.paths.root)) {
             let Ok(rel) = path.strip_prefix(&root) else {
                 continue;
@@ -509,8 +706,17 @@ impl Store {
                 NewFileVerdict::Ignore => {}
             }
         }
+        if not_captured {
+            // The rollback cannot tell these from files that were there before.
+            retained.extend(
+                would_remove
+                    .drain(..)
+                    .map(|rel| format!("{rel}: the checkpoint did not capture every file")),
+            );
+        }
         for rel in absent {
             if !would_remove.contains(&rel)
+                && !protected.contains(&rel)
                 && validate_rel_path(&rel).is_ok_and(|p| {
                     let full = root.join(p);
                     !path_has_symlink(&root, &full) && full.is_file()
@@ -521,12 +727,61 @@ impl Store {
             }
         }
         would_remove.sort();
+        for p in would_restore.iter_mut().chain(would_remove.iter_mut()) {
+            let cleaned = crate::redact::sanitize_line(p.as_str()).0;
+            *p = cleaned;
+        }
+        for reason in &mut retained {
+            let cleaned = crate::redact::sanitize_line(reason.as_str()).0;
+            *reason = cleaned;
+        }
         Ok(RollbackPreview {
             checkpoint_id: checkpoint_id.to_string(),
             would_restore,
             would_remove,
             retained,
         })
+    }
+
+    /// What going back to a checkpoint would do to one file, as changed lines:
+    /// `-` is there now, `+` comes back. Empty when only the permissions
+    /// differ, None for a file that is not text.
+    pub fn preview_rollback_file(
+        &self,
+        project_id: &str,
+        checkpoint_id: &str,
+        rel_path: &str,
+    ) -> Result<Option<String>> {
+        const MAX_LINES: usize = 2000;
+        let project = self.require_project(project_id)?;
+        let root = project_root(&project)?;
+        let full = root.join(validate_rel_path(rel_path)?);
+        if path_has_symlink(&root, &full) {
+            return Err(CortexError::security("symlink in path"));
+        }
+        let target = self.get_checkpoint(project_id, checkpoint_id)?;
+        let (files, _) = self.rollback_state(&target)?;
+        let then = match files.iter().find(|f| f.rel_path == rel_path) {
+            Some(entry) => read_blob(&self.paths.blobs_dir, &entry.blob_hash)?,
+            // A file that was made afterwards.
+            None => Vec::new(),
+        };
+        let now = match fs::metadata(&full) {
+            Ok(meta) if !meta.is_file() || meta.len() > MAX_TOUCHED_FILE_BYTES => return Ok(None),
+            Ok(_) => fs::read(&full)?,
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(why) => return Err(why.into()),
+        };
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).ok().filter(|t| !t.contains('\0'));
+        let (Some(now), Some(then)) = (text(now), text(then)) else {
+            return Ok(None);
+        };
+        if now == then {
+            return Ok(Some(String::new()));
+        }
+        Ok(Some(crate::integrations::make_diff_preview(
+            &now, &then, MAX_LINES,
+        )))
     }
 
     /// Restore the workspace to a checkpoint. Before touching anything, a
@@ -608,7 +863,7 @@ impl Store {
                 .unwrap_or(0);
         if skipped_large_total > 0 {
             warnings.push(format!(
-                "{skipped_large_total} file(s) exceeded the 2 MiB snapshot limit and were not captured/restored; large-file paths were protected from deletion"
+                "{skipped_large_total} file(s) were over the 2 MiB snapshot limit or unreadable and were not captured/restored; their paths were protected from deletion"
             ));
         }
 
@@ -687,7 +942,10 @@ impl Store {
                     continue;
                 };
                 let path = root.join(rel);
-                if path_has_symlink(&root, &path) || !path.is_file() {
+                if path_has_symlink(&root, &path)
+                    || !path.is_file()
+                    || protected_paths.contains(rel_slash)
+                {
                     continue;
                 }
                 let saved = recovery_files.get(rel_slash).is_some_and(|hash| {
@@ -702,7 +960,7 @@ impl Store {
                     }
                     continue;
                 }
-                match fs::remove_file(&path) {
+                match crate::beneath::remove(&root, &path) {
                     Ok(()) => {
                         removed_count += 1;
                         if removed_paths.len() < 50 {
@@ -761,7 +1019,7 @@ impl Store {
                         }
                         continue;
                     }
-                    match fs::remove_file(&path) {
+                    match crate::beneath::remove(&root, &path) {
                         Ok(()) => {
                             removed_count += 1;
                             if removed_paths.len() < 50 {
@@ -785,6 +1043,14 @@ impl Store {
         } else {
             RollbackStatus::Incomplete
         };
+        for p in &mut removed_paths {
+            let cleaned = crate::redact::sanitize_line(p.as_str()).0;
+            *p = cleaned;
+        }
+        for message in errors.iter_mut().chain(warnings.iter_mut()) {
+            let cleaned = crate::redact::sanitize_line(message.as_str()).0;
+            *message = cleaned;
+        }
         Ok(RollbackOutcome {
             checkpoint_id: checkpoint_id.to_string(),
             status,
@@ -803,8 +1069,36 @@ impl Store {
     // Verification records (with optional auto-rollback on failure)
     // ---------------------------------------------------------------------
 
+    /// A check reported by an agent or a person.
     #[allow(clippy::too_many_arguments)]
     pub fn record_verification(
+        &self,
+        project_id: &str,
+        checkpoint_id: Option<&str>,
+        name: &str,
+        command: Option<&str>,
+        result: &str,
+        notes: Option<&str>,
+        auto_revert: Option<bool>,
+    ) -> Result<VerifyOutcome> {
+        // Only the hook may say that it saw a run.
+        let mut name = name.trim();
+        while let Some(rest) = name.strip_prefix(OBSERVED_PREFIX.trim_end()) {
+            name = rest.trim_start();
+        }
+        self.record_check(
+            project_id,
+            checkpoint_id,
+            name,
+            command,
+            result,
+            notes,
+            auto_revert,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_check(
         &self,
         project_id: &str,
         checkpoint_id: Option<&str>,
@@ -826,7 +1120,7 @@ impl Store {
         let observed = result_l == NO_EVIDENCE && name.starts_with(OBSERVED_PREFIX);
         if !observed && !matches!(result_l.as_str(), "pass" | "fail" | "error") {
             return Err(CortexError::validation(
-                "result must be 'pass', 'fail' or 'error'",
+                "result must be 'pass', 'fail' or 'error', or 'not_run' for a check you could not run",
             ));
         }
         let checkpoint_id = checkpoint_id.map(str::trim).filter(|s| !s.is_empty());
@@ -939,17 +1233,48 @@ impl Store {
     }
 
     pub fn list_verifications(&self, project_id: &str, limit: usize) -> Result<Vec<Verification>> {
+        self.verifications_named(project_id, None, limit)
+    }
+
+    /// Whether an absolute path lies outside the project folder. A path with
+    /// `..` is not judged here; the memory check refuses it.
+    pub(crate) fn is_outside_project(&self, project_id: &str, path: &str) -> Result<bool> {
+        let path = Path::new(path);
+        if path.components().any(|part| part.as_os_str() == "..") {
+            return Ok(false);
+        }
+        let root = project_root(&self.require_project(project_id)?)?;
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        Ok(!path.starts_with(&root) && !real(path).starts_with(real(&root)))
+    }
+
+    /// The newest verifications, of one name when it is given.
+    pub(crate) fn has_verification(&self, project_id: &str, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM verifications WHERE project_id = ?1 AND id = ?2)",
+            params![project_id, id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn verifications_named(
+        &self,
+        project_id: &str,
+        name: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Verification>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, project_id, checkpoint_id, name, command, result, notes, auto_reverted, rollback_summary, created_at
-             FROM verifications WHERE project_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+             FROM verifications WHERE project_id = ?1 AND (?3 IS NULL OR name = ?3)
+             ORDER BY created_at DESC, rowid DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![project_id, limit.clamp(1, 200) as i64], |r| {
+        let rows = stmt.query_map(params![project_id, limit.clamp(1, 200) as i64, name], |r| {
             let notes: Option<String> = r.get(6)?;
             let mut result: String = r.get(5)?;
             if result == "error"
                 && notes
                     .as_deref()
-                    .is_some_and(|n| n.starts_with(NO_EVIDENCE_PREFIX))
+                    .is_some_and(|n| n.starts_with(NO_EVIDENCE_PREFIX.trim_end()))
             {
                 result = NO_EVIDENCE.to_string();
             }
@@ -1031,6 +1356,9 @@ pub fn list_workspace_files_excluding(root: &Path, excludes: &[PathBuf]) -> Vec<
         .filter_map(|p| canonicalize_path(p).ok())
         .filter(|p| p != &root_canon && !root_canon.starts_with(p))
         .collect();
+    let git_trusted =
+        crate::hygiene::git_repository_state(root).1 == crate::hygiene::GitDirState::Trusted;
+    let filter_excludes = excludes.clone();
     let mut out = Vec::new();
     let walker = WalkBuilder::new(root)
         .hidden(false)
@@ -1038,14 +1366,16 @@ pub fn list_workspace_files_excluding(root: &Path, excludes: &[PathBuf]) -> Vec<
         .git_global(false)
         .git_exclude(true)
         .require_git(false)
-        .parents(false)
+        .parents(git_trusted)
         .follow_links(false)
         .filter_entry(move |entry| {
             if !keep_workspace_entry(entry) {
                 return false;
             }
             let path = entry.path();
-            !excludes.iter().any(|ex| path == ex || path.starts_with(ex))
+            !filter_excludes
+                .iter()
+                .any(|ex| path == ex || path.starts_with(ex))
         })
         .build();
     for entry in walker.flatten() {
@@ -1055,6 +1385,35 @@ pub fn list_workspace_files_excluding(root: &Path, excludes: &[PathBuf]) -> Vec<
             && !ft.is_symlink()
         {
             out.push(entry.into_path());
+        }
+    }
+    // Ignore rules hide a tracked file from the walk (for example a committed
+    // generated file, or one inside a skipped build folder); git restores it
+    // just the same, so the manifest must include it.
+    if git_trusted
+        && let Some(tracked) =
+            crate::hygiene::git_tracked(root, &crate::hooks::empty_git_hooks_path())
+    {
+        let mut seen: HashSet<PathBuf> = out.iter().cloned().collect();
+        for rel in tracked {
+            let Ok(rel_path) = validate_rel_path(&rel) else {
+                continue;
+            };
+            let full = root.join(rel_path);
+            if seen.contains(&full)
+                || excludes
+                    .iter()
+                    .any(|ex| full.as_path() == ex.as_path() || full.starts_with(ex))
+                || path_has_symlink(root, &full)
+            {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if meta.is_file() && !meta.file_type().is_symlink() && seen.insert(full.clone()) {
+                out.push(full);
+            }
         }
     }
     out.sort();
@@ -1080,6 +1439,7 @@ fn scan_workspace(root: &Path, blobs_dir: &Path, data_root: &Path) -> Result<Sna
     let mut skipped_large = 0usize;
     let mut skipped_paths: Vec<String> = Vec::new();
     let mut truncated = false;
+    let mut written = Written::default();
     let mut total_bytes: i64 = 0;
 
     for path in files {
@@ -1091,6 +1451,12 @@ fn scan_workspace(root: &Path, blobs_dir: &Path, data_root: &Path) -> Result<Sna
             continue;
         };
         let rel_slash = path_to_slash(rel);
+        if rel.to_str().is_none() {
+            // The manifest holds text; such a name could not be found again.
+            skipped_large += 1;
+            skipped_paths.push(rel_slash);
+            continue;
+        }
         if validate_rel_path(&rel_slash).is_err() {
             continue;
         }
@@ -1114,14 +1480,17 @@ fn scan_workspace(root: &Path, blobs_dir: &Path, data_root: &Path) -> Result<Sna
             skipped_paths.push(rel_slash);
             continue;
         }
-        let bytes = fs::read(&path)?;
-        if bytes.len() as u64 != size {
-            return Err(CortexError::validation(format!(
-                "file changed size during snapshot: {rel_slash}"
-            )));
-        }
+        // One file that is unreadable or being written does not cost the
+        // whole snapshot; it is listed and never deleted by a rollback.
+        let Some(bytes) = crate::hygiene::read_regular(&path, MAX_SNAPSHOT_FILE_BYTES)
+            .filter(|b| b.len() as u64 == size)
+        else {
+            skipped_large += 1;
+            skipped_paths.push(rel_slash);
+            continue;
+        };
         let hash = full_hash(&bytes);
-        store_blob(blobs_dir, &hash, &bytes)?;
+        written.add(store_blob(blobs_dir, &hash, &bytes)?);
         let mode = file_mode(&meta);
         entries.push(FileEntry {
             rel_path: rel_slash,
@@ -1137,6 +1506,7 @@ fn scan_workspace(root: &Path, blobs_dir: &Path, data_root: &Path) -> Result<Sna
         skipped_paths,
         truncated,
         total_bytes,
+        written,
     })
 }
 
@@ -1181,7 +1551,7 @@ fn capture_touched(
         if captured.contains(rel_slash) {
             continue;
         }
-        let entry = match capture_file(root, blobs_dir, rel_slash) {
+        let entry = match capture_file(root, blobs_dir, rel_slash, &mut scan.written) {
             Ok(Some(entry)) => entry,
             Ok(None) => {
                 absent.push(rel_slash.clone());
@@ -1205,6 +1575,7 @@ pub(crate) fn capture_file(
     root: &Path,
     blobs_dir: &Path,
     rel_slash: &str,
+    written: &mut Written,
 ) -> Result<Option<FileEntry>> {
     let full = root.join(validate_rel_path(rel_slash)?);
     if path_has_symlink(root, &full) {
@@ -1228,14 +1599,15 @@ pub(crate) fn capture_file(
             meta.len()
         )));
     }
-    let bytes = fs::read(&full)?;
+    let bytes = crate::hygiene::read_regular(&full, MAX_TOUCHED_FILE_BYTES)
+        .ok_or_else(|| CortexError::validation(format!("cannot be read: {rel_slash}")))?;
     if bytes.len() as u64 != meta.len() {
         return Err(CortexError::validation(format!(
             "file changed size during snapshot: {rel_slash}"
         )));
     }
     let hash = full_hash(&bytes);
-    store_blob(blobs_dir, &hash, &bytes)?;
+    written.add(store_blob(blobs_dir, &hash, &bytes)?);
     Ok(Some(FileEntry {
         rel_path: rel_slash.to_string(),
         blob_hash: hash,
@@ -1257,15 +1629,55 @@ pub(crate) fn file_mode(meta: &fs::Metadata) -> Option<i64> {
     }
 }
 
-fn store_blob(blobs_dir: &Path, hash: &str, bytes: &[u8]) -> Result<()> {
+fn open_blob_lock(blobs_dir: &Path) -> Result<fs::File> {
+    fs::create_dir_all(blobs_dir)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(blobs_dir.join(".lock"))?)
+}
+
+/// Keep [`Store::prune_checkpoints`] from deleting blobs while the returned
+/// file is open. A blob that is already stored is reused, so without this a
+/// cleanup in another program could remove it before the new checkpoint or
+/// undo record that needs it is written.
+pub(crate) fn share_blobs(blobs_dir: &Path) -> Result<fs::File> {
+    let lock = open_blob_lock(blobs_dir)?;
+    match lock.lock_shared() {
+        // Without file locks the cleanup refuses to run, so nothing is at risk.
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+        other => other?,
+    }
+    Ok(lock)
+}
+
+/// Size on disk when the copy was new, `None` when it was there already.
+fn store_blob(blobs_dir: &Path, hash: &str, bytes: &[u8]) -> Result<Option<u64>> {
     let path = blobs_dir.join(format!("{hash}.zst"));
     if path.exists() {
-        return Ok(());
+        return Ok(None);
     }
     fs::create_dir_all(blobs_dir)?;
     let compressed = zstd::bulk::compress(bytes, 3)
         .map_err(|e| CortexError::Io(std::io::Error::other(format!("zstd compress: {e}"))))?;
-    atomic_replace(&path, &compressed, Some(0o600))
+    atomic_replace(&path, &compressed, Some(0o600))?;
+    Ok(Some(compressed.len() as u64))
+}
+
+/// ` (2 new, 3.4 KB on disk)`: what a checkpoint added to the copies.
+pub fn new_copies_note(meta: &Value) -> String {
+    let number = |key: &str| meta.get(key).and_then(Value::as_u64);
+    match (number(NEW_FILES_KEY), number(NEW_BYTES_KEY)) {
+        (Some(0), _) => " (all copies were there already)".to_string(),
+        (Some(files), Some(bytes)) => {
+            format!(" ({files} new, {:.1} KB on disk)", bytes as f64 / 1024.0)
+        }
+        _ => String::new(),
+    }
 }
 
 fn read_blob(blobs_dir: &Path, hash: &str) -> Result<Vec<u8>> {
@@ -1290,6 +1702,23 @@ pub(crate) enum RestoreState {
     Skipped(String),
 }
 
+/// True when the file has other permissions than the checkpoint recorded.
+fn mode_differs(path: &Path, recorded: Option<i64>) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        recorded.is_some_and(|want| {
+            fs::metadata(path)
+                .is_ok_and(|m| i64::from(m.permissions().mode() & 0o777) != want & 0o777)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, recorded);
+        false
+    }
+}
+
 pub(crate) fn restore_file(
     root: &Path,
     dest: &Path,
@@ -1305,7 +1734,16 @@ pub(crate) fn restore_file(
         ));
     }
     let current = match fs::symlink_metadata(dest) {
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_TOUCHED_FILE_BYTES => Some(fs::read(dest)?),
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_TOUCHED_FILE_BYTES => {
+            match crate::beneath::read(root, dest, MAX_TOUCHED_FILE_BYTES) {
+                Some(bytes) if bytes.len() as u64 <= MAX_TOUCHED_FILE_BYTES => Some(bytes),
+                _ => {
+                    return Ok(RestoreState::Skipped(
+                        "file changed while reading; refusing to restore".into(),
+                    ));
+                }
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
         _ => {
@@ -1327,7 +1765,7 @@ pub(crate) fn restore_file(
         )));
     }
     #[cfg(unix)]
-    let existing_mode: Option<i64> = fs::metadata(dest).ok().map(|m| {
+    let existing_mode: Option<i64> = fs::symlink_metadata(dest).ok().map(|m| {
         use std::os::unix::fs::PermissionsExt;
         (m.permissions().mode() & 0o777) as i64
     });
@@ -1350,11 +1788,7 @@ pub(crate) fn restore_file(
     // Legacy v1 manifests have no mode: preserve the destination's current mode
     // if the file existed, otherwise keep the 0600 temp-file default.
     let effective_mode = mode.or(existing_mode);
-    let parent = dest
-        .parent()
-        .ok_or_else(|| CortexError::security("invalid restore target"))?;
-    fs::create_dir_all(parent)?;
-    atomic_replace(dest, &content, effective_mode)?;
+    crate::beneath::replace(root, dest, &content, effective_mode)?;
     Ok(RestoreState::Restored)
 }
 

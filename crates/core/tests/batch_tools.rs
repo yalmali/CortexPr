@@ -116,3 +116,28 @@ fn code_search_and_read_batch() {
     // A bad entry reports its own error without hiding the others.
     assert!(t.contains("error:"), "{t}");
 }
+
+#[test]
+fn batched_read_respects_max_chars_without_a_per_read_floor() {
+    let (_d, store, pid) = setup();
+    let idx = call_tool(&store, &pid, "code", Some(json!({"action": "index"})));
+    assert!(!is_error(&idx), "{idx}");
+    let reads: Vec<Value> = (0..8)
+        .map(|_| json!({"file": "src/lib.rs", "start_line": 1, "end_line": 2}))
+        .collect();
+    let over = call_tool(
+        &store,
+        &pid,
+        "code",
+        Some(json!({"action": "read", "max_chars": 200, "reads": reads.clone()})),
+    );
+    assert!(is_error(&over), "{over}");
+    assert!(text(&over).contains("too small"), "{}", text(&over));
+    let ok = call_tool(
+        &store,
+        &pid,
+        "code",
+        Some(json!({"action": "read", "max_chars": 1600, "reads": reads})),
+    );
+    assert!(!is_error(&ok), "{ok}");
+}

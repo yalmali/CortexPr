@@ -65,7 +65,7 @@ fn the_server_stays_small_after_indexing_and_searching() {
     server.kill().unwrap();
     server.wait().unwrap();
     assert!(
-        peak_kb / 1024 <= MAX_MB,
+        peak_kb <= MAX_MB * 1024,
         "the server used {} MB",
         peak_kb / 1024
     );

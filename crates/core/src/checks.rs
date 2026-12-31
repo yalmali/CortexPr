@@ -1,6 +1,7 @@
 //! What a test, build or lint command really did, read from its own output.
 //! An agent's word is not evidence, and neither is a run without tests.
 
+use std::path::Path;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -16,9 +17,14 @@ use crate::util::now_ms;
 /// [`NO_EVIDENCE_PREFIX`] in the notes, because the table's schema knows only
 /// pass, fail and error.
 pub(crate) const NO_EVIDENCE: &str = "no_evidence";
+/// What an agent says when it could not run a check. Nothing is recorded.
+/// Without this word, agents that have no shell recorded a pass instead.
+pub(crate) const NOT_RUN: &str = "not_run";
 pub(crate) const NO_EVIDENCE_PREFIX: &str = "no evidence: ";
 /// Name prefix of results the host's hook recorded.
 pub(crate) const OBSERVED_PREFIX: &str = "observed: ";
+/// Start of the notes of a claimed result that the hook's own record confirms.
+const CONFIRMED_NOTE: &str = "observed by the hook";
 /// How long an observed run can contradict or confirm a claim.
 const OBSERVED_WINDOW_MS: i64 = 60 * 60 * 1000;
 
@@ -54,7 +60,15 @@ pub(crate) fn classify(call: &Call) -> Option<Check> {
     };
     words.drain(..skip.min(words.len()));
     while skip > 0 && words.first().is_some_and(|w| w.starts_with('-')) {
-        words.remove(0);
+        let option = words.remove(0);
+        // These name a package or a folder in the next word.
+        if matches!(
+            option,
+            "--package" | "-p" | "--with" | "--from" | "--directory" | "--project" | "--dir" | "-C"
+        ) && !words.is_empty()
+        {
+            words.remove(0);
+        }
     }
     if skip > 0 {
         program = program_name(words.first()?);
@@ -109,7 +123,9 @@ pub(crate) fn classify(call: &Call) -> Option<Check> {
             let kind = match sub {
                 "test" | "nextest" | "t" => Test,
                 "build" | "b" => Build,
-                "check" | "clippy" | "fmt" => Lint,
+                "check" | "clippy" => Lint,
+                // Without `--check` it rewrites files and proves nothing.
+                "fmt" if words.contains(&"--check") => Lint,
                 "run" | "r" => Run,
                 "fetch" => Install,
                 _ => return None,
@@ -188,6 +204,8 @@ struct Patterns {
     /// A summary line starts with counts; prose that merely has a number in
     /// front of "failed" does not match.
     summary: Regex,
+    nextest: Regex,
+    nextest_item: Regex,
     item: Regex,
     labelled: Regex,
     node: Regex,
@@ -204,6 +222,10 @@ fn patterns() -> &'static Patterns {
             summary: re(
                 r"(?i)^[^\w]*(?:test result: \w+\. |tests?:?\s+)?\d+ (?:tests? )?(?:passed|passing|failed|failing|errors?|skipped|deselected|ignored|pending|todo)\b\s*(?:$|[,;(|=]| in \d)",
             ),
+            nextest: re(
+                r"(?i)^\W*Summary \[[^\]]*\]\s+\d+(?:/\d+)? tests? run:",
+            ),
+            nextest_item: re(r"[:,]\s*(\d+) (passed|failed|exec failed|timed out|skipped)\b"),
             item: re(r"(?i)\b(\d+) (?:tests? )?(passed|passing|failed|failing|errors?|skipped|deselected|ignored|pending|todo)\b"),
             labelled: re(r"(?i)\b(passed|failed|failures|errors|skipped|tests run):\s*(\d+)"),
             node: re(r"^(?:#|ℹ) (pass|fail|skipped) (\d+)$"),
@@ -232,18 +254,33 @@ pub(crate) fn parse_counts(text: &str) -> Option<Counts> {
             seen = true;
             let n = c[2].parse().unwrap_or(0);
             match &c[1] {
-                "pass" => total.passed += n,
-                "fail" => total.failed += n,
-                _ => total.skipped += n,
+                "pass" => total.passed = total.passed.saturating_add(n),
+                "fail" => total.failed = total.failed.saturating_add(n),
+                _ => total.skipped = total.skipped.saturating_add(n),
+            }
+        } else if p.nextest.is_match(line) {
+            seen = true;
+            // `5 passed (1 slow), 2 failed, 1 timed out, 3 skipped`; a clean
+            // run names no failures.
+            for c in p.nextest_item.captures_iter(line) {
+                let n: u64 = c[1].parse().unwrap_or(0);
+                let sum = match &c[2] {
+                    "passed" => &mut total.passed,
+                    "skipped" => &mut total.skipped,
+                    _ => &mut total.failed,
+                };
+                *sum = sum.saturating_add(n);
             }
         } else if p.summary.is_match(line) {
             seen = true;
             for c in p.item.captures_iter(line) {
                 let n: u64 = c[1].parse().unwrap_or(0);
                 match c[2].to_ascii_lowercase().as_str() {
-                    "passed" | "passing" => total.passed += n,
-                    "failed" | "failing" | "error" | "errors" => total.failed += n,
-                    _ => total.skipped += n,
+                    "passed" | "passing" => total.passed = total.passed.saturating_add(n),
+                    "failed" | "failing" | "error" | "errors" => {
+                        total.failed = total.failed.saturating_add(n)
+                    }
+                    _ => total.skipped = total.skipped.saturating_add(n),
                 }
             }
         } else if p.labelled.find_iter(line).count() >= 3 {
@@ -255,15 +292,17 @@ pub(crate) fn parse_counts(text: &str) -> Option<Counts> {
                     "passed" => passed = Some(n),
                     "tests run" => run = n,
                     "skipped" => skipped = n,
-                    _ => bad += n,
+                    _ => bad = u64::saturating_add(bad, n),
                 }
             }
             // Maven repeats every class in a total line without a time.
             if passed.is_some() || !line.contains("Time elapsed") {
                 seen = true;
-                total.passed += passed.unwrap_or(run.saturating_sub(bad + skipped));
-                total.failed += bad;
-                total.skipped += skipped;
+                total.passed = total.passed.saturating_add(
+                    passed.unwrap_or(run.saturating_sub(bad.saturating_add(skipped))),
+                );
+                total.failed = total.failed.saturating_add(bad);
+                total.skipped = total.skipped.saturating_add(skipped);
             }
         } else if let Some(c) = p.other.captures(line) {
             let n = |i: usize| c.get(i).and_then(|m| m.as_str().parse::<u64>().ok());
@@ -272,18 +311,18 @@ pub(crate) fn parse_counts(text: &str) -> Option<Counts> {
             }
             seen = true;
             if let (Some(all), Some(bad)) = (n(1), n(2)) {
-                total.passed += all.saturating_sub(bad);
-                total.failed += bad;
+                total.passed = total.passed.saturating_add(all.saturating_sub(bad));
+                total.failed = total.failed.saturating_add(bad);
             } else if let Some(all) = n(3).or(n(4)) {
-                total.passed += all;
+                total.passed = total.passed.saturating_add(all);
             } else if c.get(5).is_some() {
-                total.passed += 1;
+                total.passed = total.passed.saturating_add(1);
             } else {
-                total.failed += 1;
+                total.failed = total.failed.saturating_add(1);
             }
         } else if line.starts_with("FAILED (") {
             seen = true;
-            total.failed += 1;
+            total.failed = total.failed.saturating_add(1);
         }
     }
     if seen {
@@ -321,16 +360,31 @@ pub(crate) struct Observed {
 
 /// Read a finished command line. `failed` is the host's own verdict. Nothing
 /// is returned when neither the output nor the exit code settles the result.
-pub(crate) fn observe(calls: &[Call], output: &str, failed: bool) -> Option<Observed> {
+/// The check a command line stands for: its last test run, else its last check.
+pub(crate) fn main_check(calls: &[Call]) -> Option<(&Call, Check)> {
     let mut found = calls
         .iter()
         .filter_map(|c| Some((c, classify(c)?)))
         .filter(|(_, check)| !matches!(check.kind, CheckKind::Run));
-    let tests = found
+    found
         .clone()
-        .rfind(|(_, check)| check.kind == CheckKind::Test);
-    let (call, check) = tests.clone().or_else(|| found.next_back())?;
-    if tests.is_some()
+        .rfind(|(_, check)| check.kind == CheckKind::Test)
+        .or_else(|| found.next_back())
+}
+
+/// An error line in the fixed form that compilers, linters and npm print.
+fn error_line(output: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^(error(\[E\d+\])?: \S|npm (ERR!|error) )|: error TS\d+: ")
+            .expect("valid regex")
+    })
+    .is_match(output)
+}
+
+pub(crate) fn observe(calls: &[Call], output: &str, failed: bool) -> Option<Observed> {
+    let (call, check) = main_check(calls)?;
+    if check.kind == CheckKind::Test
         && let Some(counts) = parse_counts(output)
     {
         // Green counts and a red exit code: something else in the line failed,
@@ -339,10 +393,23 @@ pub(crate) fn observe(calls: &[Call], output: &str, failed: bool) -> Option<Obse
             "pass" if failed => return None,
             result => result,
         };
+        // The counts of two runners in one line cannot be told apart.
+        let mut others: Vec<String> = calls
+            .iter()
+            .filter_map(classify)
+            .filter(|c| c.kind == CheckKind::Test && c.tool != check.tool)
+            .map(|c| c.tool)
+            .collect();
+        others.dedup();
+        let detail = if others.is_empty() {
+            counts.describe()
+        } else {
+            format!("{}, counted with {}", counts.describe(), others.join(", "))
+        };
         return Some(Observed {
             check,
             result,
-            detail: counts.describe(),
+            detail,
         });
     }
     if failed {
@@ -365,22 +432,108 @@ pub(crate) fn observe(calls: &[Call], output: &str, failed: bool) -> Option<Obse
             detail: "the command failed".into(),
         });
     }
-    (!call.exit_hidden).then(|| Observed {
+    if call.exit_hidden {
+        // A pipe hides the exit code, but a compiler's own error line does not lie.
+        return error_line(output).then(|| Observed {
+            check,
+            result: "fail",
+            detail: "the output contains the tool's error line".into(),
+        });
+    }
+    Some(Observed {
         check,
         result: "pass",
         detail: "the command succeeded; no test counts in its output".into(),
     })
 }
 
+/// Whether the host's hook saw the run behind this result.
+pub(crate) fn was_observed(check: &Verification) -> bool {
+    check.name.starts_with(OBSERVED_PREFIX)
+        || check
+            .notes
+            .as_deref()
+            .is_some_and(|n| n.starts_with(CONFIRMED_NOTE))
+}
+
+/// Told once after a pass that nobody but the agent saw.
+pub(crate) const UNSEEN_PASS: &str = "Recorded as your word: Cortex saw no such run. If you did not run it, send result=not_run now.";
+
 impl Store {
+    /// The agent says that a check was not run. A pass it claimed for the same
+    /// name or command in the last hour is withdrawn, unless the hook saw it.
+    pub(crate) fn note_not_run(
+        &self,
+        project_id: &str,
+        name: Option<&str>,
+        command: Option<&str>,
+    ) -> Result<String> {
+        self.require_project(project_id)?;
+        let since = now_ms() - OBSERVED_WINDOW_MS;
+        let same = |a: Option<&str>, b: Option<&str>| {
+            a.map(str::trim)
+                .filter(|a| !a.is_empty())
+                .is_some_and(|a| b.map(str::trim) == Some(a))
+        };
+        let claimed: Vec<Verification> = self
+            .list_verifications(project_id, 20)?
+            .into_iter()
+            .filter(|v| v.created_at >= since && v.result == "pass" && !was_observed(v))
+            .filter(|v| same(name, Some(&v.name)) || same(command, v.command.as_deref()))
+            .collect();
+        for check in &claimed {
+            self.conn().execute(
+                "UPDATE verifications SET result = 'error', notes = ?2 WHERE id = ?1",
+                rusqlite::params![
+                    check.id,
+                    format!("{NO_EVIDENCE_PREFIX}the agent took its pass back: it was not run")
+                ],
+            )?;
+        }
+        Ok(if claimed.is_empty() {
+            "not run; nothing recorded. Tell the user so, with the command to run".into()
+        } else {
+            "not run; the pass you reported before is withdrawn. Tell the user so, with the command to run".into()
+        })
+    }
+
     /// The newest observed run of the same tool, if it is recent.
     fn observed_run(&self, project_id: &str, tool: &str) -> Result<Option<Verification>> {
         let name = format!("{OBSERVED_PREFIX}{tool}");
         let since = now_ms() - OBSERVED_WINDOW_MS;
         Ok(self
-            .list_verifications(project_id, 50)?
+            .verifications_named(project_id, Some(&name), 1)?
             .into_iter()
-            .find(|v| v.name == name && v.created_at >= since))
+            .find(|v| v.created_at >= since))
+    }
+
+    /// Up to `max` files of a project that are newer than `since`.
+    pub(crate) fn files_changed_since(&self, root: &Path, since: i64, max: usize) -> Vec<String> {
+        crate::checkpoint::list_workspace_files_excluding(
+            root,
+            std::slice::from_ref(&self.paths().root),
+        )
+        .into_iter()
+        .filter(|path| {
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|t| t.as_millis() as i64 > since)
+        })
+        .filter_map(|path| {
+            let rel = crate::util::path_to_slash(path.strip_prefix(root).ok()?);
+            Some(crate::redact::sanitize_line(&rel).0)
+        })
+        .take(max)
+        .collect()
+    }
+
+    /// A project file that is newer than `since`.
+    fn file_changed_since(&self, project_id: &str, since: i64) -> Option<String> {
+        let project = self.require_project(project_id).ok()?;
+        let root = crate::checkpoint::project_root(&project).ok()?;
+        self.files_changed_since(&root, since, 1).pop()
     }
 
     /// Hold a claimed pass against its own notes and against what the hook
@@ -391,6 +544,14 @@ impl Store {
         command: Option<&str>,
         notes: Option<&str>,
     ) -> Result<(&'static str, Option<String>)> {
+        // Only the hook's record may say that the hook saw the run.
+        let notes = notes.map(|n| {
+            let mut rest = n.trim_start();
+            while let Some(after) = rest.strip_prefix(CONFIRMED_NOTE) {
+                rest = after.trim_start_matches([':', ' ']);
+            }
+            rest
+        });
         let own = notes.map(str::to_string);
         let with = |text: String| match notes {
             Some(n) if !n.trim().is_empty() => Some(format!("{text}; {n}")),
@@ -406,13 +567,8 @@ impl Store {
                 return Ok((NO_EVIDENCE, with(text)));
             }
         }
-        let tool = command
-            .map(crate::shell::calls)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(classify)
-            .next_back()
-            .map(|c| c.tool);
+        let calls = command.map(crate::shell::calls).unwrap_or_default();
+        let tool = main_check(&calls).map(|(_, check)| check.tool);
         let Some(seen) = tool
             .map(|t| self.observed_run(project_id, &t))
             .transpose()?
@@ -422,7 +578,20 @@ impl Store {
         };
         let detail = seen.notes.unwrap_or_default();
         if seen.result == "pass" {
-            return Ok(("pass", with(format!("observed by the hook: {detail}"))));
+            // Files may have changed since, so say how old the run is.
+            let minutes = (now_ms() - seen.created_at).max(0) / 60_000;
+            let age = match minutes {
+                0 => String::new(),
+                n => format!(" {n} min ago"),
+            };
+            let edited = self
+                .file_changed_since(project_id, seen.created_at)
+                .map(|f| format!("; {f} was changed after that run"))
+                .unwrap_or_default();
+            return Ok((
+                "pass",
+                with(format!("{CONFIRMED_NOTE}{age}: {detail}{edited}")),
+            ));
         }
         let detail = detail.trim_start_matches(NO_EVIDENCE_PREFIX);
         Ok((
@@ -440,6 +609,18 @@ mod tests {
 
     fn counts(text: &str) -> Option<(u64, u64, u64)> {
         parse_counts(text).map(|c| (c.passed, c.failed, c.skipped))
+    }
+
+    #[test]
+    fn a_package_option_does_not_hide_the_test_runner() {
+        for command in [
+            "npx --package vitest@2 vitest run",
+            "uv run --with pytest-xdist pytest",
+        ] {
+            let call = crate::shell::calls(command).remove(0);
+            let check = classify(&call).unwrap_or_else(|| panic!("{command}"));
+            assert!(check.kind == CheckKind::Test, "{command}");
+        }
     }
 
     #[test]
@@ -483,9 +664,46 @@ mod tests {
             ("OK (12 tests, 30 assertions)", (12, 0, 0)),
             ("\u{1b}[32m3 passed\u{1b}[0m in 1.2s", (3, 0, 0)),
             ("No tests found, exiting with code 1", (0, 0, 0)),
+            (
+                "Summary [   0.123s] 3 tests run: 3 passed, 0 failed, 1 skipped",
+                (3, 0, 1),
+            ),
+            ("Summary [ 0.01s] 1 test run: 1 passed, 0 failed", (1, 0, 0)),
+            (
+                "     Summary [   2.000s] 5 tests run: 5 passed (1 slow, 1 flaky), 2 skipped",
+                (5, 0, 2),
+            ),
+            (
+                "Summary [ 0.1s] 8/10 tests run: 4 passed, 2 failed, 1 exec failed, 1 timed out, 0 skipped",
+                (4, 4, 0),
+            ),
+            (
+                "Summary [ 0.1s] 0 tests run: 0 passed, 3 skipped",
+                (0, 0, 3),
+            ),
         ] {
             assert_eq!(counts(text), Some(want), "{text}");
         }
+        // Huge counts must not overflow an accumulator.
+        let huge = "Tests run: 18446744073709551615, Failures: 0, Errors: 0, Skipped: 0\n\
+                    Tests run: 18446744073709551615, Failures: 0, Errors: 0, Skipped: 0\n";
+        assert!(counts(huge).is_some());
+        let huge_bad = "Tests run: 1, Failures: 18446744073709551615, \
+                        Errors: 18446744073709551615, Skipped: 18446744073709551615\n";
+        assert!(counts(huge_bad).is_some());
+    }
+
+    #[test]
+    fn counts_of_two_runners_in_one_command_name_both() {
+        let out = "# pass 5\n# fail 0\ntest result: FAILED. 3 passed; 1 failed; 0 ignored";
+        let seen = |line: &str| observe(&crate::shell::calls(line), out, true).unwrap();
+        let both = seen("node --test a.mjs; cargo test");
+        assert_eq!(
+            (both.result, both.check.tool.as_str()),
+            ("fail", "cargo test")
+        );
+        assert!(both.detail.contains("counted with node"), "{}", both.detail);
+        assert!(!seen("cargo test").detail.contains("counted with"));
     }
 
     #[test]
@@ -540,6 +758,17 @@ mod tests {
         assert_eq!(see("npm run build", "done", false), Some("pass"));
         assert_eq!(see("npm run build | tail -3", "done", false), None);
         assert_eq!(see("npm run build || true", "boom", false), None);
+        for (line, out) in [
+            (
+                "cargo clippy 2>&1 | tail -5",
+                "error: could not compile `x` (lib) due to 1 previous error",
+            ),
+            ("cargo build | tail", "error[E0308]: mismatched types"),
+            ("npx tsc --noEmit | head", "src/a.ts(3,1): error TS2322: no"),
+        ] {
+            assert_eq!(see(line, out, false), Some("fail"), "{line}");
+        }
+        assert_eq!(see("cargo clippy | tail", "0 errors: fine", false), None);
         assert_eq!(see("cargo clippy", "error", true), Some("fail"));
         assert_eq!(see("cp a b && cargo clippy", "error", true), None);
         assert_eq!(

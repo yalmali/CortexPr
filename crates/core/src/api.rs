@@ -2,7 +2,8 @@
 //! local daemon / web client). Keeping them in core makes the graph layout,
 //! detail view and search behavior unit-testable without a webview.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -114,6 +115,11 @@ pub struct CodeGraphEdge {
     pub calls: u32,
     /// Number of resolved relative/module imports.
     pub imports: u32,
+    /// The functions called most, at most `LINK_NAMES` of `name_count`.
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub name_count: usize,
     /// Normalised 0.2..=1.0 strength used by the renderer.
     pub weight: f64,
 }
@@ -137,6 +143,8 @@ pub struct CodeGraphData {
 /// independent caps so a huge indexed repository cannot hide the memory graph.
 pub const CODE_GRAPH_MAX_FILES: usize = 2_000;
 pub const CODE_GRAPH_MAX_EDGES: usize = 4_000;
+/// Names that say why two files are linked.
+const LINK_NAMES: usize = 3;
 
 /// Hard ceiling for the serialized `graph_data` payload (memory graph + code
 /// layer). When both layers are near their caps, the code layer is trimmed
@@ -384,25 +392,33 @@ fn recompute_memory_degrees(graph: &mut GraphData) {
     }
 }
 
+fn json_bytes<T: serde::Serialize>(value: &T) -> usize {
+    serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
+}
+
+/// How many of `items` stay when `excess` bytes must go; at least one goes.
+fn kept<T: serde::Serialize>(items: &[T], excess: usize) -> usize {
+    let share = excess as f64 / json_bytes(&items).max(1) as f64;
+    let gone = (items.len() as f64 * share).ceil() as usize;
+    items.len().saturating_sub(gone.max(1))
+}
+
 /// Hard serialized-payload ceiling: trim the code layer first (edges, then
 /// files), then memory edges (strongest explicit/weighted first), then lowest
 /// priority memory nodes. `total` counts always stay truthful; `shown`/degree
 /// reflect what is actually in the payload.
 fn trim_graph_to_budget(graph: &mut GraphData) {
     let mut memory_edges_sorted = false;
-    while serde_json::to_vec(graph)
-        .map(|bytes| bytes.len() > GRAPH_PAYLOAD_BUDGET_BYTES)
-        .unwrap_or(false)
-    {
+    while let Some(excess) = json_bytes(graph).checked_sub(GRAPH_PAYLOAD_BUDGET_BYTES + 1) {
         if !graph.code.edges.is_empty() {
-            let keep = graph.code.edges.len() * 3 / 4;
+            let keep = kept(&graph.code.edges, excess);
             graph.code.edges.truncate(keep);
             graph.code.shown_edges = graph.code.edges.len();
             recompute_code_degrees(&mut graph.code);
             continue;
         }
         if !graph.code.files.is_empty() {
-            let keep = graph.code.files.len() * 3 / 4;
+            let keep = kept(&graph.code.files, excess);
             graph.code.files.truncate(keep);
             graph.code.shown_files = graph.code.files.len();
             let shown: HashSet<String> = graph
@@ -433,13 +449,13 @@ fn trim_graph_to_budget(graph: &mut GraphData) {
                 });
                 memory_edges_sorted = true;
             }
-            let keep = graph.edges.len() * 3 / 4;
+            let keep = kept(&graph.edges, excess);
             graph.edges.truncate(keep);
             recompute_memory_degrees(graph);
             continue;
         }
         if !graph.nodes.is_empty() {
-            let keep = graph.nodes.len() * 3 / 4;
+            let keep = kept(&graph.nodes, excess);
             graph.nodes.truncate(keep);
             graph.shown = graph.nodes.len();
             let shown: HashSet<String> = graph.nodes.iter().map(|node| node.id.clone()).collect();
@@ -538,12 +554,30 @@ pub fn code_graph_data(store: &Store, project_id: &str) -> Result<CodeGraphData>
         .collect();
 
     let mut agg: BTreeMap<(String, String), (u32, u32)> = BTreeMap::new();
+    let mut called: HashMap<(String, String), Vec<(i64, String)>> = HashMap::new();
     let mut imported: HashMap<String, HashSet<String>> = HashMap::new();
     let crates = project
         .root_path
         .as_deref()
         .map(|root| workspace_crates(root, &all_paths))
         .unwrap_or_default();
+    let packages = python_packages(project.root_path.as_deref(), &all_paths);
+    let modules = go_modules(project.root_path.as_deref(), &all_paths);
+    let mut go_files: HashMap<&str, Vec<String>> = HashMap::new();
+    for path in all_paths.iter().filter(|p| language_family(p) == "go") {
+        go_files
+            .entry(folder_of(path))
+            .or_default()
+            .push(path.clone());
+    }
+    for files in go_files.values() {
+        // The files of one folder see each other without an import.
+        for path in files {
+            let others = files.iter().filter(|other| *other != path);
+            let seen = imported.entry(path.clone()).or_default();
+            seen.extend(others.cloned());
+        }
+    }
     // Imports: only deterministic, resolvable module specifiers become edges.
     {
         let mut stmt = conn.prepare(
@@ -558,10 +592,21 @@ pub fn code_graph_data(store: &Store, project_id: &str) -> Result<CodeGraphData>
             if !all_paths.contains(&src) {
                 continue;
             }
-            let resolved = resolve_code_import(&all_paths, &src, &spec).or_else(|| {
-                (language_family(&src) == "rs")
-                    .then(|| resolve_crate_import(&all_paths, &crates, spec.trim()))?
-            });
+            if language_family(&src) == "go" {
+                // A folder, not a file: which of its files is meant, only a
+                // call tells.
+                if let Some(folder) = go_folder(&modules, spec.trim()) {
+                    let files = go_files.get(folder.as_str()).into_iter().flatten();
+                    imported.entry(src).or_default().extend(files.cloned());
+                }
+                continue;
+            }
+            let resolved = match language_family(&src) {
+                "py" => resolve_python_import(&all_paths, &packages, &src, spec.trim()),
+                "rs" => resolve_code_import(&all_paths, &src, &spec)
+                    .or_else(|| resolve_crate_import(&all_paths, &crates, spec.trim())),
+                _ => resolve_code_import(&all_paths, &src, &spec),
+            };
             let Some(dst) = resolved else {
                 continue;
             };
@@ -613,7 +658,9 @@ pub fn code_graph_data(store: &Store, project_id: &str) -> Result<CodeGraphData>
             if !all_paths.contains(&src) || !all_paths.contains(dst) {
                 continue;
             }
-            let entry = agg.entry((src, dst.to_string())).or_insert((0, 0));
+            let pair = (src, dst.to_string());
+            called.entry(pair.clone()).or_default().push((count, name));
+            let entry = agg.entry(pair).or_insert((0, 0));
             entry.0 = entry
                 .0
                 .saturating_add(count.clamp(0, u32::MAX as i64) as u32);
@@ -651,11 +698,20 @@ pub fn code_graph_data(store: &Store, project_id: &str) -> Result<CodeGraphData>
     for (source, target, calls, imports) in pairs {
         let count = (calls + imports).max(1) as f64;
         let weight = ((1.0 + count.ln()) / (1.0 + max_count.ln())).clamp(0.2, 1.0);
+        let pair = (source, target);
+        let mut names = called.remove(&pair).unwrap_or_default();
+        names.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         edges.push(CodeGraphEdge {
-            source: format!("code:{source}"),
-            target: format!("code:{target}"),
+            source: format!("code:{}", pair.0),
+            target: format!("code:{}", pair.1),
             calls,
             imports,
+            name_count: names.len(),
+            names: names
+                .into_iter()
+                .take(LINK_NAMES)
+                .map(|(_, name)| name)
+                .collect(),
             weight,
         });
     }
@@ -787,6 +843,7 @@ fn language_family(path: &str) -> &'static str {
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => "js",
         "rs" => "rs",
         "py" | "pyi" => "py",
+        "go" => "go",
         _ => "other",
     }
 }
@@ -841,6 +898,58 @@ fn resolve_call_target<'a>(
         );
     }
     only(candidates)
+}
+
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Folder and name of each Go module that has files here, the longest name
+/// first: a module can lie inside another one.
+fn go_modules(root: Option<&str>, files: &HashSet<String>) -> Vec<(String, String)> {
+    const MAX_BYTES: u64 = 256 * 1024;
+    let Some(root) = root.map(Path::new) else {
+        return Vec::new();
+    };
+    let mut folders = BTreeSet::new();
+    for path in files.iter().filter(|p| language_family(p) == "go") {
+        let mut folder = folder_of(path);
+        while folders.insert(folder) && !folder.is_empty() {
+            folder = folder_of(folder);
+        }
+    }
+    let mut out = Vec::new();
+    for folder in folders {
+        let file = root.join(folder).join("go.mod");
+        let is_small =
+            std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES);
+        let Some(text) = is_small
+            .then(|| std::fs::read_to_string(&file).ok())
+            .flatten()
+        else {
+            continue;
+        };
+        let mut lines = text.lines().map(str::trim);
+        if let Some(name) = lines.find_map(|l| l.strip_prefix("module ")) {
+            let name = name.split("//").next().unwrap_or_default().trim();
+            out.push((folder.to_string(), name.trim_matches('"').to_string()));
+        }
+    }
+    out.sort_by_key(|(_, name)| std::cmp::Reverse(name.len()));
+    out
+}
+
+/// The folder of this project that a Go import means.
+fn go_folder(modules: &[(String, String)], spec: &str) -> Option<String> {
+    modules.iter().find_map(|(folder, name)| {
+        let rest = spec.strip_prefix(name.as_str())?;
+        let rest = match rest.strip_prefix('/') {
+            Some(rest) => rest,
+            None if rest.is_empty() => "",
+            None => return None,
+        };
+        lexical_join(folder, rest)
+    })
 }
 
 fn lexical_join(base_dir: &str, spec: &str) -> Option<String> {
@@ -1003,14 +1112,85 @@ fn resolve_crate_import(
 ) -> Option<String> {
     let mut segs = spec.split("::");
     let src_root = crates.get(segs.next()?)?;
-    let mut module: Vec<String> = segs.map(str::to_string).collect();
-    while !module.is_empty() {
-        if let Some(hit) = rust_module_file(files, src_root, &module) {
+    let module: Vec<String> = segs
+        .filter(|s| !s.is_empty() && !s.contains('<'))
+        .map(str::to_string)
+        .collect();
+    for take in (1..=module.len()).rev() {
+        if let Some(hit) = rust_module_file(files, src_root, &module[..take]) {
             return Some(hit);
         }
-        module.pop();
     }
-    Some(format!("{src_root}/lib.rs"))
+    // Only a root item (`other_crate::Thing`, `other_crate::Kind::Variant`)
+    // lives in lib.rs; an unresolved module path must not invent an import
+    // edge. Rust names types in CamelCase and modules in snake_case.
+    let first = module.first()?;
+    (module.len() == 1 || first.starts_with(char::is_uppercase))
+        .then(|| format!("{src_root}/lib.rs"))
+}
+
+/// Folders with an `__init__.py`. It is often empty, and the index leaves empty
+/// files out, so the project folder is asked as well.
+fn python_packages(root: Option<&str>, files: &HashSet<String>) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut found = HashSet::new();
+    for path in files.iter().filter(|p| language_family(p) == "py") {
+        let mut dir = path.as_str();
+        while let Some((up, _)) = dir.rsplit_once('/') {
+            dir = up;
+            if !seen.insert(dir) {
+                break;
+            }
+            let marker = format!("{dir}/__init__.py");
+            if files.contains(&marker)
+                || root.is_some_and(|r| std::path::Path::new(r).join(&marker).is_file())
+            {
+                found.insert(dir.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// The file of a Python module, as Python would look for it: one dot is the
+/// folder of the source, every further one the folder above. Without a dot the
+/// search starts at the folder that holds the outermost package.
+fn resolve_python_import(
+    files: &HashSet<String>,
+    packages: &HashSet<String>,
+    source_path: &str,
+    spec: &str,
+) -> Option<String> {
+    let above = |dir: &str| dir.rsplit_once('/').map_or("", |(up, _)| up).to_string();
+    let module = |dir: &str, name: &str| {
+        let path = [dir, &name.replace('.', "/")]
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        [format!("{path}.py"), format!("{path}/__init__.py")]
+            .into_iter()
+            .find(|p| files.contains(p))
+    };
+    let mut dir = above(source_path);
+    let name = spec.trim_start_matches('.');
+    let dots = spec.len() - name.len();
+    if dots > 0 {
+        for _ in 1..dots {
+            if dir.is_empty() {
+                return None;
+            }
+            dir = above(&dir);
+        }
+        return module(&dir, name);
+    }
+    while packages.contains(&dir) {
+        dir = above(&dir);
+    }
+    // Tests and scripts start from the project folder or its `src`.
+    [dir.as_str(), "", "src"]
+        .into_iter()
+        .find_map(|root| module(root, name))
 }
 
 fn resolve_code_import(files: &HashSet<String>, source_path: &str, spec: &str) -> Option<String> {
@@ -1155,7 +1335,7 @@ pub fn search_lite(
     kind: Option<NodeKind>,
     limit: usize,
 ) -> Result<Vec<SearchLite>> {
-    let hits: Vec<SearchHit> = store.hybrid_search(project_id, query, kind, limit)?;
+    let hits: Vec<SearchHit> = store.find_memories(project_id, query, kind, limit)?.hits;
     Ok(hits
         .into_iter()
         .map(|h| {

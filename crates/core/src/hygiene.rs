@@ -10,6 +10,12 @@ use std::process::Command;
 /// (dev+ino). Returns `None` (never an error) when the path is unsafe to read;
 /// reads are bounded so a swapped-in growing file cannot exhaust memory.
 pub fn read_if_regular(path: &Path) -> Option<Vec<u8>> {
+    read_regular(path, MAX_SECRET_SCAN_BYTES)
+}
+
+/// [`read_if_regular`] with a limit of its own; one byte more than `max` means
+/// that the file is larger.
+pub(crate) fn read_regular(path: &Path, max: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     let pre = fs::symlink_metadata(path).ok()?;
     if pre.file_type().is_symlink() || !pre.is_file() {
@@ -47,9 +53,7 @@ pub fn read_if_regular(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let mut buf = Vec::new();
-    file.take(MAX_SECRET_SCAN_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
+    file.take(max + 1).read_to_end(&mut buf).ok()?;
     Some(buf)
 }
 
@@ -62,6 +66,7 @@ use crate::checkpoint::{
     ensure_not_data_root, list_workspace_files_excluding, path_has_symlink, project_root,
 };
 use crate::error::{CortexError, Result};
+use crate::redact::sanitize_line;
 use crate::store::Store;
 use crate::util::{estimate_tokens, now_ms, path_to_slash, truncate_chars};
 
@@ -126,28 +131,68 @@ impl Store {
         let project = self.require_project(project_id)?;
         let root = project_root(&project)?;
         ensure_not_data_root(&root, &self.paths.root)?;
+        crate::checkpoint::ensure_safe_workspace_root(&root)?;
         let files = list_workspace_files_excluding(&root, std::slice::from_ref(&self.paths.root));
-        let scanned_files = files.len();
+        self.scan_files(project_id, &root, &files, None)
+    }
+
+    /// `only` limits the scan to those files, so that limits and counts speak
+    /// about them alone.
+    fn scan_files(
+        &self,
+        project_id: &str,
+        root: &Path,
+        files: &[std::path::PathBuf],
+        only: Option<&ChangedPaths>,
+    ) -> Result<HygieneReport> {
+        let in_scope = |path: &str| only.is_none_or(|o| o.contains(path));
         let mut issues: Vec<HygieneIssue> = Vec::new();
         let mut truncated = false;
         let mut secret_scanned = 0usize;
         let mut junk_count = 0usize;
+        let mut cleanable_count = 0usize;
         let mut secret_count = 0usize;
         let mut suppressed_count = 0usize;
+        let today: String = self
+            .conn
+            .query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?;
         let mut tables = crate::launch::Tables::default();
-        for issue in crate::launch::auto_run_settings(&root) {
-            push_issue(&mut issues, &mut truncated, issue);
+        for issue in crate::launch::auto_run_settings(root) {
+            if in_scope(&issue.path) {
+                push_issue(&mut issues, &mut truncated, issue);
+            }
         }
 
-        for path in files.iter().take(MAX_SCAN_FILES) {
-            let Ok(rel) = path.strip_prefix(&root) else {
+        let mut seen = 0usize;
+        let mut tables_read = 0usize;
+        for path in files {
+            let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
             let rel_slash = path_to_slash(rel);
+            if !in_scope(&rel_slash) {
+                // A table of a changed file may be protected in another one.
+                if crate::launch::Tables::reads(&rel_slash)
+                    && !is_test_or_fixture_path(&rel_slash)
+                    && tables_read < MAX_SECRET_SCAN_FILES
+                    && fs::symlink_metadata(path).is_ok_and(|m| m.len() <= MAX_SECRET_SCAN_BYTES)
+                    && let Some(bytes) = read_if_regular(path)
+                {
+                    tables_read += 1;
+                    tables.read(&rel_slash, &String::from_utf8_lossy(&bytes));
+                }
+                continue;
+            }
+            if seen >= MAX_SCAN_FILES {
+                truncated = true;
+                break;
+            }
+            seen += 1;
             let allowlisted = is_test_or_fixture_path(&rel_slash);
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if let Some((severity, detail)) = junk_match(name) {
                 junk_count += 1;
+                cleanable_count += 1;
                 push_issue(
                     &mut issues,
                     &mut truncated,
@@ -207,15 +252,16 @@ impl Store {
                 if line.len() > 2000 {
                     continue;
                 }
-                let rules = detect_secret_rules(line);
+                let mut rules = detect_secret_rules(line);
                 if rules.is_empty() {
                     continue;
                 }
-                let inline_allowed = line.to_ascii_lowercase().contains("cortex:allow");
-                if inline_allowed || allowlisted {
+                let exception = crate::hygiene_explain::exception(line, &today);
+                if allowlisted || matches!(exception, Some(Ok(()))) {
                     suppressed_count += 1;
                     continue;
                 }
+                rules.extend(exception.and_then(std::result::Result::err));
                 file_hits += 1;
                 if secret_lines.len() < 5 {
                     secret_lines.push(idx + 1);
@@ -259,11 +305,10 @@ impl Store {
                 );
             }
         }
-        if files.len() > MAX_SCAN_FILES {
-            truncated = true;
-        }
         for issue in tables.issues() {
-            push_issue(&mut issues, &mut truncated, issue);
+            if in_scope(&issue.path) {
+                push_issue(&mut issues, &mut truncated, issue);
+            }
         }
 
         // Untracked files (git repos only). Low severity, informational.
@@ -273,9 +318,9 @@ impl Store {
             .filter(|i| i.kind == "junk")
             .map(|i| i.path.clone())
             .collect();
-        if git_dir_state(&root) == GitDirState::Trusted {
+        if git_repository_state(root).1 == GitDirState::Trusted {
             let hooks = self.safe_hooks_path()?;
-            let all_untracked = git_untracked(&root, &hooks);
+            let all_untracked = git_untracked(root, &hooks);
             if all_untracked.len() > 100 {
                 truncated = true;
             }
@@ -303,11 +348,10 @@ impl Store {
                 .cmp(&severity_rank(&a.severity))
                 .then_with(|| a.path.cmp(&b.path))
         });
-        let cleanable_count = issues.iter().filter(|i| i.cleanable).count();
         Ok(HygieneReport {
             project_id: project_id.to_string(),
             root: root.to_string_lossy().to_string(),
-            scanned_files,
+            scanned_files: secret_scanned,
             issues,
             junk_count,
             secret_count,
@@ -319,18 +363,52 @@ impl Store {
         })
     }
 
+    /// The scan of only those files that git reports as changed or new.
+    pub fn hygiene_scan_changed(&self, project_id: &str) -> Result<HygieneReport> {
+        let project = self.require_project(project_id)?;
+        let root = project_root(&project)?;
+        ensure_not_data_root(&root, &self.paths.root)?;
+        crate::checkpoint::ensure_safe_workspace_root(&root)?;
+        let changed = crate::hooks::changed_files(&root).ok_or_else(|| {
+            CortexError::validation("cannot list changed files: not a usable git repository")
+        })?;
+        let files = list_workspace_files_excluding(&root, std::slice::from_ref(&self.paths.root));
+        self.scan_files(project_id, &root, &files, Some(&ChangedPaths::new(changed)))
+    }
+
+    /// Findings in changed files, and how many there are in all other files.
+    /// Outside of git the report covers everything.
+    pub(crate) fn hygiene_scan_split(&self, project_id: &str) -> Result<(HygieneReport, usize)> {
+        let project = self.require_project(project_id)?;
+        let root = project_root(&project)?;
+        ensure_not_data_root(&root, &self.paths.root)?;
+        crate::checkpoint::ensure_safe_workspace_root(&root)?;
+        let files = list_workspace_files_excluding(&root, std::slice::from_ref(&self.paths.root));
+        let all = self.scan_files(project_id, &root, &files, None)?;
+        let Some(changed) = crate::hooks::changed_files(&root) else {
+            return Ok((all, 0));
+        };
+        let changed = ChangedPaths::new(changed);
+        let older = all.issues.iter().filter(|i| !changed.contains(&i.path));
+        let older = older.count();
+        let report = self.scan_files(project_id, &root, &files, Some(&changed))?;
+        Ok((report, older))
+    }
+
     /// Delete only high-confidence junk files (editor swap files, OS metadata,
     /// patch rejects, temp files). Never follows symlinks and never leaves root.
     pub fn hygiene_clean_junk(&self, project_id: &str) -> Result<CleanOutcome> {
         let project = self.require_project(project_id)?;
         let root = project_root(&project)?;
         ensure_not_data_root(&root, &self.paths.root)?;
+        crate::checkpoint::ensure_safe_workspace_root(&root)?;
         let files = list_workspace_files_excluding(&root, std::slice::from_ref(&self.paths.root));
         // Never auto-delete files tracked by git: a tracked *.tmp/*.orig may be
         // intentional project content. Users can remove those explicitly.
         // Fail closed: if `.git` is untrusted (symlink/file) or git fails, do
         // not guess which files are tracked — refuse and delete nothing.
-        let tracked = match git_dir_state(&root) {
+        // The project may be a folder inside the repository.
+        let tracked = match git_repository_state(&root).1 {
             GitDirState::Absent => HashSet::new(),
             GitDirState::Untrusted => {
                 return Err(CortexError::security(
@@ -359,7 +437,10 @@ impl Store {
             }
             if path_has_symlink(&root, &path) {
                 if failed.len() < 20 {
-                    failed.push(format!("{}: symlink in path", path.display()));
+                    failed.push(format!(
+                        "{}: symlink in path",
+                        sanitize_line(&path.display().to_string()).0
+                    ));
                 }
                 continue;
             }
@@ -377,16 +458,17 @@ impl Store {
             if tracked.contains(&rel) {
                 continue;
             }
-            match fs::remove_file(&path) {
+            let shown = sanitize_line(&rel).0;
+            match crate::beneath::remove(&root, &path) {
                 Ok(()) => {
                     removed_total += 1;
                     if removed.len() < 200 {
-                        removed.push(rel);
+                        removed.push(shown);
                     }
                 }
                 Err(e) => {
                     if failed.len() < 20 {
-                        failed.push(format!("{rel}: {e}"));
+                        failed.push(format!("{shown}: {e}"));
                     }
                 }
             }
@@ -396,6 +478,27 @@ impl Store {
             removed,
             failed,
         })
+    }
+}
+
+/// Paths that git names as changed; a new folder comes as `dir/`, without the
+/// files in it.
+struct ChangedPaths {
+    exact: HashSet<String>,
+    folders: Vec<String>,
+}
+
+impl ChangedPaths {
+    fn new(paths: Vec<String>) -> Self {
+        let folders = paths.iter().filter(|p| p.ends_with('/')).cloned().collect();
+        Self {
+            exact: paths.into_iter().collect(),
+            folders,
+        }
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        self.exact.contains(path) || self.folders.iter().any(|dir| path.starts_with(dir))
     }
 }
 
@@ -466,7 +569,7 @@ fn is_probably_binary(bytes: &[u8]) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GitDirState {
+pub(crate) enum GitDirState {
     Absent,
     Trusted,
     Untrusted,
@@ -482,6 +585,15 @@ fn git_dir_state(root: &Path) -> GitDirState {
         }
         Ok(_) | Err(_) => GitDirState::Untrusted,
     }
+}
+
+/// Nearest enclosing repository (a project may be a subfolder of one).
+pub(crate) fn git_repository_state(root: &Path) -> (std::path::PathBuf, GitDirState) {
+    let repository = root
+        .ancestors()
+        .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
+        .unwrap_or(root);
+    (repository.to_path_buf(), git_dir_state(repository))
 }
 
 pub(crate) fn git_command(root: &Path, hooks_path: &Path) -> Command {
@@ -533,18 +645,22 @@ pub(crate) fn git_status_args(root: &Path, hooks_path: &Path) -> Option<[&'stati
 }
 
 fn git_untracked(root: &Path, hooks_path: &Path) -> Vec<String> {
+    let dirs = git_untracked_with(root, hooks_path, &["--directory"]);
+    // A project folder without any tracked file is only named "./".
+    if dirs == ["./"] {
+        return git_untracked_with(root, hooks_path, &[]);
+    }
+    dirs
+}
+
+fn git_untracked_with(root: &Path, hooks_path: &Path, extra: &[&str]) -> Vec<String> {
     let mut cmd = git_command(root, hooks_path);
     // `ls-files --others` lists untracked paths without refreshing the index
     // or applying content filters. `status` can run repo-defined `filter.*`
     // clean drivers (arbitrary commands from an untrusted .git/config), so it
     // must not be used for this read-only enumeration.
-    cmd.args([
-        "ls-files",
-        "--others",
-        "--exclude-standard",
-        "--directory",
-        "-z",
-    ]);
+    cmd.args(["ls-files", "--others", "--exclude-standard", "-z"])
+        .args(extra);
     let output = match cmd.output() {
         Ok(o) if o.status.success() => o,
         _ => return Vec::new(),
@@ -556,9 +672,8 @@ fn git_untracked(root: &Path, hooks_path: &Path) -> Vec<String> {
     let text = String::from_utf8_lossy(&output.stdout);
     let mut out = Vec::new();
     for entry in text.split('\0') {
-        let p = entry.trim();
-        if !p.is_empty() && !p.contains("..") {
-            out.push(truncate_chars(p, 300));
+        if !entry.is_empty() && !entry.split('/').any(|part| part == "..") {
+            out.push(truncate_chars(entry, 300));
         }
     }
     out.sort();
@@ -566,7 +681,7 @@ fn git_untracked(root: &Path, hooks_path: &Path) -> Vec<String> {
     out
 }
 
-fn git_tracked(root: &Path, hooks_path: &Path) -> Option<HashSet<String>> {
+pub(crate) fn git_tracked(root: &Path, hooks_path: &Path) -> Option<HashSet<String>> {
     let mut cmd = git_command(root, hooks_path);
     cmd.args(["ls-files", "-z"]);
     let output = match cmd.output() {
@@ -749,6 +864,14 @@ fn is_call_or_type(value: &str, rest: &str) -> bool {
             .all(|c| c.is_alphabetic() || matches!(c, '_' | '.'))
 }
 
+fn looks_like_example_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    looks_placeholder_value(token)
+        || ["example", "placeholder", "dummy", "sample", "xxxx", "your_"]
+            .iter()
+            .any(|word| lower.contains(word))
+}
+
 fn detect_secret_rules(line: &str) -> Vec<&'static str> {
     let p = secret_reporter_patterns();
     let mut rules = Vec::new();
@@ -765,7 +888,10 @@ fn detect_secret_rules(line: &str) -> Vec<&'static str> {
         (&p.bearer, "bearer"),
         (&p.basic_auth, "basic_auth"),
     ] {
-        if re.is_match(line) {
+        if re
+            .find_iter(line)
+            .any(|m| !looks_like_example_token(m.as_str()))
+        {
             rules.push(name);
         }
     }
@@ -856,7 +982,7 @@ pub fn format_report_compact(report: &HygieneReport) -> String {
         let line = format!(
             "- [{}] {} (secret): {}\n",
             issue.severity,
-            truncate_chars(&issue.path, 64),
+            truncate_chars(&sanitize_line(&issue.path).0, 64),
             truncate_chars(detail_short, 64)
         );
         if estimate_tokens(&out) + estimate_tokens(&secret_block) + estimate_tokens(&line) + 8 > 150
@@ -875,20 +1001,27 @@ pub fn format_report_compact(report: &HygieneReport) -> String {
     }
     out.push_str(&secret_block);
     let mut shown_other = 0usize;
+    let mut other_block = String::new();
     for issue in report.issues.iter().filter(|i| i.kind != "secret") {
         if shown_other >= 25 {
             break;
         }
-        shown_other += 1;
-        out.push_str(&format!(
+        let line = format!(
             "- [{}] {} ({}){}: {}\n",
             issue.severity,
-            issue.path,
+            truncate_chars(&sanitize_line(&issue.path).0, 80),
             issue.kind,
             if issue.cleanable { ", cleanable" } else { "" },
-            truncate_chars(&issue.detail, 120)
-        ));
+            truncate_chars(&sanitize_line(&issue.detail).0, 120)
+        );
+        if estimate_tokens(&out) + estimate_tokens(&other_block) + estimate_tokens(&line) + 8 > 150
+        {
+            break;
+        }
+        other_block.push_str(&line);
+        shown_other += 1;
     }
+    out.push_str(&other_block);
     let total_shown = printed_secret + shown_other;
     if report.issues.len() > total_shown {
         out.push_str(&format!(
@@ -897,13 +1030,6 @@ pub fn format_report_compact(report: &HygieneReport) -> String {
         ));
     }
     out
-}
-
-pub fn validate_clean_target(path: &str) -> Result<String> {
-    if path.contains("..") || path.starts_with('/') {
-        return Err(CortexError::security("invalid path"));
-    }
-    Ok(path.to_string())
 }
 
 #[cfg(test)]

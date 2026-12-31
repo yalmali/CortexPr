@@ -1,0 +1,11 @@
+Cortex contains data derived from the following work.
+
+3D Reference Organ for Brain, Male v1.3
+Kristen Browne; Heidi Schlehlein. 2023.
+https://doi.org/10.48539/HBM929.XKCL.339
+NIH 3D entry: https://3d.nih.gov/entries/3DPX-020960
+License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+https://creativecommons.org/licenses/by/4.0/
+
+Changes: the surface was sampled to points and a simplified shell
+(apps/desktop/src/brain/*.generated.ts). The authors do not endorse Cortex.

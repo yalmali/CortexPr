@@ -2053,12 +2053,14 @@ impl Store {
                     "UPDATE roll_streams SET nonce = ?1 WHERE project_id = ?2 AND stream = ?3 AND (nonce IS NULL OR nonce = '')",
                     params![fresh, project_id, stream],
                 )?;
-                let actual: String = self.conn.query_row(
-                    "SELECT nonce FROM roll_streams WHERE project_id = ?1 AND stream = ?2",
-                    params![project_id, stream],
-                    |r| r.get(0),
-                )?;
-                Ok(actual)
+                self.conn
+                    .query_row(
+                        "SELECT nonce FROM roll_streams WHERE project_id = ?1 AND stream = ?2",
+                        params![project_id, stream],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| CortexError::NotFound(format!("roll stream '{stream}'")))
             }
         }
     }
@@ -2277,6 +2279,7 @@ mod tests {
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
+        store.set_setting_str("rolling.enabled", "true").unwrap();
         let p = store.ensure_project_at(&ws).unwrap();
         (dir, store, p.id)
     }

@@ -23,9 +23,10 @@ use crate::embed::{
 };
 use crate::error::{CortexError, Result};
 use crate::ids::{full_hash, short_hash};
-use crate::redact::sanitize_untrusted;
+use crate::redact::{sanitize_line, sanitize_untrusted};
+use crate::skill_route::{SkillExtra, fold_ascii, route_skill_records};
 use crate::store::Store;
-use crate::util::{collapse_ws, estimate_tokens, now_ms, truncate_words};
+use crate::util::{collapse_ws, estimate_tokens, now_ms, truncate_chars, truncate_words};
 
 pub const MAX_SKILL_BYTES: usize = 512 * 1024;
 const MAX_SKILLS: usize = 5000;
@@ -571,13 +572,14 @@ pub struct SkillSuggestionBlock {
     pub managed_used_tokens: usize,
 }
 
+/// What a `SKILL.md` says about itself, and its text.
 #[derive(Debug, Clone)]
-pub(crate) struct ParsedSkill {
-    pub(crate) name: String,
-    pub(crate) description: String,
+pub struct ParsedSkill {
+    pub name: String,
+    pub description: String,
     tags: String,
     category: Option<String>,
-    pub(crate) body: String,
+    pub body: String,
     body_chars: usize,
     body_tokens: i64,
 }
@@ -599,7 +601,7 @@ pub(crate) fn read_limited_utf8(path: &Path, max: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-pub(crate) fn parse_frontmatter(content: &str) -> ParsedSkill {
+pub fn parse_frontmatter(content: &str) -> ParsedSkill {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut name = String::new();
     let mut description = String::new();
@@ -651,9 +653,11 @@ pub(crate) fn parse_frontmatter(content: &str) -> ParsedSkill {
                 value = value[1..value.len() - 1]
                     .replace("\\\"", "\"")
                     .replace("\\'", "'");
-                if quote == '"' {
-                    value = value.replace("\\n", "\n");
-                }
+                // YAML writes a quote inside single quotes twice.
+                value = match quote {
+                    '"' => value.replace("\\n", "\n"),
+                    _ => value.replace("''", "'"),
+                };
             }
             match key.as_str() {
                 "name" => name = value.trim().to_string(),
@@ -724,8 +728,8 @@ pub fn classify_skill(name: &str, description: &str, tags: &str, explicit: Optio
             return c;
         }
     }
-    let text = format!("{name} {description} {tags}").to_lowercase();
-    let name_l = name.to_lowercase();
+    let text = fold_ascii(&format!("{name} {description} {tags}"));
+    let name_l = fold_ascii(name);
 
     // Keyword hits with a name bonus; collect all matches so a more specific
     // child category (e.g. research/web) can win over a broad parent (research).
@@ -895,7 +899,9 @@ fn skill_embedding_ok(blob: &Option<Vec<u8>>, model: &Option<String>) -> bool {
 /// Keyword match for skill classification: 1–3 character keywords (ui, css,
 /// api, tdd, ci, ml, ...) must match a whole word so "ui" cannot hit "build";
 /// longer stems keep substring matching for morphological tolerance.
-fn keyword_hit(hay_lower: &str, kw_lower: &str) -> bool {
+fn keyword_hit(hay_lower: &str, keyword: &str) -> bool {
+    let folded = fold_ascii(keyword);
+    let kw_lower = folded.as_str();
     if kw_lower.chars().count() <= 3 {
         hay_lower
             .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
@@ -931,6 +937,61 @@ fn row_to_skill(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillRecord> {
 
 const SKILL_COLS: &str = "id, name, description, category_path, tags, source_path, source_kind, scope, managed, enabled, category_manual, content_hash, body_chars, body_tokens, origin_path, use_count, last_used_at, created_at, updated_at";
 
+/// Compact suggested-skill block from an already-loaded catalog and route
+/// extras, so `route_eval` and `context_pack` share one implementation.
+pub fn suggest_skill_block_from(
+    records: &[SkillRecord],
+    extras: &HashMap<String, SkillExtra>,
+    task: &str,
+    max_items: usize,
+) -> Option<SkillSuggestionBlock> {
+    let managed_catalog_tokens: usize = catalog_tokens(records.iter(), true);
+    // Cap at 2 cards: noisy suggestions cost more trust than they save.
+    let max_items = max_items.clamp(1, 2);
+    // Same precision-gated router the host hooks use (BM25F over name,
+    // tags, description and body terms; silent when evidence is weak).
+    let routed = route_skill_records(records, extras, task, max_items);
+    if routed.hits.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "## Suggested Skills (call `skill` action=load with id; load only if useful)\n",
+    );
+    let mut suggested = Vec::new();
+    let mut suggested_body_tokens = 0usize;
+    let mut managed_used_tokens = 0usize;
+    for hit in routed.hits.iter().take(max_items) {
+        let s = &hit.skill;
+        suggested_body_tokens += s.body_tokens.max(0) as usize;
+        let (safe_name, nf) = sanitize_untrusted(&s.name);
+        let (safe_desc, df) = sanitize_untrusted(&s.description);
+        let (safe_cat, cf) = sanitize_untrusted(&s.category_path);
+        let warn = if nf || df || cf { "⚠ " } else { "" };
+        let line = format!(
+            "- {warn}[{}] {} · {} — {} (~{} tok body)\n",
+            s.id,
+            truncate_words(&safe_cat, 60),
+            truncate_words(&safe_name, 80),
+            truncate_words(&safe_desc, 120),
+            s.body_tokens
+        );
+        if s.managed {
+            managed_used_tokens += estimate_tokens(&line);
+        }
+        suggested.push(s.id.clone());
+        text.push_str(&line);
+    }
+    let tokens = estimate_tokens(&text);
+    Some(SkillSuggestionBlock {
+        text,
+        tokens,
+        suggested,
+        suggested_body_tokens,
+        managed_catalog_tokens,
+        managed_used_tokens,
+    })
+}
+
 impl Store {
     /// Backfill cached int8 embeddings for skill rows that predate the cache
     /// columns (or whose model/version is stale). Called inside the migration
@@ -961,13 +1022,31 @@ impl Store {
     /// List skills with their raw cached embedding blobs (not decoded). Blobs
     /// from a stale model/version are returned as None so search falls back to
     /// computing the vector from metadata (and sync refreshes the cache).
+    /// Skills an agent may be offered. A repository's own skills are untrusted:
+    /// with `skills.include_project` off again, those indexed earlier stay out.
+    fn offered_skills(&self) -> &'static str {
+        if self.setting_bool("skills.include_project") {
+            "enabled = 1"
+        } else {
+            "enabled = 1 AND NOT (scope = 'project' AND managed = 0)"
+        }
+    }
+
+    /// How many skills are on offer, without reading them.
+    pub fn offered_skill_count(&self) -> Result<i64> {
+        let offered = self.offered_skills();
+        let sql = format!("SELECT COUNT(*) FROM skills WHERE {offered}");
+        Ok(self.conn.query_row(&sql, [], |r| r.get(0))?)
+    }
+
     fn list_skills_with_blobs(
         &self,
         enabled_only: bool,
     ) -> Result<Vec<(SkillRecord, Option<Vec<u8>>)>> {
         let sql = if enabled_only {
+            let offered = self.offered_skills();
             format!(
-                "SELECT {SKILL_COLS}, embedding, embedding_model FROM skills WHERE enabled = 1 ORDER BY category_path, name"
+                "SELECT {SKILL_COLS}, embedding, embedding_model FROM skills WHERE {offered} ORDER BY category_path, name"
             )
         } else {
             format!(
@@ -1070,6 +1149,8 @@ impl Store {
             }
         }
         let mut seen_paths: HashSet<String> = HashSet::new();
+        // Files that are there but cannot be offered as a skill any more.
+        let mut refused: HashSet<String> = HashSet::new();
         for root in roots {
             if !root.path.is_dir() {
                 continue;
@@ -1175,6 +1256,9 @@ impl Store {
                 let content = match read_limited_utf8(&canonical, MAX_SKILL_BYTES) {
                     Some(text) => text,
                     None => {
+                        if stat.size > MAX_SKILL_BYTES as i64 {
+                            refused.insert(source_str);
+                        }
                         report.skipped += 1;
                         continue;
                     }
@@ -1195,11 +1279,12 @@ impl Store {
                 }
                 let parsed = parse_frontmatter(&content);
                 let name = if parsed.name.trim().is_empty() {
-                    dir_name.clone()
+                    truncate_chars(&sanitize_line(&dir_name).0, 120)
                 } else {
                     parsed.name.trim().to_string()
                 };
                 if name.eq_ignore_ascii_case("cortex") || name.is_empty() {
+                    refused.insert(source_str);
                     report.skipped += 1;
                     continue;
                 }
@@ -1337,7 +1422,11 @@ impl Store {
         for (source, prev) in &existing {
             let src = Path::new(source);
             let covered = active_roots.iter().any(|root| src.starts_with(root));
-            if covered && !seen_paths.contains(source) && !src.is_file() {
+            let gone = match fs::symlink_metadata(src) {
+                Ok(meta) => !meta.is_file(),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+            if covered && (refused.contains(source) || (gone && !seen_paths.contains(source))) {
                 tx.execute("DELETE FROM skills WHERE id = ?1", params![prev.record.id])?;
                 report.removed += 1;
             }
@@ -1360,9 +1449,8 @@ impl Store {
 
     pub fn list_skills(&self, enabled_only: bool) -> Result<Vec<SkillRecord>> {
         let sql = if enabled_only {
-            format!(
-                "SELECT {SKILL_COLS} FROM skills WHERE enabled = 1 ORDER BY category_path, name"
-            )
+            let offered = self.offered_skills();
+            format!("SELECT {SKILL_COLS} FROM skills WHERE {offered} ORDER BY category_path, name")
         } else {
             format!("SELECT {SKILL_COLS} FROM skills ORDER BY category_path, name")
         };
@@ -1418,17 +1506,17 @@ impl Store {
             return Ok(Some(s));
         }
         // Exact name fallback: prefer managed, then enabled, then newest.
+        let wanted = fold_ascii(ident);
         Ok(self
             .conn
-            .query_row(
-                &format!(
-                    "SELECT {SKILL_COLS} FROM skills WHERE lower(name) = lower(?1)
-                     ORDER BY managed DESC, enabled DESC, updated_at DESC LIMIT 1"
-                ),
-                params![ident],
-                row_to_skill,
-            )
-            .optional()?)
+            .prepare(&format!(
+                "SELECT {SKILL_COLS} FROM skills
+                     ORDER BY managed DESC, enabled DESC, updated_at DESC"
+            ))?
+            .query_map([], row_to_skill)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|s| fold_ascii(&s.name) == wanted))
     }
 
     /// Hybrid lexical + semantic search, optionally restricted to a category
@@ -1470,58 +1558,12 @@ impl Store {
         task: &str,
         max_items: usize,
     ) -> Result<Option<SkillSuggestionBlock>> {
-        let enabled = self.list_skills_with_blobs(true)?;
-        if enabled.is_empty() {
+        let records = self.list_skills(true)?;
+        if records.is_empty() {
             return Ok(None);
         }
-        let managed_catalog_tokens: usize = catalog_tokens(enabled.iter().map(|(s, _)| s), true);
-        // Cap at 2 cards: noisy suggestions cost more trust than they save.
-        let max_items = max_items.clamp(1, 2);
-        // Same precision-gated router the host hooks use (BM25F over name,
-        // tags, description and body terms; silent when evidence is weak).
-        let records: Vec<SkillRecord> = enabled.into_iter().map(|(s, _)| s).collect();
         let body = self.skill_route_extras(&records)?;
-        let routed = crate::skill_route::route_skill_records(&records, &body, task, max_items);
-        if routed.hits.is_empty() {
-            return Ok(None);
-        }
-        let strong: Vec<&crate::skill_route::RouteHit> = routed.hits.iter().collect();
-        let mut text = String::from(
-            "## Suggested Skills (call `skill` action=load with id; load only if useful)\n",
-        );
-        let mut suggested = Vec::new();
-        let mut suggested_body_tokens = 0usize;
-        let mut managed_used_tokens = 0usize;
-        for hit in strong.iter().take(max_items) {
-            let s = &hit.skill;
-            suggested_body_tokens += s.body_tokens.max(0) as usize;
-            let (safe_name, nf) = sanitize_untrusted(&s.name);
-            let (safe_desc, df) = sanitize_untrusted(&s.description);
-            let (safe_cat, cf) = sanitize_untrusted(&s.category_path);
-            let warn = if nf || df || cf { "⚠ " } else { "" };
-            let line = format!(
-                "- {warn}[{}] {} · {} — {} (~{} tok body)\n",
-                s.id,
-                truncate_words(&safe_cat, 60),
-                truncate_words(&safe_name, 80),
-                truncate_words(&safe_desc, 120),
-                s.body_tokens
-            );
-            if s.managed {
-                managed_used_tokens += estimate_tokens(&line);
-            }
-            suggested.push(s.id.clone());
-            text.push_str(&line);
-        }
-        let tokens = estimate_tokens(&text);
-        Ok(Some(SkillSuggestionBlock {
-            text,
-            tokens,
-            suggested,
-            suggested_body_tokens,
-            managed_catalog_tokens,
-            managed_used_tokens,
-        }))
+        Ok(suggest_skill_block_from(&records, &body, task, max_items))
     }
 
     /// Load a skill's markdown body (frontmatter stripped) and record usage.
@@ -1553,12 +1595,8 @@ impl Store {
             // Disk content changed since indexing (e.g. timestamp-preserving
             // edit): refresh cached metadata/embedding before serving.
             let name = if parsed.name.trim().is_empty() {
-                source
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&skill.name)
-                    .to_string()
+                // The folder may be the vault's; the scan knew the real one.
+                skill.name.clone()
             } else {
                 parsed.name.trim().to_string()
             };
@@ -1610,7 +1648,7 @@ impl Store {
             if let Ok(rd) = fs::read_dir(dir.join(sub)) {
                 for e in rd.flatten().take(12) {
                     if let Some(n) = e.file_name().to_str() {
-                        refs.push(format!("{sub}/{n}"));
+                        refs.push(sanitize_line(&format!("{sub}/{n}")).0);
                     }
                 }
             }
@@ -1630,6 +1668,7 @@ impl Store {
             );
         }
         out.push_str(&body);
+        refs.sort();
         if !refs.is_empty() {
             out.push_str(&format!(
                 "\n\n---\nresources (skill-relative): {}",
@@ -1768,6 +1807,7 @@ impl Store {
         if let Some(parent) = vault_root.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let files: Vec<PathBuf> = all.iter().map(|s| PathBuf::from(&s.source_path)).collect();
         for skill in all {
             if skill.managed || skill.source_kind != "host" {
                 continue;
@@ -1780,6 +1820,19 @@ impl Store {
                 report.skipped += 1;
                 continue;
             };
+            // Moving the outer folder would take the inner skill along and leave
+            // its entry pointing at nothing.
+            if files
+                .iter()
+                .any(|f| f.starts_with(source_dir) && *f != source_file)
+            {
+                report.skipped += 1;
+                report.errors.push(format!(
+                    "{}: another skill lives inside its folder; left in place",
+                    skill.name
+                ));
+                continue;
+            }
             let dest_dir = vault_root.join(&skill.id);
             if dest_dir.exists() {
                 report.skipped += 1;
@@ -1932,22 +1985,6 @@ impl Store {
         Ok(report)
     }
 
-    /// Remove a single registry row (does not delete files).
-    pub fn forget_skill(&self, ident: &str) -> Result<bool> {
-        if let Some(skill) = self.resolve_skill(ident)? {
-            if skill.managed {
-                return Err(CortexError::validation(
-                    "refusing to forget a managed skill without restoring it first",
-                ));
-            }
-            self.conn
-                .execute("DELETE FROM skills WHERE id = ?1", params![skill.id])?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
     /// Format a compact category tree for MCP output.
     pub fn skill_tree_text(&self) -> Result<String> {
         let stats = self.skill_stats()?;
@@ -1995,7 +2032,7 @@ fn search_skill_rows(
     limit: usize,
 ) -> Vec<SkillHit> {
     let prefix = category_prefix.map(str::trim).filter(|s| !s.is_empty());
-    let q = query.trim().to_lowercase();
+    let q = fold_ascii(query.trim());
     let q_tokens: Vec<String> = if q.is_empty() {
         Vec::new()
     } else {
@@ -2017,7 +2054,7 @@ fn search_skill_rows(
         let (lexical, semantic, score) = if q.is_empty() {
             (0.0, 0.0, 0.5f32)
         } else {
-            let name_l = skill.name.to_lowercase();
+            let name_l = fold_ascii(&skill.name);
             let mut lex = 0.0f32;
             if !q_tokens.is_empty() {
                 let mut hits = 0.0f32;
@@ -2029,8 +2066,8 @@ fn search_skill_rows(
                 // Only scan description/tags/category when name alone is not
                 // already a perfect lexical match.
                 if hits < q_tokens.len() as f32 * 2.5 {
-                    let desc_l = skill.description.to_lowercase();
-                    let tags_l = skill.tags.to_lowercase();
+                    let desc_l = fold_ascii(&skill.description);
+                    let tags_l = fold_ascii(&skill.tags);
                     let category_l = skill.category_path.replace('/', " ").to_lowercase();
                     for t in &q_tokens {
                         if skill_token_hit(&desc_l, t)
@@ -2073,7 +2110,7 @@ fn search_skill_rows(
         if !q.is_empty() && lexical == 0.0 && semantic < 0.55 {
             continue;
         }
-        let key = skill.name.to_lowercase();
+        let key = fold_ascii(&skill.name);
         let replace = match dedup.get(&key) {
             None => true,
             Some(prev) => (skill.managed && !prev.skill.managed) || score > prev.score + 0.001,
@@ -2288,27 +2325,6 @@ fn skill_token_hit(hay: &str, token: &str) -> bool {
         }
     }
     token.chars().count() >= 5 && hay.contains(token)
-}
-
-/// Truncate a category path to its top-level root for summaries.
-pub fn root_category(path: &str) -> &str {
-    path.split('/').next().unwrap_or(path)
-}
-
-/// Helpers used by the GUI/CLI to summarize available category presets.
-pub fn known_categories() -> Vec<(&'static str, &'static str, &'static str)> {
-    CATEGORIES
-        .iter()
-        .map(|c| (c.path, c.name, c.description))
-        .collect()
-}
-
-/// Public wrapper so tests/CLI can construct a stable skill id from a name+path.
-pub fn preview_skill_id(name: &str, source_path: &str) -> String {
-    format!(
-        "sk_{}",
-        short_hash(&[name.to_lowercase().as_bytes(), source_path.as_bytes()])
-    )
 }
 
 #[cfg(test)]

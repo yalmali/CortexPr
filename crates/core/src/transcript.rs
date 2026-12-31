@@ -39,7 +39,7 @@ fn is_transcript(path: &Path) -> bool {
         && fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
-fn entries(path: &Path) -> impl Iterator<Item = Value> {
+pub(crate) fn entries(path: &Path) -> impl Iterator<Item = Value> {
     let open = || {
         let mut file = fs::File::open(path).ok()?;
         let skip = file.metadata().ok()?.len().saturating_sub(MAX_BYTES);
@@ -53,11 +53,20 @@ fn entries(path: &Path) -> impl Iterator<Item = Value> {
         .filter(|v| v["isMeta"] != true)
 }
 
-fn parts(entry: &Value) -> &[Value] {
+pub(crate) fn parts(entry: &Value) -> &[Value] {
     entry
         .pointer("/message/content")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
+}
+
+/// From the beginning, however long the session is.
+pub(crate) fn first_entries(path: &Path) -> impl Iterator<Item = Value> {
+    let file = fs::File::open(path).ok();
+    file.into_iter()
+        .flat_map(|f| BufReader::new(f).split(b'\n').map_while(|l| l.ok()))
+        .filter_map(|line| serde_json::from_slice::<Value>(&line).ok())
+        .filter(|v| v["isMeta"] != true)
 }
 
 /// What people and the agent wrote; tool calls and their output are left out.
@@ -138,8 +147,7 @@ impl Store {
         let Ok(body) = serde_json::to_string(&Compacted { path }) else {
             return false;
         };
-        crate::hooks::write_session_state(&self.compacted_path(project_id), &body);
-        true
+        crate::hooks::write_session_state(&self.compacted_path(project_id), &body)
     }
 
     /// Messages of the project's last compacted session that contain most of
@@ -155,14 +163,14 @@ impl Store {
         if !is_transcript(&path) {
             return None;
         }
-        let words = crate::store::query_tokens(query);
+        let words: Vec<String> = crate::store::query_tokens(query)
+            .iter()
+            .map(|w| crate::skill_route::fold_ascii(w))
+            .collect();
         let mut hits: Vec<(usize, usize, Message, String)> = Vec::new();
         for (at, message) in messages(&path).enumerate() {
             let folded = crate::skill_route::fold_ascii(&message.text);
-            let found = words
-                .iter()
-                .filter(|w| folded.contains(&crate::skill_route::fold_ascii(w)))
-                .count();
+            let found = words.iter().filter(|w| folded.contains(w.as_str())).count();
             if found == 0 || found * 2 < words.len() {
                 continue;
             }

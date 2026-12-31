@@ -180,15 +180,28 @@ fn test_paths_inline_allow_and_grouping_cap_output() {
 }
 
 #[test]
-fn own_repo_has_zero_secret_findings_with_suppressed_counter() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap();
-    let p = store.ensure_project_at(&repo).unwrap();
-    let report = store.hygiene_scan(&p.id).unwrap();
+fn fixture_repo_has_zero_secret_findings_with_pinned_suppressions() {
+    let f = fixture();
+    fs::create_dir_all(f.ws.join("tests")).unwrap();
+    fs::create_dir_all(f.ws.join("fixtures")).unwrap();
+    fs::create_dir_all(f.ws.join("src")).unwrap();
+    fs::write(f.ws.join("README.md"), "# Fixture\nNo secrets here.\n").unwrap();
+    fs::write(
+        f.ws.join("tests/helper.rs"),
+        "const KEY: &str = \"AKIA7Q2W8N4M6K9P3RTA\";\n",
+    )
+    .unwrap();
+    fs::write(
+        f.ws.join("fixtures/data.txt"),
+        "sk_live_51Habcdefghijklmnop\n",
+    )
+    .unwrap();
+    fs::write(
+        f.ws.join("src/app.rs"),
+        "API_KEY=\"aB3dE6gH9jK2mN5pQ8sT\" // cortex:allow: test fixture\n",
+    )
+    .unwrap();
+    let report = f.store.hygiene_scan(&f.pid).unwrap();
     let secret_issues: Vec<_> = report
         .issues
         .iter()
@@ -196,14 +209,15 @@ fn own_repo_has_zero_secret_findings_with_suppressed_counter() {
         .collect();
     assert!(
         secret_issues.is_empty(),
-        "own repo produced {} secret finding(s): {:#?}",
+        "fixture repo produced {} secret finding(s): {:#?}",
         secret_issues.len(),
         secret_issues
     );
     assert_eq!(report.secret_count, 0);
-    assert!(
-        report.suppressed_count > 0,
-        "test/fixture allowlist and cortex:allow suppressions should be counted"
+    assert_eq!(report.scanned_files, 4);
+    assert_eq!(
+        report.suppressed_count, 3,
+        "two allowlisted paths and one inline cortex:allow line should be counted"
     );
 }
 
@@ -237,4 +251,112 @@ fn settings_and_expressions_are_not_secrets() {
         "{:?}",
         report.issues
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_files_include_those_in_a_new_folder_and_are_explained() {
+    let f = fixture();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .current_dir(&f.ws)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{ok:?}");
+    };
+    let key = "API_KEY=\"aB3dE6gH9jK2mN5pQ8sT\"";
+    fs::write(f.ws.join("old.py"), key).unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "x"]);
+    fs::create_dir_all(f.ws.join("new/deep")).unwrap();
+    fs::write(
+        f.ws.join("new/deep/a.py"),
+        format!("{key} # cortex:allow demo until=2020-01-01\n{key}\n"),
+    )
+    .unwrap();
+
+    assert_eq!(f.store.hygiene_scan(&f.pid).unwrap().secret_count, 3);
+    let report = f.store.hygiene_scan_changed(&f.pid).unwrap();
+    let secrets: Vec<_> = report
+        .issues
+        .iter()
+        .filter(|i| i.kind == "secret")
+        .collect();
+    assert_eq!(secrets.len(), 1, "{:?}", report.issues);
+    assert_eq!(secrets[0].path, "new/deep/a.py");
+    // The counts speak about the changed files alone.
+    assert_eq!((report.secret_count, report.scanned_files), (2, 1));
+    let text = cortex_core::hygiene_explain::format_report_explained(&report);
+    assert!(text.contains("past its `until=` date"), "{text}");
+    assert!(text.contains("What to do"), "{text}");
+    assert!(!text.contains("aB3dE6g"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_changed_file_is_scanned_even_when_old_findings_fill_the_report() {
+    let f = fixture();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&f.ws)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let key = "API_KEY=\"aB3dE6gH9jK2mN5pQ8sT\"";
+    for i in 0..205 {
+        fs::write(f.ws.join(format!("a{i:03}.py")), key).unwrap();
+    }
+    fs::create_dir_all(f.ws.join("supabase/migrations")).unwrap();
+    let sql = |name: &str, text: &str| {
+        fs::write(f.ws.join("supabase/migrations").join(name), text).unwrap()
+    };
+    sql("2.sql", "alter table notes enable row level security;");
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "x"]);
+    fs::write(f.ws.join("z.py"), key).unwrap();
+    sql(
+        "1.sql",
+        "create table notes (id int);\ncreate table open_one (id int);",
+    );
+
+    let report = f.store.hygiene_scan_changed(&f.pid).unwrap();
+    let paths = |kind: &str| -> Vec<(String, String)> {
+        let of_kind = report.issues.iter().filter(|i| i.kind == kind);
+        of_kind
+            .map(|i| (i.path.clone(), i.detail.clone()))
+            .collect()
+    };
+    let secrets = paths("secret");
+    assert_eq!(secrets.len(), 1, "{:?}", report.issues);
+    assert_eq!(secrets[0].0, "z.py");
+    assert!(!report.truncated);
+    // `notes` is protected in a file that did not change.
+    let tables = paths("open_table");
+    assert_eq!(tables.len(), 1, "{tables:?}");
+    assert!(tables[0].1.contains("open_one"), "{tables:?}");
+}
+
+#[test]
+fn an_exception_date_must_exist_in_the_calendar() {
+    let f = fixture();
+    let key = "API_KEY=\"aB3dE6gH9jK2mN5pQ8sT\" # cortex:allow demo";
+    for (date, hidden) in [
+        ("2999-02-28", true),
+        ("2996-02-29", true),
+        ("2999-02-29", false),
+        ("2999-04-31", false),
+        ("2999-99-99", false),
+        ("2999-01-00", false),
+    ] {
+        fs::write(f.ws.join("a.py"), format!("{key} until={date}")).unwrap();
+        let count = f.store.hygiene_scan(&f.pid).unwrap().secret_count;
+        assert_eq!(count == 0, hidden, "{date}");
+    }
 }

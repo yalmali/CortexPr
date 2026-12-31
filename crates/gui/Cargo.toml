@@ -17,8 +17,14 @@ path = "src/main.rs"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+# Tauri 2 embeds frontendDist and disables devUrl ONLY with custom-protocol;
+# `cargo build --release` alone still compiles cfg(dev) and tries localhost:1420.
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 tauri = { version = "2", features = [] }
 serde.workspace = true
 serde_json.workspace = true
 cortex-core.workspace = true
+cortex-link.workspace = true

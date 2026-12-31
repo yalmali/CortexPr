@@ -43,6 +43,20 @@ pub enum CortexError {
     Config(String),
     #[error("{}", .0.message)]
     Conflict(Box<RollConflict>),
+    /// Allowlisted status error: `allowed` travels with the error so MCP
+    /// `structuredContent` never parses prose that echoes caller input.
+    #[error("validation failed: invalid status '{value}' for kind '{kind}'; allowed: {}{hint}", .allowed.join(", "))]
+    InvalidStatus {
+        value: String,
+        kind: &'static str,
+        allowed: Vec<&'static str>,
+        hint: &'static str,
+    },
+    #[error("validation failed: invalid relation '{value}'; allowed: {}", .allowed.join(", "))]
+    InvalidRelation {
+        value: String,
+        allowed: Vec<&'static str>,
+    },
 }
 
 impl CortexError {

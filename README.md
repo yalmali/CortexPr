@@ -2,40 +2,26 @@
 
 > **Remember once. Show only what matters. Never build on a failed step.**
 >
-> Cortex is a local Rust core (MCP server + CLI + skill) and an optional 3D brain-map desktop GUI that plug into OpenCode, Claude Code, Cursor, Codex and any MCP-capable agent — so you can keep code quality, reasoning, research quality and factual accuracy high while aiming to cut wasted tokens, repeated work and cost (savings are local estimates and require A/B validation).
+> Cortex is a local Rust core (MCP server + CLI + skill) and an optional native window with a 3D brain map that plug into OpenCode, Claude Code, Cursor, Codex and any MCP-capable agent — so you can keep code quality, reasoning, research quality and factual accuracy high while aiming to cut wasted tokens, repeated work and cost (savings are local estimates and require A/B validation).
 
 Cortex stores project knowledge in a local SQLite graph with offline embeddings, builds token-budgeted **context packs** for each task, enforces **truth by construction** (a `verified` claim needs evidence), snapshots the workspace with a **checkpoint** before risky edits and **auto-rolls back** failed steps, and keeps an eye on junk files and leaked secrets. No cloud account, no telemetry, no daemon to babysit.
 
-**R16 (22 Dec 2026, working tree, no schema/tool/command change):** **Brain Map Code Atlas usability** — after live feedback that the code nodes collapsed into one bright blob, Code/Both is rebuilt around folder modules, a persistent navigator and a one-hop ego lens (external research note: `../reports/Kod graf görselleştirme pratikleri.md`; design: `docs/superpowers/specs/2026-12-22-code-atlas-usability-design.md`). `codeLayout.ts` partitions files into at most 24 folder groups (`partitionCodeFiles`, splitting folders over 12 files; linked groups drift closer, filtering never moves surviving groups): Code places module neurons in a deterministic 3D cloud inside the brain volume; a module opens its files in a 3D lobe; a file opens an ego lens with users on the left, dependencies on the right, the 28 strongest neighbours shown in `Selected` and every neighbour in `All`, plus linked memories as clickable satellites above the file. Code/module neurons keep soft halos like memory nodes; code links remain solid non-additive lines with no pulses; `Selected` also lights the hovered folder/file's links. The always-visible code navigator lists folders/files with path search, language chips, basename, language · lines · symbols and degree, plus an `Off / Selected / All` link-mode control (default Selected) with counts matching the drawn layer; `/` focuses search and Escape backs out of folder focus. Both keeps memories inside and code modules on a tilted 3D orbit ring, drawing `touches` only while a linked memory is selected (also in `All`; `Off` hides it); selecting a linked memory frames the memory+module pair left of the Inspector. Call links are resolved at read time by name with import/language/package evidence (ambiguous names and common methods stay unlinked). Labels/chips are culled/clamped against the measured navigator/Inspector/dock/header rectangles (including narrow 1024×768 and 800×700 viewports; with the Inspector open at ≤900 px the search box yields the header lane), labels are clickable, and picking uses an 18 px screen-space slop with a depth tie-break. A review-queue race is also fixed: concurrent same-state decisions now serialize on `BEGIN IMMEDIATE` and append exactly one event. Still **67** Tauri commands and no new services or LLM calls.
+## What is in it
 
-**R15 (22 Dec 2026, working tree):** **Brain Map code layer + capture reminders** — the Brain Map now shows every indexed source file alongside memories through a persisted **Memory / Code / Both** layer switch (default Both). `graph_data` carries a bounded `code` layer (`files` up to 2,000 with deterministic positions, file-to-file `calls`/`imports` edges aggregated from symbol edges, `symbols`/`lines`/`tokens`/`degree`, explicit `total`/`shown` counts, hard **1.5 MB** combined payload budget (code edges/files first, then memory edges/nodes if needed) with deterministic trimming) with no new Tauri command (still **67**); the `graph` command accepts optional `includeCode=false` so Memory-only views skip code queries. The code layer adds language and path filters (debounced), code list rows, file inspector (symbol outline via existing `code_outline`, callers/dependencies, memories linked by `file_path`, "Open in Code panel"), and memory↔file `touches` bridge edges in Both mode. To make other agents remember to write into Cortex: MCP `initialize` instructions now say to record findings as you work (≤512 chars), the bundled skill says "write as you go", Claude Code's SessionStart brief adds a one-line reminder, the hash-pinned OpenCode plugin (v0.3.4) repeats it in its persistent card, and `cortex integrate <host> --apply` writes an idempotent managed block to the project's `AGENTS.md` and `CLAUDE.md` (backup, 0644 atomic write, symlink/duplicate/dangling-marker refusal, rollback on multi-file failure, removed by `--revoke`; preview shows pending instruction changes, backups and errors accurately). Capture remains ≠ belief (`capture:true` for unverified; secrets redacted). Research: file-level-first code graphs with filters/drill-down (Sourcetrail, obsidian-code-graph, code-context-graph, GitNexus), AGENTS.md + CLAUDE.md standing instructions, MCP server instructions, hooks `additionalContext`, and host skills. See `crates/core/tests/code_graph.rs`, `crates/core/tests/integrations_apply.rs`, `docs/ROADMAP.md` and `docs/INTEGRATIONS.md`.
+| Part | For whom |
+|---|---|
+| `cortex`: terminal program, MCP server and a short skill | your coding agents on this computer |
+| `cortex-app`: a window with overview, Brain Map, truth ledger, checkpoints, usage and settings | you, on this computer; also the window of your server |
+| `cortex-server`: a server of your own (Linux) with chat, an agent that works on it, files, calendar, news, mail, health data and shared projects | who has a machine at home or a rented one |
+| `cortex-desk`: a remote desktop for that server | optional |
 
-**Phase 9 (21 Dec 2026, working tree):** **capture ≠ belief** — schema **v13** adds `review_items` + append-only `review_events`. Agent captures (`cortex remember --capture`, MCP `remember` with `capture:true`, or setting `capture.review=true` which forces all MCP writes to pending) are hidden from search, FTS candidates, context packs, graph/overview/session brief, semantic similarity, stats and evidence checks until a human approves them with a reason plus closed-set evidence (`test|commit|file|user` + reference, e.g. the test name). Rejection requires a reason and keeps the node as a tombstone (history preserved, hidden from recall); rejected captures can be re-approved. Agents cannot approve via MCP; review surfaces are CLI `cortex review list|show|approve|reject` and a **Capture review queue** panel in GUI Truth Ledger. Dedupe keeps existing review state; normal/human writes remain approved. Tauri command count is now **67**. No LLM in core, no network, no new crate.
+Each can be installed alone, and each works in a terminal as well as with an interface. Cortex contains no AI model; connect one of a provider or one that runs on your own machine. It sends nothing out on its own from your computer.
 
-**Phase 8 (21 Dec 2026, working tree):** local, **content-free** product diagnostics for a zero-telemetry product — schema **v12** adds aggregate daily counters (`diag_counters`) + meta (`diag_meta`) covering MCP tools/initialize, CLI commands, GUI commands and Claude Code hooks (outcome, categorical error kind, latency buckets), all-project savings totals in the three honest buckets, optional aggregate host-usage totals, data-profile counts, bool/int feature flags and a random local `installId`. Nothing sends data automatically; Settings → General has a one-click **Export diagnostics file** button that writes a local JSON bundle (mode 0600) to `~/Downloads` (fallback `<data>/exports/`), and the CLI offers `cortex diagnostics export [--out <dir|file>] [--json]` / `cortex diagnostics show`. No memory content, queries, prompts, file paths, project names, error messages or hardware/account identifiers are stored or exported; 90-day retention; recording is best-effort. Tauri command count is now 64. See `CHANGELOG.md`, `docs/ARCHITECTURE.md` §8, `docs/SECURITY.md` §7 and `docs/ROADMAP.md`.
-
-**Phase 7 (20 Dec 2026, working tree):** adoptions from the Cortex ecosystem review — schema **v9** adds local reference provenance (`provenance.grade` `resolved` / `unverifiable` + `deadRefs`, checked against the project root at write/update time), workspace file fingerprints (search and context packs mark `STALE` when a linked file changed after the node was saved; a pure touch with identical bytes stays fresh via the content-hash fallback), and bitemporal `validFrom` / `validTo` windows (superseded, refuted, rejected and missing nodes leave active retrieval while staying queryable by id). Memories tagged `secret` are excluded from auto-built context packs (explicit search still finds them for local callers); a pack with no matching memory carries `abstainReason: "nothing_known"` (`"budget_exhausted"` when candidates existed but none fit the budget). Windows build and hardening: non-Unix skill cache imports `UNIX_EPOCH`, embedded OpenCode plugin hashing/install/doctor normalise CRLF to LF (`.gitattributes` pins plugin files to LF), helper processes run hidden in a kill-on-close Windows Job Object (process-tree timeout), hygiene reads compare handle identity, UTF-16 verbatim-prefix normalisation covers non-UTF-8 paths, and Windows CI runs core+CLI/plugin tests; `windows-sys` is promoted from an existing transitive crate to a direct Windows-only dependency (no new crates). No MCP tool-schema or Tauri-command change, zero egress. See `CHANGELOG.md`, `docs/ARCHITECTURE.md` §6 and `docs/INTEGRATIONS.md` Windows support.
-
-**Phase 6 P2 (20 Dec 2026, trigger-gated):** `cortex usage` implements `usage.v2` — read-only OpenCode SQLite import across both `session_message` (v2) and legacy `message` surfaces with id dedupe/conflict counts, token/cost/cache normalization, embedded local price table (`prices-v1.json`, override with `--prices`), cost reconciliation and session-aggregate reconciliation; 38-row fixture (`usage-v1.json`) plus 3 core tests and 1 CLI test; live snapshot (18.7k rows, 339 MB) read in 0.46 s with host DB untouched. Frozen-eval retrieval gap closed by the semantic noise floor (cosine ≥0.25) + relative BM25 floor (with tiny-corpus IDF guard) and focus-suffix audit follow-up — same fixture hash now **14/14** (`retrieval_precision.rs` 4 tests; RRF still 14/14 and not promoted). Other P2 items remain gated with no trigger (truth model: live DB 0 duplicate active roll keys / 0 contradict edges; CHDP-1: no corruption; MCP 2026-07-28: host auto-probe falls back to legacy 2025-11-25). 167 tests. See [`STATUS.md`](STATUS.md) and `docs/ARCHITECTURE.md` §5.
-
-**Phase 6 P1 (19–20 Dec 2026, done; 159 tests at P1 end):** schema v7 roll attribution (`actor/session/task` from channel/env) + `expected_active` CAS with structured `RollConflict` (8-writer test: 1 winner/7 conflicts); per-session MCP catalog snapshot + deterministic hash; hash-pinned fail-open OpenCode V2 plugin (`--apply --plugin`, read-only local DB, keyed active-decisions/checkpoint card surviving compaction, failing-check hint with valid checkpoint id, no network/shell); schema v8 contentless FTS5 + stable `nodes.seq` (10k nodes: DB −26.87%, search p95 22.1→14.9 ms); frozen deterministic eval v1 (14 exact fixtures; original baseline 5/14 exposed semantic-noise/weak-BM25 leakage, post-P1 precision gates now 14/14 with the same fixture hash and Recall@5/MRR 1.0) and `eval --ab`; RRF behind off-by-default flag rejected by frozen A/B (5/14 vs 0/14; post-fix both 14/14, still not promoted); desktop release gate (AppManifest 67-command allowlist, `freezePrototype`, separate dev CSP, `cortex doctor` WebKitGTK/bwrap report, zero-egress static checks); CI `--locked` + cargo-deny + zizmor + golden DB fixtures + proptest. See [`STATUS.md`](STATUS.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-
-**Phase 6 P0 (19 Dec 2026, done):** safety/truth fixes — repo git-hook suppression + fail-closed `hygiene clean` + scan-only MCP hygiene + installer env hardening; docs-truth gate; project-scoped OpenCode onboarding (absolute binary, `--project-dir`, self-test); honest three-bucket savings ledger (selected-item baseline, overhead, potential vs measured, legacy recompute; live-copy baseline 274,959 → measured 93,059); data-only context packs with active rolling decisions and `sourced` vs `verified`; `skills.suggest=false` + margin gate (max 2); precision secret reporter (own repo 0 findings / 51 suppressed, 30/30 corpus recall, release p95 65.6 ms); Turkish `ı/İ` FTS folding; `cortex backup` (`VACUUM INTO` + integrity check). 137 tests, fmt/clippy clean. See [`STATUS.md`](STATUS.md) and [`docs/PHASE6-PLAN.md`](docs/PHASE6-PLAN.md).
-
-**Phase 5 working tree (19 Dec 2026):** adds an **Active Decisions register** to rolling context — decisions are recorded with a topic key or explicit `supersedes` ids, superseded decisions stay only as history, and the renderer appends an authoritative register between the immutable blocks and tail without rewriting old block bytes (schema v6, MCP `roll decide`/`compact decisions[]`, CLI `cortex roll decide`, GUI form, 109 tests). The Brain Map now keeps **multiple project graphs open as persistent tabs** (`cortex.openGraphs`), each backed by its own project-scoped graph; project isolation is covered by a backend test. The Phase 5 design and implementation plan are in [`docs/superpowers/`](docs/superpowers/).
-
-**Phase 4 (previous round, commit `6b9c02a`, 19 Dec 2026):** added **rolling context** — append-only streams where `roll compact` compresses only the new uncompacted tail into an immutable block while earlier blocks stay byte-identical as a cacheable prefix (explicit rebase merges the chain and invalidates the prefix once). Raw chunks are sanitized/escaped, wrapped in a per-stream nonce envelope, kept in a bounded local archive (`roll expand`), and the block hash chain is verified on render. Also: performance and security hardening round after three independent audits (incremental skill sync with ctime/inode + load-time hash verification, raw-blob vector scoring, auto-refresh throttling, rolling aggregates, cheap prewarm, lazy-loaded BrainMap: initial JS ~1.10 MB → 495 kB), 13 adversarial security tests + `scripts/security-check.sh`, and schema v5. See [`STATUS.md`](STATUS.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/MEASUREMENTS.md`](docs/MEASUREMENTS.md).
-
-**Phase 3 working tree (19 Dec 2026, unreleased):** Cortex is also an **orchestrator brain** — it indexes installed skills into nested categories with a hidden vault and compact suggestions, indexes source code into a symbol/block graph for low-token reads and hash-guarded edits, records every token-saving operation against a documented baseline, hides disabled feature tools from MCP, compacts its own storage (int8 embeddings), and adds an Extension Hub with a guided, user-confirmed, checksum-verified **DeskDive** install and one-click OpenCode entry integration. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#phase-3--orchestrator-brain-working-tree-19-dec-2026), [`docs/MEASUREMENTS.md`](docs/MEASUREMENTS.md), and [`STATUS.md`](STATUS.md).
-
-<p align="center">
-  <em>Core only: <code>cortex</code> CLI + <code>cortex mcp</code> + the compact <code>cortex</code> skill — works with OpenCode today.<br/>
-  Optional GUI: a Tauri 2 desktop app that reads the same local core and renders a living brain map, context lab, truth ledger, checkpoints and hygiene.</em>
-</p>
+**New here?** [`docs/TUTORIAL.md`](docs/TUTORIAL.md) leads from the installation to the first undone mistake in ten minutes. What changed: [`CHANGELOG.md`](CHANGELOG.md). What comes and what does not: [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ---
 
-## Screenshots (demo data)
+## Screenshots (demo data, earlier interface)
 
 | Overview | Brain Map |
 |---|---|
@@ -60,15 +46,15 @@ AI coding agents forget what they learned yesterday, re-read the same files, con
 
 | Problem | What Cortex does |
 |---|---|
-| Repeats work, forgets decisions and dead ends | Persistent local knowledge graph (`fact`, `decision`, `dead_end`, `file`, `source`, `claim`, `idea`, `task`, `note`) with hybrid FTS5 + offline vector search and explicit edges (`supports`, `contradicts`, `derived_from`, `supersedes`, `dead_end_for`, …). |
+| Repeats work, forgets decisions and dead ends | Persistent local knowledge graph (`fact`, `decision`, `dead_end`, `file`, `symbol`, `source`, `claim`, `idea`, `task`, `note`) with hybrid FTS5 + offline vector search and explicit edges (`supports`, `contradicts`, `derived_from`, `supersedes`, `dead_end_for`, …). |
 | Repeated text in agent calls | Packs use compact rows in every language. MCP omits the task echo and duplicate title prefixes. Structured packs keep the original metadata. Consecutive code search results from one file revision share the path and hash. |
 | Sends everything to the model "just in case" | `context_pack` builds a budgeted, provenance-tagged data-only pack for the current task: facts & verified claims (URL-only evidence is labelled `sourced`; `verified` needs a trusted evidence link), decisions, active rolling decisions (superseded ones are never shown), dead ends, relevant files/symbols, hypotheses, ideas. Each item keeps its node id and source. |
 | Hallucinations presented as facts | Truth by construction: `verified` / `derived` nodes require a `source_url` or `evidence_ids`; the write is rejected otherwise. Claims default to `hypothesis`; unverified items are labelled in packs; contradictions are explicit edges. |
 | Failed attempts compound | `checkpoint` snapshots the workspace into zstd-compressed, content-addressed blobs under the app data dir (nothing is written into your repo). `verify` records checks and, on `fail`/`error` with a `checkpoint_id`, **auto-restores** the checkpoint and removes files created after it. Rollback itself creates a recovery snapshot first, so it is reversible. |
 | Junk files & leaked secrets | `hygiene` scans for swap/temp/OS-metadata files, suspected secrets (dedicated entropy/context reporter grouped per file, test/fixture allowlist + `cortex:allow` inline suppression counted in `suppressedCount`, compact output capped), sensitive files that are not git-ignored and untracked files. MCP hygiene is scan-only; CLI `clean --yes` / GUI confirm deletes only high-confidence junk files and fails closed if `.git` is untrusted or git fails. Secrets are redacted before anything is stored. |
-| Token-heavy skills and tool catalogs | Up to 14 compact MCP tools: 7 core + `task` loop + guarded `workspace` + optional `code`, `skill`, `ext`, `roll` + always-available read-only `settings`; disabled modules are hidden from `tools/list` (default 14-tool payload = 12,171 bytes JSON ≈3,043 chars/4 tokens; `roll` off = 13 tools / 10,518 bytes; disabling code/skills/extensions/rolling gives 10 tools = 7,753 bytes ≈1,939 tokens). In OpenCode Code Mode the marginal per-request cost is a tiny namespace row (~2–9 tokens for the 7-tool v0.1 catalog per independent R17). |
+| Token-heavy skills and tool catalogs | Up to 14 compact MCP tools: 7 core + `task` loop + guarded `workspace` + optional `code`, `skill`, `ext`, `roll` + always-available read-only `settings`; disabled modules are hidden from `tools/list` (full 14-tool payload = 12,791 bytes JSON ≈3,198 chars/4 tokens; default, `roll` off = 13 tools / 11,191 bytes; disabling code/skills/extensions/rolling gives 10 tools = 8,448 bytes ≈2,112 tokens). In OpenCode Code Mode the marginal per-request cost is a tiny namespace row (~2–9 tokens for the 7-tool v0.1 catalog per independent R17). |
 | Hundreds of skills crowding the host prefix | **Skill router & vault:** scans OpenCode / Claude Code / Agent Skills folders read-only, classifies skills into nested categories (`coding/backend`, `coding/security`, `research/web`, …), suggests compact cards inside `context_pack` by default (max 2 cards with an absolute + top1−top2 margin gate; set `skills.suggest=false` to disable), and loads bodies only when useful via the `skill` tool. Optional **Adopt to vault** moves skills out of the host prefix into `CORTEX_HOME/skills/` with reversible restore. |
-| Agents reading whole files | **Code brain:** tree-sitter index for Rust, TypeScript/TSX, JavaScript and Python; `code search` returns symbol cards `[id] file:range (sha …)`, `code read` loads one block, `code edit` is hash-guarded with an automatic checkpoint. `context_pack` includes budgeted code snippets for focus files/task terms. On this repo: 61 files → 1,000 symbols / 6,712 edges in 242 ms. |
+| Agents reading whole files | **Code brain:** tree-sitter index for Rust, TypeScript/TSX, JavaScript, Python and Go; `code search` returns symbol cards `[id] file:range (sha …)`, `code read` loads one block, `code edit` is hash-guarded with an automatic checkpoint. `context_pack` includes budgeted code snippets for focus files/task terms. On this repo in December 2026: 166 files → 3,198 symbols / 23,198 edges. |
 | Unclear token savings | **Savings ledger (P0-4):** three buckets never summed — `measured-in-process` (context packs: selected-items baseline, returned content + scaffolding overhead, same `chars/4-tr-script@v3` estimator both sides (chars/4 English/ASCII, chars/3 detected Turkish, script-aware weights for CJK/Indic/Arabic/Cyrillic)), `potential` (code search/read, roll, skill cards, hidden tools: what an agent would have read instead is a guess), `observed-billed` (only from host hooks/exports; absent = unknown). Signed net keeps negatives visible; pack row `naive_tokens_est` equals ledger baseline; no-op = 0; `cortex savings` and GUI Overview show buckets/labels + disclaimer. `context_pack(preview=true)` never logs. |
 | Tool sprawl and one-off integrations | **Extension hub + Settings:** feature toggles in GUI/CLI change real core/MCP behaviour; optional **DeskDive v0.4.0** install is pinned to the official GitHub release, verifies size + SHA-256, extracts privately and probes `--version`; **Integrate in OpenCode** then merges one `mcp.servers.deskdive` entry (backup, no-clobber, no shell script). Custom MCP entries can be registered the same way. |
 | Context compaction rewrites / invalidates the cache every time | **Rolling context (`roll` tool + CLI + Settings → Rolling Context):** append raw chunks to a stream; `compact` summarizes **only the uncompacted tail** into a new immutable block while earlier blocks stay byte-identical (stable prefix cache). Deterministic extractive fallback keeps recent tokens raw; `rebase` is explicit and reports `cache_invalidated=true`. No hidden LLM call in the core. Evidence and caveats: R28 (`APEC/CompactionBench`, OpenCode compaction, Better Compact, billion-context, Union-Find, context-mode). |
@@ -152,10 +138,10 @@ input.
 ```bash
 cortex integrate opencode            # preview the diff
 cortex integrate opencode --apply    # merge MCP server + install skill (backup first)
-cortex integrate opencode --apply --plugin   # optional explicit opt-in: also install hash-pinned OpenCode plugin v0.3.4
+cortex integrate opencode --apply --plugin   # optional explicit opt-in: also install hash-pinned OpenCode plugin v0.4.0
 ```
 - Writes **project-scoped** OpenCode config (`<repo>/.opencode/opencode.jsonc`, or merges an existing project `opencode.json(c)`) with `mcp.servers.cortex` = `{ "type": "local", "command": ["/absolute/path/to/cortex", "mcp", "--project-dir", "<canonical repo>"] }` via a comment-preserving CST edit. Two repos therefore keep separate bindings instead of fighting over one global entry. The running CLI binary is resolved to an absolute path (`CORTEX_BIN` overrides it); `CORTEX_MCP_ARGS` is no longer read.
-- An invalid `CORTEX_BIN` override is refused at apply (it must be an existing, canonical, user-owned executable); a valid override prints an explicit warning.
+- An invalid `CORTEX_BIN` override is refused at apply (it must be an existing, regular executable file and no symlink); a valid override prints an explicit warning.
 - Installs the compact skill at `<repo>/.opencode/skills/cortex/SKILL.md` (global `~/.config/opencode/skills/cortex/SKILL.md` only when no project root is bound).
 - Runs a spawn self-test (`initialize` + `tools/list`) against the configured command and reports the tool count. Binding `$HOME` or applying from a different cwd prints a warning (never refused); the MCP `initialize` instructions also warn when the host cwd differs from the bound project root.
 - If the config changes, a timestamped `.bak-cortex-*` backup is written first; other settings and comments are untouched, and an existing customised `cortex` entry is left untouched.
@@ -191,7 +177,18 @@ cortex hook uninstall --yes               # remove only the Cortex hooks
 - Hooks fail open (any error prints nothing) and never register a project. `cortex skills adopt --yes` can then hide the skills from the host's own listing (saving their catalog tokens every session) while the router still names them with a Cortex `skill` load hint.
 - `cortex skills route-eval <file.jsonl> --verbose` scores the router on your own labelled prompts. MCP hosts without hooks can call `skill` with `action=route`.
 
-### 4. Optional: desktop GUI
+### 4. Optional: the window
+
+```bash
+cargo build --release -p cortex-cli -p cortex-app
+./target/release/cortex-app            # the window
+./target/release/cortex-app install    # its entry in the application menu
+```
+
+One native window for this computer (overview, brain map, truth ledger, context lab, checkpoints, settings) and for your own server (chat, projects, calendar, news, files, machine). It needs a graphics card with Vulkan; there is no browser inside. `scripts/package.sh` makes packages of it, see below.
+
+**The earlier interface** stays until the new one has proven itself. It shows this computer only:
+
 ```bash
 # from the repo root
 npm --prefix apps/desktop install
@@ -205,6 +202,87 @@ Set `CORTEX_HOME` before launching the GUI if you use a custom data directory, s
 
 ---
 
+### 5. Optional: your own text model
+
+Cortex contains no model and needs none. If a program such as Ollama, LM Studio or llama.cpp runs on your computer, search can also find what says the same in other words; see [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md#your-own-text-model).
+
+### 6. Optional: the server program (Linux)
+
+```bash
+scripts/package.sh   # needs cargo, a C compiler and python3; writes to target/package
+```
+
+There are three packages, each as `.deb` for Debian and Ubuntu and as `.tar.gz` for others. The two for a server take the place of each other; the data stays. The first can lie beside either. They run on Linux with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9 and later), also when they were built on a newer system.
+
+| Package | For | Contains |
+|---|---|---|
+| `cortex` | your own computer | the window and the `cortex` terminal program |
+| `cortex-server` | servers without a desktop | the server and its terminal commands, no page |
+| `cortex-server-desktop` | everybody else | the same, with the window, the page in the browser and an icon in the application menu |
+| `cortex-desk` | who also wants a remote desktop | optional, beside either of the two for a server |
+
+From its first start on, the server also starts with the computer, in the background; it opens nothing. `cortex-server autostart off`, or the switch under Server, ends that. A second switch, off at first, also opens the window when you log in (`cortex-server autostart-page on`).
+
+In the terminal: `cortex-server` starts it, `cortex-server model list` and `model use NAME` choose the model, `cortex-server chat "a question"` asks it, `cortex-server status` shows the rest. To use the server from your own computer, run `cortex-server pair` there (or press "Connect a computer" on its page) and paste the line into a terminal of your computer:
+
+```bash
+cortex server connect CODE       # once; the code is valid for ten minutes and for one computer
+cortex server status             # does it answer, which models does it use
+cortex server open               # its page in the browser of this computer
+cortex server chat "a question"  # or without a question, a conversation
+cortex server files Documents    # a folder of the server; `--find NAME` searches names, `--text WORDS` contents
+cortex server get Documents/a.pdf   # fetch a file, or a folder as ZIP
+cortex server put b.pdf --into Documents   # send files; both go on after a break
+cortex server machine            # how the machine does; also: services, log, ports, updates
+cortex server chat --agent "why is the disk full?"   # lets the model work on the server
+cortex server task "find last month's invoice"   # a task for its agent; files come back
+cortex server agent list         # what it did; also: allow, deny, undo, keep, stop
+cortex server news               # news it read, with notes; `news add example.com`, `news sources`
+cortex server calendar           # the next days; `calendar add "Dentist" --starts 2027-01-03T09:00`
+cortex server jobs               # what its agent does by itself; `jobs add "Check the disk" --time 08:00`
+cortex server mail               # what came in; also: write, drafts, send, add a mailbox
+cortex server tools              # programs that give its agent more tools; `tools add "COMMAND"`
+cortex server skills             # how the agent should do certain works; `skills add FOLDER`
+cortex server pack               # whole features of others; `pack add FOLDER`, `pack open NAME SCREEN`
+cortex server health             # what was measured; `health file export.zip` reads a file there
+cortex server notices            # what happened since you last looked
+cortex server project share Shop # put this git repository there; `people invite NAME --project Shop`
+cortex server project get Shop   # on another computer; then `update`, and `send "what it changes"`
+cortex server key                # a new key for its provider: typed unseen, encrypted on the way
+```
+
+Shared projects need `git` 2.38 or newer on both sides. The connection is encrypted, and the code makes sure that it is your server that answers. Both have to be in the same network or VPN, and a firewall on the server has to let port 47616 through. `cortex server move ADDRESS` follows a server with a new address, `cortex server forget` signs the computer out.
+
+With the window, a click on the icon opens it. Where it cannot be drawn, for example without a graphics card, the page opens in the browser, already signed in; `cortex-server open --browser` always does that, and `cortex-server link` prints a link that signs in another browser once.
+
+It has chat with a model of your choice, either of a provider with your own key or one that runs on the server (Ollama, LM Studio, llama.cpp), what that costs with an optional monthly limit, the list of signed-in browsers, start with the computer, and backups. For a chat you can choose a project; the memories that fit a question then go to the model with it, and the answer names them. In such a chat the model has no tools and gets no files.
+
+**The agent.** In a chat with "Let it work on the server" (`chat --agent` in the terminal) the model works on that computer: it looks at files, logs and services by itself, and it writes files, runs commands, updates and repairs. By default it asks you before each command and each change to a system file; you can have it ask always, or never. What you allow counts for that one action, for the text that you saw. Everything it did is listed, files that it wrote can be undone, and one button stops all of it.
+
+It starts with the rights of your user. For the whole system run `sudo cortex-privd on` once on the server; `sudo cortex-privd off` takes that back. Then changes in `/etc` can be undone, too, and a change to SSH, the firewall or the network goes back by itself after five minutes unless you confirm that the server can still be reached. Other effects of a command, such as deleted files or removed packages, cannot be undone. The server then runs as a system user of its own, `cortex-server`, so that other programs of yours cannot use these rights; its data moves to `/var/lib/cortex-server`, and `off` brings it back. In the terminal its commands need `sudo` from then on (`sudo cortex-server status`), and a browser is signed in once with `sudo cortex-server link`.
+
+**Tasks from agent to agent.** Once a server is connected, the agents on your computer (OpenCode, Claude Code and others with Cortex) can give its agent work by themselves, through `task` with the action `server`: "find the invoice on the server and give it to me". They get the answer and the files back into the project, and can send files along or go on with an old task. You see each task on the page, with the computer that it came from. If it needs your approval, the agent tells you; the computer that gave a task cannot allow it, only the page or a terminal of the server can. Files sent along stay in `Cortex/inbox` of the home folder there until you delete them.
+
+**A desktop of the server, optional.** With the package `cortex-desk` the server shows a desktop in your browser, to use or only to look at: "Machine" in the window and on the page, `cortex server desk` in the terminal. It is a desktop of its own and not what is on the screen of the server, so it also works where no screen is connected. Selkies, which draws it, is fetched once after a question (48 MB) and checked. It listens on the server alone; a connected computer reaches it through the encrypted connection.
+
+**News, calendar and jobs.** Under News you connect a site, a feed (RSS, Atom, JSON), a project on GitHub or a calendar (ICS). Each connection shows whether it works, when it was last read and why not. The model reads new entries and writes a short note on each: what it says, why it matters to you, what is doubtful. You see which one it read last, when, and what it thought; a daily limit (40 at first, 0 for none) keeps the cost down. The calendar shows your own events, with repetition and reminders, next to those of connected calendars, and gives yours back as an ICS file. A job is an order that the agent carries out at a time you choose; each run is kept as a chat, and it asks before changes like in any other. The agent can propose connections and jobs; they are off until you turn them on. Lists of feeds from other readers come in and go out as OPML.
+
+**Mail.** Connect a mailbox with an app password. The server only reads there and changes nothing. The agent can write drafts, and a mail goes out only when you send it. The model reads new mail only if you turn that on. Outlook.com and Hotmail cannot be connected yet, because they need a sign-in page; attachments are named but not fetched.
+
+**Tools and skills.** Under Tools you connect programs or addresses that offer tools over MCP, one by one or with the `mcpServers` list of another program. A program runs shut in and reaches only the folders that you give it. For each tool you choose whether the agent may use it after asking, without asking or not at all; a new or changed tool waits for you. Addresses that need a sign-in page do not work yet, only those with a key. A skill is a folder with a `SKILL.md` that says how you want a certain work done. It comes from a folder, a ZIP file or a git address, and if its files change later, the agent does not get it until you accept that.
+
+**Packs.** A pack is a folder that adds a whole feature: programs with tools, screens, jobs, feeds and skills. You see what is in it before you add it, and its programs run shut in. `cortex-server pack new my-pack` writes one that works, to start your own from; [`docs/PACKS.md`](docs/PACKS.md) has the rest.
+
+**Health data.** The server reads FHIR R4 (files, or an address with a token), the export of Apple Health, and reports as PDF or text. It shows each measure over time with the usual range that the laboratory gave. The agent sees this only after you open it, and what it reads then goes to the provider of your model. e-Nabız has no official connection for citizens; download the reports there and give them to the server, which keeps their text but does not take single values out of it. Backups of the server do not contain health data. Reading PDF needs `pdftotext` (package `poppler-utils`, on Arch `poppler`).
+
+**Notices.** The bell on the page tells you when the agent waits for you, a job ended, a connection broke, an event comes near or something important was in the news. While the page is open in a tab, the browser can show them, too. For a phone, enter an address of [ntfy](https://ntfy.sh) or a similar service: it gets the sentence that there is a notice, never what it is about.
+
+Its page also has a file manager for the whole machine (look, search by name or content, download, upload, rename, copy, move, trash) and shows processor, memory, disks, services, log, open ports and waiting updates, with a list of what needs your attention. It can do there what your user can do; files of the system stay read-only or closed. Its own keys and sign-ins are never shown.
+
+**New versions.** `cortex upgrade` and `cortex-server upgrade` look for one, show what is new and install it after you say yes; `upgrade back` returns to the one before, `upgrade off` stops looking. Otherwise Cortex looks once a week and says so in one line, in the window with a small mark. Only files that the makers signed are accepted, and the agent cannot install any. A copy that you built yourself does not know where new versions lie and asks nobody. If a new version has changed the data, the one before cannot open it; restore the backup that was made before the upgrade.
+
+It listens on this computer only. `cortex-server uninstall` takes everything back except your data; run it before you remove the package.
+
 ## MCP tools (up to 14, terse on purpose; optional tools hidden when disabled)
 
 | Tool | Purpose |
@@ -215,13 +293,13 @@ Set `CORTEX_HOME` before launching the GUI if you use a custom data directory, s
 | `link` | Explicit edges: `supports`, `contradicts`, `derived_from`, `supersedes`, `references`, `relates_to`, `part_of`, `blocks`, `fixes`, `dead_end_for`, `touches`, `similar_to`. |
 | `checkpoint` | `create` / `list` / `rollback` workspace snapshots (respects `.gitignore`; skips symlinks, VCS/build dirs and files > 2 MiB; stores zstd blobs in the data dir). Rollback restores modified/deleted files, removes files created after the checkpoint, and first creates a recovery snapshot so it is reversible. Rollback previews by default (`policy.rollback_dry_run`) and applies only with `confirm:true` (or when the policy is off); explicit `dry_run:true`/`confirm:false` preview without changing anything. |
 | `verify` | Record `pass` / `fail` / `error` for a check (`name`, optional `command`, `notes`, `checkpoint_id`). On fail/error with a checkpoint id, auto-rolls back the checkpoint. |
-| `task` | Composite task loop: `start` builds a briefing (git status, budgeted context pack, latest checkpoint/verification, pending review count, optional code stats); `finish` records verification (auto-rollback on fail/error), saves `items[]` (max 20; capture/pending-review aware) and runs read-only hygiene. |
-| `hygiene` | `scan` for junk, suspected secrets, sensitive un-ignored files and untracked files; `clean` deletes only high-confidence junk (swap/temp/OS metadata/patch rejects). |
-| `code` | Unified code brain: `index`, `stats`, `search`, `read` (symbol block `id` or validated line range), `outline`, `refs` (lexical callers/importers), `edit` (batched, hash-guarded, auto-checkpoint, reindex). `edit` supports `preview:true` returning a `preview_token` (required when `policy.require_preview=true`) and respects `policy.write_globs`. Hidden when `code.enabled=false`. |
-| `skill` | Hierarchical skill router: `search`, `tree`, `list`, `load` (body on demand), `stats`, `sync`. Adopt/restore/category/enable/disable are CLI/GUI only. Hidden when `skills.enabled=false`. |
+| `task` | `server` (only shown when a server is connected): give its agent a task and get text or files back. Composite task loop: `start` builds a briefing (git status, budgeted context pack, latest checkpoint/verification, pending review count, optional code stats); `finish` records verification (auto-rollback on fail/error), saves `items[]` (max 20; capture/pending-review aware) and runs read-only hygiene. |
+| `hygiene` | `scan` for junk, suspected secrets, sensitive un-ignored files and untracked files. Scan only: deleting junk is left to `cortex hygiene clean --yes` and the GUI. |
+| `code` | Unified code brain: `index`, `stats`, `search`, `read` (symbol block `id` or validated line range), `outline`, `refs` (lexical callers/importers), `plan` (what a change to a symbol touches), `edit` (batched, hash-guarded, auto-checkpoint, reindex). `edit` supports `preview:true` returning a `preview_token` (required when `policy.require_preview=true`) and respects `policy.write_globs`. Hidden when `code.enabled=false`. |
+| `skill` | Hierarchical skill router: `search`, `route` (best match for a task), `tree`, `list`, `load` (body on demand), `stats`, `sync`. Adopt/restore/category/enable/disable are CLI/GUI only. Hidden when `skills.enabled=false`. |
 | `settings` | Read-only flags/settings and local health: `list`, `get`, `status`, `doctor`. Changes happen in GUI/CLI. |
 | `ext` | Read-only extension hub: `list`, `describe`. Install/integrate/remove happen only in GUI/CLI after explicit user confirmation. Hidden when `extensions.enabled=false`. |
-| `roll` | Append-only rolling context: `append` raw chunks, `compact` only the uncompacted tail (caller summary of that tail, or deterministic extractive), `render` stable prefix + tail, `status`, `rebase` (explicit cache-invalidating block merge), `list`. Hidden when `rolling.enabled=false`; reset is CLI/GUI-only. |
+| `roll` | Append-only rolling context: `append` raw chunks, `compact` only the uncompacted tail (caller summary of that tail, or deterministic extractive), `render` stable prefix + tail, `status`, `expand` (raw text behind a block), `decide` (record a decision), `rebase` (explicit cache-invalidating block merge), `list`. Hidden when `rolling.enabled=false`; reset is CLI/GUI-only. |
 
 The full agent protocol ships as a lazily-loaded skill (`skills/cortex/SKILL.md`) and is also available as an MCP resource at `cortex://protocol`.
 
@@ -237,6 +315,10 @@ The full agent protocol ships as a lazily-loaded skill (`skills/cortex/SKILL.md`
 ## CLI cheat sheet
 
 ```bash
+cortex usage                    # what your agents used, by day and model
+cortex sessions [ID]            # earlier agent sessions here, step by step
+cortex checks allow test "npm test"   # agents may start it by its name
+cortex everywhere MEMORY_ID     # this memory holds in every project (--off)
 cortex init                              # init DB + register current dir as project
 cortex integrate opencode [--apply|--revoke]  # preview / apply / revoke any supported host (opencode, claude-code, cursor, codex)
 cortex integrate list                    # status + per-target apply hints for all four hosts
@@ -252,7 +334,12 @@ cortex status                            # project, graph, truth, context saving
 cortex remember --kind fact --title "..." --content "..." --status verified --source-url https://...
 cortex update n_... --content "updated text" --status verified   # explicit re-verify required for verified edits
 cortex forget n_... --yes                # delete a node (irreversible)
+cortex merge n_KEEP n_OTHER --yes        # two memories that say the same become one
+cortex search "backup at night" --kind document  # Markdown, JSON, YAML and TOML files of the project
+cortex import ~/notes                    # Markdown notes or an earlier export; shows first, --yes takes them in for review
 cortex search "wal timeout" --limit 5
+cortex model connect http://localhost:11434 embeddinggemma  # optional: your own model finds other words too
+cortex model status                      # which model, how much is prepared; also test, build, off
 cortex pack "fix WAL busy timeout in src/db.rs" --budget 800 --file src/db.rs
 cortex pack "fix WAL busy timeout" --preview --json --explain
 cortex check-quote n_... "exact source text" --before "optional prefix" --after "optional suffix"
@@ -326,7 +413,7 @@ The budgeted rolling view leaves active decisions and the uncompacted tail intac
 
 ## Security & privacy posture (summary)
 
-- **Local-only by design**: no network calls at runtime except the explicit, user-confirmed Extension Hub install (fixed pinned HTTPS URL, size + SHA-256 verified, no shell script). The GUI has no shell/filesystem/HTTP plugins and only narrow, validated Tauri commands via `core:default` capabilities. Skills are scanned read-only until you adopt them; the AI's `settings`/`ext` tools are read-only; code edits are hash-guarded and checkpointed by default.
+- **Local-only by design**: no network calls at runtime except the explicit, user-confirmed Extension Hub install (fixed pinned HTTPS URL, size + SHA-256 verified, no shell script) and, only if you connect one, a text model: on the same computer, or of a provider over HTTPS with your own key. The GUI has no shell/filesystem/HTTP plugins and only narrow, validated Tauri commands via `core:default` capabilities. Skills are scanned read-only until you adopt them; the AI's `settings`/`ext` tools are read-only; code edits are hash-guarded and checkpointed by default.
 - **Capture ≠ belief**: agent captures can be held as pending candidates (`--capture` / MCP `capture:true` / `capture.review=true`); they are hidden from recall and evidence until a human approves with a reason and closed-set evidence. Rejections are tombstones with append-only events; the MCP tool catalog has no approve/reject tool, so agents cannot self-approve.
 - **Local diagnostics (opt-in export, zero telemetry)**: aggregate counters (tools/commands/hooks outcomes, latency buckets, categorical error kinds, savings/usage totals, data-profile counts, bool/int settings) stay in SQLite with 90-day retention; no content, queries, paths, project names, error messages or hardware ids. Export is a manual local JSON file (0600) with a `privacy` declaration; nothing is uploaded automatically and there is no analytics SDK.
 - **Secrets**: private keys, provider tokens (`sk-…`), GitHub/AWS/Slack/Google tokens, bearer tokens and generic credential assignments are redacted before persisting memory or printing scan previews. `.env` and other git-ignored files are not scanned/flagged by default; un-ignored sensitive files are flagged high severity.
@@ -342,9 +429,21 @@ See [`docs/SECURITY.md`](docs/SECURITY.md) for the full threat model and hardeni
 
 ## Measured in this workspace (see docs/MEASUREMENTS.md)
 
+`scripts/measure.sh` prints the current numbers again (answers, sizes, speed; about two minutes). On 31 December 2026, on an AMD Ryzen 5 4500U:
+
+| What | Result |
+|---|---|
+| Retrieval, held-out questions | Recall@5 0.828, MRR 0.970 |
+| Unrelated questions whose context pack still brings a memory | 1 of 50 new questions (an explicit `search`: 21 of 50) |
+| Code search, right file in the top 8 | 19 of 20 (questions used while tuning), 16 of 20 (set aside); on three other projects 24 of 36 (30 December) |
+| Search / context pack, 10,000 memories, median | 34.1 ms / 49.0 ms, program start included |
+| Code index of this repository | 411 files, 7,653 symbols, 56,168 links in 2.0 s |
+
+The rows below are records of earlier rounds and are not measured again.
+
 | Metric | Result |
 |---|---|
-| MCP `tools/list` payload | Default 14-tool, `rolling.enabled=false` 13-tool and 10-tool payloads: the gated figures in the "Token-heavy skills" row above (`docs_truth.rs`). v0.1's 7 tools were 4,170 bytes (~952 o200k). |
+| MCP `tools/list` payload | Full 14-tool, default 13-tool (`rolling.enabled=false`) and 10-tool payloads: the gated figures in the "Token-heavy skills" row above (`docs_truth.rs`). v0.1's 7 tools were 4,170 bytes (~952 o200k). |
 | Phase 2 v0.1 smoke checks | `initialize` ~3.4 ms; warm `remember` ~1 ms; `context_pack` ~1.3 ms on small DB; checkpoint create <1 ms for demo files; failed `verify` auto-rolled back and removed new files |
 | Skill scan (this machine, temp DB) | 54 `SKILL.md` files, 16 categories, ~4,366 catalog tokens, ~105,705 body tokens, 14–103 ms; 0 files modified |
 | Code index (this repo) | 61 files, 36,553 lines, ~336,350 full-file baseline tokens, 1,000 symbols, 6,712 edges, 242 ms |
@@ -369,10 +468,16 @@ cortex/
 │                      tree-sitter code brain, savings ledger, extension hub, settings,
 │                      rolling context, demo seed
 ├─ crates/cli/         `cortex` binary (init, integrate, mcp, remember, pack, checkpoint, verify, hygiene, doctor, settings, skills, code, savings, ext, optimize)
-├─ crates/gui/         Tauri 2 backend (thin validated commands over cortex-core)
-├─ apps/desktop/       React 19 + TypeScript + Three.js frontend
+├─ crates/app/         `cortex-app`, the native window (rust-glass) for this computer and the server
+├─ crates/gui/         Tauri 2 backend of the earlier interface (thin validated commands over cortex-core)
+├─ crates/link/        client for the models you connect, on this computer or of a provider
+├─ crates/server/      `cortex-server` for Linux: the server edition, with its page for the browser
+├─ crates/privd/       `cortex-privd`: small helper that gives the server administrator rights, off until `on`
+├─ crates/desk/        `cortex-desk`: optional remote desktop of the server
+├─ apps/desktop/       React 19 + TypeScript + Three.js frontend of the earlier interface
 ├─ skills/cortex/      Compact agent protocol skill (installed by `cortex integrate`)
 ├─ docs/               Architecture, security/threat model, integrations, measurements, roadmap, screenshots
+├─ scripts/            packages, releases, measurements, security checks and the test in a virtual machine
 ├─ CHANGELOG.md        v0.1.0 feature and security changelog
 └─ .github/workflows/  CI: fmt, clippy, tests, frontend build, cargo-audit, npm audit
 ```
@@ -381,21 +486,9 @@ Research notes, audits and design studies are maintained separately from the app
 
 ---
 
-## Roadmap highlights
+## Roadmap
 
-- **v0.1 (tag/commit `28745e0`)**: core + CLI + MCP server + skill + OpenCode one-click connect + Tauri brain GUI + truth ledger + checkpoints/auto-rollback + hygiene.
-- **Phase 3 (working tree, unreleased)**: feature flags + dynamic tool catalog, skill router/vault, tree-sitter code brain, token savings ledger, Extension Hub with checksum-verified DeskDive, int8 storage optimizer, local-only prewarm (no provider cache ping), GUI Settings tabs + savings card. See [`STATUS.md`](STATUS.md).
-- **Phase 4 (commit `6b9c02a`, 19 Dec 2026)**: rolling context (append-only incremental compaction, sanitized nonce envelope, hash verification, raw archive + expand, per-project quotas), schema v5, skill sync with ctime/inode + BLAKE3 load verification + `--verify`, raw-blob vector scoring, auto-refresh throttling, rolling aggregates, cheap prewarm, lazy BrainMap, reconciled savings ledger, adversarial security suite + `scripts/security-check.sh`. Independent P4-A/B/C audits completed; remaining roadmap items (host hook/A-B cache measurement, MCP 2026-07-28 dual-stack, ANN search) are listed in `STATUS.md`/`docs/ROADMAP.md`. See [`STATUS.md`](STATUS.md).
-- **Phase 5 (working tree, 19 Dec 2026)**: rolling Active Decisions register (key/explicit supersession, schema v6, MCP/CLI/GUI, atomic transactions, quotas) and persistent multi-project graph tabs in the Brain Map + project isolation test. See `docs/superpowers/specs/2026-12-19-phase5-decision-register-multigraph-design.md`.
-- **Phase 10 (working tree)**: generation-bound rolling archive references, context selection explanations, local exact quote checks and safer backup, rollback and diagnostics. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
-- **R19 features measured against their purpose (24 Dec 2026, working tree, schema v16)**: tool answers reach Claude Code as text again; honest savings ledger; better code search; quieter notes; wider redaction and bounded reads. Details: [CHANGELOG.md](CHANGELOG.md).
-- **R18 honest checks, undo and quieter help (24 Dec 2026, working tree, schema v16)**: `cortex undo` for destructive shell commands; checks judged by their own output; at most five short notes per agent after edits; code names found from Turkish prompts; session brief with working commands and changes; `cortex lint`, `cortex code reasons`, `cortex skills packages|self-test`; Pi extension. Details: [CHANGELOG.md](CHANGELOG.md).
-- **R17 fixes and harness helpers (24 Dec 2026, working tree, schema v16)**: rollback also restores ignored and large files Cortex changed; write tools refuse `.git`; memories bound to the functions they name; one memory for all git worktrees of a repository; PreCompact hook and resume cost warning; `cortex usage --claude`; MCP 2026-07-28 next to the older revisions; Rust links between workspace crates in the Brain Map. See [`CHANGELOG.md`](CHANGELOG.md).
-- **R15 Brain Map code layer + capture reminders (22 Dec 2026, working tree, schema v16)**: Brain Map Memory/Code/Both layers over every indexed file with aggregated file edges, language/path filters, file inspector (outline, dependencies, linked memories) and memory↔file bridges; agent capture reminders via MCP initialize instructions, bundled skill, Claude Code SessionStart brief, OpenCode plugin v0.3.4 card and idempotent managed `AGENTS.md`/`CLAUDE.md` blocks written/removed by `cortex integrate <host> --apply|--revoke` (project-scoped, backed up, symlink-safe; GUI passes the active project). 14 compact MCP tools unchanged (default payload **12,911 B ≈3,228 tokens**).
-- **R11–R13 local agent workbench (22 Dec 2026, working tree, schema v16)**: query-aware fence-aware snippets, evidence trail/contradiction visibility, structured MCP errors, `code action=plan`, hardened hook writes; `task start|finish`, action policy flags with preview tokens, `settings action=status|doctor`, Claude Code/Cursor/Codex `integrate --apply|--revoke` and a 24-task agent-loop eval harness; guarded `workspace` (`tree|grep|apply`, preview default, one atomic checkpoint, content-free `workspace_ops` journal), digest pins for review/evidence (`unpinned`/`stale`), eval coverage ledger + paired cluster bootstrap, and the trigram side-index experiment (`retrieval.trigram` default-off; fixture Recall@5 0.906→1.000, MRR 0.760→0.839, frozen 14/14, but p95/DB growth gates failed so `kept=false`). 14 compact MCP tools: default payload **12,911 B ≈3,228 tokens**, `roll` off 13 tools **11,258 B**, modules off 10 tools **8,488 B ≈2,122 tokens**. See [`STATUS.md`](STATUS.md) and [`docs/ROADMAP.md`](docs/ROADMAP.md).
-- **v0.2**: optional OpenCode plugin v0.3.4 (real two-host model-session automation still open), export/import, GUI cost/token receipt dashboard on top of the read-only `cortex usage` importer, richer ideation/research flows and accessibility improvements.
-- **v0.5**: team/audit mode (independent review boards, handoff packs), CI truth bot, plugin/MCP packaging, cross-platform installers, signed auto-updates.
-- **v1.0**: stable MCP tool contract + DB migrations, community skill/plugin registry with signing, optional team sync via git (no mandatory cloud).
+What comes next, what waits and what was decided against, each with its reason: [`docs/ROADMAP.md`](docs/ROADMAP.md). Earlier rounds: [`docs/HISTORY.md`](docs/HISTORY.md).
 
 Detailed architecture and security decisions: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/SECURITY.md`](docs/SECURITY.md), [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md), [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
@@ -407,4 +500,4 @@ Issues and PRs are welcome — especially adversarial tests, path-safety edge ca
 
 ## License
 
-MIT © Cortex contributors. Cortex is an independent open-source project; **"Cortex" is only a working name** with heavy name collision (e.g. cortex.io). A rename (and trademark check) remains an open launch decision.
+MIT © Cortex contributors. The shape of the 3D brain comes from another work under CC BY 4.0; see [`NOTICE`](NOTICE). Cortex is an independent open-source project; **"Cortex" is only a working name** with heavy name collision (e.g. cortex.io). A rename (and trademark check) remains an open launch decision.

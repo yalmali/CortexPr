@@ -1,48 +1,70 @@
 # Roadmap
 
-This roadmap combines the v0.1 prototype, Phases 3–10 and rounds R7–R19 with the research findings (R01–R35, 42 Phase 6 reports, ecosystem review, independent audits). Everything in v0.1 and the Phase 3–8 sections below is implemented and tested; later items are plans, not promises.
+This roadmap combines the v0.1 prototype, Phases 3–10 and rounds R7–R21 with the research findings (R01–R35, 42 Phase 6 reports, ecosystem review, independent audits). Everything in v0.1 and the Phase 3–8 sections below is implemented and tested; later items are plans, not promises.
 
-## Next (24 Dec 2026)
+## Next (30 Dec 2026)
 
-The current list. Sections below it are the record of earlier rounds. Counts come from the R19 section of [`MEASUREMENTS.md`](MEASUREMENTS.md). The rule since R19: a feature that works against its own purpose is a bug, for example a token-saving feature that costs tokens.
+The current list. Sections below it are the record of earlier rounds. Counts come from [`MEASUREMENTS.md`](MEASUREMENTS.md), reasons from [`ROADMAP-DECISIONS.md`](ROADMAP-DECISIONS.md) and [`ECOSYSTEM-SURVEY.md`](ECOSYSTEM-SURVEY.md); details of the server and the map are in [`SERVER-EDITION.md`](SERVER-EDITION.md) and [`BRAIN-MAP-V2.md`](BRAIN-MAP-V2.md).
 
-**Waiting for a decision**
+**Rules for every item**
 
-- Turn `roll` off by default? The agent has to write the raw text again to append it, which costs more than it saves in hosts that compact by themselves. Recommended: off.
-- Measure how byte-stable the text is that Cortex adds to a session. Changing text defeats the provider's prompt cache.
-- Run a paired A/B with a real model. It costs money, and nothing else shows the effect on bills or solved tasks.
+- It is measured against its own purpose. A feature that works against it is a bug, for example a token-saving feature that costs tokens. Governing principle: **most work with the fewest tool calls, lowest cost and fastest latency**.
+- No decision and no code before the area and its similar projects have been researched, and the sources are read again when the work starts.
+- The computer edition sends nothing out on its own (only the DeskDive installer, started and confirmed by the user, downloads one pinned file), contains no model and has no LLM in `cortex-core`, stores in SQLite, keeps the review queue, 14 MCP tools, 67 Tauri commands and schema v16 unless a round updates code, tests and docs together.
+- An unproven behaviour ships switched off.
 
-**Next, in order**
+### 1. Now: the computer edition
 
-1. Cursor and Codex: stop binding the user-wide entry to one project. First confirm the folder in which each host starts the server.
-2. Code search: 8 of 30 held-out questions still miss the right file in the top 8.
-3. Skill router: 4 of 18 held-out prompts miss.
-4. `cortex undo`: `dd of=`, deletes through `python -c`, `npm run clean`, `make clean`, `ln -sf`, `patch`, `git apply`.
-5. Command undo for OpenCode, whose plugin deliberately starts no shell.
-6. Checks behind a pipe (`cargo clippy | tail`) record nothing when they fail. They never record a pass.
-7. Unrelated questions: 2 of 8 still return a memory.
-8. A command that deletes old checkpoints with their blobs.
-9. Small waste: `code plan` prints a full 64-character hash; `hygiene` flags example keys in documentation.
-10. Unmaintained Rust crates and the `glib` and `tao` advisories, together with a Tauri update.
+Shipped in R20 and R21: import aliases and function references in call links, skipped files named in answers, undo for more commands, removal of old checkpoints with their copies, a build or test that fails behind a pipe is recorded when its output shows the error, `roll` off by default, fewer calls per task, a stricter skill router. See the changelog.
 
-**Not tested:** a paid model, a live OpenCode session, R17–R19 on Windows, and the compiled desktop app of R19. The extension hub, backup, the OpenCode and Pi plugins, search in old messages and worktree memory passed their tests but were not measured against their purpose.
+| # | Item | Done when |
+|---|---|---|
+| 1 | Nearly done: unrelated questions return nothing. On 50 new unrelated questions 1 pack brings a memory, and 50 new answerable questions keep their answer. Questions of one to three words, and an explicit `search`, still follow a single shared word | None of a new set of at least 30 questions brings a memory; the retrieval sets do not drop |
+| 2 | Code search ranks definitions first, splits names, prefers likely paths. In R21: right file in the top 8 for 34 of 40 questions about this repository, before 28, but only 24 of 36 (67%) on new questions about three other projects. Weighing rare words and evidence from the whole file was tried and did not raise that number; most misses use other words than the code does. Since R22 a model of the user's own can be connected for exactly these: 30 instead of 23 of 36 (83%) on three other projects, the same questions as before | At least 87% on a new set of 30 questions about other projects |
+| 3 | Done (`tests/stable_text.rs`): the text Cortex adds to a session stays byte-stable | A test fails when the same state gives different bytes |
+| 4 | Done by documentation and source: Codex follows the session folder, Cursor gets one file per project | Tried once in the real Cursor and Codex, neither is installed here |
+| 5 | Done: hygiene explains a finding (`--explain`), can look at changed files only (`--changed`), and its exceptions need a reason and may have an end date | Tests, and no finding on example keys in the docs |
+| 6 | Done: a code answer that matched only through its comment shows that comment; a checkpoint says how many copies were new, `cortex status` how much they take | Visible in the command line, MCP and app |
+| 7 | Done: "Waiting for you" count in the window title; undo and "later" in the review queue; one action in every empty view; a list of what the agent did; shortcut help; the map usable without dragging | Tests in both languages, and pictures checked by eye |
+| 8 | Done: `scripts/measure.sh` and `cortex doctor --json` | The current numbers in the README can be produced again; older rows are marked as records |
+| 9 | Done without a new tool (`garbled.rs`): damaged host configs, skill files, source files, shell commands and MCP lines. It found a crash on deeply nested configs, now fixed. `cargo-fuzz`, which steers by coverage, needs a download | 300,000 damaged inputs per test without a crash |
+| 10 | Done: Tauri 2.13.1 with patched `glib` (0.22) and `tao` (0.38) | `cargo audit` shows no warning (10 before); the app opened and every page was visited on Linux. Windows and macOS not tried |
+| 11 | On hold until the owner has looked at the work: paired test on new tasks | At least 20 tasks, 3 to 5 repeats, not used for tuning (costs model usage) |
+| 12 | Built in R22: connect your own text model (Ollama, LM Studio, llama.cpp and others), nothing bundled. Measured with a real one: 15 instead of 4 of 30 questions in other words | Item 2 measured with and without a model; without one nothing changes |
+
+Shipped since: search in documents and settings files, import of Markdown notes with review, Go, usage and earlier sessions, allowed checks, known errors, memories for every project, proposals from lasting instructions, time on the Brain Map.
+
+### 2. Then: the server edition
+
+1. **M0, engine test:** the forged-approval attack on Codex, Qwen Code and OpenCode, and what a summary loses. No code that depends on the engine before it.
+2. **Thin server:** Linux first, and a program with an icon also on the server itself (owner's decision, 30 Dec). Built in R22 (`crates/server`): icon, start with the computer, use without a desktop, sign-in by one-time link, revocation, backup and tested restore, two packages with checksums (terminal only, or with the page), commands for everything in the terminal, and chat with a model on the same computer, with the memories of a chosen project, without tools. Next: provider keys, then tools after M0. Linux x86_64 and a browser. One owner, through a tunnel.
+3. **File vault,** keyword search first.
+4. **Connectors,** read-only.
+
+### 3. Brain Map
+
+Shipped: real HRA/NIH `3DPX-020960` surface-sampled atlas (GLB SHA-256 `2b9ad5b5…`, 656,268 triangles), one world for memories and code, label levels, occluder and x-ray. Measured: 59.8/59.3 fps on an AMD Radeon and 59.3 fps on WebKitGTK 2.54.6. Since R22 a link names the functions behind it and how it was found, and the links between folders are also a list. Python imports are followed. Open: a macOS measurement, a task test with 5 to 8 people. **Single-corpus rule (user decision):** later phases extend the same files; there is never a second corpus.
+
+### 4. Look
+
+Since 30 Dec 2026 the interface is a native window (`crates/app`, `rust-glass`), with glass drawn on the graphics card. For the earlier interface: dark only, imitation glass (gradients and thin lines). Live blur is limited to three short-lived layers (dialog, command palette, project menu); a test counts them. Native transparency only where the system offers it.
+
+**Not tested:** a live OpenCode session as a daily user, R17 to R21 on Windows and macOS. The extension hub, backup, the OpenCode and Pi plugins, search in old messages and worktree memory passed their tests but were not measured against their purpose.
 
 **Later**
 
 | Idea | Why it waits |
 |---|---|
-| Installer | Needed just before other people use Cortex. |
-| Claude plugin directory | Binaries are reviewed by hand, and the name Cortex clashes with other projects. |
-| Database map | The evidence is one very small experiment without better accuracy. |
-| Architecture rules | The user would have to write the rules. |
-| Error log and server output | Easier now that hooks read command output. |
-| Learning from the user's corrections | High risk of learning the wrong lesson. |
-| Memory export and import, also into the repository for cloud and CI sessions | No common format; plain JSON or Markdown is enough. |
-| Links from an answer to the memory in the desktop app (`cortex://memory/<id>`) | Convenience only. |
-| Fixed 200–300 character card per file, built from its comments, exports and imports | Would be a first level before reading code; not measured. |
-| Optional SCIP index for exact references | Needs an external indexer per language. |
+| Installer and directories | Needed just before other people use Cortex; needs a new name first. |
+| A model suggested by difficulty | Studies of 2026 (SWE-Router, arXiv 2607.00053) decide after a model has worked for some turns. Cortex does not run the desktop agents and cannot see that. |
+| Several reviewers for one change | More reviewers find more and raise more false alarms (arXiv 2505.17928). Needs a trial with paid models first. |
+| Code search at 87% without a model | 67% now, 83% with a connected model; weighing rare words and whole files did not help. |
+| Cursor, Codex, Windows and macOS in real use | Needs those programs and machines. |
+| Editor extension, phone app, voice notes | The page of the server already works on a phone; the rest waits for a wish. |
 
-**Not planned:** graph-first answers or blocking grep (two independent tests showed more tokens), an external graph database, TOON or TRON output (less accurate), forcing more tests, an own browser driver, MCP Apps while Claude Code does not support them, tracking which lines an AI wrote, detectors that stop a session.
+Decided against: a fixed short card per file (`code outline` gives the same when it is needed, and only then), pointer cards that expire (memories about a changed file are already marked as stale), encrypting the database (see Architecture), sending traces to OpenTelemetry (its names for AI work are still experimental; sessions are shown from local records instead), `cargo-fuzz` (300,000 damaged inputs run in the normal tests).
+
+**Not planned:** graph-first answers or blocking grep, an external graph database, architecture rules, a database map, TOON or TRON output, forcing more tests, an own browser driver, MCP Apps while Claude Code does not support them, tracking which lines an AI wrote, detectors that stop a session, remote desktop as a product.
 
 ## Shipped — R19 (working tree, no schema/MCP tool/Tauri command change; 24 Dec 2026)
 
@@ -68,7 +90,7 @@ Fixes and improvements from the review of R16: complete rollback of ignored and 
 
 **Shipped in R15 (working tree, no schema/tool/command change):** Brain Map renders every indexed source file as a first-class graph layer — persisted **Memory / Code / Both** switch (default Both), file nodes with language colours and deterministic parietal positions, aggregated file→file call/import edges (resolved symbol calls + relative JS/TS and Rust `crate/self/super` imports), language and path filters, code list rows, `CodeInspector` (symbol outline, outgoing/incoming dependencies, memories linked by `file_path`, jump to Settings→Code), and memory↔file `touches` bridge edges. Agent capture reminders are layered across MCP `initialize` instructions, `SKILL.md` ("write as you go"), Claude Code `SessionStart`, OpenCode plugin v0.3.4's persistent card (reminder + checkpoint fixed, long decisions truncated), and idempotent managed `AGENTS.md`/`CLAUDE.md` blocks installed/removed by `cortex integrate <host> --apply|--revoke` (validated project root, backups, symlink/duplicate/dangling-marker preflight, rollback on failure, GUI passes active project). Research inputs: Sourcetrail / obsidian-code-graph / code-context-graph / GitNexus file-level + drill-down UI patterns; AGENTS.md standard, MCP server instructions guidance, Claude Code hooks `additionalContext`, OpenCode plugin/instructions docs, Basic Memory assistant guide. New tests: `code_graph` (files, calls/imports aggregation, project scoping, caps/shown/total, repeated `super::`, combined payload budget, `includeCode=false`), managed-instruction idempotency/backup/symlink/marker/rollback/preview metadata, CLI integrate files, plugin v0.3.4 tests (12).
 
-**Shipped in R7 (`r7-windows`, schema v11, on top of R6):** multilingual token estimator (`chars/4-tr-script@v3`), embedding v2 (`cortex-hash-v2` + maintenance re-embed), skill router (`skill_route.rs`, BM25F, Turkish→English glossary, shortlist + usage learning schema v11, `evals/skill_routing.jsonl`), Claude Code hooks (`hook install/user-prompt-submit/session-start/post-tool-use`), Windows hardening (Job Object process-tree timeout, hidden consoles, handle identity checks, verbatim paths, `windows-latest` CI), rollback safety (dry-run default, only files created after the checkpoint removed, root/home refusal), same-tick code re-hash, Turkish contraction fix, batched MCP `search`/`code` calls, `skills.suggest` on by default. Clean-room/philosophy constraints unchanged: local-first, zero telemetry/egress, no LLM in core, SQLite single source, no new network/analytics dependency.
+**Shipped in R7 (`r7-windows`, schema v11, on top of R6):** multilingual token estimator (`chars/4-tr-script@v3`), embedding v2 (`cortex-hash-v2` + maintenance re-embed), skill router (`skill_route.rs`, BM25F, Turkish→English glossary, shortlist + usage learning schema v11, `evals/skill_routing.jsonl`), Claude Code hooks (`hook install/user-prompt-submit/session-start/post-tool-use`), Windows hardening (Job Object process-tree timeout, hidden consoles, handle identity checks, verbatim paths, `windows-latest` CI), rollback safety (dry-run default, only files created after the checkpoint removed, root/home refusal), same-tick code re-hash, Turkish contraction fix, batched MCP `search`/`code` calls, `skills.suggest` on by default. Philosophy constraints unchanged: local-first, zero telemetry/egress, no LLM in core, SQLite single source, no new network/analytics dependency.
 
 **Shipped in R11–R13 (working tree on top of `b4876ed`, schema v16):** local agent workbench — query-aware/fence-aware snippets, hardened hook file writes, evidence trail + contradiction visibility, structured MCP errors/structured errors, `code action=plan`; `task start|finish`, policy flags (`policy.write_globs`, `policy.rollback_dry_run`, `policy.require_preview`) with preview tokens, `settings action=status|doctor`, Claude Code/Cursor/Codex `integrate --apply/--revoke`, 24-task agent-loop eval harness; guarded `workspace` tool (`tree|grep|apply`, preview default, one atomic checkpoint, `workspace_ops` journal), digest pins for review/evidence (`unpinned`/`stale`), eval coverage ledger + paired cluster bootstrap (roster hashes pinned), and the trigram side-index experiment (v16). 14 compact MCP tools; default catalog 12,911 B / 3,228 tokens. New tests: `r12_mcp_flow`, `r12_flow`, `r13_flow`, `r13_workspace_mcp`, `workspace_tool`, `evidence_pins`, `policy`, `task_flow`, `change_plan`, `integrations_apply`, `agent_loop_eval`, `eval_coverage`, `hook_safety`, `trigram_retrieval`; frozen eval 14/14 and heldout 0.828/0.970 remain.
 
@@ -145,7 +167,7 @@ In the synthetic `budgeted_archives_are_paged_and_bound_to_the_stream_generation
 ### R15 — Brain Map code layer + agent capture reminders (`shipped`, no schema change)
 
 - **Backend:** `GraphData.code` (`CodeGraphData` + `CodeGraphFile` + `CodeGraphEdge`) in `crates/core/src/api.rs`; `CODE_GRAPH_MAX_FILES = 2,000`, `CODE_GRAPH_MAX_EDGES = 4,000`, hard 1.5 MB `GRAPH_PAYLOAD_BUDGET_BYTES` with deterministic trimming (code edges/files first, then memory edges/nodes if needed; `shown*`/degrees refreshed); `graph_data_with_code`/`graph` optional `includeCode=false`; read-only over `code_files`/`code_symbols`/`code_edges`, explicit `total*`/`shown*` counts and degree across all indexed files; repeated `crate/self/super` imports resolved; unresolved package imports ignored; self-edges dropped; unknown project rejected.
-- **Frontend:** persisted Memory/Code/Both layer; debounced language/path filters; code nodes styled by `LANG_COLOR` and dimmer code edges; filter-aware accessible list (first 400 rendered with note) merging visible memory and code rows; `CodeInspector` calls existing `code_outline` with localized empty state and expandable neighbor lists; linked memories and `touches` bridges when Both; memory search highlights linked files and does not dim the code layer when no file is highlighted; `BrainScene` accepts per-node colour, code-edge layer, throttled hover raycast and optional panel IDs; selection closes when hidden by layer/filter/region; empty/refresh/error states; mock graph/stats parity; EN/TR i18n.
+- **Frontend:** persisted Memory/Code/Both layer; debounced language/path filters; code nodes styled by `LANG_COLOR` and dimmer code edges; filter-aware accessible list merging visible memory and code rows; `CodeInspector` calls existing `code_outline` with localized empty state and expandable neighbor lists; linked memories and `touches` bridges when Both; memory search highlights linked files and does not dim the code layer when no file is highlighted; `BrainScene` accepts per-node colour, code-edge layer, throttled hover raycast and optional panel IDs; selection closes when hidden by layer/filter/region; empty/refresh/error states; mock graph/stats parity; EN/TR i18n.
 - **Capture reminders:** MCP `initialize` `instructions` (458 chars), `SKILL.md` write-as-you-go wording, `SessionStart` hook reminder, OpenCode plugin v0.3.4 card reminder (fixed reminder/checkpoint lines, truncated decisions), and `AGENTS.md`/`CLAUDE.md` managed blocks written/revoked by `cortex integrate <host> --apply|--revoke` (CLI + validated GUI `project` arg; preview metadata/errors; backups; symlink/duplicate/dangling-marker preflight; 0644 atomic; rollback on failure; revoke works for all four hosts). Capture ≠ belief stays intact; no schema or tool-catalog change (14 tools, 67 Tauri commands).
 - **Verification:** `cargo test --locked --workspace`, fmt/clippy/cargo-deny, `npm run build`, Playwright mock specs, release GUI with `tauri/custom-protocol` + live-DB eye check.
 
@@ -171,7 +193,7 @@ In the synthetic `budgeted_archives_are_paged_and_bound_to_the_stream_generation
 
 ## Record — Phase 6 Plan v4 (19 Dec 2026)
 
-**Authoritative plan:** [`docs/PHASE6-PLAN.md`](PHASE6-PLAN.md) v4 — evidence-based revision after the independent adversarial review of v3 and follow-up checks. Phase 6 v4 supersedes the overlapping items in the “v0.2 (next)” list below where they conflict.
+**Authoritative plan:** `docs/PHASE6-PLAN.md` (in the git history up to `c92d592`) v4 — evidence-based revision after the independent adversarial review of v3 and follow-up checks. Phase 6 v4 supersedes the overlapping items in the “v0.2 (next)” list below where they conflict.
 
 - **P0 — small measured trust fixes (done 19 Dec 2026, commits `3f97d88`…`beb8319` + cleanup; 137 tests):** Git hook suppression (`core.hooksPath`, `--no-optional-locks`) + `.git` symlink check; `hygiene clean` fail-closed and removed from MCP destructive actions; installer env hardening; docs-truth gate (63 Tauri commands, catalog/skill sizes); onboarding absolute binary + `--project-dir` + spawn self-test; honest savings ledger (selected-items baseline, overhead, potential vs measured, no-op=0); context pack truth (active `roll_decisions`, `sourced` vs `verified`, zero-memory header, no imperative footer, `pack_items` cleanup); `skills.suggest=false` + margin gate; split hygiene secret reporter; Turkish `ı/İ` normalization; `cortex backup` (`VACUUM INTO`). See `STATUS.md` for the per-item evidence table.
 - **P1 — done 19–20 Dec 2026 (commits `d6c8ebe`…`bdaeb82` + docs; 159 tests):** roll attribution + `expected_active` CAS (schema v7; 8-writer test 1 winner/7 structured conflicts); `tools/list` snapshot at initialize + deterministic catalog hash; hash-pinned fail-open OpenCode V2 plugin (explicit `--apply --plugin`, Bun harness; real two-host-session automation not run); contentless FTS5 + stable `nodes.seq` (schema v8; 10k DB −26.87%, search p95 22.1→14.9 ms); deterministic frozen eval v1 (14 fixtures; original baseline 5/14 exposed semantic-noise + weak-BM25 leakage, post-P1 precision gates now 14/14 with the same fixture hash and Recall@5/MRR 1.0); RRF behind off-by-default flag, A/B 5/14 vs 0/14 → not promoted (post-fix both 14/14, still `kept=false`); desktop release gate (AppManifest 63 + capability + freezePrototype/devCsp + doctor WebKit/bwrap + zero-egress static gate; packaging still P2); CI `--locked` + cargo-deny/zizmor/golden v1/v3/v5/v6/v7 DB fixtures/proptest. See `STATUS.md` for evidence and the maintenance-v2 migration fix found via a live-DB copy. Next is **P2 by trigger only**.

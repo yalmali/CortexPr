@@ -232,11 +232,6 @@ impl Store {
         Ok(())
     }
 
-    /// Estimate tokens of a rendered text block with the shared estimator.
-    pub fn tokens_of(text: &str) -> usize {
-        estimate_tokens(text)
-    }
-
     pub fn savings_summary(&self, project_id: &str, recent_limit: usize) -> Result<SavingsSummary> {
         self.require_project(project_id)?;
         let enabled = self.setting_bool("savings.enabled");
@@ -319,13 +314,14 @@ impl Store {
              FROM savings_events WHERE project_id = ?1 ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![project_id, recent_limit.clamp(1, 50) as i64], |r| {
-            let label: String = r.get(3)?;
+            let category: String = r.get(2)?;
+            let label = savings_bucket(&category, &r.get::<_, String>(3)?).to_string();
             let positive: bool = r.get::<_, i64>(10)? != 0;
             Ok(SavingsEvent {
                 id: r.get(0)?,
                 project_id: r.get(1)?,
-                category: r.get(2)?,
-                value_delivered: positive && normalize_savings_label(&label) != LABEL_POTENTIAL,
+                value_delivered: positive && label != LABEL_POTENTIAL,
+                category,
                 label,
                 counterfactual: r.get(4)?,
                 baseline_tokens: r.get(5)?,

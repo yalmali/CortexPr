@@ -34,6 +34,23 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
 }
 
+/// Milliseconds of a UTC time as programs write it: `2026-12-31T08:15:30.250Z`.
+pub(crate) fn ms_from_iso(text: &str) -> Option<i64> {
+    let part = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day) = (part(0, 4)?, part(5, 7)?, part(8, 10)?);
+    let (hour, minute, second) = (part(11, 13)?, part(14, 16)?, part(17, 19)?);
+    if !text.ends_with('Z') || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // The other way round than `civil_from_days`.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1000)
+}
+
 pub fn now_iso() -> String {
     iso_from_ms(now_ms())
 }
@@ -187,14 +204,14 @@ pub(crate) fn use_turkish_headings(text: &str) -> bool {
                 word.clear();
             }
             left_sep = true;
-            if distinctive >= 1 || ambiguous >= 2 {
+            if distinctive >= 1 || ambiguous >= 3 {
                 return true;
             }
         }
     }
     // The trailing word has no right separator, so it is intentionally not
     // counted (concatenation-safe detector).
-    distinctive >= 1 || ambiguous >= 2
+    distinctive >= 1 || ambiguous >= 3
 }
 
 fn ceil_div(n: usize, d: usize) -> usize {
@@ -237,6 +254,16 @@ pub fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
+    // ASCII fast path: script_weight_12 = 3 for every ASCII char, so the
+    // weighted result is exactly ceil(char_count / 4). But still check for
+    // Turkish markers (ASCII words like "nasil") which need chars/3.
+    if text.is_ascii() {
+        let base = ceil_div(text.len(), 4);
+        if is_turkish_text(text) {
+            return base.max(ceil_div(text.len(), 3));
+        }
+        return base;
+    }
     let units: u64 = text.chars().map(|c| u64::from(script_weight_12(c))).sum();
     let weighted = usize::try_from(units.div_ceil(12)).unwrap_or(usize::MAX);
     if is_turkish_text(text) {
@@ -252,7 +279,7 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    if text.chars().count() <= max_chars {
+    if text.chars().nth(max_chars).is_none() {
         return text.to_string();
     }
     let mut out: String = text.chars().take(max_chars - 1).collect();
@@ -379,6 +406,13 @@ mod tests {
     }
 
     #[test]
+    fn english_words_that_look_turkish_do_not_trigger_the_denser_budget() {
+        let en = "This is her once chance";
+        assert!(!is_turkish_text(en));
+        assert_eq!(estimate_tokens(en), ceil_div(en.len(), 4));
+    }
+
+    #[test]
     fn truncation_never_exceeds_the_character_budget() {
         for max in 0..12usize {
             for text in [
@@ -445,6 +479,22 @@ mod tests {
             path_to_slash(std::path::Path::new("src/a/b.rs")),
             "src/a/b.rs"
         );
+    }
+
+    #[test]
+    fn a_written_time_is_read_back() {
+        for ms in [0, 951_782_400_000, 1_798_704_930_000, 4_102_444_799_000] {
+            assert_eq!(ms_from_iso(&iso_from_ms(ms)), Some(ms));
+        }
+        assert_eq!(ms_from_iso("1970-01-01T00:00:01.750Z"), Some(1000));
+        for wrong in [
+            "",
+            "2026-13-01T00:00:00Z",
+            "2026-12-01 yesterday",
+            "ışşşşşşşşşşşşşşZ",
+        ] {
+            assert_eq!(ms_from_iso(wrong), None);
+        }
     }
 
     #[test]

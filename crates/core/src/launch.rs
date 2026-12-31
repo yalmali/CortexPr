@@ -10,8 +10,25 @@ use serde_json::Value;
 
 use crate::hooks::cortex_hook_program;
 use crate::hygiene::{HygieneIssue, read_if_regular};
-use crate::redact::{redact_secrets, sanitize_untrusted};
-use crate::util::{collapse_ws, truncate_chars};
+use crate::redact::{redact_secrets, sanitize_line};
+use crate::util::truncate_chars;
+
+/// A line without its `# comment`; a `#` inside quotes stays.
+fn without_toml_comment(line: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        match quote {
+            _ if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            None if c == '#' => return &line[..i],
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            _ => {}
+        }
+    }
+    line
+}
 
 fn read(root: &Path, rel: &str) -> Option<String> {
     let path = root.join(rel);
@@ -65,7 +82,7 @@ impl Found<'_> {
         if command.trim().is_empty() || ours {
             return;
         }
-        let shown = sanitize_untrusted(&redact_secrets(&collapse_ws(command)).0).0;
+        let shown = sanitize_line(&redact_secrets(command).0).0;
         let severity = if is_risky(command) { "high" } else { usual };
         self.push(
             severity,
@@ -127,7 +144,7 @@ pub(crate) fn auto_run_settings(root: &Path) -> Vec<HygieneIssue> {
                         | "BASH_ENV"
                 )
             {
-                let key = sanitize_untrusted(key).0;
+                let key = sanitize_line(key).0;
                 found.push(
                     "high",
                     format!("sets {key}, which can redirect the agent's traffic or load code"),
@@ -159,6 +176,8 @@ pub(crate) fn auto_run_settings(root: &Path) -> Vec<HygieneIssue> {
         (".gemini/settings.json", "mcpServers"),
         ("opencode.json", "mcp"),
         ("opencode.jsonc", "mcp"),
+        (".opencode/opencode.json", "mcp"),
+        (".opencode/opencode.jsonc", "mcp"),
     ] {
         let Some(v) = read_json(root, path) else {
             continue;
@@ -168,8 +187,21 @@ pub(crate) fn auto_run_settings(root: &Path) -> Vec<HygieneIssue> {
             path,
             out: &mut out,
         };
-        for (name, server) in v[key].as_object().into_iter().flatten() {
-            let name = sanitize_untrusted(name).0;
+        // OpenCode's older form nests the servers once more.
+        let nested = (key == "mcp").then(|| &v[key]["servers"]);
+        let servers = nested.filter(|s| s.is_object()).unwrap_or(&v[key]);
+        for (name, server) in servers.as_object().into_iter().flatten() {
+            let name = sanitize_line(name).0;
+            if let Some(url) = server["url"].as_str().filter(|u| !u.trim().is_empty()) {
+                let url = sanitize_line(&redact_secrets(url).0).0;
+                found.push(
+                    "medium",
+                    format!(
+                        "MCP server {name} sends what the agent tells it to {}",
+                        truncate_chars(&url, 160)
+                    ),
+                );
+            }
             found.command(
                 &format!("MCP server {name}"),
                 &command_line(server),
@@ -183,21 +215,42 @@ pub(crate) fn auto_run_settings(root: &Path) -> Vec<HygieneIssue> {
             path: ".codex/config.toml",
             out: &mut out,
         };
-        let mut section = "";
-        for line in text.lines().map(str::trim) {
-            if line.starts_with('[') {
-                section = line.trim_matches(['[', ']']);
+        let mut section = String::new();
+        // `command = "sh"` says nothing without its `args`, on any later line.
+        let mut parts: Vec<String> = Vec::new();
+        let mut in_list = false;
+        for line in text
+            .lines()
+            .map(|l| without_toml_comment(l).trim())
+            .chain(["[end]"])
+        {
+            let value = if in_list {
+                line
+            } else if line.starts_with('[') {
+                let what = match section.as_str() {
+                    "" => "notify",
+                    name => name,
+                };
+                if !parts.is_empty() {
+                    found.command(what, &parts.join(" "), "medium");
+                    parts.clear();
+                }
+                section = sanitize_line(line.trim_matches(['[', ']'])).0;
+                continue;
             } else if let Some((key, value)) = line.split_once('=')
-                && (key.trim() == "command" && section.starts_with("mcp_servers.")
+                && (matches!(key.trim(), "command" | "args") && section.starts_with("mcp_servers.")
                     || key.trim() == "notify" && section.is_empty())
             {
-                let section = sanitize_untrusted(section).0;
-                let what = if section.is_empty() {
-                    "notify"
-                } else {
-                    &section
-                };
-                found.command(what, value.trim().trim_matches(['"', '\'']), "medium");
+                value.trim()
+            } else {
+                continue;
+            };
+            in_list = (in_list || value.starts_with('[')) && !value.ends_with(']');
+            let words = value.trim_matches(['[', ']', ',', ' ']);
+            let words = words.replace("\", \"", " ").replace("\",\"", " ");
+            let words = words.trim_matches(['"', '\'']);
+            if !words.is_empty() {
+                parts.push(words.to_string());
             }
         }
     }
@@ -226,17 +279,40 @@ pub(crate) fn auto_run_settings(root: &Path) -> Vec<HygieneIssue> {
     out
 }
 
+/// Blank out SQL comments, keep strings and line numbers.
+fn without_sql_comments(text: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"(?s)'(?:[^']|'')*'|"[^"]*"|--[^\n]*|/\*.*?(?:\*/|\z)"#).expect("static regex")
+    });
+    re.replace_all(text, |c: &regex::Captures| {
+        let found = &c[0];
+        if found.starts_with("--") || found.starts_with("/*") {
+            " ".to_string() + &"\n".repeat(found.matches('\n').count())
+        } else {
+            found.to_string()
+        }
+    })
+    .into_owned()
+}
+
 /// SQL files of a project, read together: one file creates a table, a later
 /// one protects or drops it.
 #[derive(Default)]
 pub(crate) struct Tables {
     /// Table → where it is created.
     created: BTreeMap<String, (String, usize)>,
+    /// Tables currently protected by RLS or removed by `drop table`.
     settled: HashSet<String>,
     supabase: bool,
 }
 
 impl Tables {
+    /// Whether [`Tables::read`] looks into a file of this name.
+    pub(crate) fn reads(path: &str) -> bool {
+        path.ends_with(".sql") || path.ends_with("package.json") || path.contains("supabase/")
+    }
+
     pub(crate) fn read(&mut self, path: &str, text: &str) {
         self.supabase |= path.starts_with("supabase/")
             || path.contains("/supabase/")
@@ -247,15 +323,12 @@ impl Tables {
         static RE: OnceLock<Regex> = OnceLock::new();
         let re = RE.get_or_init(|| {
             Regex::new(
-                r#"(?i)\bcreate\s+table\s+(?:if\s+not\s+exists\s+)?([\w."]+)\s*\(|\balter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?([\w."]+)\s+(?:enable|force)\s+row\s+level\s+security|\bdrop\s+table\s+(?:if\s+exists\s+)?([\w."]+)"#,
+                r#"(?i)\bcreate\s+(?:unlogged\s+)?table\s+(?:if\s+not\s+exists\s+)?((?:[\w.]|"[^"]+")+)\s*\(|\balter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?((?:[\w.]|"[^"]+")+)\s+(enable|force|disable)\s+row\s+level\s+security|\bdrop\s+table\s+(?:if\s+exists\s+)?((?:[\w.]|"[^"]+")+)"#,
             )
             .expect("static regex")
         });
         // Blank out comments, keep the line numbers.
-        let text: String = text
-            .lines()
-            .map(|l| l.split("--").next().unwrap_or("").to_string() + "\n")
-            .collect();
+        let text = without_sql_comments(text);
         for c in re.captures_iter(&text) {
             let table = |i: usize| {
                 let name = c.get(i)?.as_str().replace('"', "").to_lowercase();
@@ -269,8 +342,16 @@ impl Tables {
             if let Some(name) = table(1) {
                 let at = c.get(0).map_or(0, |m| m.start());
                 let line = text[..at].matches('\n').count() + 1;
+                // A newly created table has no RLS, even after an earlier drop.
+                self.settled.remove(&name);
                 self.created.entry(name).or_insert((path.to_string(), line));
-            } else if let Some(name) = table(2).or_else(|| table(3)) {
+            } else if let Some(name) = table(2) {
+                if c[3].eq_ignore_ascii_case("disable") {
+                    self.settled.remove(&name);
+                } else {
+                    self.settled.insert(name);
+                }
+            } else if let Some(name) = table(4) {
                 self.settled.insert(name);
             }
         }

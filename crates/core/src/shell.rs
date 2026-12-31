@@ -73,6 +73,32 @@ pub(crate) fn program_name(word: &str) -> String {
     base.strip_suffix(".exe").unwrap_or(base).to_string()
 }
 
+/// Whether the value of `option` of a wrapper is the next word: `nice -n 10`,
+/// but not `nice -n10`. Reading `10` as the program would hide the real one.
+fn takes_next_word(wrapper: &str, option: &str) -> bool {
+    let (short, long): (&str, &[&str]) = match wrapper {
+        "sudo" => (
+            "ughpCrtUDRT",
+            &[
+                "--user", "--group", "--host", "--prompt", "--chdir", "--chroot",
+            ],
+        ),
+        "env" => ("uC", &["--unset", "--chdir"]),
+        "nice" => ("n", &["--adjustment"]),
+        "timeout" => ("sk", &["--signal", "--kill-after"]),
+        "time" => ("fo", &["--format", "--output"]),
+        "exec" => ("a", &[]),
+        _ => return false,
+    };
+    if option.starts_with("--") {
+        return long.contains(&option);
+    }
+    let letters = &option[1..];
+    letters
+        .find(|c| short.contains(c))
+        .is_some_and(|at| at + 1 == letters.len())
+}
+
 fn strip_prefixes(words: &mut Vec<String>) {
     loop {
         let Some(first) = words.first() else { return };
@@ -103,12 +129,15 @@ fn strip_prefixes(words: &mut Vec<String>) {
         if assignment {
             words.remove(0);
         } else if wrapper {
-            let timeout = program_name(first) == "timeout";
+            let wrapper = program_name(first);
             words.remove(0);
             while words.first().is_some_and(|w| w.starts_with('-')) {
-                words.remove(0);
+                let option = words.remove(0);
+                if takes_next_word(&wrapper, &option) && !words.is_empty() {
+                    words.remove(0);
+                }
             }
-            if timeout && !words.is_empty() {
+            if wrapper == "timeout" && !words.is_empty() {
                 words.remove(0);
             }
         } else {
@@ -187,7 +216,7 @@ fn tokens(line: &str) -> Vec<Token> {
                 }
                 let duplicate = chars.get(at) == Some(&'&');
                 let (word, at) = read_word(&chars, skip_blank(&chars, at + usize::from(duplicate)));
-                if !append && !duplicate && word != "/dev/null" {
+                if !append && !duplicate && !word.is_empty() && word != "/dev/null" {
                     out.push(Token::Write(word));
                 }
                 i = at;

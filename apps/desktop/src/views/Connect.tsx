@@ -32,9 +32,24 @@ import type {
   IntegrationPreview,
   Project,
 } from '../types';
-import { cx, normalizeError } from '../utils';
+import { cx, normalizeError, userError } from '../utils';
 
-const TOOLS = ['context_pack', 'remember', 'search', 'link', 'checkpoint', 'verify', 'hygiene'] as const;
+const TOOLS = [
+  'task',
+  'context_pack',
+  'remember',
+  'search',
+  'link',
+  'checkpoint',
+  'verify',
+  'workspace',
+  'code',
+  'skill',
+  'hygiene',
+  'settings',
+  'ext',
+  'roll',
+] as const;
 
 const TARGET_STYLE: Record<string, { mark: string; from: string; to: string }> = {
   opencode: { mark: 'OC', from: '#8b5cf6', to: '#22d3ee' },
@@ -151,7 +166,7 @@ export function ConnectView({
       setPreviewLoading(false);
     } catch (err) {
       if (seq !== previewSeq.current || projectIdRef.current !== requestedProject) return;
-      setPreviewError(normalizeError(err));
+      setPreviewError(userError(err, t));
       setPreviewLoading(false);
     }
   };
@@ -171,7 +186,7 @@ export function ConnectView({
       await loadInfos();
     } catch (err) {
       if (projectIdRef.current !== requestedProject) return;
-      setApplyError(normalizeError(err));
+      setApplyError(userError(err, t));
     } finally {
       setApplying(false);
     }
@@ -192,7 +207,7 @@ export function ConnectView({
       await loadInfos();
     } catch (err) {
       if (projectIdRef.current !== requestedProject) return;
-      setRevokeError(normalizeError(err));
+      setRevokeError(userError(err, t));
     } finally {
       setRevoking(false);
     }
@@ -258,7 +273,7 @@ export function ConnectView({
                     {t('connect.recommended')}
                   </Badge>
                 </div>
-                <p className="oc-desc">{opencode.instructions}</p>
+                <p className="oc-desc">{t('connect.hostDesc', { name: opencode.name })}</p>
               </div>
             </div>
             <div className="oc-badges">
@@ -284,7 +299,7 @@ export function ConnectView({
             </div>
             {opencode.skillPath && (
               <div className="oc-path-row">
-                <span className="oc-path-label">Skill</span>
+                <span className="oc-path-label">{t('connect.skill')}</span>
                 <code className="oc-path" title={opencode.skillPath}>{opencode.skillPath}</code>
                 <span className={cx('path-state', opencode.skillInstalled ? 'is-ok' : 'is-missing')}>
                   {opencode.skillInstalled ? t('connect.skillInstalled') : t('connect.skillNotInstalled')}
@@ -328,7 +343,7 @@ export function ConnectView({
                 {t('connect.revoke')}
               </button>
             )}
-            {opencode.applyHint && !preview && <span className="oc-hint">{opencode.applyHint}</span>}
+            {opencode.applyHint && !preview && <span className="oc-hint">{t('connect.applyHint')}</span>}
           </div>
 
           {(previewLoading || previewError || preview) && (
@@ -630,7 +645,7 @@ function IntegrationCard({ info }: { info: IntegrationInfo }) {
         </div>
       </div>
 
-      <p className="int-desc">{info.instructions}</p>
+      <p className="int-desc">{t('connect.manualDesc', { name: info.name, target: info.target })}</p>
 
       <div className="int-path">
         <span className="oc-path-label">{t('connect.config')}</span>
@@ -642,7 +657,7 @@ function IntegrationCard({ info }: { info: IntegrationInfo }) {
 
       <div className="int-snippet">
         <div className="int-snippet-head">
-          <span className="preview-col-title">{info.preview ?? t('connect.snippet')}</span>
+          <span className="preview-col-title" lang={info.preview ? 'en' : undefined}>{info.preview ?? t('connect.snippet')}</span>
           <CopyButton
             text={info.snippet}
             label={t('connect.copySnippet')}
@@ -653,13 +668,13 @@ function IntegrationCard({ info }: { info: IntegrationInfo }) {
         <pre className="code-block code-block-sm" tabIndex={0}>{info.snippet}</pre>
       </div>
 
-      {info.applyHint && (
+      {info.applyHint?.includes('\n') && (
         <pre className="code-block code-block-sm code-block-soft" tabIndex={0}>{info.applyHint}</pre>
       )}
 
       {info.skillPath && (
         <div className="int-skill-row">
-          <span className="oc-path-label">Skill</span>
+          <span className="oc-path-label">{t('connect.skill')}</span>
           <code className="oc-path" title={info.skillPath}>{info.skillPath}</code>
         </div>
       )}

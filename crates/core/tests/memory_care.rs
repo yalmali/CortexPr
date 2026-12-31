@@ -188,8 +188,18 @@ fn reasons_in_comments_show_up_in_the_plan_and_can_be_proposed() {
     );
     assert!(!plan.contains("pinned until"), "{plan}");
     // Saving them only proposes them.
-    assert_eq!(e.store.propose_code_reasons(&e.project, None).unwrap(), 3);
-    assert_eq!(e.store.propose_code_reasons(&e.project, None).unwrap(), 0);
+    assert_eq!(
+        e.store
+            .propose_code_reasons(&e.project, &e.store.code_reasons(&e.project, None).unwrap())
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        e.store
+            .propose_code_reasons(&e.project, &e.store.code_reasons(&e.project, None).unwrap())
+            .unwrap(),
+        0
+    );
     assert_eq!(
         e.store
             .review_queue(&e.project, Some("pending"), None, 10)

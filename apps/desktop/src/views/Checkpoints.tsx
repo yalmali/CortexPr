@@ -28,7 +28,7 @@ import {
 } from '../components/ui';
 import { useI18n } from '../i18n';
 import { useToast } from '../toast';
-import type { CheckpointInfo, Project, RollbackOutcome, Verification } from '../types';
+import type { CheckpointInfo, Project, RollbackOutcome, Verification, ViewId } from '../types';
 import {
   cx,
   formatBytes,
@@ -36,6 +36,7 @@ import {
   formatRelative,
   normalizeError,
   shortId,
+  userError,
 } from '../utils';
 
 const RESULT_TONE: Record<string, 'success' | 'danger' | 'warn'> = {
@@ -62,12 +63,15 @@ export function CheckpointsView({
   project,
   refreshKey,
   onRefresh,
+  onNavigate,
 }: {
   project: Project;
   refreshKey: number;
   onRefresh: () => void;
+  onNavigate: (view: ViewId) => void;
 }) {
   const { t, lang } = useI18n();
+  const labelRef = useRef<HTMLInputElement>(null);
   const { toast } = useToast();
 
   const [checkpoints, setCheckpoints] = useState<CheckpointInfo[]>([]);
@@ -96,8 +100,8 @@ export function CheckpointsView({
     setError(null);
     try {
       const [cps, vers] = await Promise.all([
-        api.checkpoints(project.id, 50),
-        api.verifications(project.id, 50),
+        api.checkpoints(project.id, 100),
+        api.verifications(project.id, 100),
       ]);
       if (seq !== seqRef.current) return;
       setCheckpoints(cps);
@@ -122,8 +126,7 @@ export function CheckpointsView({
       setVerifications([]);
       setLoading(true);
     }
-    void load();
-  }, [project.id, load]);
+  }, [project.id]);
 
   useEffect(() => {
     setLoading(true);
@@ -142,7 +145,7 @@ export function CheckpointsView({
       await load();
       onRefresh();
     } catch (err) {
-      setCreateError(normalizeError(err));
+      setCreateError(userError(err, t));
     } finally {
       setCreating(false);
     }
@@ -170,7 +173,7 @@ export function CheckpointsView({
       await load();
       onRefresh();
     } catch (err) {
-      setRollbackError(normalizeError(err));
+      setRollbackError(userError(err, t));
     } finally {
       setRolling(false);
     }
@@ -278,6 +281,7 @@ export function CheckpointsView({
                 </label>
                 <input
                   id="cp-label"
+                  ref={labelRef}
                   className="input"
                   type="text"
                   value={label}
@@ -328,7 +332,11 @@ export function CheckpointsView({
                   icon={<History size={22} aria-hidden="true" />}
                   title={t('checkpoints.empty')}
                   desc={t('checkpoints.emptyDesc')}
-                />
+                >
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => labelRef.current?.focus()}>
+                    {t('checkpoints.nameFirst')}
+                  </button>
+                </EmptyState>
               </div>
             )}
 
@@ -336,9 +344,8 @@ export function CheckpointsView({
               <ol className="timeline">
                 {checkpoints.map((cp) => {
                   const kind = cpKindInfo(cp.kind);
-                  const skippedLarge = Number(
-                    (cp.meta as Record<string, unknown> | null)?.skippedLarge ?? 0,
-                  );
+                  const meta = cp.meta as Record<string, unknown> | null;
+                  const skippedLarge = Number(meta?.skippedLarge ?? 0);
                   return (
                     <li className="timeline-item" key={cp.id}>
                       <span
@@ -392,6 +399,14 @@ export function CheckpointsView({
                             <HardDrive size={13} aria-hidden="true" />
                             {formatBytes(cp.byteCount, lang)}
                           </span>
+                          {typeof meta?.newFiles === 'number' && (
+                            <span className="cp-stat">
+                              {t('checkpoints.newCopies', {
+                                count: meta.newFiles,
+                                size: formatBytes(Number(meta.newBytes ?? 0), lang),
+                              })}
+                            </span>
+                          )}
                           {skippedLarge > 0 && (
                             <span className="cp-stat cp-stat-warn">
                               <AlertTriangle size={13} aria-hidden="true" />
@@ -433,7 +448,11 @@ export function CheckpointsView({
                   icon={<ShieldCheck size={22} aria-hidden="true" />}
                   title={t('checkpoints.verificationsEmpty')}
                   desc={t('checkpoints.verificationsEmptyDesc')}
-                />
+                >
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => onNavigate('connect')}>
+                    {t('checkpoints.connectTool')}
+                  </button>
+                </EmptyState>
               </div>
             )}
 

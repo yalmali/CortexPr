@@ -5,7 +5,7 @@ import { BrandMark, Spinner } from '../components/ui';
 import { useI18n } from '../i18n';
 import { useToast } from '../toast';
 import type { Project, ViewId } from '../types';
-import { errorHeadline, normalizeError } from '../utils';
+import { readRecentPaths, rememberRecentPath, userError } from '../utils';
 
 export function OnboardingView({
   onOpenProject,
@@ -23,31 +23,13 @@ export function OnboardingView({
   const [openError, setOpenError] = useState<string | null>(null);
   const [demoBusy, setDemoBusy] = useState(false);
   // UX-3A (Stage A only, no dialog capability): recents from localStorage.
-  const [recents, setRecents] = useState<string[]>(() => {
-    try {
-      const raw = JSON.parse(localStorage.getItem('cortex.recentPaths') ?? '[]') as unknown;
-      return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string').slice(0, 5) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [recents, setRecents] = useState<string[]>(() => readRecentPaths(5));
 
-  const rememberPath = (p: string) => {
-    const next = [p, ...recents.filter((x) => x !== p)].slice(0, 5);
-    setRecents(next);
-    try {
-      localStorage.setItem('cortex.recentPaths', JSON.stringify(next));
-    } catch {
-      /* storage unavailable */
-    }
-  };
-
-  const handleOpen = async (event: FormEvent) => {
-    event.preventDefault();
+  const openPath = async (raw: string) => {
     if (opening) return;
-    const trimmed = path.trim();
+    const trimmed = raw.trim();
     if (!trimmed) {
-      setOpenError(t('project.pathLabel'));
+      setOpenError(t('error.pathEmpty'));
       return;
     }
     // Inline validation mirroring backend limits; backend remains authoritative.
@@ -60,14 +42,17 @@ export function OnboardingView({
     setOpenError(null);
     try {
       await onOpenProject(trimmed);
-      rememberPath(trimmed);
+      setRecents(rememberRecentPath(trimmed, 5));
     } catch (err) {
-      const detail = normalizeError(err);
-      const headline = errorHeadline(detail, t);
-      setOpenError(headline === detail ? detail : `${headline} (${detail})`);
+      setOpenError(userError(err, t));
     } finally {
       setOpening(false);
     }
+  };
+
+  const handleOpen = (event: FormEvent) => {
+    event.preventDefault();
+    void openPath(path);
   };
 
   const handleDemo = async () => {
@@ -76,7 +61,7 @@ export function OnboardingView({
     try {
       await onSeedDemo();
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setDemoBusy(false);
     }
@@ -100,7 +85,7 @@ export function OnboardingView({
             </span>
             <h2>{t('onboarding.openTitle')}</h2>
             <p>{t('onboarding.openDesc')}</p>
-            <form className="onboarding-form" onSubmit={(e) => void handleOpen(e)}>
+            <form className="onboarding-form" onSubmit={handleOpen}>
               <label className="sr-only" htmlFor="onboarding-path">
                 {t('project.pathLabel')}
               </label>
@@ -135,6 +120,7 @@ export function OnboardingView({
                     onClick={() => {
                       setPath(r);
                       setOpenError(null);
+                      void openPath(r);
                     }}
                   >
                     {r}

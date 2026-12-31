@@ -649,3 +649,58 @@ fn the_brief_stays_small_and_repeats_nothing_the_host_already_shows() {
         assert!(!claude.contains(repeated), "{repeated}: {claude}");
     }
 }
+
+#[test]
+fn host_notifications_are_not_taken_for_the_users_request() {
+    let (_d, store) = setup();
+    let prompt = |text: &str| {
+        run_claude_hook(
+            &store,
+            "user-prompt-submit",
+            &json!({"session_id": "n1", "cwd": "/", "prompt": text}),
+        )
+        .unwrap()
+    };
+    prompt("change the colour of the header");
+
+    // The words inside match an installed skill, but nobody asked for it.
+    let done = "<task-notification>\n<task-id>b1</task-id>\n<summary>Background command \"fix the excel spreadsheet formulas\" completed</summary>\n</task-notification>";
+    assert!(prompt(done).is_none());
+    assert!(
+        prompt(&format!(
+            "[SYSTEM NOTIFICATION - NOT USER INPUT]\nAn automated event.\n\n{done}"
+        ))
+        .is_none()
+    );
+
+    let brief = |source: &str| {
+        context(
+            &run_claude_hook(
+                &store,
+                "session-start",
+                &json!({"session_id": "n1", "cwd": "/", "source": source}),
+            )
+            .unwrap(),
+        )
+    };
+    let after = brief("compact");
+    assert!(after.contains("change the colour of the header"), "{after}");
+    assert!(!after.contains("latest request"), "{after}");
+    assert!(!after.contains("spreadsheet"), "{after}");
+
+    // What the user types after a host block still counts, and only that.
+    let out = prompt(
+        "<system-reminder>\nkubernetes helm charts\n</system-reminder>\nexcel tablosundaki formülleri düzelt",
+    );
+    assert!(context(&out).contains("xlsx"));
+    assert!(!context(&out).contains("helm"));
+    let after = brief("compact");
+    assert!(
+        after.contains("latest request: excel tablosundaki"),
+        "{after}"
+    );
+
+    // Markup the user wrote is not a host block.
+    let out = prompt("<table> excel spreadsheet with formulas and charts");
+    assert!(context(&out).contains("xlsx"), "{}", context(&out));
+}

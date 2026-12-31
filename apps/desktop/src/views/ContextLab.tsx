@@ -26,14 +26,15 @@ import {
   cx,
   formatDateTime,
   formatNumber,
+  formatPercent,
   formatRelative,
   formatTime,
   hexToRgba,
-  normalizeError,
   parseFiles,
   percent,
   shortId,
   truncate,
+  userError,
 } from '../utils';
 
 const PRESETS = [400, 800, 1200, 2000, 4000];
@@ -44,11 +45,9 @@ const DEFAULT_BUDGET = 1200;
 export function ContextLabView({
   project,
   refreshKey,
-  onRefresh,
 }: {
   project: Project;
   refreshKey: number;
-  onRefresh: () => void;
 }) {
   const { t, lang } = useI18n();
   const { toast } = useToast();
@@ -81,7 +80,7 @@ export function ContextLabView({
       setHistoryLoading(false);
     } catch (err) {
       if (seq !== histSeqRef.current) return;
-      setHistoryError(normalizeError(err));
+      setHistoryError(userError(err, t));
       setHistoryLoading(false);
     }
   }, [project.id]);
@@ -128,11 +127,10 @@ export function ContextLabView({
       cacheRef.current.set(result.id, result);
       setPack(result);
       setBuilding(false);
-      void loadHistory();
-      onRefresh();
+      // A preview is not stored: nothing else on screen changes.
     } catch (err) {
       if (seq !== seqRef.current) return;
-      setError(normalizeError(err));
+      setError(userError(err, t));
       setBuilding(false);
     }
   };
@@ -304,9 +302,9 @@ export function ContextLabView({
                     >
                       <span className="history-task">{truncate(item.task, 96)}</span>
                       <span className="history-meta">
-                        <span>{formatNumber(item.tokensEst, lang)} tok</span>
+                        <span>{formatNumber(item.tokensEst, lang)} {t('common.tokens')}</span>
                         <span className="dot-sep" aria-hidden="true">•</span>
-                        <span>{item.itemsCount} items</span>
+                        <span>{t('context.itemCount', { count: item.itemsCount })}</span>
                         <span className="dot-sep" aria-hidden="true">•</span>
                         <span title={formatDateTime(item.createdAt, lang)}>
                           {formatRelative(item.createdAt, lang)}
@@ -320,7 +318,12 @@ export function ContextLabView({
           </section>
         </div>
 
-        <section className="glass panel-card context-result" aria-live="polite">
+        <section className="glass panel-card context-result">
+          <p className="sr-only" role="status">
+            {pack && !building
+              ? `${t('context.result')}: ${formatNumber(pack.tokensEst, lang)} ${t('common.tokens')}, ${t('context.itemCount', { count: pack.itemsCount })}`
+              : ''}
+          </p>
           <div className="result-head">
             <div className="result-head-left">
               <h2 className="section-title">{t('context.result')}</h2>
@@ -418,7 +421,7 @@ export function ContextLabView({
                 </div>
                 <div className={cx('result-stat result-stat-highlight', savedPct > 0 && 'is-good')}>
                   <span className="result-stat-label">{t('context.stat.saved')}</span>
-                  <span className="result-stat-value">−{savedPct}%</span>
+                  <span className="result-stat-value">{formatPercent(-savedPct / 100, lang)}</span>
                   <span className="result-stat-sub">{t('context.savedPct', { pct: savedPct })}</span>
                 </div>
               </div>

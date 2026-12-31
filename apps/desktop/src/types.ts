@@ -153,6 +153,9 @@ export interface CodeGraphEdge {
   calls: number;
   imports: number;
   weight: number;
+  /** The functions called most, and how many there are. */
+  names: string[];
+  nameCount: number;
 }
 
 export interface CodeGraphData {
@@ -457,7 +460,8 @@ export type BootState =
 // ---------------------------------------------------------------- Phase 3: settings
 export interface SettingItem {
   key: string;
-  kind: 'bool' | 'int' | 'string';
+  /** `secret`: the value only says whether there is one. */
+  kind: 'bool' | 'int' | 'string' | 'secret';
   category: string;
   label: string;
   description: string;
@@ -548,6 +552,8 @@ export interface CodeIndexReport {
   unchangedFiles: number;
   removedFiles: number;
   skippedFiles: number;
+  /** The first skipped files, each with the reason in English. */
+  skipped?: { path: string; reason: string }[];
   symbols: number;
   edges: number;
   truncated: boolean;
@@ -582,6 +588,8 @@ export interface CodeHit {
   score: number;
   fileSha: string;
   fileTokens: number;
+  /** The comment that matched when name, file and signature do not show it. */
+  why?: string;
 }
 
 export interface CodeBlock {
@@ -723,6 +731,7 @@ export interface StorageOptimizeReport {
   savedBytes: number;
   vacuumed: boolean;
   walTruncated: boolean;
+  searchIndexRebuilt: boolean;
 }
 
 export interface DiagnosticsExportOutcome {
@@ -735,10 +744,6 @@ export interface DiagnosticsExportOutcome {
 }
 
 // ---------------------------------------------------------------- Phase 4: rolling context
-export interface RollChunkInput {
-  kind?: string | null;
-  text: string;
-}
 
 export interface RollDecisionInput {
   key?: string;

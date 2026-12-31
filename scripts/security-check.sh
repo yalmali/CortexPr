@@ -45,8 +45,8 @@ cargo test -p cortex-core --test security
 fi
 
 section "5/8 frontend dangerous-sink scan"
-scan "dangerous frontend sink found" -n "dangerouslySetInnerHTML|innerHTML\s*=|eval\(|new Function\(|document\.write\(|window\.open\(" apps/desktop/src --glob '!mock.ts'
-scan "javascript: URL usage found" -n "javascript:" apps/desktop/src --glob '!mock.ts'
+scan "dangerous frontend sink found" --hidden -n "dangerouslySetInnerHTML|innerHTML\s*=|eval\(|new Function\(|document\.write\(|window\.open\(" apps/desktop/src --glob '!mock.ts'
+scan "javascript: URL usage found" --hidden -n "javascript:" apps/desktop/src --glob '!mock.ts'
 echo "no dangerous frontend sinks"
 
 section "6/8 Tauri CSP + capability allowlist"
@@ -56,11 +56,18 @@ conf = json.loads(pathlib.Path("crates/gui/tauri.conf.json").read_text())
 csp = conf["app"]["security"]["csp"]
 required = ["default-src 'self'", "script-src 'self'", "object-src 'none'", "base-uri 'self'", "frame-ancestors 'none'"]
 missing = [x for x in required if x not in csp]
-bad = [x for x in ["unsafe-eval", "unsafe-inline'"] if x in csp and not (x == "unsafe-inline'" and "style-src" in csp)]
 if missing:
     sys.exit(f"CSP missing directives: {missing}")
-if "script-src 'self' 'unsafe-inline'" in csp or "unsafe-eval" in csp:
+names = [d.split()[0] for d in csp.split(";") if d.strip()]
+if len(names) != len(set(names)):
+    sys.exit(f"CSP names a directive twice, browsers use the first: {csp}")
+directives = {d.split()[0]: d.split()[1:] for d in csp.split(";") if d.strip()}
+if directives["script-src"] != ["'self'"] or "unsafe-eval" in csp:
     sys.exit(f"CSP too permissive: {csp}")
+remote = [s for d in directives.values() for s in d
+          if not s.startswith("'") and s not in ("data:", "blob:", "ipc:", "tauri:", "asset:", "http://ipc.localhost", "http://tauri.localhost")]
+if remote:
+    sys.exit(f"CSP allows remote origins: {remote}")
 caps = list(pathlib.Path("crates/gui/capabilities").glob("*.json"))
 if not caps:
     sys.exit("no Tauri capability files found")
@@ -69,12 +76,15 @@ if not caps:
 # crates/gui/commands.txt. No other permission namespaces (no shell/fs/http...).
 cmds = {c.strip().replace("_", "-")
         for c in pathlib.Path("crates/gui/commands.txt").read_text().splitlines()
-        if c.strip()}
+        if c.strip() and not c.strip().startswith("#")}
 if not cmds:
     sys.exit("crates/gui/commands.txt is empty")
 for cap_path in caps:
     cap = json.loads(cap_path.read_text())
     perms = cap.get("permissions", [])
+    if len(perms) != len(set(perms)):
+        dupes = sorted({p for p in perms if perms.count(p) > 1})
+        sys.exit(f"duplicate permissions in {cap_path}: {dupes}")
     if perms.count("core:default") != 1:
         sys.exit(f"core:default must be present exactly once in {cap_path}: {perms}")
     allow = {p[len("allow-"):] for p in perms if p.startswith("allow-")}
@@ -96,8 +106,8 @@ PY
 scan "unexpected Tauri plugin dependency" -n "tauri-plugin-(shell|fs|http|process)|@tauri-apps/plugin-(shell|fs|http|process)" crates apps/desktop/package.json apps/desktop/src --glob '!crates/core/tests/desktop_gate.rs'
 
 section "7/8 tracked-file secret scan (excludes intentional redaction/test fixtures)"
-scan "secret-like token found in source" -nI "(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|-----BEGIN [A-Z ]*PRIVATE KEY-----)" . \
-  -g '!crates/core/src/redact.rs' -g '!**/tests/**' -g '!apps/desktop/src/mock.ts' -g '!docs/**' -g '!*.md' -g '!target/**' -g '!**/node_modules/**' -g '!**/dist/**'
+scan "secret-like token found in source" -nI --hidden "(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|-----BEGIN [A-Z ]*PRIVATE KEY-----)" . \
+  -g '!.git/**' -g '!crates/core/src/redact.rs' -g '!**/tests/**' -g '!apps/desktop/src/mock.ts' -g '!docs/**' -g '!*.md' -g '!target/**' -g '!**/node_modules/**' -g '!**/dist/**'
 echo "no secret-like tokens outside intentional fixtures"
 
 section "8/8 zizmor workflow audit (optional, never a false pass)"

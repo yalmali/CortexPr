@@ -13,20 +13,26 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { api } from '../api';
+import { ActivityList } from '../components/ActivityList';
+import { NextSteps } from '../components/NextSteps';
+import { fetchOverview, peekOverview } from '../dataCache';
 import { useI18n, type TKey, kindNameKey, regionHintKey, regionNameKey } from '../i18n';
 import { REGIONS, REGION_COLOR } from '../theme';
-import type { Boot, Overview as OverviewData, Project, Region, SavingsSummary, ViewId } from '../types';
+import type { Overview as OverviewData, Project, Region, SavingsSummary, ViewId } from '../types';
 import {
   cx,
   formatCompact,
   formatNumber,
+  formatPercent,
   formatRelative,
   greetingPart,
   hexToRgba,
   normalizeError,
   percent,
+  userError,
 } from '../utils';
 import { useToast } from '../toast';
+import { useOpenCodeMissing } from '../useOpenCodeMissing';
 import {
   CopyButton,
   EmptyState,
@@ -54,7 +60,6 @@ const COMPUTED_LABEL_KEYS: Record<string, TKey> = {
 
 export function OverviewView({
   project,
-  boot,
   refreshKey,
   onNavigate,
   onOpenBrain,
@@ -62,7 +67,6 @@ export function OverviewView({
   onSeedDemo,
 }: {
   project: Project;
-  boot: Boot;
   refreshKey: number;
   onNavigate: (view: ViewId) => void;
   onOpenBrain: (nodeId: string) => void;
@@ -71,25 +75,33 @@ export function OverviewView({
 }) {
   const { t, lang } = useI18n();
   const { toast } = useToast();
-  const [data, setData] = useState<OverviewData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const openCodeMissing = useOpenCodeMissing(project.id);
+  // Cached overview (shared with BrainMap) renders instantly on remount;
+  // the cache is keyed by (project, refreshKey), so mutations still refetch.
+  const [data, setData] = useState<OverviewData | null>(() =>
+    peekOverview(project.id, refreshKey),
+  );
+  const [loading, setLoading] = useState(() => data === null);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const forcedRef = useRef(0);
   const [demoBusy, setDemoBusy] = useState(false);
   const [savings, setSavings] = useState<SavingsSummary | null>(null);
+  const [savingsError, setSavingsError] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
   const seqRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
+    setSavingsError(null);
     api
       .savingsSummary(project.id, 12)
       .then((res) => {
         if (!cancelled) setSavings(res);
       })
-      .catch(() => {
-        if (!cancelled) setSavings(null);
+      .catch((err) => {
+        if (!cancelled) setSavingsError(normalizeError(err));
       });
     return () => {
       cancelled = true;
@@ -98,10 +110,20 @@ export function OverviewView({
 
   useEffect(() => {
     const seq = ++seqRef.current;
+    const force = reloadTick !== forcedRef.current;
+    forcedRef.current = reloadTick;
+    if (!force) {
+      const cached = peekOverview(project.id, refreshKey);
+      if (cached) {
+        setData(cached);
+        setError(null);
+        setLoading(false);
+        return;
+      }
+    }
     setLoading(true);
     setError(null);
-    api
-      .overview(project.id)
+    fetchOverview(project.id, refreshKey, force)
       .then((res) => {
         if (seq !== seqRef.current) return;
         setData(res);
@@ -120,7 +142,7 @@ export function OverviewView({
     try {
       await onSeedDemo();
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setDemoBusy(false);
     }
@@ -147,7 +169,7 @@ export function OverviewView({
       setConfirmReset(false);
       toast('success', t('p3.savings.resetDone'));
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setResetBusy(false);
     }
@@ -172,13 +194,13 @@ export function OverviewView({
           <h1 className="page-title">{project.name}</h1>
           <p className="page-subtitle">{t('overview.subtitle')}</p>
         </div>
-        <div className="core-chip" title={t('overview.coreChip', { dim: boot.embeddingDim, tools: boot.mcpToolCount })}>
+        <div className="core-chip" title={t('onboarding.localNote')}>
           <span className="core-chip-dot" aria-hidden="true" />
-          <span>{t('overview.coreChip', { dim: boot.embeddingDim, tools: boot.mcpToolCount })}</span>
+          <span>{t('overview.coreChip')}</span>
         </div>
       </header>
 
-      {error && !data && (
+      {error && (
         <InlineError message={`${t('overview.loadError')} ${error}`} onRetry={() => setReloadTick((n) => n + 1)} />
       )}
 
@@ -201,6 +223,14 @@ export function OverviewView({
 
       {data && stats && (
         <>
+          <NextSteps
+            projectId={project.id}
+            recent={data.recent}
+            refreshKey={refreshKey}
+            onNavigate={onNavigate}
+            onOpenBrain={onOpenBrain}
+          />
+
           {/* ---------------------------------------------------------- stat cards */}
           <section className="stat-grid">
             <article className="stat-card glass" style={{ ['--accent' as string]: REGION_COLOR.limbic }}>
@@ -239,7 +269,7 @@ export function OverviewView({
               </div>
               <div className="stat-main stat-main-split">
                 <div>
-                  <span className="stat-value">{Math.round(data.verifiedRatio * 100)}%</span>
+                  <span className="stat-value">{formatPercent(data.verifiedRatio, lang)}</span>
                   <p className="stat-sub stat-sub-tight">
                     {stats.claimsTotal > 0
                       ? t('overview.stat.truthSub', { verified: stats.claimsVerified, total: stats.claimsTotal })
@@ -251,7 +281,7 @@ export function OverviewView({
                   size={64}
                   stroke={6}
                   color="#34d399"
-                  label={`${t('overview.stat.verified')} ${Math.round(data.verifiedRatio * 100)}%`}
+                  label={`${t('overview.stat.verified')} ${formatPercent(data.verifiedRatio, lang)}`}
                 >
                   <ShieldCheck size={20} aria-hidden="true" style={{ color: '#34d399' }} />
                 </ProgressRing>
@@ -305,6 +335,12 @@ export function OverviewView({
           </section>
 
           {/* ---------------------------------------------------------- token savings */}
+          {savingsError && (
+            <InlineError
+              message={`${t('p3.savings.title')}: ${savingsError}`}
+              onRetry={() => setReloadTick((n) => n + 1)}
+            />
+          )}
           {savings && (
             <section className="glass panel-card p3-savings-card">
               <div className="section-head">
@@ -414,8 +450,8 @@ export function OverviewView({
                 </ul>
               )}
               {savings.recent.length > 0 && (
-                <div className="p3-savings-recent-wrap">
-                  <h3 className="p3-subhead">{t('p3.savings.recentTitle')}</h3>
+                <details className="p3-savings-recent-wrap">
+                  <summary className="p3-subhead">{t('p3.savings.recentTitle')}</summary>
                   <ul className="p3-savings-recent">
                     {savings.recent.slice(0, 4).map((event) => (
                       <li key={event.id}>
@@ -428,7 +464,7 @@ export function OverviewView({
                       </li>
                     ))}
                   </ul>
-                </div>
+                </details>
               )}
               {savings.potential.events > 0 && (
                 <p className="p3-note">{t('p3.savings.potentialNote')}</p>
@@ -484,6 +520,8 @@ export function OverviewView({
               />
             </div>
           </section>
+
+          <ActivityList projectId={project.id} refreshKey={refreshKey} />
 
           {/* ---------------------------------------------------------- main grid */}
           <div className="overview-grid">
@@ -597,13 +635,15 @@ export function OverviewView({
                     desc={t('overview.quickCodeDesc')}
                     onClick={() => openSettingsTab('code')}
                   />
-                  <QuickAction
-                    color="#f472b6"
-                    icon={<Sparkles size={17} aria-hidden="true" />}
-                    label={t('overview.quickConnect')}
-                    desc={t('overview.quickConnectDesc')}
-                    onClick={() => onNavigate('connect')}
-                  />
+                  {openCodeMissing && (
+                    <QuickAction
+                      color="#f472b6"
+                      icon={<Sparkles size={17} aria-hidden="true" />}
+                      label={t('overview.quickConnect')}
+                      desc={t('overview.quickConnectDesc')}
+                      onClick={() => onNavigate('connect')}
+                    />
+                  )}
                 </div>
               </section>
 

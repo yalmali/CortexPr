@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstRootNode};
@@ -27,7 +28,7 @@ pub const MCP_SERVER_NAME: &str = "cortex";
 pub const INSTRUCTIONS_START: &str = "<!-- cortex:instructions:start -->";
 pub const INSTRUCTIONS_END: &str = "<!-- cortex:instructions:end -->";
 pub const PROJECT_INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
-pub const INSTRUCTION_BLOCK_BODY: &str = "## Cortex project memory\n\nStart with Cortex `task` action=start or `context_pack`. Record durable findings as you work with `remember` (decisions, facts, dead ends, tasks; include `file_path` and evidence) - do not wait to be asked. Capture is not belief: unverified candidates use `capture:true`; verified needs evidence; never store secrets. Checkpoint before risky edits and verify after checks; finish with `task` action=finish.";
+pub const INSTRUCTION_BLOCK_BODY: &str = "## Cortex project memory\n\nStart with one Cortex call: `task` action=start. Its answer already holds the context pack. End with one call: `task` action=finish with `items` (only what a later session cannot see in the code or git: rules the user gave, why a choice was made, dead ends; include `file_path`; leave out what you changed, none is fine) and, if you ran a check, its `name`, `command` and `result`; no separate `remember` or `verify` for the same thing. In long work record findings with `remember` as you go - do not wait to be asked. Never report a check you did not run. Capture is not belief: unverified candidates use `capture:true`; verified needs evidence; never store secrets. Take a `checkpoint` only before risky edits.";
 
 /// Whether an instruction file already carries the managed block.
 pub(crate) fn has_instruction_block(path: &Path) -> bool {
@@ -250,11 +251,6 @@ impl IntegrationPaths {
         }
     }
 
-    pub fn with_project_root(mut self, project_root: impl Into<PathBuf>) -> Self {
-        self.project_root = Some(project_root.into());
-        self
-    }
-
     /// MCP command vector used for both the config entry and the self-test.
     pub fn mcp_command_vector(&self) -> Vec<String> {
         let mut cmd = vec![self.command.clone(), "mcp".to_string()];
@@ -360,9 +356,25 @@ impl IntegrationPaths {
             .join("SKILL.md")
     }
 
-    /// Cursor MCP config (`~/.cursor/mcp.json`).
+    /// Cursor MCP config: the project's own file when a project is bound.
+    /// Cursor runs a server from the user-wide file once for all its windows,
+    /// so that server cannot know which project asks.
     pub fn cursor_config(&self) -> PathBuf {
+        match &self.project_root {
+            Some(root) => root.join(".cursor").join("mcp.json"),
+            None => self.cursor_user_config(),
+        }
+    }
+
+    /// `~/.cursor/mcp.json`, where older versions wrote the entry.
+    pub fn cursor_user_config(&self) -> PathBuf {
         self.home.join(".cursor").join("mcp.json")
+    }
+
+    fn cursor_user_entry_left(&self) -> bool {
+        self.cursor_config() != self.cursor_user_config()
+            && read_optional(&self.cursor_user_config())
+                .is_some_and(|text| host_json_entry_existed(&text, "Cursor").unwrap_or(false))
     }
 
     /// Codex CLI config (`~/.codex/config.toml`).
@@ -370,12 +382,12 @@ impl IntegrationPaths {
         self.home.join(".codex").join("config.toml")
     }
 
-    /// Command written into a host's user-wide config. Claude Code starts the
-    /// server in the folder it was opened in, so one entry serves every
+    /// Command written into a host's config. Claude Code and Codex start the
+    /// server in the folder of the session, so one user-wide entry serves every
     /// project; naming a project there would answer about it everywhere.
     fn host_command_vector(&self, target: &str) -> Vec<String> {
         let mut vector = self.mcp_command_vector();
-        if target == "claude-code" {
+        if matches!(target, "claude-code" | "codex") {
             vector.truncate(2);
         }
         vector
@@ -384,16 +396,28 @@ impl IntegrationPaths {
     /// What the written entry means for the user's other projects.
     fn binding_note(&self, target: &str) -> Option<String> {
         let root = self.project_root.as_ref()?.display();
-        Some(if target == "claude-code" {
-            format!(
-                "Cortex follows the folder Claude Code is opened in (binary {})",
+        Some(match target {
+            "cursor" => format!(
+                "Bind MCP server to project {root} in the project's own file (binary {}); run the command once in every project{}",
+                self.command,
+                if self.cursor_user_entry_left() {
+                    format!(
+                        ". {} still has an older entry that answers about one project everywhere: remove it with `cortex integrate cursor --revoke`, then apply again",
+                        self.cursor_user_config().display()
+                    )
+                } else {
+                    String::new()
+                }
+            ),
+            _ => format!(
+                "Cortex follows the folder {} is opened in (binary {})",
+                if target == "codex" {
+                    "Codex"
+                } else {
+                    "Claude Code"
+                },
                 self.command
-            )
-        } else {
-            format!(
-                "Bind MCP server to project {root} with --project-dir (binary {}). This config is user-wide: in other projects the tools still answer about {root}; run the command again there",
-                self.command
-            )
+            ),
         })
     }
 
@@ -480,15 +504,11 @@ pub struct IntegrationPreview {
     pub skill_installed: bool,
     pub snippet: String,
     pub diff_summary: Vec<String>,
-    /// Full resulting config text (OpenCode only, may be large).
+    /// Always empty: a whole config can hold other servers' secrets.
     pub resulting_config: Option<String>,
     /// Unified-ish line preview of changed hunks (OpenCode only, can be truncated).
     pub diff_preview: Option<String>,
     pub backup_will_be_created: bool,
-}
-
-pub fn mcp_entry_value(command: &str, cortex_home_env: Option<&str>) -> serde_json::Value {
-    mcp_entry_value_for_project(command, cortex_home_env, None)
 }
 
 /// Build the OpenCode `mcp.servers.cortex` entry. When a project root is
@@ -736,7 +756,12 @@ struct JsoncParser<'a> {
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
+
+/// Deeper than any real config, and the limit `serde_json` uses. Without one a
+/// damaged file overflows the stack and ends the program.
+const MAX_CONFIG_DEPTH: usize = 128;
 
 impl<'a> JsoncParser<'a> {
     fn err(&self, msg: impl Into<String>) -> CortexError {
@@ -826,6 +851,16 @@ impl<'a> JsoncParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<JsoncNode> {
+        if self.depth == MAX_CONFIG_DEPTH {
+            return Err(self.err("nested too deeply"));
+        }
+        self.depth += 1;
+        let value = self.parse_value_inner();
+        self.depth -= 1;
+        value
+    }
+
+    fn parse_value_inner(&mut self) -> Result<JsoncNode> {
         self.skip_trivia()?;
         let start = self.pos;
         let b = *self
@@ -954,6 +989,7 @@ fn parse_jsonc_document(text: &str) -> Result<JsoncNode> {
         text,
         bytes: text.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     parser.skip_trivia()?;
     if parser.pos >= parser.bytes.len() {
@@ -967,6 +1003,12 @@ fn parse_jsonc_document(text: &str) -> Result<JsoncNode> {
         return Err(parser.err("trailing content after JSON value"));
     }
     Ok(node)
+}
+
+/// The whole document as a value, for tests that compare two versions.
+#[cfg(test)]
+pub(crate) fn jsonc_value(text: &str) -> Option<serde_json::Value> {
+    Some(jsonc_to_value(&parse_jsonc_document(text).ok()?))
 }
 
 fn jsonc_to_value(node: &JsoncNode) -> serde_json::Value {
@@ -1176,6 +1218,21 @@ fn jsonc_mcp_entry_value(
     Ok(Some(jsonc_to_value(&entry.value)))
 }
 
+/// True when applying `entry` would leave the config as it is. Claude Code's
+/// file grows to hundreds of kilobytes, so plain JSON is read by the fast parser.
+fn mcp_entry_is_current(text: &str, entry: &serde_json::Value) -> bool {
+    let old = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(config) => config
+            .get("mcpServers")
+            .and_then(|servers| servers.get(MCP_SERVER_NAME))
+            .cloned(),
+        Err(_) => jsonc_mcp_entry_value(text, "mcpServers", MCP_SERVER_NAME, "MCP")
+            .ok()
+            .flatten(),
+    };
+    old.is_some_and(|old| keep_user_keys(&old, entry) == old)
+}
+
 fn merge_jsonc_mcp_entry(
     existing: &str,
     container_key: &str,
@@ -1197,7 +1254,9 @@ fn merge_jsonc_mcp_entry(
             )));
         };
         if let Some(existing_entry) = container_members.iter().find(|m| m.key == server_name) {
-            if jsonc_to_value(&existing_entry.value) == *entry {
+            let old = jsonc_to_value(&existing_entry.value);
+            let entry = &keep_user_keys(&old, entry);
+            if old == *entry {
                 return Ok((existing.to_string(), false));
             }
             let indent = indentation_before(existing, existing_entry.key_start).unwrap_or_default();
@@ -1378,8 +1437,8 @@ fn remove_jsonc_mcp_entry(
     {
         let inside = &out[reparsed.start + 1..reparsed.end - 1];
         if !inside.contains("//") && !inside.contains("/*") && inside.trim().is_empty() {
-            let trailing = if out.ends_with('\n') { "\n" } else { "" };
-            out = format!("{{}}{trailing}");
+            // Comments around the object stay.
+            out = format!("{}{{}}{}", &out[..reparsed.start], &out[reparsed.end..]);
         }
     }
     if jsonc_mcp_entry_value(&out, container_key, server_name, label)?.is_some() {
@@ -1428,6 +1487,7 @@ struct TomlParser<'a> {
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> TomlParser<'a> {
@@ -1591,7 +1651,11 @@ impl<'a> TomlParser<'a> {
                         if self.pos + n > self.bytes.len() {
                             return Err(self.err("truncated unicode escape"));
                         }
-                        let hex = &self.text[self.pos..self.pos + n];
+                        let hex = self
+                            .text
+                            .get(self.pos..self.pos + n)
+                            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .ok_or_else(|| self.err("invalid unicode escape"))?;
                         let code = u32::from_str_radix(hex, 16)
                             .map_err(|_| self.err("invalid unicode escape"))?;
                         let ch = char::from_u32(code)
@@ -1804,6 +1868,16 @@ impl<'a> TomlParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<TomlValue> {
+        if self.depth == MAX_CONFIG_DEPTH {
+            return Err(self.err("nested too deeply"));
+        }
+        self.depth += 1;
+        let value = self.parse_value_inner();
+        self.depth -= 1;
+        value
+    }
+
+    fn parse_value_inner(&mut self) -> Result<TomlValue> {
         self.skip_inline_ws();
         let b = *self
             .bytes
@@ -1847,6 +1921,7 @@ fn parse_toml_document(text: &str) -> Result<Vec<TomlStmt>> {
         text,
         bytes: text.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let mut stmts = Vec::new();
     let mut current_table: Vec<String> = Vec::new();
@@ -1966,7 +2041,7 @@ fn parse_toml_document(text: &str) -> Result<Vec<TomlStmt>> {
 }
 
 fn desired_codex_values(paths: &IntegrationPaths) -> BTreeMap<String, TomlValue> {
-    let vector = paths.mcp_command_vector();
+    let vector = paths.host_command_vector("codex");
     let mut map = BTreeMap::new();
     map.insert(
         "command".into(),
@@ -2030,6 +2105,34 @@ fn is_codex_cortex_table(path: &[String]) -> bool {
     path.len() >= 2 && path[0] == "mcp_servers" && path[1] == "cortex"
 }
 
+/// The entry Cortex writes, with what the user added to the old one: a switch,
+/// a timeout, other environment variables.
+fn keep_user_keys(old: &serde_json::Value, entry: &serde_json::Value) -> serde_json::Value {
+    // An entry for another transport shares nothing with ours.
+    let Some(old) = old.as_object().filter(|o| !o.contains_key("url")) else {
+        return entry.clone();
+    };
+    let mut merged = old.clone();
+    let mut env = old
+        .get("env")
+        .and_then(|e| e.as_object())
+        .cloned()
+        .unwrap_or_default();
+    env.remove("CORTEX_HOME");
+    for (key, value) in entry.as_object().into_iter().flatten() {
+        if key != "env" {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    env.extend(entry["env"].as_object().cloned().unwrap_or_default());
+    if env.is_empty() {
+        merged.remove("env");
+    } else {
+        merged.insert("env".into(), env.into());
+    }
+    merged.into()
+}
+
 fn codex_cortex_exists(stmts: &[TomlStmt]) -> bool {
     stmts
         .iter()
@@ -2037,35 +2140,116 @@ fn codex_cortex_exists(stmts: &[TomlStmt]) -> bool {
 }
 
 fn codex_existing_matches(stmts: &[TomlStmt], expected: &BTreeMap<String, TomlValue>) -> bool {
-    let mut values = BTreeMap::new();
     let mut main_header = false;
-    let mut subtables = false;
     for stmt in stmts {
         match &stmt.kind {
             TomlStmtKind::Table { path, array } => {
                 if path.len() == 2 && path[0] == "mcp_servers" && path[1] == "cortex" && !*array {
                     main_header = true;
-                } else if path.len() > 2 && is_codex_cortex_table(path) {
-                    subtables = true;
                 }
             }
-            TomlStmtKind::KeyVal {
-                table, key, value, ..
-            } => {
-                if table.len() == 2 && table[0] == "mcp_servers" && table[1] == "cortex" {
-                    let joined = key.join(".");
-                    if values.insert(joined, value.clone()).is_some() {
-                        return false;
-                    }
-                }
-            }
+            TomlStmtKind::KeyVal { .. } => {}
         }
     }
-    main_header && !subtables && values == *expected
+    let (values, env) = codex_managed_values(stmts);
+    let home = match expected.get("env") {
+        Some(TomlValue::InlineTable(env)) => env.get("CORTEX_HOME"),
+        _ => None,
+    };
+    main_header
+        && ["command", "args"]
+            .iter()
+            .all(|key| values.get(*key) == expected.get(*key))
+        && env.get("CORTEX_HOME") == home
+}
+
+/// Command and arguments of the Cortex entry, and its environment, which may be
+/// written in one line, with dotted keys or as a table of its own.
+fn codex_managed_values(
+    stmts: &[TomlStmt],
+) -> (BTreeMap<String, TomlValue>, BTreeMap<String, TomlValue>) {
+    let (mut values, mut env) = (BTreeMap::new(), BTreeMap::new());
+    for stmt in stmts {
+        let TomlStmtKind::KeyVal {
+            table, key, value, ..
+        } = &stmt.kind
+        else {
+            continue;
+        };
+        if !is_codex_cortex_table(table) {
+            continue;
+        }
+        let path: Vec<&str> = table[2..].iter().chain(key).map(String::as_str).collect();
+        match (path.as_slice(), value) {
+            (["env"], TomlValue::InlineTable(vars)) => env.extend(vars.clone()),
+            (["env", name], _) => {
+                env.insert(name.to_string(), value.clone());
+            }
+            ([name], _) => {
+                values.insert(name.to_string(), value.clone());
+            }
+            _ => {}
+        }
+    }
+    (values, env)
+}
+
+/// The Cortex block with the settings the user added to the old one.
+fn codex_block_keeping_user_keys(
+    existing: &str,
+    stmts: &[TomlStmt],
+    paths: &IntegrationPaths,
+) -> String {
+    let (_, mut env) = codex_managed_values(stmts);
+    env.remove("CORTEX_HOME");
+    if let Some(home) = &paths.cortex_home_env {
+        env.insert("CORTEX_HOME".into(), TomlValue::String(home.clone()));
+    }
+    let mut block = String::new();
+    for line in render_codex_cortex_block(paths).lines() {
+        if !line.starts_with("env = ") {
+            block.push_str(line);
+            block.push('\n');
+        }
+    }
+    let vars: Vec<String> = env
+        .iter()
+        .filter_map(|(name, value)| match value {
+            TomlValue::String(value) => {
+                Some(format!("{} = {}", toml_key(name), toml_basic_string(value)))
+            }
+            TomlValue::Bool(value) => Some(format!("{} = {value}", toml_key(name))),
+            TomlValue::Number(value) => Some(format!("{} = {value}", toml_key(name))),
+            _ => None,
+        })
+        .collect();
+    if !vars.is_empty() {
+        block.push_str(&format!("env = {{ {} }}\n", vars.join(", ")));
+    }
+    for stmt in stmts {
+        if let TomlStmtKind::KeyVal { table, key, .. } = &stmt.kind
+            && table.len() == 2
+            && is_codex_cortex_table(table)
+            && !matches!(key[0].as_str(), "command" | "args" | "env")
+        {
+            block.push_str(existing[stmt.line_start..stmt.stmt_end].trim());
+            block.push('\n');
+        }
+    }
+    block
+}
+
+fn toml_key(name: &str) -> String {
+    let bare = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if !name.is_empty() && name.chars().all(bare) {
+        name.to_string()
+    } else {
+        toml_basic_string(name)
+    }
 }
 
 fn render_codex_cortex_block(paths: &IntegrationPaths) -> String {
-    let vector = paths.mcp_command_vector();
+    let vector = paths.host_command_vector("codex");
     let mut out = String::new();
     out.push_str("[mcp_servers.cortex]\n");
     out.push_str(&format!(
@@ -2088,7 +2272,10 @@ fn render_codex_cortex_block(paths: &IntegrationPaths) -> String {
     out
 }
 
-fn merge_codex_config(existing: &str, paths: &IntegrationPaths) -> Result<(String, bool)> {
+pub(crate) fn merge_codex_config(
+    existing: &str,
+    paths: &IntegrationPaths,
+) -> Result<(String, bool)> {
     let stmts = parse_toml_document(existing)
         .map_err(|e| CortexError::Config(format!("cannot parse Codex config as TOML: {e}")))?;
     validate_codex_conflicts(&stmts)?;
@@ -2115,8 +2302,10 @@ fn merge_codex_config(existing: &str, paths: &IntegrationPaths) -> Result<(Strin
     } else {
         let mut sections: Vec<(usize, usize)> = Vec::new();
         for (i, stmt) in stmts.iter().enumerate() {
+            // Other tables below the entry, such as per-tool settings, stay.
             if let TomlStmtKind::Table { path, .. } = &stmt.kind
                 && is_codex_cortex_table(path)
+                && path.get(2).is_none_or(|name| name == "env")
             {
                 let start = stmt.line_start;
                 let mut end = stmt.stmt_end;
@@ -2133,7 +2322,7 @@ fn merge_codex_config(existing: &str, paths: &IntegrationPaths) -> Result<(Strin
         let mut edits = Vec::new();
         for (idx, (start, end)) in sections.iter().enumerate() {
             let replacement = if idx == 0 {
-                block.clone()
+                codex_block_keeping_user_keys(existing, &stmts, paths)
             } else {
                 String::new()
             };
@@ -2265,11 +2454,24 @@ pub fn make_diff_preview(before: &str, after: &str, max_lines: usize) -> String 
     }
     let b = before.lines().collect::<Vec<_>>();
     let a = after.lines().collect::<Vec<_>>();
-    // Simple LCS-based diff; configs are small.
+    // Only what lies between the equal head and tail goes into the table.
+    let head = b.iter().zip(&a).take_while(|(x, y)| x == y).count();
+    let (b, a) = (&b[head..], &a[head..]);
+    let tail = b
+        .iter()
+        .rev()
+        .zip(a.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (b, a) = (&b[..b.len() - tail], &a[..a.len() - tail]);
     let n = b.len();
     let m = a.len();
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
+    // The table grows with both lengths; two long, wholly different texts
+    // would take gigabytes. They are shown as removed and added.
+    const MAX_CELLS: usize = 4_000_000;
+    let is_small = n.saturating_mul(m) <= MAX_CELLS;
+    let mut dp = vec![vec![0u32; if is_small { m + 1 } else { 0 }]; n + 1];
+    for i in (0..if is_small { n } else { 0 }).rev() {
         for j in (0..m).rev() {
             dp[i][j] = if b[i] == a[j] {
                 dp[i + 1][j + 1] + 1
@@ -2280,7 +2482,7 @@ pub fn make_diff_preview(before: &str, after: &str, max_lines: usize) -> String 
     }
     let (mut i, mut j) = (0usize, 0usize);
     let mut out: Vec<String> = Vec::new();
-    while i < n && j < m {
+    while is_small && i < n && j < m {
         if b[i] == a[j] {
             i += 1;
             j += 1;
@@ -2315,7 +2517,7 @@ fn shell_join(args: &[String]) -> String {
     args.iter()
         .map(|a| {
             if a.chars()
-                .any(|c| c.is_whitespace() || c == '\'' || c == '"')
+                .any(|c| c.is_whitespace() || "'\"$&;|<>()`\\*?~#!".contains(c))
             {
                 format!("'{}'", a.replace('\'', "'\\''"))
             } else {
@@ -2344,7 +2546,7 @@ fn build_claude_commands(paths: &IntegrationPaths) -> (String, String) {
     let env_prefix = paths
         .cortex_home_env
         .as_deref()
-        .map(|h| format!("CORTEX_HOME={h} "))
+        .map(|h| format!("CORTEX_HOME={} ", shell_join(&[h.to_string()])))
         .unwrap_or_default();
     let claude_skill = paths.claude_skill_path();
     if cfg!(windows) {
@@ -2377,10 +2579,10 @@ fn build_claude_commands(paths: &IntegrationPaths) -> (String, String) {
             format!("{env_prefix}claude mcp add --scope user cortex -- {cli_invocation}");
         let claude_skill_cmd = format!(
             "mkdir -p {} && cortex skill export --target claude-code",
-            claude_skill
+            shell_join(&[claude_skill
                 .parent()
                 .map(|p| p.display().to_string())
-                .unwrap_or_default()
+                .unwrap_or_default()])
         );
         (claude_cmd, claude_skill_cmd)
     }
@@ -2402,19 +2604,7 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
     let claude_skill = paths.claude_skill_path();
     let claude_entry = paths.stdio_mcp_entry("claude-code");
     let claude_configured = if claude_cfg.exists() {
-        read_optional(&claude_cfg)
-            .map(|t| {
-                merge_jsonc_mcp_entry(
-                    &t,
-                    "mcpServers",
-                    MCP_SERVER_NAME,
-                    &claude_entry,
-                    "Claude Code",
-                )
-                .map(|(_, changed)| !changed)
-                .unwrap_or(false)
-            })
-            .unwrap_or(false)
+        read_optional(&claude_cfg).is_some_and(|t| mcp_entry_is_current(&t, &claude_entry))
     } else {
         false
     };
@@ -2423,13 +2613,7 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
     let cursor_cfg = paths.cursor_config();
     let cursor_entry = paths.stdio_mcp_entry("cursor");
     let cursor_configured = if cursor_cfg.exists() {
-        read_optional(&cursor_cfg)
-            .map(|t| {
-                merge_jsonc_mcp_entry(&t, "mcpServers", MCP_SERVER_NAME, &cursor_entry, "Cursor")
-                    .map(|(_, changed)| !changed)
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
+        read_optional(&cursor_cfg).is_some_and(|t| mcp_entry_is_current(&t, &cursor_entry))
     } else {
         false
     };
@@ -2480,7 +2664,7 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
             skill_installed: false,
             can_apply: true,
             instructions: format!(
-                "One-click apply merges the `cortex` entry under mcpServers in {}, and updates managed capture-reminder blocks in the project's AGENTS.md/CLAUDE.md (when a project is bound). Cursor will start `cortex mcp` in the project workspace.",
+                "One-click apply merges the `cortex` entry under mcpServers in {}, and updates managed capture-reminder blocks in the project's AGENTS.md/CLAUDE.md (when a project is bound). Every project has its own file, so each keeps its own memory.",
                 cursor_cfg.display()
             ),
             snippet: cursor_snippet,
@@ -2935,13 +3119,36 @@ fn normalize_target(target: &str) -> Result<String> {
     }
 }
 
+static LOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Unique owner marker written into a freshly created lock file.
+pub(crate) fn write_lock_token(f: &mut fs::File) -> Result<String> {
+    use std::io::Write;
+    let token = format!(
+        "{}:{}:{}",
+        std::process::id(),
+        crate::util::now_ms(),
+        LOCK_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    writeln!(f, "{token}")?;
+    Ok(token)
+}
+
+/// A slow holder whose stale lock was replaced must not remove the replacement.
+pub(crate) fn remove_own_lock(path: &Path, token: &str) {
+    if crate::imports::read(path).is_some_and(|text| text.trim() == token) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 pub struct DirLock {
     path: PathBuf,
+    token: String,
 }
 
 impl Drop for DirLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        remove_own_lock(&self.path, &self.token);
     }
 }
 
@@ -2958,11 +3165,13 @@ fn acquire_lock_file(dir: &Path, name: &str) -> Result<DirLock> {
             .create_new(true)
             .open(&path)
         {
-            Ok(mut f) => {
-                use std::io::Write;
-                let _ = writeln!(f, "{}", std::process::id());
-                return Ok(DirLock { path });
-            }
+            Ok(mut f) => match write_lock_token(&mut f) {
+                Ok(token) => return Ok(DirLock { path, token }),
+                Err(e) => {
+                    let _ = fs::remove_file(&path);
+                    return Err(e);
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // A crash can leave a stale lock; clear it after 2 minutes
                 // (config merge/revoke operations take milliseconds).
@@ -2973,8 +3182,7 @@ fn acquire_lock_file(dir: &Path, name: &str) -> Result<DirLock> {
                     .and_then(|t| t.elapsed().ok())
                     .map(|d| d.as_secs() > 120)
                     .unwrap_or(false);
-                if stale && attempt == 0 {
-                    let _ = fs::remove_file(&path);
+                if stale && attempt == 0 && clear_stale_lock(&path, 120) {
                     continue;
                 }
                 return Err(CortexError::Config(
@@ -2986,6 +3194,28 @@ fn acquire_lock_file(dir: &Path, name: &str) -> Result<DirLock> {
         }
     }
     Err(CortexError::Config("could not acquire config lock".into()))
+}
+
+/// Remove a lock left by a crash. Another process may have cleared it and made
+/// its own lock in the meantime, so the file is moved aside and looked at again
+/// before it goes. `false` when the lock turned out to be in use.
+pub(crate) fn clear_stale_lock(path: &Path, older_than_secs: u64) -> bool {
+    let aside = path.with_extension(format!("stale-{}", std::process::id()));
+    if fs::rename(path, &aside).is_err() {
+        // Somebody else cleared it first.
+        return true;
+    }
+    let in_use = fs::metadata(&aside)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_none_or(|age| age.as_secs() <= older_than_secs);
+    if in_use {
+        let _ = fs::rename(&aside, path);
+    } else {
+        let _ = fs::remove_file(&aside);
+    }
+    !in_use
 }
 
 pub fn refuse_symlink_target(path: &Path, action: &str) -> Result<()> {
@@ -3069,7 +3299,7 @@ fn integration_warnings(paths: &IntegrationPaths) -> Vec<String> {
 /// Spawn the configured MCP command, send `initialize` + `tools/list`, and
 /// verify that Cortex answers and advertises at least its core tools.
 pub fn run_mcp_self_test(paths: &IntegrationPaths) -> SelfTestReport {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -3105,22 +3335,30 @@ pub fn run_mcp_self_test(paths: &IntegrationPaths) -> SelfTestReport {
         );
         let _ = stdin.write_all(requests.as_bytes());
     }
+    let pipes = (child.stdout.take(), child.stderr.take());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let out = child.wait_with_output();
-        let _ = tx.send(out);
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        std::thread::scope(|s| {
+            s.spawn(|| pipes.1.map(|mut p| p.read_to_end(&mut stderr)));
+            pipes.0.map(|mut p| p.read_to_end(&mut stdout))
+        });
+        let _ = tx.send((stdout, stderr));
     });
-    let output = match rx.recv_timeout(Duration::from_secs(12)) {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => {
-            return SelfTestReport {
-                ok: false,
-                tools: 0,
-                command: vector.clone(),
-                error: Some(format!("self-test I/O error: {e}")),
-            };
-        }
-        Err(_) => {
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    let output = rx.recv_timeout(Duration::from_secs(12)).ok();
+    // A program can close its output and stay alive.
+    while output.is_some()
+        && matches!(child.try_wait(), Ok(None))
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = match output {
+        Some(out) if !matches!(child.try_wait(), Ok(None)) => out,
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
             return SelfTestReport {
                 ok: false,
                 tools: 0,
@@ -3129,7 +3367,18 @@ pub fn run_mcp_self_test(paths: &IntegrationPaths) -> SelfTestReport {
             };
         }
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(e) => {
+            return SelfTestReport {
+                ok: false,
+                tools: 0,
+                command: vector.clone(),
+                error: Some(format!("self-test I/O error: {e}")),
+            };
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.0);
     let mut init_ok = false;
     let mut tools = 0usize;
     let mut has_context_pack = false;
@@ -3155,7 +3404,7 @@ pub fn run_mcp_self_test(paths: &IntegrationPaths) -> SelfTestReport {
             _ => {}
         }
     }
-    let ok = output.status.success() && init_ok && tools > 0 && has_context_pack;
+    let ok = status.success() && init_ok && tools > 0 && has_context_pack;
     SelfTestReport {
         ok,
         tools,
@@ -3163,10 +3412,10 @@ pub fn run_mcp_self_test(paths: &IntegrationPaths) -> SelfTestReport {
         error: if ok {
             None
         } else {
-            let tail = String::from_utf8_lossy(&output.stderr);
+            let tail = String::from_utf8_lossy(&output.1);
             Some(format!(
                 "initialize_ok={init_ok} tools={tools} context_pack={has_context_pack} status={:?} stderr={}",
-                output.status.code(),
+                status.code(),
                 truncate_chars(tail.trim(), 200)
             ))
         },
@@ -3873,7 +4122,13 @@ fn revoke_json_host_target(
         "claude-code" => Some(paths.claude_skill_path()),
         _ => None,
     };
+    // An entry of an older version may still be in the user-wide file.
+    let older =
+        (target == "cursor" && paths.cursor_user_entry_left()).then(|| paths.cursor_user_config());
     refuse_symlink_path(&config_path, "edit")?;
+    if let Some(older) = &older {
+        refuse_symlink_path(older, "edit")?;
+    }
     if let Some(sp) = &skill_path {
         refuse_symlink_path(sp, "remove")?;
     }
@@ -3882,25 +4137,34 @@ fn revoke_json_host_target(
         .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
     fs::create_dir_all(parent)?;
     let _lock = acquire_lock(parent)?;
+    let _older_lock = match older.as_deref().and_then(Path::parent) {
+        Some(dir) => Some(acquire_lock(dir)?),
+        None => None,
+    };
     let mut rollback = RollbackFiles::new();
     rollback.track(&config_path)?;
+    if let Some(older) = &older {
+        rollback.track(older)?;
+    }
     if let Some(sp) = &skill_path {
         rollback.track(sp)?;
     }
     rollback.track_instruction_files(paths)?;
     let mut changed = false;
     let mut backup: Option<PathBuf> = None;
-    if config_path.exists() {
-        let before = fs::read_to_string(&config_path).map_err(|e| {
-            CortexError::Config(format!("cannot read {}: {e}", config_path.display()))
-        })?;
+    for file in std::iter::once(&config_path).chain(&older) {
+        if !file.exists() {
+            continue;
+        }
+        let before = fs::read_to_string(file)
+            .map_err(|e| CortexError::Config(format!("cannot read {}: {e}", file.display())))?;
         let (after, config_changed) =
             remove_jsonc_mcp_entry(&before, "mcpServers", MCP_SERVER_NAME, label)?;
         if config_changed {
-            let bak = unique_backup_path(&config_path);
+            let bak = unique_backup_path(file);
             write_private_atomic(&bak, before.as_bytes())?;
-            write_private_atomic(&config_path, after.as_bytes())?;
-            backup = Some(bak);
+            write_private_atomic(file, after.as_bytes())?;
+            backup.get_or_insert(bak);
             changed = true;
         }
     }
@@ -4029,6 +4293,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_current_entry_is_recognised_in_json_and_jsonc() {
+        let entry = serde_json::json!({"type": "stdio", "command": "/bin/cortex", "args": ["mcp"]});
+        let with = |entry: &serde_json::Value| {
+            serde_json::json!({"mcpServers": {"cortex": entry, "x": {}}}).to_string()
+        };
+        assert!(mcp_entry_is_current(&with(&entry), &entry));
+        assert!(mcp_entry_is_current(
+            &format!("// note\n{}", with(&entry)),
+            &entry
+        ));
+        let mut other = entry.clone();
+        other["command"] = "/old/cortex".into();
+        for text in [
+            with(&other),
+            "{}".into(),
+            "{\"mcpServers\": 1}".into(),
+            "nonsense".into(),
+        ] {
+            assert!(!mcp_entry_is_current(&text, &entry), "{text}");
+            assert!(
+                !mcp_entry_is_current(&format!("// note\n{text}"), &entry),
+                "{text}"
+            );
+            // The same answer as the merge that would be applied.
+            let merged = merge_jsonc_mcp_entry(&text, "mcpServers", "cortex", &entry, "t");
+            assert!(merged.map_or(true, |(_, changed)| changed), "{text}");
+        }
+    }
+
+    #[test]
     fn merge_preserves_comments_and_is_idempotent() {
         let before = r#"{
   // keep me
@@ -4045,8 +4339,9 @@ mod tests {
         assert!(after.contains("// keep me"));
         assert!(after.contains("\"model\": \"foo/bar\""));
         assert!(after.contains("\"headroom\""));
-        assert!(after.contains("\"cortex\""));
-        assert!(after.contains("[\"cortex\", \"mcp\"]") || after.contains("\"cortex\""));
+        let entry = opencode_mcp_entry(&after, "cortex").expect("cortex entry");
+        assert_eq!(entry["type"], "local");
+        assert_eq!(entry["command"], serde_json::json!(["cortex", "mcp"]));
         let (again, changed2) = merge_opencode_config(&after, "cortex", None).unwrap();
         assert!(!changed2, "second merge should be a no-op");
         assert_eq!(after, again);
@@ -4078,7 +4373,8 @@ mod tests {
         let preview = integration_preview(&paths, "opencode").unwrap();
         assert_eq!(preview.config_path, json_path.display().to_string());
         assert!(!preview.backup_will_be_created);
-        assert!(preview.already_configured); // config untouched, skill missing? skill_current false -> already_configured false
+        // already_configured covers config + instructions; apply still installs the skill.
+        assert!(preview.already_configured);
         let outcome = integration_apply(&paths, "opencode").unwrap();
         assert!(outcome.applied);
         assert!(
@@ -4193,8 +4489,9 @@ mod tests {
         let mut paths =
             IntegrationPaths::custom(dir.path().join("config"), dir.path().join("home"));
         paths.command = r"C:\Program Files\Cortex\cortex.exe".to_string();
-        let root = r#"C:\Users\İlke\proje "quoted""#;
-        paths.project_root = Some(PathBuf::from(root));
+        let data = r#"C:\Users\İlke\veri "quoted""#;
+        paths.cortex_home_env = Some(data.to_string());
+        paths.project_root = Some(PathBuf::from(r"C:\proje"));
         let infos = integration_infos(&paths);
         let codex = infos.iter().find(|i| i.target == "codex").unwrap();
         assert!(
@@ -4204,11 +4501,10 @@ mod tests {
             "{}",
             codex.snippet
         );
-        let expected_root = serde_json::to_string(root).unwrap();
+        let expected = serde_json::to_string(data).unwrap();
         assert!(
-            codex
-                .snippet
-                .contains(&format!("\"--project-dir\", {expected_root}")),
+            codex.snippet.contains(&format!("CORTEX_HOME = {expected}"))
+                && !codex.snippet.contains("--project-dir"),
             "{}",
             codex.snippet
         );
@@ -4263,5 +4559,25 @@ mod tests {
         assert!(e.to_string().contains("refusing to persist"), "{e}");
         assert!(!paths.opencode_config().exists());
         assert!(!paths.opencode_skill_path().exists());
+    }
+
+    #[test]
+    fn an_expired_holder_does_not_remove_a_replacement_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_holder = acquire_lock(dir.path()).unwrap();
+        let path = dir.path().join(".cortex-integrate.lock");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(clear_stale_lock(&path, 120));
+        let replacement = acquire_lock(dir.path()).unwrap();
+        drop(old_holder);
+        assert!(path.exists(), "old holder deleted the replacement lock");
+        drop(replacement);
+        assert!(!path.exists());
     }
 }

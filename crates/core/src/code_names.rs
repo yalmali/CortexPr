@@ -60,7 +60,10 @@ const CODE_WORDS: &[(&str, &[&str])] = &[
 fn translated(word: &str) -> impl Iterator<Item = String> {
     CODE_WORDS
         .iter()
-        .filter(|(key, _)| word == *key || (key.len() >= 4 && word.starts_with(key)))
+        .filter(|(key, _)| {
+            // `word` is a stem: `cikis` arrives as `ciki`.
+            word == *key || word == stem(key) || (key.len() >= 4 && word.starts_with(key))
+        })
         .max_by_key(|(key, _)| key.len())
         .into_iter()
         .flat_map(|(_, words)| words.iter().map(|w| stem(w)))

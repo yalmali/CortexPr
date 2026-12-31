@@ -11,7 +11,7 @@
 //! Claude Code has no usage database; `read_claude_usage` builds the same report
 //! from its local session transcripts.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -288,6 +288,18 @@ pub struct UsageModelRow {
     pub totals: UsageTotals,
 }
 
+/// One day in the time zone of this computer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDayRow {
+    /// `2026-12-31`
+    pub day: String,
+    pub messages: u64,
+    pub tokens: u64,
+    /// What the program reported, or else the list price.
+    pub cost_usd: f64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageDelta {
@@ -381,6 +393,9 @@ pub struct UsageReport {
     pub totals: UsageTotals,
     pub projects: Vec<UsageProjectRow>,
     pub models: Vec<UsageModelRow>,
+    /// Oldest first; only days with messages.
+    #[serde(default)]
+    pub days: Vec<UsageDayRow>,
     pub reconciliation: UsageReconciliation,
     pub cost_reconciliation: CostReconciliation,
     pub note: String,
@@ -521,20 +536,20 @@ fn delta_i64(a: u64, b: u64) -> i64 {
     (a as i128 - b as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
-struct Filter {
+pub(crate) struct Filter {
     normalized: String,
     cache: HashMap<String, bool>,
 }
 
 impl Filter {
-    fn new(path: &Path) -> Self {
+    pub(crate) fn new(path: &Path) -> Self {
         Self {
             normalized: normalize_path_for_compare(&path.to_string_lossy()),
             cache: HashMap::new(),
         }
     }
 
-    fn matches(&mut self, dir: Option<&str>) -> bool {
+    pub(crate) fn matches(&mut self, dir: Option<&str>) -> bool {
         let Some(dir) = dir else {
             return false;
         };
@@ -682,6 +697,111 @@ fn same_usage(a: &UsageRecord, b: &UsageRecord) -> bool {
         }
 }
 
+/// SQLite knows the time zone of the computer; nothing else here does.
+fn local_day(zone: &Connection, ms: i64) -> Result<String> {
+    let sql = "SELECT strftime('%Y-%m-%d', ?1, 'unixepoch', 'localtime')";
+    let day = zone
+        .prepare_cached(sql)?
+        .query_row([ms / 1000], |r| r.get::<_, Option<String>>(0))?;
+    Ok(day.unwrap_or_default())
+}
+
+fn day_rows(records: &[UsageRecord], prices: &PriceTable) -> Result<Vec<UsageDayRow>> {
+    const QUARTER_MS: i64 = 15 * 60 * 1000;
+    let zone = Connection::open_in_memory()?;
+    // No time zone changes its day within a quarter of an hour.
+    let mut known: HashMap<i64, String> = HashMap::new();
+    let mut days: BTreeMap<String, UsageDayRow> = BTreeMap::new();
+    for record in records.iter().filter(|r| r.timestamp_ms > 0) {
+        let quarter = record.timestamp_ms / QUARTER_MS;
+        let day = match known.get(&quarter) {
+            Some(day) => day.clone(),
+            None => {
+                let day = local_day(&zone, record.timestamp_ms)?;
+                known.insert(quarter, day.clone());
+                day
+            }
+        };
+        let row = days.entry(day.clone()).or_insert_with(|| UsageDayRow {
+            day,
+            messages: 0,
+            tokens: 0,
+            cost_usd: 0.0,
+        });
+        let listed = || {
+            let price = prices.find(&record.provider, &record.model);
+            price.map_or(0.0, |p| p.compute_cost_usd(&record.tokens))
+        };
+        row.messages += 1;
+        row.tokens = row.tokens.saturating_add(record.tokens.total());
+        row.cost_usd += record.reported_cost_usd.unwrap_or_else(listed);
+    }
+    Ok(days.into_values().collect())
+}
+
+/// What this month has cost so far, against the limit that the user set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MonthBudget {
+    pub spent_usd: f64,
+    /// 0 is no limit.
+    pub limit_usd: i64,
+    /// At this pace, at the end of the month.
+    pub expected_usd: f64,
+}
+
+impl MonthBudget {
+    /// `near` from 80% on, `over` from 100% on.
+    pub fn state(&self) -> &'static str {
+        match self.spent_usd / self.limit_usd.max(1) as f64 {
+            _ if self.limit_usd <= 0 => "none",
+            1.0.. => "over",
+            0.8.. => "near",
+            _ => "ok",
+        }
+    }
+}
+
+impl crate::store::Store {
+    /// `days` of all programs together.
+    pub fn month_budget<'a>(
+        &self,
+        days: impl IntoIterator<Item = &'a UsageDayRow>,
+    ) -> Result<MonthBudget> {
+        let (today, length): (String, f64) = self.conn().query_row(
+            "SELECT strftime('%Y-%m-%d', 'now', 'localtime'),
+                    CAST(strftime('%d', 'now', 'localtime', 'start of month', '+1 month', '-1 day') AS REAL)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(month_so_far(
+            days,
+            &today,
+            length,
+            self.setting_int("usage.month_limit_usd"),
+        ))
+    }
+}
+
+fn month_so_far<'a>(
+    days: impl IntoIterator<Item = &'a UsageDayRow>,
+    today: &str,
+    length: f64,
+    limit_usd: i64,
+) -> MonthBudget {
+    let days = days
+        .into_iter()
+        .filter(|d| d.day.get(..7) == today.get(..7));
+    // An empty sum is -0.
+    let spent_usd = days.map(|d| d.cost_usd).sum::<f64>() + 0.0;
+    let gone: f64 = today.get(8..).and_then(|d| d.parse().ok()).unwrap_or(1.0);
+    MonthBudget {
+        spent_usd,
+        limit_usd,
+        expected_usd: spent_usd / gone.max(1.0) * length,
+    }
+}
+
 fn build_report(
     records: &[UsageRecord],
     skips: UsageSkips,
@@ -689,7 +809,8 @@ fn build_report(
     sessions: &HashMap<String, SessionInfo>,
     prices: &PriceTable,
     project_filter: Option<String>,
-) -> UsageReport {
+) -> Result<UsageReport> {
+    let days = day_rows(records, prices)?;
     let mut totals = UsageTotals::default();
     let mut projects: HashMap<String, (BTreeSet<String>, UsageTotals)> = HashMap::new();
     let mut models: HashMap<(String, String), (BTreeSet<String>, UsageTotals)> = HashMap::new();
@@ -834,7 +955,7 @@ fn build_report(
     cost_reconciliation.delta_usd =
         cost_reconciliation.reported_cost_usd - cost_reconciliation.computed_cost_usd;
 
-    UsageReport {
+    Ok(UsageReport {
         source: "opencode-sqlite".to_string(),
         surfaces,
         project_filter,
@@ -848,13 +969,14 @@ fn build_report(
         totals,
         projects: project_rows,
         models: model_rows,
+        days,
         reconciliation,
         cost_reconciliation,
         note: "Observed billed usage only (read-only host export); never summed with measured-in-process or potential savings. Cost delta = reported - computed on priced messages that carry reported cost; unknown models stay unpriced.".to_string(),
-    }
+    })
 }
 
-fn open_usage_db(db_path: &Path) -> Result<Connection> {
+pub(crate) fn open_usage_db(db_path: &Path) -> Result<Connection> {
     if !db_path.is_file() {
         return Err(CortexError::validation(format!(
             "OpenCode database not found: {}",
@@ -1087,14 +1209,14 @@ pub fn read_opencode_usage(
     let (skips, surfaces) = scan_usage(&conn, &sessions, filter_project, true, |record| {
         records.push(record);
     })?;
-    Ok(build_report(
+    build_report(
         &records,
         skips,
         surfaces,
         &sessions,
         prices,
         filter_project.map(|p| p.display().to_string()),
-    ))
+    )
 }
 
 /// Installation-wide counts for diagnostics. Keep only the IDs needed for
@@ -1139,14 +1261,14 @@ pub fn read_claude_usage(
         &HashMap::new(),
         prices,
         filter_project.map(|p| p.display().to_string()),
-    );
+    )?;
     report.source = "claude-code-transcripts".to_string();
     report.note = "Token counts Claude Code wrote to its local transcripts (read-only; deleted after 30 days by default). Cost is a list-price estimate, not a bill: subscription plans are billed differently.".to_string();
     Ok(report)
 }
 
 /// Transcript files, subagent transcripts included. Links are not followed.
-fn collect_transcripts(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_transcripts(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1244,7 +1366,10 @@ fn scan_transcript(
             provider: "anthropic".to_string(),
             model,
             variant: None,
-            timestamp_ms: 0,
+            timestamp_ms: row["timestamp"]
+                .as_str()
+                .and_then(crate::util::ms_from_iso)
+                .unwrap_or(0),
             tokens,
             reported_cost_usd: None,
         });

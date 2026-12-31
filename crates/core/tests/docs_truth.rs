@@ -105,7 +105,7 @@ fn documented_tool_catalog_bytes_match_code() {
 
     let caps = find_capture(
         &readme,
-        r"default (\d+)-tool payload = ([\d,]+) bytes JSON ≈([\d,]+) chars/4 tokens; `roll` off = (\d+) tools / ([\d,]+) bytes; disabling code/skills/extensions/rolling gives (\d+) tools = ([\d,]+) bytes ≈([\d,]+) tokens",
+        r"full (\d+)-tool payload = ([\d,]+) bytes JSON ≈([\d,]+) chars/4 tokens; default, `roll` off = (\d+) tools / ([\d,]+) bytes; disabling code/skills/extensions/rolling gives (\d+) tools = ([\d,]+) bytes ≈([\d,]+) tokens",
     );
     assert_eq!(parse_num(&caps[0]), all.len());
     assert_eq!(parse_num(&caps[1]), all_bytes, "README 14-tool bytes stale");
@@ -313,4 +313,11 @@ fn perf_figures_publish_seed_and_match_ratio() {
     assert!(section.contains("seed `20261220`") || section.contains("| 20261220 |"));
     assert!(section.contains("match ratio"));
     assert!(section.contains("0.561"));
+}
+
+#[test]
+fn documented_setting_count_matches_code() {
+    let arch = read_doc("docs/ARCHITECTURE.md");
+    let caps = find_capture(&arch, r"`SETTINGS` currently defines (\d+) keys");
+    assert_eq!(parse_num(&caps[0]), cortex_core::settings::SETTINGS.len());
 }

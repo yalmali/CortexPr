@@ -54,3 +54,78 @@
 {"prompt":"bu fonksiyona bir parametre ekle","expect":[]}
 {"prompt":"thanks, looks good","expect":[]}
 {"prompt":"git status çalıştır","expect":[]}
+{"prompt": "An order for \"İstanbul Haritası\" (0% VAT) is showing 20% tax in the cart preview and in the sales report, so the total is inflated. Please fix the totals everywhere.", "expect": []}
+{"prompt": "Orders with 15 or more units should get a 25 lira handling fee, shown in the order export", "expect": []}
+{"prompt": "Price lines are printed with literal braces in the validation messages, fill them in", "expect": []}
+{"prompt": "Searching for ISTANBUL does not find İstanbul, make product search ignore case", "expect": []}
+{"prompt": "customer revenue is slow because it loops over all customers for each order, make it one pass", "expect": []}
+{"prompt": "siparişlerde müşteri koduna göre liste verecek bir fonksiyon ekle", "expect": []}
+{"prompt": "kampanya indirimini ekle, satır bazında yuvarla ve raporda göster", "expect": []}
+{"prompt": "iade tamamlamayı ekle, ürün karantinaya girsin", "expect": []}
+{"prompt": "banka ödemeleri için csv dışa aktarımı yaz, noktalı virgül kullan", "expect": []}
+{"prompt": "Add a duplicate order function that copies the lines but not the stock reservation", "expect": []}
+{"prompt": "the sidebar flickers when I resize the window", "expect": []}
+{"prompt": "change the default timeout from 30 to 60 seconds", "expect": []}
+{"prompt": "why does this return null when the list is empty?", "expect": []}
+{"prompt": "move the date helpers into their own file", "expect": []}
+{"prompt": "butona basınca hiçbir şey olmuyor", "expect": []}
+{"prompt": "giriş ekranında şifre alanı boş görünüyor", "expect": []}
+{"prompt": "kullanıcı silinince siparişleri de silinsin mi, ne dersin", "expect": []}
+{"prompt": "add a dark mode toggle to the settings page", "expect": []}
+{"prompt": "remove the unused import in store.rs", "expect": []}
+{"prompt": "log the request id in every handler", "expect": []}
+{"prompt": "the invoice number should start from 1000 each year", "expect": []}
+{"prompt": "parse the date in the header row as day first", "expect": []}
+{"prompt": "make the retry count configurable", "expect": []}
+{"prompt": "tarih alanını gün ay yıl olarak göster", "expect": []}
+{"prompt": "listeyi isme göre sırala", "expect": []}
+{"prompt": "bu değişkenin adını daha açıklayıcı yap", "expect": []}
+{"prompt": "the total shows NaN when the quantity is empty", "expect": []}
+{"prompt": "return 404 instead of 500 when the order does not exist", "expect": []}
+{"prompt": "stokta olmayan ürünü sepete eklemeyi engelle", "expect": []}
+{"prompt": "yazıcıdan çıkan fişte Türkçe harfler bozuk", "expect": []}
+{"prompt": "continue", "expect": []}
+{"prompt": "devam et", "expect": []}
+{"prompt": "kaldığın yerden devam et ve bitince haber ver", "expect": []}
+{"prompt": "how many rows does the orders table have", "expect": []}
+{"prompt": "explain what this function does in one sentence", "expect": []}
+{"prompt": "bump the version to 1.4.2", "expect": []}
+{"prompt": "sepetteki toplam yanlış hesaplanıyor", "expect": []}
+{"prompt": "add pagination to the customers endpoint", "expect": []}
+{"prompt": "the websocket disconnects after five minutes of idle", "expect": []}
+{"prompt": "sayfayı yenileyince seçili satır kayboluyor", "expect": []}
+{"prompt": "the checkout button is hidden behind the keyboard on small phones", "expect": []}
+{"prompt": "round prices to two digits only when they are displayed", "expect": []}
+{"prompt": "kargo ücreti hafta sonu iki kere ekleniyor", "expect": []}
+{"prompt": "rename the column customer_name to full_name everywhere", "expect": []}
+{"prompt": "why is the build output twice as big as last week", "expect": []}
+{"prompt": "menüdeki yazılar üst üste biniyor", "expect": []}
+{"prompt": "send the welcome mail only after the address is confirmed", "expect": []}
+{"prompt": "show the last login date next to each user", "expect": []}
+{"prompt": "raporun alt toplamı üst toplamla tutmuyor, sebebini bulup düzelt", "expect": []}
+{"prompt": "make the search box keep its text when I go back", "expect": []}
+{"prompt": "kapalı müşterileri listede gri göster", "expect": []}
+{"prompt": "the export fails when a name contains a comma", "expect": []}
+{"prompt": "cache the exchange rates for one hour", "expect": []}
+{"prompt": "ürün resmi yoksa boş bir kutu göster", "expect": []}
+{"prompt": "what does the second argument of this function mean", "expect": []}
+{"prompt": "iki siparişi birleştiren bir düğme ekle", "expect": []}
+{"prompt": "the test for the price parser is wrong, it should expect 12,50", "expect": []}
+{"prompt": "allow more than one phone number per customer", "expect": []}
+{"prompt": "evet öyle yap", "expect": []}
+{"prompt": "read the plan file and go on with step 3", "expect": []}
+{"prompt": "Bug report: the app crashes when opening a second window, find the root cause first", "expect": ["systematic-debugging"]}
+{"prompt": "bu pdf dosyasındaki tabloyu çıkar", "expect": ["pdf"]}
+{"prompt": "merge these three PDFs into one", "expect": ["pdf"]}
+{"prompt": "make a PowerPoint about our second quarter", "expect": ["pptx"]}
+{"prompt": "convert notes.md into a Word document", "expect": ["docx"]}
+{"prompt": "hangi skill'ler context'i dolduruyor, context bütçesini denetle", "expect": ["context-budget"]}
+{"prompt": "record this architecture decision as an ADR", "expect": ["architecture-decision-records"]}
+{"prompt": "I am new to this codebase, write an onboarding guide", "expect": ["codebase-onboarding"]}
+{"prompt": "run a security scan of my agent config", "expect": ["security-scan"]}
+{"prompt": "derin bir araştırma yap: yerel vektör veritabanları", "expect": ["deep-research"]}
+{"prompt": "use tdd for the new parser", "expect": ["tdd-workflow"]}
+{"prompt": "kod tabanının bilgi grafiğini çıkar, graphify ile", "expect": ["graphify"]}
+{"prompt": "over-engineered bu kod, ponytail ile gözden geçir", "expect": ["ponytail-review", "ponytail"]}
+{"prompt": "how should typed errors and retries be handled here", "expect": ["error-handling"]}
+{"prompt": "which branching strategy and commit convention should we use, merge or rebase", "expect": ["git-workflow"]}

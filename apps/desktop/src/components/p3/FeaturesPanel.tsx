@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Check, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { api } from '../../api';
+import { SETTING_TR } from '../../settingText';
 import { useI18n, type TKey } from '../../i18n';
 import { useToast } from '../../toast';
 import type { SettingItem } from '../../types';
-import { cx, formatNumber, normalizeError } from '../../utils';
+import { cx, formatNumber, normalizeError, userError } from '../../utils';
 import { InlineError, Spinner, Switch } from '../ui';
 
-const CATEGORY_ORDER = ['context', 'code', 'skills', 'savings', 'capture', 'policy', 'tools', 'extensions', 'rolling', 'cache'];
+const CATEGORY_ORDER = ['context', 'code', 'skills', 'savings', 'capture', 'policy', 'tools', 'extensions', 'rolling', 'hooks', 'cache'];
 
 const CATEGORY_KEYS: Record<string, TKey> = {
   context: 'p3.cat.context',
@@ -19,10 +20,14 @@ const CATEGORY_KEYS: Record<string, TKey> = {
   tools: 'p3.cat.tools',
   extensions: 'p3.cat.extensions',
   rolling: 'p3.cat.rolling',
+  hooks: 'p3.cat.hooks',
   cache: 'p3.cat.cache',
 };
 
 const SETTING_TEXT: Record<string, { label: TKey; desc: TKey }> = {
+  'code.dependents_note': { label: 'p3.setting.code.dependents_note.label', desc: 'p3.setting.code.dependents_note.desc' },
+  'hooks.file_notes': { label: 'p3.setting.hooks.file_notes.label', desc: 'p3.setting.hooks.file_notes.desc' },
+  'hooks.related_tests': { label: 'p3.setting.hooks.related_tests.label', desc: 'p3.setting.hooks.related_tests.desc' },
   'rolling.enabled': { label: 'p3.setting.rolling.enabled.label', desc: 'p3.setting.rolling.enabled.desc' },
   'rolling.keep_tail_tokens': { label: 'p3.setting.rolling.keep_tail_tokens.label', desc: 'p3.setting.rolling.keep_tail_tokens.desc' },
   'rolling.max_summary_tokens': { label: 'p3.setting.rolling.max_summary_tokens.label', desc: 'p3.setting.rolling.max_summary_tokens.desc' },
@@ -67,6 +72,7 @@ export function FeaturesPanel() {
   const [error, setError] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, number | string>>({});
+  const [filter, setFilter] = useState('');
 
   const load = useCallback(async () => {
     setError(null);
@@ -95,7 +101,7 @@ export function FeaturesPanel() {
         });
         toast('success', t('p3.features.saved'));
       } catch (err) {
-        toast('error', normalizeError(err));
+        toast('error', userError(err, t));
       } finally {
         setBusyKey(null);
       }
@@ -116,7 +122,7 @@ export function FeaturesPanel() {
         });
         toast('success', t('p3.features.resetDone'));
       } catch (err) {
-        toast('error', normalizeError(err));
+        toast('error', userError(err, t));
       } finally {
         setBusyKey(null);
       }
@@ -124,9 +130,24 @@ export function FeaturesPanel() {
     [t, toast],
   );
 
+  const textOf = useCallback(
+    (item: SettingItem) => {
+      const textKeys = SETTING_TEXT[item.key];
+      const turkish = lang === 'tr' ? SETTING_TR[item.key] : undefined;
+      return {
+        label: textKeys ? t(textKeys.label) : (turkish?.label ?? item.label),
+        description: textKeys ? t(textKeys.desc) : (turkish?.desc ?? item.description),
+      };
+    },
+    [t, lang],
+  );
+
   const grouped = useMemo(() => {
     const map = new Map<string, SettingItem[]>();
+    const wanted = filter.trim().toLocaleLowerCase(lang);
     for (const item of items ?? []) {
+      const { label, description } = textOf(item);
+      if (!`${item.key} ${label} ${description}`.toLocaleLowerCase(lang).includes(wanted)) continue;
       const arr = map.get(item.category) ?? [];
       arr.push(item);
       map.set(item.category, arr);
@@ -137,7 +158,7 @@ export function FeaturesPanel() {
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
     });
     return cats.map((cat) => ({ cat, rows: map.get(cat) ?? [] }));
-  }, [items]);
+  }, [items, filter, textOf, lang]);
 
   const catLabel = (cat: string) => {
     const key = CATEGORY_KEYS[cat];
@@ -166,6 +187,20 @@ export function FeaturesPanel() {
         </div>
       )}
 
+      {items && (
+        <input
+          className="input"
+          type="search"
+          value={filter}
+          placeholder={t('p3.features.search')}
+          aria-label={t('p3.features.search')}
+          onChange={(e) => setFilter(e.target.value)}
+        />
+      )}
+      {items && grouped.length === 0 && (
+        <p className="section-subtitle">{t('p3.features.noMatch')}</p>
+      )}
+
       {items &&
         grouped.map(({ cat, rows }) => (
           <section key={cat} className="glass panel-card settings-card">
@@ -181,11 +216,11 @@ export function FeaturesPanel() {
                 const draft = drafts[item.key];
                 const numericDraft = typeof draft === 'number' ? draft : undefined;
                 const rangeValue = numericDraft ?? Number(item.value ?? item.defaultInt ?? 0);
-                const stringValue = draft !== undefined ? String(draft) : String(item.value ?? '');
-                const stringChanged = draft !== undefined && stringValue !== String(item.value ?? '');
-                const textKeys = SETTING_TEXT[item.key];
-                const label = textKeys ? t(textKeys.label) : item.label;
-                const description = textKeys ? t(textKeys.desc) : item.description;
+                const secret = item.kind === 'secret';
+                const saved = secret ? '' : String(item.value ?? '');
+                const stringValue = draft !== undefined ? String(draft) : saved;
+                const stringChanged = stringValue !== saved;
+                const { label, description } = textOf(item);
                 return (
                   <div key={item.key} className={cx('p3-setting-row', depOff && 'is-disabled')}>
                     <div className="p3-setting-info">
@@ -236,16 +271,17 @@ export function FeaturesPanel() {
                           )}
                         </div>
                       )}
-                      {item.kind === 'string' && (
+                      {(item.kind === 'string' || secret) && (
                         <div className="p3-int-control">
                           <input
                             className="input"
-                            type="text"
+                            type={secret ? 'password' : 'text'}
+                            autoComplete="off"
                             style={{ width: '220px' }}
                             value={stringValue}
                             disabled={disabled}
                             aria-label={label}
-                            placeholder={String(item.default ?? '')}
+                            placeholder={secret ? t(item.value ? 'p3.features.keyKept' : 'p3.features.keyMissing') : String(item.default ?? '')}
                             onChange={(e) =>
                               setDrafts((prev) => ({ ...prev, [item.key]: e.target.value }))
                             }

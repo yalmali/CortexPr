@@ -145,6 +145,7 @@ fn task_start_reports_briefing_pack_and_preview() {
                 task: "fix tokenizer in src/lib.rs".into(),
                 budget_tokens: 600,
                 focus_files: vec!["src/lib.rs".into()],
+                done_when: vec![],
                 preview: true,
             },
         )
@@ -196,6 +197,7 @@ fn task_start_reports_briefing_pack_and_preview() {
                 task: "fix tokenizer in src/lib.rs".into(),
                 budget_tokens: 600,
                 focus_files: vec!["src/lib.rs".into()],
+                done_when: vec![],
                 preview: false,
             },
         )
@@ -217,6 +219,7 @@ fn task_start_reports_briefing_pack_and_preview() {
                 task: "fix tokenizer".into(),
                 budget_tokens: 1,
                 focus_files: vec![],
+                done_when: vec![],
                 preview: true,
             },
         )
@@ -241,6 +244,7 @@ fn task_start_captures_pack_failure_but_keeps_other_sections() {
                 task: "working task".into(),
                 budget_tokens: 600,
                 focus_files: focus,
+                done_when: vec![],
                 preview: true,
             },
         )
@@ -542,7 +546,7 @@ fn task_finish_partial_failures_continue_and_redact() {
     assert!(stored.content.contains("KEEP_ME"));
     assert!(stored.content.contains("[REDACTED"));
 
-    // Verification validation failure (missing name) does not abort the rest.
+    // A result without a name is recorded under a plain one, not refused.
     let report2 = f
         .store
         .task_finish(
@@ -554,15 +558,11 @@ fn task_finish_partial_failures_continue_and_redact() {
             },
         )
         .unwrap();
-    assert!(report2.verification_id.is_none());
-    assert!(
-        report2
-            .sections_failed
-            .contains(&"verification".to_string())
-    );
+    assert!(report2.verification_id.is_some());
+    assert!(report2.sections_failed.is_empty(), "{}", report2.text);
     assert_eq!(report2.remembered, 1);
     assert!(report2.hygiene_summary.is_some());
-    assert!(report2.text.contains("name is required"));
+    assert!(report2.text.contains("task check"), "{}", report2.text);
 }
 
 #[test]
@@ -604,6 +604,7 @@ fn task_operations_are_project_scoped_and_reject_unknown_projects() {
                 task: "isolated task".into(),
                 budget_tokens: 600,
                 focus_files: vec![],
+                done_when: vec![],
                 preview: true,
             },
         )
@@ -654,6 +655,7 @@ fn task_operations_are_project_scoped_and_reject_unknown_projects() {
                 task: "ALPHA_ONLY_MARKER".into(),
                 budget_tokens: 600,
                 focus_files: vec![],
+                done_when: vec![],
                 preview: true,
             },
         )
@@ -681,6 +683,7 @@ fn task_operations_are_project_scoped_and_reject_unknown_projects() {
                 task: "BETA_ONLY_MARKER".into(),
                 budget_tokens: 600,
                 focus_files: vec![],
+                done_when: vec![],
                 preview: true,
             },
         )
@@ -705,7 +708,7 @@ fn task_operations_are_project_scoped_and_reject_unknown_projects() {
         .unwrap_err();
     assert!(matches!(err, CortexError::NotFound(_)));
 
-    let err = store
+    let state = store
         .task_start(
             &pa.id,
             &TaskStartOptions {
@@ -713,8 +716,9 @@ fn task_operations_are_project_scoped_and_reject_unknown_projects() {
                 ..Default::default()
             },
         )
-        .unwrap_err();
-    assert!(matches!(err, CortexError::InvalidInput(_)));
+        .unwrap();
+    // No task text: the state of the project, and no context pack.
+    assert!(state.text.contains("no task text was given") && state.pack_items == 0);
 
     let nothing = store
         .task_finish(
@@ -729,4 +733,206 @@ fn task_operations_are_project_scoped_and_reject_unknown_projects() {
     assert!(nothing.sections_failed.is_empty());
     assert_eq!(nothing.remembered, 0);
     assert!(nothing.hygiene_summary.is_none());
+}
+
+#[test]
+fn task_done_when_lines_are_stored_and_matching_check_passing_checks() {
+    let f = fixture();
+    let start = f
+        .store
+        .task_start(
+            &f.project_id,
+            &TaskStartOptions {
+                task: "add markdown export".into(),
+                budget_tokens: 600,
+                focus_files: vec![],
+                done_when: vec!["cargo test passes".into(), "docs updated".into()],
+                preview: false,
+            },
+        )
+        .unwrap();
+    assert!(
+        start.sections_failed.is_empty(),
+        "{:?}",
+        start.sections_failed
+    );
+    assert!(start.text.contains("done when: 2 line(s)"));
+    let tasks: Vec<_> = f
+        .store
+        .all_nodes(&f.project_id)
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.kind == cortex_core::model::NodeKind::Task)
+        .collect();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].meta["doneWhen"]["items"][0], "cargo test passes");
+    assert!(tasks[0].meta["doneWhen"]["startedAt"].as_i64().is_some());
+
+    let report = f
+        .store
+        .task_finish(
+            &f.project_id,
+            &TaskFinishOptions {
+                name: Some("cargo test".into()),
+                result: Some("pass".into()),
+                skip_hygiene: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.acceptance.len(), 2);
+    assert!(report.acceptance[0].matching_check.is_some());
+    assert!(report.acceptance[1].matching_check.is_none());
+    assert!(
+        report.text.contains("cargo test passes: passing check"),
+        "{}",
+        report.text
+    );
+    assert!(
+        report
+            .text
+            .contains("no passing check covers: docs updated"),
+        "{}",
+        report.text
+    );
+    let proof = report.acceptance[0].matching_check.as_deref().unwrap();
+    assert!(report.text.contains(proof));
+
+    // A new task starts after that pass: the old check must not prove it.
+    f.store
+        .task_start(
+            &f.project_id,
+            &TaskStartOptions {
+                task: "manual follow-up".into(),
+                budget_tokens: 400,
+                focus_files: vec![],
+                done_when: vec!["manual review finished".into()],
+                preview: false,
+            },
+        )
+        .unwrap();
+    let unproven = f
+        .store
+        .task_finish(
+            &f.project_id,
+            &TaskFinishOptions {
+                skip_hygiene: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(unproven.verification_id, None);
+    assert!(unproven.acceptance[0].matching_check.is_none());
+    assert!(
+        unproven
+            .text
+            .contains("no passing check covers: manual review finished"),
+        "{}",
+        unproven.text
+    );
+
+    // A passing verification recorded between start and finish proves it too.
+    f.store
+        .task_start(
+            &f.project_id,
+            &TaskStartOptions {
+                task: "observed pass".into(),
+                budget_tokens: 400,
+                focus_files: vec![],
+                done_when: vec!["cargo tests pass".into()],
+                preview: false,
+            },
+        )
+        .unwrap();
+    f.store
+        .record_verification(
+            &f.project_id,
+            None,
+            "cargo test",
+            Some("cargo test"),
+            "pass",
+            Some("3 passed; 0 failed"),
+            None,
+        )
+        .unwrap();
+    let proven = f
+        .store
+        .task_finish(
+            &f.project_id,
+            &TaskFinishOptions {
+                skip_hygiene: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(proven.acceptance[0].matching_check.is_some());
+    assert!(
+        proven.text.contains("cargo tests pass: passing check"),
+        "{}",
+        proven.text
+    );
+    // Only a finish with a passing result closes the task.
+    let open = |f: &Fixture| {
+        f.store
+            .all_nodes(&f.project_id)
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.title == "observed pass" && n.status == "in_progress")
+            .count()
+    };
+    assert_eq!(open(&f), 1, "no result given, so the task stays open");
+    f.store
+        .task_finish(
+            &f.project_id,
+            &TaskFinishOptions {
+                name: Some("cargo test".into()),
+                result: Some("pass".into()),
+                skip_hygiene: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(open(&f), 0, "a pass with every line matched closes it");
+}
+
+#[test]
+fn a_preview_start_stores_no_done_when_task() {
+    let f = fixture();
+    f.store
+        .task_start(
+            &f.project_id,
+            &TaskStartOptions {
+                task: "look only".into(),
+                budget_tokens: 400,
+                focus_files: vec![],
+                done_when: vec!["cargo test passes".into()],
+                preview: true,
+            },
+        )
+        .unwrap();
+    assert!(f.store.all_nodes(&f.project_id).unwrap().is_empty());
+}
+
+#[test]
+fn task_done_when_validation_limits_count_length_and_emptiness() {
+    let f = fixture();
+    let start = |done_when: Vec<String>| {
+        f.store.task_start(
+            &f.project_id,
+            &TaskStartOptions {
+                task: "validate acceptance".into(),
+                budget_tokens: 400,
+                focus_files: vec![],
+                done_when,
+                preview: true,
+            },
+        )
+    };
+    let err = start(vec!["a".into(); 9]).unwrap_err();
+    assert!(matches!(err, CortexError::Validation(_)), "{err}");
+    let err = start(vec!["  ".into()]).unwrap_err();
+    assert!(matches!(err, CortexError::Validation(_)), "{err}");
+    let err = start(vec!["x".repeat(301)]).unwrap_err();
+    assert!(matches!(err, CortexError::Validation(_)), "{err}");
+    assert!(start(vec!["tests pass".into(), "build clean".into()]).is_ok());
 }

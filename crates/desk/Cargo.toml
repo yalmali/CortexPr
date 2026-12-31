@@ -1,0 +1,27 @@
+[package]
+name = "cortex-desk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Remote desktop for a Cortex server, in the browser. Optional."
+
+[lib]
+name = "cortex_desk"
+
+[[bin]]
+name = "cortex-desk"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+cortex-link = { workspace = true, features = ["terminal"] }
+getrandom.workspace = true
+rustix = { version = "1.1", features = ["process"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

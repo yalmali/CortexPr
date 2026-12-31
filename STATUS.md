@@ -1,15 +1,35 @@
 # Cortex — Çalışma Durumu / Done-Doing-Next
 
-**Son güncelleme:** 24 Aralık 2026 (R19 denetimi, güncel iş listesi)
+**Son güncelleme:** 31 Aralık 2026 (bilgisayar ve sunucu sürümü planının 12 aşaması, son denetim ve belgeler tamam; gerçek sunucuda kurulum bekliyor)
 **Depo:** `cortex/` · **Plan ve ölçümler:** `docs/`
 
 Bu dosya her çalışma turunun sonunda güncellenir. Burada "bitti" yazan bir şeyin kanıtı test/komut/rapor satırıyla aynı dosyada veya bağlantılı dosyada bulunur.
 
-**Faz 6 planı:** `docs/PHASE6-PLAN.md` **v4** — v3'ün bağımsız karşıt denetimi (R34) ve R35 takip kontrolleri sonrası kanıta dayalı yol haritası. **P0 ve P1 tamamlandı (19–20 Ara 2026); P2'den yalnız doğrulanmış tetikleyicilerle açılan `usage.v2` ve retrieval precision düzeltmesi tamamlandı; diğer P2 kapıları kapalı.** Dayanaklar: Phase 6 ölçümleri, denetimler ve R30–R33/R34–R35 sentezleri. Güncel yol haritası: `docs/ROADMAP.md` başı; Faz 6 planı orada “Phase 6 Plan v4” bölümünde.
+**Faz 6 planı:** `docs/PHASE6-PLAN.md` (git geçmişinde, `c92d592`) **v4** — v3'ün bağımsız karşıt denetimi (R34) ve R35 takip kontrolleri sonrası kanıta dayalı yol haritası. **P0 ve P1 tamamlandı (19–20 Ara 2026); P2'den yalnız doğrulanmış tetikleyicilerle açılan `usage.v2` ve retrieval precision düzeltmesi tamamlandı; diğer P2 kapıları kapalı.** Dayanaklar: Phase 6 ölçümleri, denetimler ve R30–R33/R34–R35 sentezleri. Güncel yol haritası: `docs/ROADMAP.md` başı; Faz 6 planı orada “Phase 6 Plan v4” bölümünde.
 
-## Şu anki durum ve sıradaki işler (24 Ara 2026)
+## Şu anki durum ve sıradaki işler (28 Ara 2026)
 
-R17, R18 ve R19 kodda hazır, henüz commit edilmedi. Bu bölüm güncel listedir; aşağıdaki eski bölümler o turların kaydıdır. Aynı listenin ayrıntısı: `docs/ROADMAP.md`.
+**31 Aralık — bilgisayar sürümünün açık maddeleri:** hafıza pencereden düzenleniyor ve birleştiriliyor, Go ve belge araması var, kullanım sayfası aylık sınıra yaklaşınca uyarıyor, önceki ajan oturumları adım adım okunuyor, izin verilen denetimleri Cortex kendisi çalıştırıyor, çözülmüş bir hata geri gelince nerede çözüldüğü söyleniyor, seçilen anılar bütün projelerde görünüyor, beyin haritasında zaman çubuğu var, paketlerde lisans ve kütüphane listesi bulunuyor. Uzak masaüstü ayrı bir paket (`cortex-desk`). Yapılmayanlar ve nedenleri `docs/ROADMAP.md` içinde "Later" başlığında. Denenmeyenler: gerçek Cursor ve Codex, Windows ve macOS, gerçek posta kutusu ve ücretli modelle sunucu ajanı.
+
+**30 Aralık — bağlantılar:** sunucuda posta kutuları, MCP araçları, beceriler ve sağlık verisi (FHIR, Apple Sağlık, PDF) var; sayfada, pencerede ve terminalde. Eksikler: Outlook/Hotmail ve oturum açma sayfası isteyen MCP adresleri bağlanamıyor, posta ekleri indirilmiyor, PDF raporundan tek tek değer çıkarılmıyor; e-Nabız'ın vatandaşa açık resmî bağlantısı yok.
+
+**30 Aralık — yeni pencere:** arayüz `rust-glass` ile yeniden yazıldı (`crates/app`, `cortex-app`): bu bilgisayar ve sunucu tek programda, içinde tarayıcı yok, beyin haritası dahil. Önceki Tauri arayüzü, yenisi kendini gösterene kadar duruyor; sunucunun tarayıcı sayfası ekran kartı olmayan makineler için kalıyor. Denenmeyenler: ekran okuyucu, Çince gibi diller için yazma yöntemi, ekran kartı olmayan bilgisayar. Paketleri `scripts/package.sh` yapıyor.
+
+**30 Aralık — R22:** Cortex'e model gömülmedi; isteyen kendi bilgisayarındaki modeli (Ollama, LM Studio, llama.cpp) `cortex model connect` ile ya da Ayarlar'dan bağlayabiliyor. EmbeddingGemma ile ölçüldü: başka sözcüklerle sorulan 30 soruda doğru anı ilk 5'te 4 yerine 15 kez çıkıyor. Sunucunun ilk parçası yazıldı (`crates/server`, Linux): simgeye tıklayınca başlıyor ve sayfası açılıyor, kapatılmadıkça bilgisayarla birlikte arka planda başlıyor (sayfanın da açılması ayrı bir düğme, varsayılan kapalı), masaüstü olmayan makinede bağlantı veriyor, giriş yapılmış tarayıcıları ve yedekleri yönetiyor. Aynı bilgisayardaki modelle sohbet ediyor, istenirse seçilen projenin anılarını da kullanıyor; araçlar ve sağlayıcı anahtarları henüz yok. `scripts/package.sh` iki paket hazırlıyor: `cortex-server` (yalnızca terminal) ve `cortex-server-desktop` (sayfa ve simgeyle). Commit yapılmadı.
+
+**29–30 Aralık — R21:** `roll` varsayılan olarak kapandı; ajanın yaptığı fazladan çağrılar azaltıldı; ajanın yalnızca bildirdiği test sonucu artık öyle yazılıyor; kontrol noktası temizliğindeki kopya silme hatası düzeltildi; arayüzün dili, yazı boyu ve dar pencere sorunları giderildi. Aynı modelle Cortex'li ve Cortex'siz karşılaştırmada fazladan maliyet %19'dan %6'ya indi; bu, tasarruf kanıtı değildir. Yol haritasının bilgisayar sürümünde 3–9. maddeler bitti; 1. madde neredeyse bitti (yeni 50 ilgisiz sorunun 1'inde bağlam paketine anı giriyor, 50 gerçek sorunun hepsinde doğru anı yerinde); 2. madde hedefe ulaşmadı (yabancı projelerde doğru dosya ilk sekizde 36 sorunun 24'ünde); 10. madde (Tauri 2.13.1) bitti (geri alınabilen inceleme kararı, "sonra" düğmesi, klavye yardımı, düğmelerle gezilen harita, olay listesi, tek komutla ölçüm, bozuk girdi testleri). Son denetimde iki ayrı modelin bulguları düzeltildi. Son tur: Rust 724 geçti, 0 kaldı, 1 atlandı; Playwright 88/88; eklenti testleri 19/19; clippy (masaüstü dahil) ve güvenlik betiği (`--static-only`) temiz.
+
+**29 Aralık — bütün projenin denetimi (R20):** kodun, arayüzün, betiklerin ve belgelerin tamamı 13 parçada iki ayrı modele okutuldu, bulgular kodla karşılaştırılıp düzeltildi. Rust testleri 523'ten 610'a çıktı (0 kalan, 1 atlanan); yeni testlerin eski kodda kaldığı ayrı bir kopyada gösterildi. Hız ölçümleri `docs/MEASUREMENTS.md` içinde "R20" başlığında, değişikliklerin listesi `CHANGELOG.md` içinde. Şema (v16), 14 MCP aracı ve 67 Tauri komutu değişmedi. Commit ve push yapılmadı.
+
+R17–R19, 24 Ara 2026'da `c92d592` ile commit edildi ve herkese açık depoya push edildi; yeni binary'ler `~/.local/bin`e kuruldu ve kod grafiği 166 dosya / 3.040 sembol / 23.139 kenarla yenilendi. 28 Aralık'ta çok ajanlı geri bildirim (8 bulgu, 10 özellik isteği), kullanıcının sunucu/beyin/seçici-bağlam/çok-geliştirici istekleri, **12 izlik derin ekosistem araştırması** (6.867 satır, ≈2.132 global tekil adres) ve **bağımsız karşıt denetim** sonrası yol haritası revize edildi: `docs/ROADMAP.md`, `docs/ECOSYSTEM-SURVEY.md`, `docs/SERVER-EDITION.md`, `docs/BRAIN-MAP-V2.md`.
+
+**28 Aralık uygulama turu — yalnızca ikinci beyin (Brain Map v2 P0 + P1 occluder):** üç farklı modelle çalışan ajanlar (araştırma `DeepSeek V4.1 Flash` + derin doğrulama `Qwen3.7 Plus`, kod `GLM-5.3`, karşıt doğrulama `Kimi K3.1 Pro low`; hepsi ≥$60 kullanım hakkı) ile `apps/desktop` içinde gerçekleştirildi. Sunucu veya uygulama tarafına girilmedi; **tek-corpus kuralı** karara bağlandı (ikinci beyin önce kurulur; uygulama aşamasında ayrı corpus değil, aynı dosyaların üstüne ekleme yapılır). Gerçek GLB doğrulandı (`3d.nih.gov/api/files/2104502`, SHA-256 `2b9ad5b5…`, 11.977.312 B; NIH sayfasının "3.706 poligon" metaverisi gerçek dosyayla çelişiyor: 283 mesh / 656.268 üçgen / 324.855 köşe → occluder dürüstçe "türetilmiş destek sarmalı" etiketli). Ölçülen gerçek FPS: SwiftShader yazılım GL'de `c92d592` tabanı Both 6.7 / Code 6.8 → v2 Both 24.0 / Code 31.1 fps (ham log `apps/desktop/tests/brain-perf-baseline.log`); donanım GPU'da (AMD Radeon radeonsi renoir ACO) Both 59.8 → optimizasyon sonrası **60.0 fps**, Code 59.3, occluder 59.9 fps; WebKitGTK 2.54.6'da **59.3 fps**. Görsel piksel denetimi sonrası composer clear-color yıkanması ve occluder kapsamı düzeltildi, yan 3/4 kamera ile beyin silüeti netleşti. ≥45/30 fps donanım kapısı ve WebKitGTK occluder kapısı kapandı; macOS WKWebView ölçümü (Linux ortamı) açık kaldı.
+
+**Tüm kod tabanı optimizasyon turu** (araştırma `DeepSeek V4.1 Flash`, Rust `Qwen3.7 Plus`, frontend `Muse Ember 1.1`; hepsi ≥$60 kota): Rust çekirdekte ASCII hızlı yolları, `stats()` tek sorgu, `remember()` embedding stream + top-6 heap → 10k düğümde search **65.44 → 33.55 ms (−%48,7)**, pack **102.00 → 53.33 ms (−%47,7)**, code index **12.17 → 7.16 ms (−%41)**; frontend'de lazy view split + graph/overview LRU önbelleği + DOM churn azaltımı → başlangıç chunk'ı **148.67 → 121.97 kB gzip (−%18)**, donanım GPU 60.0 fps. Kapılar: Rust workspace **536 passed / 0 failed / 1 ignored**, Playwright 34/34 (21 eski test değişmedi), `desktop_gate` 3/3, `docs_truth` 10/10, komut eşleşmesi 67/67, build/smoke/diff-check temiz. Commit/push yapılmadı.
+
+**29 Aralık — zihin haritası yeniden tasarımı (kullanıcı şikâyeti üzerine, iki derin araştırma turu):** sayısal teşhis: bellek düğümlerinin %26,4'ü ve Both modüllerinin %85'i `BRAIN_ENVELOPE` dışında, üç katman üç ayrı koordinat sistemi, her katman geçişinde `resetView()`, auto-rotate açık. Sektör zihin haritaları (Obsidian, Logseq, TheBrain, NiiVue, BrainNet Viewer, Workbench, Slicer, Potree, WCAG/NN/g) ve geometri teşhisi sonrası **tek HRA dünya + tek kamera** uygulandı (`src/brain/world.ts`, `laneFit`/`refitLane`, APG klavye gezintisi, Locate, "Why is this here?", kamera presetleri, auto-rotate kapalı). Kapsama %100, kamera matrisi katmanlar arası byte-byte eşit (Inspectorsız üç katman, Inspector açıkken Both→Memory), etiket–panel çakışması 0, donanım GPU **56.6–60.0 fps**, Playwright **50/50 (iki kez üst üste)**, Rust **536/0/1**, kapılar temiz. Gerçek yoğun veri (247 düğüm) denetiminde HRA kıvrımlarından (sulkus ağzı) 14–25 noktanın ~70 px dışarı kaçtığı bulundu; voxel flood-fill `atlasBodyFor` oraklığı ile kapatıldı (`brain-v3.1`), referans anatomi nokta bulutu tüm yoğunluklarda soluk olarak açık tutuldu → 0 dışarı taşan nokta. `crates/gui/Cargo.toml` içine `custom-protocol` feature'ı eklendi: Tauri 2'de `--release` tek başına `cfg(dev)` bırakıp `devUrl`'e (localhost:1420) düştüğü için gömülü frontend gerekiyordu; artık GUI Vite'siz tek başına açılıyor. FlashCUA güvenli CPU kontrolü (`check` 6/6 profil, `test` 160 OK) ve SkillOpt deterministik deneyi (0.333→1.0, zararlı düzenleme bloke) çalıştırıldı; ücretli GPU / canlı model çağrısı yapılmadı, SkillOpt `dry-run` OpenCode v2 şeması nedeniyle 0 oturum topladı. Açık: macOS WKWebView ölçümü. Commit/push yapılmadı.
+
+Bu bölüm güncel listedir; aşağıdaki eski bölümler o turların kaydıdır. Aynı listenin ayrıntısı: `docs/ROADMAP.md`.
 
 ### Son üç turda ne yapıldı ve neden
 
@@ -21,28 +41,17 @@ R17, R18 ve R19 kodda hazır, henüz commit edilmedi. Bu bölüm güncel listedi
 
 ### Yayına almadan önce
 
-1. `.github/workflows/ci.yml` değişikliği uygulanmalı: `git apply target/ci-yml.patch`.
-2. Commit ve push yapılmalı, sonra Windows CI sonucuna bakılmalı.
-3. Yeniden derlemeden sonra `cortex hook install --yes`, Claude Code için `cortex integrate claude-code --apply` çalıştırılmalı.
+1. Değişiklikler gözden geçirilmeli, sonra commit ve push yapılmalı; ardından Windows CI sonucuna bakılmalı.
+2. Yeniden derlemeden sonra `cortex hook install --yes`, Claude Code için `cortex integrate claude-code --apply` çalıştırılmalı.
+3. Güncelleme yayımlamak için ürün adı, adres ve imza anahtarı seçilmeli (`scripts/release.sh setup`).
 
 ### Karar bekleyenler
 
-- **`roll` varsayılan olarak kapansın mı?** Ajan metni araca yeniden yazmak zorunda. Kendi sıkıştırması olan ajanlarda bu, token tüketimini artırıyor. Öneri: kapatmak.
-- **Önbellek ölçümü yapılsın mı?** Cortex'in ajana eklediği metnin çağrıdan çağrıya bayt bayt aynı kalması ölçülür. Metin değişirse sağlayıcının istem önbelleği boşa gider.
-- **Gerçek modelle A/B ölçümü yapılsın mı?** Faturaya ve iş başarısına etkiyi yalnız bu gösterir. Ücretlidir.
+- **Karşılaştırma yeni görevlerle tekrarlansın mı?** 29 Aralık'taki iki test aynı 12 görevle yapıldı (`docs/MEASUREMENTS.md`, R21). Karar için ayarda kullanılmamış yeni görevler gerekir. Ücretlidir.
 
-### Sıradaki işler (önem sırasıyla)
+### Sıradaki işler
 
-1. Cursor ve Codex bağlantısını tek projeye sabit olmaktan çıkarmak. Önce bu programların sunucuyu hangi klasörde başlattığı doğrulanmalı.
-2. Kod aramasını geliştirmek: ayrılmış 30 sorunun 8'inde doğru dosya ilk sekizde yok.
-3. Skill yönlendirmeyi geliştirmek: ayrılmış 18 istemin 4'ünde doğru skill listede yok.
-4. `cortex undo` kapsamını genişletmek: `dd of=`, `python -c` ile silme, `npm run clean`, `make clean`, `ln -sf`, `patch`, `git apply`.
-5. OpenCode için komut geri alma. Eklenti bilerek kabuk başlatmıyor.
-6. `cargo clippy | tail` gibi kısaltılan çıktıdaki hatayı kaydetmek. Bugün hiçbir şey yazılmıyor.
-7. Konu dışı soruda hafıza göstermemek: 8 sorudan 2'sinde ilgisiz not geliyor.
-8. Eski checkpoint'leri ve bloblarını silen komut.
-9. Küçük israflar: `code plan` 64 karakterlik özeti tam yazıyor; `hygiene` belgelerdeki örnek anahtarları işaretliyor.
-10. Bakımı bırakılmış Rust paketleri ile `glib` ve `tao` uyarılarını Tauri güncellemesiyle birlikte ele almak.
+Güncel liste `docs/ROADMAP.md` başındadır.
 
 ### Henüz denenmeyenler
 
@@ -55,7 +64,7 @@ R17, R18 ve R19 kodda hazır, henüz commit edilmedi. Bu bölüm güncel listedi
 | İş | Durum | Kanıt |
 |---|---|---|
 | Araç yanıtları ajana ulaşıyor | **Bitti** | Claude Code `search` ve `context_pack` yanıtlarında yalnız başlıkları gösteriyordu; şimdi içerik geliyor. Gerçek Claude Code 2.1.358 ve sahte modelle görüldü. Testler: `r13_workspace_mcp`, `mcp` birim testleri. |
-| Claude Code doğru projede çalışıyor | **Bitti** | Kullanıcı genelindeki ayar tek projeye bağlıydı; diğer projelerde de o projenin hafızası ve kodu geliyordu. Eski ayar için `cortex integrate claude-code --apply` yeniden çalıştırılmalı. Cursor ve Codex hâlâ tek projeye bağlı, komut bunu söylüyor. Testler: `integrations_apply`, `onboarding`. |
+| Claude Code doğru projede çalışıyor | **Bitti** | Kullanıcı genelindeki ayar tek projeye bağlıydı; diğer projelerde de o projenin hafızası ve kodu geliyordu. Eski ayar için `cortex integrate claude-code --apply` yeniden çalıştırılmalı. R21'de Codex oturumun klasörünü izliyor, Cursor'a her projede ayrı dosya yazılıyor. Testler: `integrations_apply`, `onboarding`. |
 | Tasarruf defteri | **Bitti** | Kod araması ve okuması artık "olası"; "ölçülmüş" sayılmıyor. Test: `ledger`. |
 | Kod araması | **Bitti** | Ayrılmış 30 soruda ilk 8'de bulunan 12'den 22'ye çıktı. Test: `question_kinds`. |
 | Düzenleme notu, iş sonu ve oturum özeti | **Bitti** | Gereksiz tekrarlar kalktı. Testler: `edit_notes`, `harness_hooks`, `session_brief`. |

@@ -106,6 +106,7 @@ fn normal_pack_has_no_imperative_footer() {
 #[test]
 fn active_roll_decisions_appear_and_superseded_never_do() {
     let f = fixture();
+    f.store.set_setting_str("rolling.enabled", "true").unwrap();
     f.store
         .roll_append(
             &f.pid,

@@ -1,0 +1,30 @@
+{"lang": "en", "query": "I got kicked out of my account while making coffee, why?", "expect": "m08"}
+{"lang": "en", "query": "How are credentials scrambled before we keep them?", "expect": "m10"}
+{"lang": "tr", "query": "Birisi art arda yanlış şifre yazarsa ne olur?", "expect": "m12"}
+{"lang": "en", "query": "Can I get back the data as it was three weeks ago?", "expect": "m04"}
+{"lang": "en", "query": "In which money do we charge people?", "expect": "m19"}
+{"lang": "en", "query": "How much tax do we add to a visit?", "expect": "m22"}
+{"lang": "tr", "query": "Parasını geri isteyen birine kaç gün tanıyoruz?", "expect": "m23"}
+{"lang": "tr", "query": "Aynı ödeme bildirimi iki kez gelirse çift kayıt oluşur mu?", "expect": "m25"}
+{"lang": "en", "query": "What do we do when charging someone does not go through?", "expect": "m26"}
+{"lang": "tr", "query": "Bir muayene için ne kadar süre ayrılıyor?", "expect": "m28"}
+{"lang": "en", "query": "Can somebody come in on a Sunday?", "expect": "m30"}
+{"lang": "en", "query": "What does it cost to call off a visit at the last minute?", "expect": "m31"}
+{"lang": "tr", "query": "Hastaya geleceği gün nasıl haber veriyoruz?", "expect": "m33"}
+{"lang": "tr", "query": "Yaz saatine geçince saatler neden kaymıştı?", "expect": "m35"}
+{"lang": "en", "query": "Which company delivers our text messages now?", "expect": "m39"}
+{"lang": "tr", "query": "Artık posta almak istemeyen biri ne yapabilir?", "expect": "m41"}
+{"lang": "en", "query": "When does the manager hear how the day looks?", "expect": "m43"}
+{"lang": "tr", "query": "React tarafında veriyi hangi araçlarla tutuyoruz?", "expect": "m46"}
+{"lang": "tr", "query": "Takvim günlerini ekrana yazdırmak için ne kullanıyoruz?", "expect": "m48"}
+{"lang": "en", "query": "Which tongue does a newcomer see first?", "expect": "m49"}
+{"lang": "tr", "query": "Bileşenin içinden sunucuya doğrudan istek atabilir miyim?", "expect": "m51"}
+{"lang": "tr", "query": "Servisin ayakta olduğunu nasıl kontrol ederim?", "expect": "m52"}
+{"lang": "en", "query": "What does a failed call look like to the client?", "expect": "m55"}
+{"lang": "tr", "query": "Uzun tablolar parça parça nasıl getiriliyor?", "expect": "m56"}
+{"lang": "en", "query": "What happens to running calls when we deploy a new version?", "expect": "m57"}
+{"lang": "en", "query": "How do I turn on the new payment screens for one customer?", "expect": "m58"}
+{"lang": "en", "query": "How can support trace one particular call in the logs?", "expect": "m62"}
+{"lang": "en", "query": "Why does signing in fail when our page is embedded in another site?", "expect": "m17"}
+{"lang": "tr", "query": "Giriş anahtarını adres çubuğundan almak neden kötü fikirdi?", "expect": "m16"}
+{"lang": "en", "query": "Someone dropped out, how fast must the next person say yes?", "expect": "m36"}

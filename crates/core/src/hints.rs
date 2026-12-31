@@ -33,24 +33,35 @@ fn state_path(store: &Store, input: &Value) -> Option<PathBuf> {
     Some(base.with_extension(format!("{agent}.hints")))
 }
 
+fn given(path: &Path) -> Given {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Whether `key` could still be given, asked before costly work for a note.
+pub(crate) fn open(store: &Store, input: &Value, key: &str) -> bool {
+    state_path(store, input).is_some_and(|path| {
+        let given = given(&path);
+        given.keys.len() < MAX_HINTS && !given.keys.iter().any(|k| k == key)
+    })
+}
+
 /// Reserve one note. False when this agent already got `key` or enough notes;
 /// also without a session, because then nothing can be remembered.
 pub(crate) fn take(store: &Store, input: &Value, key: &str) -> bool {
     let Some(path) = state_path(store, input) else {
         return false;
     };
-    let mut given: Given = fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    let mut given = given(&path);
     if given.keys.len() >= MAX_HINTS || given.keys.iter().any(|k| k == key) {
         return false;
     }
     given.keys.push(key.to_string());
-    if let Ok(body) = serde_json::to_string(&given) {
-        crate::hooks::write_session_state(&path, &body);
-    }
-    true
+    serde_json::to_string(&given)
+        .ok()
+        .is_some_and(|body| crate::hooks::write_session_state(&path, &body))
 }
 
 /// How long an agent that used the code index needs no pointer to it.
@@ -88,5 +99,20 @@ pub(crate) fn reset(session_state: &Path) {
         if name.starts_with(&prefix) && (name.ends_with(".hints") || name.ends_with(".code")) {
             let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hint_that_cannot_be_saved_is_not_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&crate::config::CorePaths::new(dir.path().join("data"))).unwrap();
+        fs::write(store.paths().root.join("hooks"), "not a directory").unwrap();
+        let input = serde_json::json!({"session_id": "s"});
+        assert!(!take(&store, &input, "one"));
+        assert!(!take(&store, &input, "two"));
     }
 }

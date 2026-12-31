@@ -70,7 +70,7 @@ import {
   REGIONS,
   defaultConfidence,
 } from './theme';
-import { formatRelative, shortId, truncate } from './utils';
+import { shortId, truncate } from './utils';
 
 // ---------------------------------------------------------------------------
 // Small deterministic helpers
@@ -372,7 +372,7 @@ const DEMO_SEEDS: NodeSeed[] = [
     evidence: ['s_wal'], importance: 0.94, accessCount: 11, updatedH: 3.1,
   },
   {
-    key: 'd_tools', kind: 'decision', title: 'Expose seven compact MCP tools instead of dozens',
+    key: 'd_tools', kind: 'decision', title: 'Expose a few compact MCP tools instead of dozens',
     content: 'Accepted: context_pack, remember, search, link, checkpoint, verify and hygiene cover the whole workflow. Terse descriptions keep the Code Mode catalog small; the protocol details live in one lazily-loaded skill.',
     status: 'accepted', confidence: 0.88, tags: ['mcp', 'tokens', 'design'],
     evidence: ['f_mcp_stdio'], importance: 0.86, accessCount: 8, updatedH: 22,
@@ -448,7 +448,7 @@ const DEMO_SEEDS: NodeSeed[] = [
     meta: { language: 'rust' }, importance: 0.68, accessCount: 2, updatedH: 48,
   },
   {
-    key: 'file_mcp', kind: 'file', title: 'mcp.rs — seven-tool MCP stdio server',
+    key: 'file_mcp', kind: 'file', title: 'mcp.rs — MCP stdio server',
     content: 'Implements newline-delimited JSON-RPC 2.0 for initialize, ping, tools/list, tools/call, resources and prompts; advertises terse tool schemas and never writes logs to stdout.',
     status: 'current', confidence: 0.86, filePath: 'crates/core/src/mcp.rs', tags: ['code', 'mcp', 'protocol'],
     meta: { language: 'rust' }, importance: 0.76, accessCount: 5, updatedH: 20,
@@ -605,6 +605,58 @@ const SECOND_LINKS: Array<[string, string, string, string | null, number]> = [
 ];
 
 // ---------------------------------------------------------------------------
+// Real-data-scale dense fixture
+// ---------------------------------------------------------------------------
+
+// A production-shaped database: 247 memory nodes / 955 edges — the counts of
+// the real GUI database this build was verified against. It exists so the
+// Brain Map's dense-graph rendering (the ALWAYS-ON dimmer anatomical
+// scaffold for graphs with many items) is exercisable in the web preview and
+// CI without a Rust backend. Fully deterministic: the same arrays on every
+// load, spread across all kinds/regions like a long-lived project.
+const DENSE_PROJECT_ID = 'p_c0de0000dense0247';
+const DENSE_NODE_COUNT = 247;
+const DENSE_EDGE_COUNT = 955;
+
+const DENSE_SEEDS: NodeSeed[] = Array.from({ length: DENSE_NODE_COUNT }, (_, i) => {
+  const kind = KINDS[i % KINDS.length];
+  return {
+    key: `d${i}`,
+    kind,
+    title: `Dense atlas ${i}: ${kind} ${KIND_REGION[kind]}`,
+    content:
+      `Synthetic ${kind} record ${i} of the real-data-scale dense fixture ` +
+      `(${DENSE_NODE_COUNT} nodes, ${DENSE_EDGE_COUNT} edges). Verifies the ` +
+      `always-on dim anatomical scaffold and HRA containment on dense graphs.`,
+    confidence: 0.4 + ((i * 37) % 50) / 100,
+    filePath:
+      kind === 'file' || kind === 'symbol' ? `crates/core/src/dense/mod_${i}.rs` : undefined,
+    tags: ['dense', 'fixture', kind],
+    importance: 0.3 + ((i * 13) % 60) / 100,
+    accessCount: i % 12,
+    updatedH: (i * 5) % (24 * 21),
+  };
+});
+
+const DENSE_LINKS: Array<[string, string, string, string | null, number]> = Array.from(
+  { length: DENSE_EDGE_COUNT },
+  (_, i) => {
+    const relations = ['supports', 'relates_to', 'derived_from', 'part_of', 'touches', 'contradicts'];
+    const relation = relations[i % relations.length];
+    let from = i % DENSE_NODE_COUNT;
+    let to = (i * 7 + 3) % DENSE_NODE_COUNT;
+    if (from === to) to = (to + 1) % DENSE_NODE_COUNT; // never a self-edge
+    return [
+      `d${from}`,
+      `d${to}`,
+      relation,
+      relation === 'contradicts' ? 'dense fixture contradiction' : null,
+      Number((0.3 + ((i * 11) % 60) / 100).toFixed(3)),
+    ] as [string, string, string, string | null, number];
+  },
+);
+
+// ---------------------------------------------------------------------------
 // Similarity + seeding
 // ---------------------------------------------------------------------------
 
@@ -750,10 +802,18 @@ function createInitialDb(): MockDb {
     createdAt: BASE_TIME - 4 * DAY,
     updatedAt: BASE_TIME - 1 * HOUR,
   };
-  state.projects.push(demo, second);
+  const dense: Project = {
+    id: DENSE_PROJECT_ID,
+    name: 'atlas-dense-247',
+    rootPath: `${MOCK_HOME}/projects/atlas-dense-247`,
+    createdAt: BASE_TIME - 2 * DAY,
+    updatedAt: BASE_TIME - 0.5 * HOUR,
+  };
+  state.projects.push(demo, second, dense);
 
   seedProjectNodes(state, demo.id, DEMO_SEEDS, DEMO_LINKS);
   seedProjectNodes(state, second.id, SECOND_SEEDS, SECOND_LINKS);
+  seedProjectNodes(state, dense.id, DENSE_SEEDS, DENSE_LINKS);
 
   // Context history for the demo project.
   const demoPacks: Array<[string, number, number, number, number, number]> = [
@@ -917,7 +977,7 @@ function mockBootstrap() {
     embeddingDim: 384,
     projects: [...state.projects].sort((a, b) => b.updatedAt - a.updatedAt),
     mcpToolCount: mockVisibleToolCount(),
-    mcpToolTokens: ({ 12: 2265, 11: 1947, 10: 1574, 9: 1417, 8: 1326 } as Record<number, number>)[mockVisibleToolCount()] ?? 2265,
+    mcpToolTokens: ({ 14: 3136, 13: 2736, 10: 2058 } as Record<number, number>)[mockVisibleToolCount()] ?? 2400,
   };
 }
 
@@ -1039,16 +1099,16 @@ function mockCodeGraph(): CodeGraphData {
     pos: brainPosition(`code:${path}`, 'file'),
   }));
   const byPath = new Map(files.map((f) => [f.path, f]));
-  const defs: Array<[string, string, number, number]> = [
-    ['crates/core/src/context.rs', 'crates/core/src/util.rs', 4, 1],
-    ['crates/core/src/store.rs', 'crates/core/src/util.rs', 6, 1],
-    ['crates/core/src/skills.rs', 'crates/core/src/store.rs', 3, 1],
-    ['crates/core/src/code_index.rs', 'crates/core/src/util.rs', 2, 1],
-    ['crates/core/src/code_index.rs', 'crates/core/src/store.rs', 1, 1],
+  const defs: Array<[string, string, number, number, string[]]> = [
+    ['crates/core/src/context.rs', 'crates/core/src/util.rs', 4, 1, ['estimate_tokens', 'now_ms']],
+    ['crates/core/src/store.rs', 'crates/core/src/util.rs', 6, 1, ['now_ms', 'clamp', 'clean_path', 'truncate']],
+    ['crates/core/src/skills.rs', 'crates/core/src/store.rs', 3, 1, ['conn', 'require_project']],
+    ['crates/core/src/code_index.rs', 'crates/core/src/util.rs', 2, 1, ['now_ms']],
+    ['crates/core/src/code_index.rs', 'crates/core/src/store.rs', 1, 1, ['conn']],
   ];
   const edges = defs
     .filter(([s, t]) => byPath.has(s) && byPath.has(t))
-    .map(([source, target, calls, imports], i) => {
+    .map(([source, target, calls, imports, names], i) => {
       const weight = Math.min(1, 0.35 + 0.11 * (calls + imports) + i * 0.02);
       if (byPath.has(source)) byPath.get(source)!.degree += 1;
       if (byPath.has(target)) byPath.get(target)!.degree += 1;
@@ -1058,6 +1118,8 @@ function mockCodeGraph(): CodeGraphData {
         calls,
         imports,
         weight,
+        names: names.slice(0, 3),
+        nameCount: names.length,
       };
     });
   return {
@@ -1534,7 +1596,7 @@ function mockCreateCheckpoint(projectId: string, label?: string | null): Checkpo
     createdAt: now(),
     fileCount: 6 + ((count * 2) % 5),
     byteCount: 19180 + count * 1337,
-    meta: { skippedLarge: count === 3 ? 1 : 0, truncated: false },
+    meta: { skippedLarge: count === 3 ? 1 : 0, truncated: false, newFiles: 2, newBytes: 1240 },
   };
   state.checkpoints.push(cp);
   project.updatedAt = now();
@@ -1703,13 +1765,13 @@ function mockIntegrations(): IntegrationInfo[] {
       target: 'cursor',
       name: 'Cursor',
       detected: true,
-      configPath: `${MOCK_HOME}/.cursor/mcp.json`,
+      configPath: `${MOCK_HOME}/.local/share/cortex/demo-workspace/.cursor/mcp.json`,
       configExists: false,
       configured: false,
       skillPath: null,
       skillInstalled: false,
       canApply: false,
-      instructions: `Add the \`cortex\` entry under mcpServers in ${MOCK_HOME}/.cursor/mcp.json (or merge the snippet). Cursor will start \`cortex mcp\` in the project workspace.`,
+      instructions: `Add the \`cortex\` entry under mcpServers in ${MOCK_HOME}/.local/share/cortex/demo-workspace/.cursor/mcp.json (or merge the snippet). Each project has its own file.`,
       snippet: JSON.stringify({ mcpServers: { cortex: { command: 'cortex', args: ['mcp'] } } }, null, 2),
       preview: 'MCP config:',
       applyHint: null,
@@ -1848,13 +1910,17 @@ function mockVisibleToolCount(): number {
   const dyn = list.find((s) => s.key === 'tools.dynamic_catalog')?.value !== false;
   if (!dyn) return 12;
   const on = (key: string) => list.find((s) => s.key === key)?.value !== false;
-  return 8 + (on('rolling.enabled') ? 1 : 0) + (on('code.enabled') ? 1 : 0) + (on('skills.enabled') ? 1 : 0) + (on('extensions.enabled') ? 1 : 0);
+  return 10 + (on('rolling.enabled') ? 1 : 0) + (on('code.enabled') ? 1 : 0) + (on('skills.enabled') ? 1 : 0) + (on('extensions.enabled') ? 1 : 0);
 }
 
 function settingSeed(): SettingItem[] {
   const bool = (key: string, category: string, label: string, description: string, value: boolean): SettingItem => ({
     key, kind: 'bool', category, label, description, value, default: value,
     defaultBool: value, defaultInt: 0, minInt: 0, maxInt: 0,
+  });
+  const text = (key: string, category: string, label: string, description: string): SettingItem => ({
+    key, kind: 'string', category, label, description, value: '', default: '',
+    defaultBool: false, defaultInt: 0, minInt: 0, maxInt: 0,
   });
   const int = (key: string, category: string, label: string, description: string, value: number, min: number, max: number): SettingItem => ({
     key, kind: 'int', category, label, description, value, default: value,
@@ -1866,6 +1932,8 @@ function settingSeed(): SettingItem[] {
     bool('retrieval.rrf', 'context', 'RRF hybrid fusion (A/B experiment)', 'Use Reciprocal Rank Fusion instead of fixed lexical/semantic weights in search and context packs. Off by default: keep only if frozen eval A/B shows non-regression + improvement.', false),
     int('retrieval.rrf_k', 'context', 'RRF smoothing constant k', 'Reciprocal Rank Fusion k constant (default 60 is a baseline to beat, not a law).', 60, 1, 1000),
     bool('retrieval.trigram', 'context', 'Trigram lexical index (A/B experiment)', 'Add the contentless FTS5 trigram index to lexical candidates (substring, typo and Turkish suffix recall) via RRF fusion. Off by default: keep only if frozen + trigram A/B passes all pre-registered gates.', false),
+    text('model.address', 'context', 'Your own text model: address', 'Cortex contains no model. Name the address of a model program on this computer (Ollama: http://localhost:11434, LM Studio: http://localhost:1234) or of a provider (https://api.openai.com/v1) and search also finds what says the same in other words. A provider gets the texts of your memories and code, without those marked as secret. Empty: words only.'),
+    text('model.name', 'context', 'Your own text model: name', 'Name of a text embedding model there, for example embeddinggemma. It is checked when you save it and refused when it cannot tell related texts from unrelated ones. The search is prepared in the background.'),
     bool('code.enabled', 'code', 'Code brain', 'Enable the unified code index (file/symbol graph, block search, outline, references, safe edits) and the code tool.', true),
     bool('code.auto_index', 'code', 'Auto refresh code index', 'Incrementally refresh changed files before context packs and code searches instead of waiting for an explicit index call.', true),
     bool('code.auto_checkpoint', 'code', 'Checkpoint before code edits', 'Create a recovery snapshot before applying a code edit through Cortex. Turn off only for tiny throwaway workspaces.', true),
@@ -1873,26 +1941,45 @@ function settingSeed(): SettingItem[] {
     bool('skills.enabled', 'skills', 'Skill router', 'Enable the hierarchical skill registry, skill search/load tool and context-pack skill suggestions.', true),
     bool('skills.auto_scan', 'skills', 'Scan installed skills at MCP start', 'Read-only discovery of skills installed in OpenCode, Claude Code and Agent Skills folders when cortex mcp starts.', true),
     bool('skills.include_project', 'skills', 'Include project skills (untrusted)', 'Index skills from repository .opencode/.claude/.agents folders. Off by default: repo-controlled instructions are untrusted and opt-in.', false),
-    bool('skills.suggest', 'skills', 'Suggest skills in context packs', 'Add the compact Suggested Skills block to context_pack. Off by default: skill suggestions were noisy and stay opt-in.', false),
+    bool('skills.suggest', 'skills', 'Suggest skills in context packs', 'Add the compact Suggested Skills block to context_pack. A card needs a word of the skill\'s name or most of the request.', true),
     int('skills.max_suggestions', 'skills', 'Max skill suggestions', 'How many skills the router may suggest per context pack (capped at 2; a low-margin ambiguity suppresses all cards).', 2, 1, 2),
     bool('savings.enabled', 'savings', 'Record token savings', 'Write estimated baseline/used/saved token events to the local savings ledger for the dashboard.', true),
     bool('extensions.enabled', 'extensions', 'Extension hub AI tool', 'Advertise the read-only ext MCP tool so the agent can list extensions. The GUI Extensions tab always stays available for user-managed installs.', true),
     bool('cache.local_prewarm', 'cache', 'Local prewarm at MCP start', 'Warm SQLite pages, embeddings and FTS locally when the MCP server starts. Provider prompt-cache pings are intentionally not sent.', true),
     bool('tools.dynamic_catalog', 'tools', 'Hide disabled tools from MCP catalog', 'Only advertise tools whose feature module is enabled (code brain, skill router, extension hub, rolling context), reducing tool-schema tokens.', true),
-    bool('rolling.enabled', 'rolling', 'Rolling context', 'Enable append-only rolling context streams and the roll MCP tool (compact only uncompacted tail chunks, never rewrite earlier compacted blocks).', true),
+    bool('rolling.enabled', 'rolling', 'Rolling context', 'Enable append-only rolling context streams and the roll MCP tool (compact only uncompacted tail chunks, never rewrite earlier compacted blocks). Off by default; its active decisions are kept as decision memories.', false),
     int('rolling.keep_tail_tokens', 'rolling', 'Raw tail kept by extractive compaction', 'When compacting without a caller summary, newest uncompacted chunks up to this token budget stay raw.', 1500, 0, 16000),
     int('rolling.max_summary_tokens', 'rolling', 'Max compact summary tokens', 'Upper bound for one compacted block summary (caller-provided or deterministic extractive).', 800, 64, 4000),
     int('rolling.rebase_after_blocks', 'rolling', 'Suggest rebase after N blocks', 'After this many immutable compacted blocks, status/render suggest an explicit rebase (which invalidates the cached prefix once).', 8, 2, 32),
   ];
 }
 
+let mockHasKey = false;
+
 function mockSettingsList(): SettingItem[] {
   if (!mockSettings) mockSettings = settingSeed();
-  return mockSettings.map((s) => ({ ...s }));
+  const items = mockSettings.map((s) => ({ ...s }));
+  const at = items.findIndex((s) => s.key === 'model.address');
+  if (at < 0 || !String(items[at].value).startsWith('https://')) return items;
+  // Like the program: whether there is a key, never the key.
+  const key: SettingItem = {
+    ...items[at],
+    key: 'model.key',
+    kind: 'secret',
+    label: 'Your key for this provider',
+    description: 'Kept in a file that only you can read, sent to this provider and to nobody else, and never shown again.',
+    value: mockHasKey,
+    default: false,
+  };
+  return [...items.slice(0, at + 1), key, ...items.slice(at + 1)];
 }
 
 function mockSettingsSet(key: string, value: JsonValue): SettingItem[] {
   if (!mockSettings) mockSettings = settingSeed();
+  if (key === 'model.key') {
+    mockHasKey = String(value).trim() !== '';
+    return mockSettingsList();
+  }
   const item = mockSettings.find((s) => s.key === key);
   if (!item) throw new Error(`unknown setting '${key}'`);
   if (item.kind === 'bool' && typeof value !== 'boolean') throw new Error(`setting '${key}' expects true or false`);
@@ -1910,6 +1997,7 @@ function mockSettingsSet(key: string, value: JsonValue): SettingItem[] {
 
 function mockSettingsReset(key: string): SettingItem[] {
   if (!mockSettings) mockSettings = settingSeed();
+  if (key === 'model.key') return mockSettingsSet(key, '');
   const item = mockSettings.find((s) => s.key === key);
   if (!item) throw new Error(`unknown setting '${key}'`);
   item.value = item.default;
@@ -2117,7 +2205,11 @@ function mockCodeIndex(): CodeIndexReport {
     indexedFiles: stats.files,
     unchangedFiles: 0,
     removedFiles: 0,
-    skippedFiles: 0,
+    skippedFiles: 2,
+    skipped: [
+      { path: 'assets/bundle.min.js', reason: 'larger than 256 KB, see code.max_file_kb' },
+      { path: 'src/legacy.py', reason: 'not UTF-8 text' },
+    ],
     symbols: stats.symbols,
     edges: stats.edges,
     truncated: false,
@@ -2958,7 +3050,7 @@ export async function mockInvoke<T>(cmd: string, args?: Args): Promise<T> {
     case 'optimize_storage':
       result = {
         embeddingsTotal: stateNodesForMock(), embeddingsRequantized: 0,
-        dbBytesBefore: 286720, dbBytesAfter: 221184, savedBytes: 65536, vacuumed: true, walTruncated: true,
+        dbBytesBefore: 286720, dbBytesAfter: 221184, savedBytes: 65536, vacuumed: true, walTruncated: true, searchIndexRebuilt: false,
       };
       break;
     case 'settings_list':
@@ -3086,6 +3178,13 @@ export async function mockInvoke<T>(cmd: string, args?: Args): Promise<T> {
       const nodeId = str(args, 'id');
       const meta = mockReviewStates.get(nodeId);
       if (!meta) throw new Error(`node '${nodeId}' is not in the review queue`);
+      if (args?.undo === true) {
+        const node = getDb().nodes.find((n) => n.id === nodeId);
+        if (!node || meta.state === 'pending') throw new Error(`capture '${nodeId}' has no decision to take back`);
+        Object.assign(meta, { state: 'pending', reason: '', evidenceKind: '', evidenceRef: '', reviewedAt: null });
+        result = { node, ...meta };
+        break;
+      }
       const reason = str(args, 'reason').trim();
       if (!reason) throw new Error('a review reason is required');
       if (meta.state === 'rejected') throw new Error('capture is already rejected');
@@ -3140,6 +3239,3 @@ export async function mockInvoke<T>(cmd: string, args?: Args): Promise<T> {
 }
 
 /** Used only by the UI to label time consistently in demo descriptions. */
-export function mockRelative(ts: number, lang: string): string {
-  return formatRelative(ts, lang);
-}

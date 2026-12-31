@@ -68,47 +68,62 @@ export function setup(pi, run = runHook) {
   });
 
   pi.on("session_start", (event) => {
-    if (event.reason === "reload") return;
-    source = ["resume", "fork"].includes(event.reason) ? event.reason : "startup";
+    try {
+      if (event.reason === "reload") return;
+      source = ["resume", "fork"].includes(event.reason) ? event.reason : "startup";
+    } catch {}
   });
 
   pi.on("session_compact", () => {
-    source = "compact";
+    try {
+      source = "compact";
+    } catch {}
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    if (event.messageType === "custom" || !event.prompt) return undefined;
-    const notes = [];
-    if (source) {
-      notes.push(await run("session-start", { ...base(ctx), source }, 5000));
-      source = null;
+    try {
+      if (event.messageType === "custom" || !event.prompt) return undefined;
+      const notes = [];
+      if (source) {
+        notes.push(await run("session-start", { ...base(ctx), source }, 5000));
+        source = null;
+      }
+      notes.push(await run("user-prompt-submit", { ...base(ctx), prompt: event.prompt }, 5000));
+      const content = notes.filter(Boolean).join("\n");
+      if (!content) return undefined;
+      return { message: { customType: "cortex", content, display: false } };
+    } catch {
+      return undefined;
     }
-    notes.push(await run("user-prompt-submit", { ...base(ctx), prompt: event.prompt }, 5000));
-    const content = notes.filter(Boolean).join("\n");
-    if (!content) return undefined;
-    return { message: { customType: "cortex", content, display: false } };
   });
 
   // Waits for the backup, so that it exists before the command runs.
   pi.on("tool_call", async (event, ctx) => {
-    if (event.toolName !== "bash") return undefined;
-    await run("pre-tool-use", { ...base(ctx), tool_use_id: event.toolCallId, ...toolInput(event) }, 15000);
+    try {
+      if (event.toolName !== "bash") return undefined;
+      await run("pre-tool-use", { ...base(ctx), tool_use_id: event.toolCallId, ...toolInput(event) }, 15000);
+    } catch {}
     return undefined;
   });
 
   pi.on("tool_result", async (event, ctx) => {
-    const tool = toolInput(event);
-    if (!tool) return undefined;
-    const text = (event.content ?? [])
-      .filter((part) => part.type === "text")
-      .map((part) => part.text)
-      .join("\n");
-    const seen = { ...base(ctx), tool_use_id: event.toolCallId, ...tool };
-    const note = event.isError
-      ? await run("post-tool-use-failure", { ...seen, error: text }, 10000)
-      : await run("post-tool-use", { ...seen, tool_response: { stdout: text } }, 10000);
-    if (!note) return undefined;
-    return { content: [...event.content, { type: "text", text: `\n${note}` }] };
+    try {
+      const tool = toolInput(event);
+      if (!tool) return undefined;
+      const content = Array.isArray(event?.content) ? event.content : [];
+      const text = content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n");
+      const seen = { ...base(ctx), tool_use_id: event.toolCallId, ...tool };
+      const note = event.isError
+        ? await run("post-tool-use-failure", { ...seen, error: text }, 10000)
+        : await run("post-tool-use", { ...seen, tool_response: { stdout: text } }, 10000);
+      if (!note) return undefined;
+      return { content: [...content, { type: "text", text: `\n${note}` }] };
+    } catch {
+      return undefined;
+    }
   });
 }
 

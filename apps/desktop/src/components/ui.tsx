@@ -16,7 +16,7 @@ import {
   statusTone,
   type Tone,
 } from '../theme';
-import { clamp, copyText, cx, safeHttpUrl } from '../utils';
+import { clamp, copyText, cx, formatPercent, safeHttpUrl } from '../utils';
 
 // ---------------------------------------------------------------------------
 // Brand
@@ -128,9 +128,11 @@ export function ConfidenceBar({
   showValue?: boolean;
   height?: number;
 }) {
+  const { lang } = useI18n();
   const pct = Math.round(clamp(value, 0, 1) * 100);
+  const text = formatPercent(pct / 100, lang);
   return (
-    <span className="conf" title={`${pct}%`}>
+    <span className="conf" title={text}>
       <span
         className="conf-track"
         style={{ height }}
@@ -141,7 +143,7 @@ export function ConfidenceBar({
       >
         <span className="conf-fill" style={{ width: `${pct}%`, background: color }} />
       </span>
-      {showValue && <span className="conf-value">{pct}%</span>}
+      {showValue && <span className="conf-value">{text}</span>}
     </span>
   );
 }
@@ -164,12 +166,13 @@ export function ProgressRing({
   const r = (size - stroke) / 2;
   const c = 2 * Math.PI * r;
   const v = clamp(value, 0, 1);
+  const { lang } = useI18n();
   return (
     <div
       className="ring"
       style={{ width: size, height: size }}
       role="img"
-      aria-label={label ?? `${Math.round(v * 100)}%`}
+      aria-label={label ?? formatPercent(v, lang)}
     >
       <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} aria-hidden="true">
         <circle
@@ -428,6 +431,19 @@ export function Switch({
 // Modal (portal, Escape/backdrop close, focus trap, focus restore)
 // ---------------------------------------------------------------------------
 
+let openDialogs = 0;
+
+/** Keep the page behind a dialog out of reach. Returns the way back. */
+export function holdBackground(): () => void {
+  const shell = document.querySelector('.app-shell');
+  openDialogs += 1;
+  shell?.setAttribute('inert', '');
+  return () => {
+    openDialogs -= 1;
+    if (openDialogs === 0) document.querySelector('.app-shell')?.removeAttribute('inert');
+  };
+}
+
 export function Modal({
   open,
   onClose,
@@ -460,6 +476,7 @@ export function Modal({
   useEffect(() => {
     if (!open) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const release = holdBackground();
     const node = dialogRef.current;
     const focusTimer = window.setTimeout(() => {
       if (!node) return;
@@ -506,6 +523,7 @@ export function Modal({
     return () => {
       window.clearTimeout(focusTimer);
       document.removeEventListener('keydown', onKeyDown, true);
+      release();
       previous?.focus?.();
     };
   }, [open]);

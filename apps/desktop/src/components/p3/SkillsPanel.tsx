@@ -20,7 +20,7 @@ import type {
   SkillStats,
   SkillSyncReport,
 } from '../../types';
-import { cx, formatNumber, normalizeError } from '../../utils';
+import { cx, formatNumber, normalizeError, userError } from '../../utils';
 import { EmptyState, InlineError, Modal, Spinner, Switch } from '../ui';
 
 function flattenTree(nodes: SkillCategoryNode[], depth = 0): Array<{ node: SkillCategoryNode; depth: number }> {
@@ -39,6 +39,7 @@ export function SkillsPanel({ project }: { project: Project | null }) {
   const [tree, setTree] = useState<SkillCategoryNode[]>([]);
   const [hits, setHits] = useState<SkillHit[]>([]);
   const [query, setQuery] = useState('');
+  const [search, setSearch] = useState('');
   const [category, setCategory] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -55,7 +56,7 @@ export function SkillsPanel({ project }: { project: Project | null }) {
       const [s, tr, hs] = await Promise.all([
         api.skillsStats(),
         api.skillsTree(),
-        api.skillsList(query.trim() || undefined, category || undefined, 200),
+        api.skillsList(search || undefined, category || undefined, 200),
       ]);
       setStats(s);
       setTree(tr);
@@ -65,7 +66,13 @@ export function SkillsPanel({ project }: { project: Project | null }) {
     } finally {
       setLoading(false);
     }
-  }, [query, category]);
+  }, [search, category]);
+
+  // Ask once the typing pauses, not on every key.
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSearch(query.trim()), 200);
+    return () => window.clearTimeout(timer);
+  }, [query]);
 
   useEffect(() => {
     void load();
@@ -89,7 +96,7 @@ export function SkillsPanel({ project }: { project: Project | null }) {
       toast('success', msg);
       await load();
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -109,7 +116,7 @@ export function SkillsPanel({ project }: { project: Project | null }) {
       setConfirm(null);
       await load();
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -121,7 +128,7 @@ export function SkillsPanel({ project }: { project: Project | null }) {
       await api.skillsSetEnabled(hit.skill.id, next);
       await load();
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -136,7 +143,7 @@ export function SkillsPanel({ project }: { project: Project | null }) {
       setEditing(null);
       await load();
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -147,7 +154,7 @@ export function SkillsPanel({ project }: { project: Project | null }) {
     try {
       setBodyView(await api.skillsLoad(id));
     } catch (err) {
-      toast('error', normalizeError(err));
+      toast('error', userError(err, t));
     } finally {
       setBusy(null);
     }
@@ -256,9 +263,31 @@ export function SkillsPanel({ project }: { project: Project | null }) {
             <div className="glass panel-card">
               <EmptyState
                 icon={<BookOpen size={22} aria-hidden="true" />}
-                title={t('p3.skills.emptyTitle')}
-                desc={t('p3.skills.emptyBody')}
-              />
+                title={t(search || category ? 'p3.skills.noMatch' : 'p3.skills.emptyTitle')}
+                desc={search || category ? undefined : t('p3.skills.emptyBody')}
+              >
+                {search || category ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setQuery('');
+                      setCategory('');
+                    }}
+                  >
+                    {t('p3.skills.showAll')}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={busy !== null}
+                    onClick={() => void handleSync()}
+                  >
+                    {t('p3.skills.sync')}
+                  </button>
+                )}
+              </EmptyState>
             </div>
           )}
 
@@ -348,7 +377,7 @@ export function SkillsPanel({ project }: { project: Project | null }) {
             </button>
           }
         >
-          <pre className="p3-code">{bodyView.body}</pre>
+          <pre className="p3-code" tabIndex={0}>{bodyView.body}</pre>
         </Modal>
       )}
     </div>

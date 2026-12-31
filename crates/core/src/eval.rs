@@ -1018,11 +1018,6 @@ pub fn agent_loop_fixture_hash() -> String {
     full_hash(AGENT_LOOP_FIXTURE_JSON.as_bytes())
 }
 
-/// Run the built-in agent-loop eval with default settings.
-pub fn run_builtin_agent_loop_eval() -> Result<AgentLoopReport> {
-    run_agent_loop_eval(&AgentLoopConfig::default())
-}
-
 fn derive_trial_seed(base: u64, task_idx: usize, trial: u32) -> u64 {
     let mut z = base
         ^ (task_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -1574,6 +1569,7 @@ fn direct_task_start(
         task: task.prompt.clone(),
         budget_tokens: 0,
         focus_files: task.focus_file.iter().cloned().collect(),
+        done_when: Vec::new(),
         preview: false,
     };
     match store.task_start(pid, &opts) {
@@ -1822,7 +1818,7 @@ fn apply_code_edit(
 fn is_supported_code_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [
-        ".rs", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".pyi",
+        ".rs", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".pyi", ".go",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))

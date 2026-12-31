@@ -46,6 +46,12 @@ const W_LEARNED: f32 = 1.5;
 pub const SHORTLIST_MIN_SCORE: f32 = 0.55;
 /// Most names in a shortlist (SkillSeek: 3-5 returned skills worked best).
 pub const SHORTLIST_MAX: usize = 4;
+/// Share of the prompt's words that the skill's own name, tags and
+/// description must contain, and the most words asked of a long prompt.
+const MIN_OWN_SHARE: f32 = 0.3;
+const MAX_OWN_WORDS: usize = 3;
+/// Share asked when no word of the prompt is in the skill's name.
+const UNNAMED_SHARE: f32 = 0.6;
 /// Cap on body terms kept per skill.
 const MAX_BODY_TERMS: usize = 96;
 const K1: f32 = 1.2;
@@ -81,6 +87,9 @@ pub struct RouteOutcome {
     /// Best candidates before the gate, for debugging and evals.
     pub candidates: Vec<RouteHit>,
     pub terms: Vec<String>,
+    /// Query terms that appear in at least one skill (the rest cannot match).
+    #[serde(default, skip_serializing)]
+    pub matchable: usize,
 }
 
 /// Per-skill routing data kept outside the skills table.
@@ -93,6 +102,13 @@ pub struct SkillExtra {
 }
 
 struct DocTerms {
+    /// Words of the skill's name (and what they stand for: tdd = test driven)
+    /// plus words learned from the user's own prompts.
+    named: HashSet<String>,
+    /// The name's own words.
+    name: Vec<String>,
+    /// Words the skill says about itself: name, tags, description, learned.
+    own: HashSet<String>,
     /// term -> weighted term frequency across fields
     tf: HashMap<String, f32>,
     len: f32,
@@ -311,6 +327,8 @@ const GLOSSARY: &[(&str, &[&str])] = &[
     ("musteri", &["customer"]),
     ("fiyat", &["pricing"]),
     ("firtina", &["brainstorm"]),
+    ("derin", &["deep"]),
+    ("arastir", &["research"]),
     ("dogrula", &["verify", "verification"]),
     ("kontrol", &["check"]),
     ("tip", &["type"]),
@@ -417,9 +435,19 @@ const GLOSSARY: &[(&str, &[&str])] = &[
 
 fn glossary_expand(tok: &str) -> Option<&'static [&'static str]> {
     // The longest key wins: `kilitlen` (deadlock) before `kilit` (lock).
+    // A four-letter key also starts other words, so only a case ending may follow.
+    const ENDINGS: &[&str] = &[
+        "yi", "yu", "ya", "ye", "da", "de", "dan", "den", "i", "u", "nin", "nun", "si", "su",
+        "lar", "ler", "lari", "leri", "m", "mi", "mu", "ma", "me", "in", "un", "larda", "lerde",
+        "ini", "imi", "ine", "inde", "larini", "lerini", "lardan", "lerden",
+    ];
+    let inflected = |key: &str| {
+        tok.strip_prefix(key)
+            .is_some_and(|rest| key.len() >= 5 || (key.len() == 4 && ENDINGS.contains(&rest)))
+    };
     GLOSSARY
         .iter()
-        .filter(|(key, _)| tok == *key || (key.len() >= 5 && tok.starts_with(key)))
+        .filter(|(key, _)| tok == *key || inflected(key))
         .max_by_key(|(key, _)| key.len())
         .map(|(_, vals)| *vals)
 }
@@ -529,10 +557,18 @@ pub fn query_terms(prompt: &str) -> Vec<(String, f32)> {
 /// Each word of a prompt with its translations, stemmed: one group per word,
 /// so two synonyms of one word never count as two matches.
 pub(crate) fn prompt_word_groups(prompt: &str) -> Vec<Vec<String>> {
+    word_groups(prompt, false)
+}
+
+/// With `prefixes`, a Turkish word also carries its first letters, which only
+/// learned words use.
+fn word_groups(prompt: &str, prefixes: bool) -> Vec<Vec<String>> {
+    let prefixes = prefixes && looks_turkish(prompt);
     let mut out: Vec<Vec<String>> = Vec::new();
     for tok in raw_tokens(prompt).into_iter().take(48) {
         let mut group = vec![stem(&tok)];
         group.extend(glossary_expand(&tok).into_iter().flatten().map(|w| stem(w)));
+        group.extend(turkish_prefix(&tok).filter(|_| prefixes));
         group.dedup();
         if !out.contains(&group) {
             out.push(group);
@@ -589,9 +625,196 @@ fn build_doc(skill: &SkillRecord, extra: Option<&SkillExtra>) -> DocTerms {
         }
     }
     len += doc_terms(&skill.description).len() as f32;
+    let learned = || {
+        extra
+            .iter()
+            .flat_map(|e| &e.learned)
+            .map(|(t, _)| t.clone())
+    };
+    let named: HashSet<String> = raw_tokens(&skill.name)
+        .iter()
+        .flat_map(|w| {
+            let meaning = glossary_expand(w).into_iter().flatten().map(|v| stem(v));
+            std::iter::once(stem(w)).chain(meaning)
+        })
+        .chain(learned())
+        .collect();
+    let own = named
+        .iter()
+        .cloned()
+        .chain(doc_terms(&skill.tags))
+        .chain(doc_terms(&skill.description))
+        .collect();
     DocTerms {
+        name: doc_terms(&skill.name),
+        named,
+        own,
         tf,
         len: len.max(1.0),
+    }
+}
+
+/// Does the prompt really speak about this skill? Either one prompt word is
+/// in the skill's name and enough of the prompt is in what the skill says
+/// about itself, or nearly the whole prompt is. Without this, everyday words
+/// ("fix", "order", "report") found somewhere in a long skill text put a card
+/// on every third ordinary request.
+fn is_about(doc: &DocTerms, words: &[Vec<String>]) -> bool {
+    let hit = |set: &HashSet<String>| {
+        words
+            .iter()
+            .filter(|w| w.iter().any(|t| set.contains(t)))
+            .count()
+    };
+    let (named, own) = (hit(&doc.named), hit(&doc.own));
+    // Naming the whole skill says more than sharing one word with it.
+    let whole =
+        !doc.name.is_empty() && doc.name.iter().all(|n| words.iter().any(|w| w.contains(n)));
+    let needed = (words.len() as f32 * MIN_OWN_SHARE).ceil() as usize;
+    (named > 0 && own + usize::from(whole) >= needed.min(MAX_OWN_WORDS))
+        || (own >= MAX_OWN_WORDS && own as f32 >= words.len() as f32 * UNNAMED_SHARE)
+}
+
+/// Per-catalog document terms, built once and reused across prompts.
+pub(crate) struct RouteDocs {
+    docs: Vec<DocTerms>,
+    avg_len: f32,
+}
+
+impl RouteDocs {
+    pub(crate) fn new(skills: &[SkillRecord], extras: &HashMap<String, SkillExtra>) -> Self {
+        let docs: Vec<DocTerms> = skills
+            .iter()
+            .map(|s| build_doc(s, extras.get(&s.id)))
+            .collect();
+        let n = docs.len().max(1) as f32;
+        let avg_len = docs.iter().map(|d| d.len).sum::<f32>() / n;
+        Self { docs, avg_len }
+    }
+
+    pub(crate) fn route(
+        &self,
+        skills: &[SkillRecord],
+        prompt: &str,
+        max_items: usize,
+    ) -> RouteOutcome {
+        let docs = &self.docs;
+        let avg_len = self.avg_len;
+        let terms = query_terms(prompt);
+        if terms.is_empty() || skills.is_empty() {
+            return RouteOutcome {
+                terms: terms.into_iter().map(|(t, _)| t).collect(),
+                ..Default::default()
+            };
+        }
+        let n = docs.len() as f32;
+        // Document frequency only for query terms.
+        let mut df: HashMap<&str, f32> = HashMap::new();
+        for (t, _) in &terms {
+            let c = docs
+                .iter()
+                .filter(|d| d.tf.contains_key(t.as_str()))
+                .count() as f32;
+            df.insert(t.as_str(), c);
+        }
+        let mut scored: Vec<(usize, f32, Vec<String>)> = Vec::new();
+        for (i, d) in docs.iter().enumerate() {
+            let mut score = 0.0f32;
+            let mut matched = Vec::new();
+            for (t, qw) in &terms {
+                let Some(&tf) = d.tf.get(t.as_str()) else {
+                    continue;
+                };
+                let dfi = df.get(t.as_str()).copied().unwrap_or(0.0);
+                let idf = ((n - dfi + 0.5) / (dfi + 0.5) + 1.0).ln();
+                let norm = tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * d.len / avg_len));
+                score += qw * idf * norm;
+                matched.push(t.clone());
+            }
+            if score > 0.0 {
+                // Exact skill-name mention ("use the xlsx skill") is decisive.
+                let name = fold_ascii(&skills[i].name);
+                let folded_prompt = fold_ascii(prompt);
+                let distinctive =
+                    name.contains(['-', '_']) || name.chars().any(|c| c.is_ascii_digit());
+                if name.len() >= 3
+                    && (distinctive || folded_prompt.contains("skill"))
+                    && folded_prompt
+                        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+                        .any(|w| w == name)
+                {
+                    score += 8.0;
+                }
+                // Mild preference for skills the user actually loads.
+                score *= 1.0 + 0.04 * ((1 + skills[i].use_count.max(0)) as f32).ln();
+                score /= (1.0 + n).ln();
+                scored.push((i, score, matched));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| skills[a.0].name.cmp(&skills[b.0].name))
+        });
+        // Collapse duplicates of the same skill name (host copies, vault copies).
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        let mut about = Vec::new();
+        let words = word_groups(prompt, true);
+        for (i, score, matched) in scored {
+            if !seen.insert(skills[i].name.to_lowercase()) {
+                continue;
+            }
+            about.push(is_about(&docs[i], &words));
+            candidates.push(RouteHit {
+                skill: skills[i].clone(),
+                score,
+                matched,
+            });
+            if candidates.len() >= 8 {
+                break;
+            }
+        }
+        let eligible: Vec<RouteHit> = candidates
+            .iter()
+            .zip(&about)
+            .filter(|(_, about)| **about)
+            .map(|(c, _)| c.clone())
+            .collect();
+        // Words no skill has cannot match; they must not raise the bar for a
+        // card. The shortlist counts them: one shared word in a sentence names
+        // no skill.
+        let known = terms
+            .iter()
+            .filter(|(t, _)| df.get(t.as_str()).is_some_and(|n| *n > 0.0))
+            .count();
+        let hits = gate_candidates(&eligible, known, ROUTE_MIN_SCORE, max_items);
+        let shortlist: Vec<RouteHit> = if hits.is_empty() {
+            shortlist_candidates(&eligible, terms.len(), SHORTLIST_MIN_SCORE)
+        } else {
+            // Cards cover the clear winners; close runners-up are named so the
+            // model can still pick them (top-3 recall is far above top-1).
+            let top = hits[0].score;
+            let shown: HashSet<&str> = hits.iter().map(|h| h.skill.name.as_str()).collect();
+            eligible
+                .iter()
+                .filter(|c| !shown.contains(c.skill.name.as_str()))
+                .filter(|c| {
+                    c.score >= SHORTLIST_MIN_SCORE
+                        && c.score >= top * 0.6
+                        && c.matched.len() >= 2.min(terms.len())
+                })
+                .take(SHORTLIST_MAX.saturating_sub(hits.len()))
+                .cloned()
+                .collect()
+        };
+        RouteOutcome {
+            hits,
+            shortlist,
+            candidates,
+            terms: terms.into_iter().map(|(t, _)| t).collect(),
+            matchable: known,
+        }
     }
 }
 
@@ -603,108 +826,7 @@ pub fn route_skill_records(
     prompt: &str,
     max_items: usize,
 ) -> RouteOutcome {
-    let terms = query_terms(prompt);
-    if terms.is_empty() || skills.is_empty() {
-        return RouteOutcome {
-            terms: terms.into_iter().map(|(t, _)| t).collect(),
-            ..Default::default()
-        };
-    }
-    let docs: Vec<DocTerms> = skills
-        .iter()
-        .map(|s| build_doc(s, extras.get(&s.id)))
-        .collect();
-    let n = docs.len() as f32;
-    let avg_len = docs.iter().map(|d| d.len).sum::<f32>() / n;
-    // Document frequency only for query terms.
-    let mut df: HashMap<&str, f32> = HashMap::new();
-    for (t, _) in &terms {
-        let c = docs
-            .iter()
-            .filter(|d| d.tf.contains_key(t.as_str()))
-            .count() as f32;
-        df.insert(t.as_str(), c);
-    }
-    let mut scored: Vec<(usize, f32, Vec<String>)> = Vec::new();
-    for (i, d) in docs.iter().enumerate() {
-        let mut score = 0.0f32;
-        let mut matched = Vec::new();
-        for (t, qw) in &terms {
-            let Some(&tf) = d.tf.get(t.as_str()) else {
-                continue;
-            };
-            let dfi = df.get(t.as_str()).copied().unwrap_or(0.0);
-            let idf = ((n - dfi + 0.5) / (dfi + 0.5) + 1.0).ln();
-            let norm = tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * d.len / avg_len));
-            score += qw * idf * norm;
-            matched.push(t.clone());
-        }
-        if score > 0.0 {
-            // Exact skill-name mention ("use the xlsx skill") is decisive.
-            let name = fold_ascii(&skills[i].name);
-            let folded_prompt = fold_ascii(prompt);
-            let distinctive = name.contains(['-', '_']) || name.chars().any(|c| c.is_ascii_digit());
-            if name.len() >= 3
-                && (distinctive || folded_prompt.contains("skill"))
-                && folded_prompt
-                    .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
-                    .any(|w| w == name)
-            {
-                score += 8.0;
-            }
-            // Mild preference for skills the user actually loads.
-            score *= 1.0 + 0.04 * ((1 + skills[i].use_count.max(0)) as f32).ln();
-            score /= (1.0 + n).ln();
-            scored.push((i, score, matched));
-        }
-    }
-    scored.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| skills[a.0].name.cmp(&skills[b.0].name))
-    });
-    // Collapse duplicates of the same skill name (host copies, vault copies).
-    let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
-    for (i, score, matched) in scored {
-        if !seen.insert(skills[i].name.to_lowercase()) {
-            continue;
-        }
-        candidates.push(RouteHit {
-            skill: skills[i].clone(),
-            score,
-            matched,
-        });
-        if candidates.len() >= 8 {
-            break;
-        }
-    }
-    let hits = gate_candidates(&candidates, terms.len(), ROUTE_MIN_SCORE, max_items);
-    let shortlist: Vec<RouteHit> = if hits.is_empty() {
-        shortlist_candidates(&candidates, terms.len(), SHORTLIST_MIN_SCORE)
-    } else {
-        // Cards cover the clear winners; close runners-up are named so the
-        // model can still pick them (top-3 recall is far above top-1).
-        let top = hits[0].score;
-        let shown: HashSet<&str> = hits.iter().map(|h| h.skill.name.as_str()).collect();
-        candidates
-            .iter()
-            .filter(|c| !shown.contains(c.skill.name.as_str()))
-            .filter(|c| {
-                c.score >= SHORTLIST_MIN_SCORE
-                    && c.score >= top * 0.6
-                    && c.matched.len() >= 2.min(terms.len())
-            })
-            .take(SHORTLIST_MAX.saturating_sub(hits.len()))
-            .cloned()
-            .collect()
-    };
-    RouteOutcome {
-        hits,
-        shortlist,
-        candidates,
-        terms: terms.into_iter().map(|(t, _)| t).collect(),
-    }
+    RouteDocs::new(skills, extras).route(skills, prompt, max_items)
 }
 
 /// Routing terms from a skill body: headings, "use when"/"when to use"/
@@ -828,6 +950,104 @@ mod tests {
         has("önbellekte", true, "\"cache\"");
         has("kilitlenme", true, "\"deadlock\"");
         assert!(search_variants("v1.2", false).is_empty());
+    }
+
+    #[test]
+    fn short_turkish_glossary_keys_match_possessive_endings() {
+        for (prompt, want) in [
+            ("hatayı bulamadım", "bug"),
+            ("onarımı yap", "repair"),
+            ("onarını iste", "fix"),
+        ] {
+            let terms: Vec<String> = query_terms(prompt).into_iter().map(|(t, _)| t).collect();
+            assert!(terms.contains(&want.to_string()), "{prompt}: {terms:?}");
+        }
+    }
+
+    fn skill(name: &str, desc: &str) -> SkillRecord {
+        SkillRecord {
+            id: name.into(),
+            name: name.into(),
+            description: desc.into(),
+            category_path: "coding".into(),
+            category_manual: false,
+            tags: String::new(),
+            source_path: String::new(),
+            source_kind: "host".into(),
+            scope: "global".into(),
+            managed: false,
+            enabled: true,
+            content_hash: String::new(),
+            body_chars: 0,
+            body_tokens: 0,
+            origin_path: None,
+            use_count: 0,
+            last_used_at: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn everyday_words_in_a_long_skill_text_give_no_card() {
+        let skills = [
+            skill(
+                "usage-limit-reducer",
+                "Diagnose token burn: reads session logs, reports real usage, applies rules.",
+            ),
+            skill(
+                "graphify",
+                "Knowledge graph over any codebase, docs or papers.",
+            ),
+            skill("tdd-workflow", "Write the test first, then the code."),
+            skill(
+                "git-workflow",
+                "Branching strategies, commit conventions, merge vs rebase.",
+            ),
+        ];
+        let extras: HashMap<String, SkillExtra> = [(
+            "usage-limit-reducer".to_string(),
+            SkillExtra {
+                body: extract_body_terms("# Fix the order\n\nShow the report, fix it in order."),
+                learned: Vec::new(),
+            },
+        )]
+        .into();
+        let names = |prompt: &str| -> Vec<String> {
+            let out = route_skill_records(&skills, &extras, prompt, 2);
+            out.hits
+                .iter()
+                .chain(&out.shortlist)
+                .map(|h| h.skill.name.clone())
+                .collect()
+        };
+        let quiet = "An order shows 20% tax in the cart and in the sales report, fix the total";
+        assert!(names(quiet).is_empty(), "{:?}", names(quiet));
+        // The name, what the name stands for, or nearly the whole prompt.
+        for (prompt, want) in [
+            ("map the modules of this codebase with graphify", "graphify"),
+            ("write a failing test first", "tdd-workflow"),
+            ("which commit conventions, merge or rebase", "git-workflow"),
+        ] {
+            assert_eq!(names(prompt), [want], "{prompt}");
+        }
+    }
+
+    #[test]
+    fn precomputed_docs_match_single_prompt_routing() {
+        let skills = [
+            skill("xlsx", "Excel formula helper"),
+            skill("debugging", "Find bugs and root causes"),
+        ];
+        let extras = HashMap::new();
+        let docs = RouteDocs::new(&skills, &extras);
+        for prompt in ["formülleri", "hatayi bul", "fix the formulas", "merhaba"] {
+            let one = route_skill_records(&skills, &extras, prompt, 2);
+            let many = docs.route(&skills, prompt, 2);
+            assert_eq!(one.hits.len(), many.hits.len(), "{prompt}");
+            assert_eq!(one.shortlist.len(), many.shortlist.len(), "{prompt}");
+            assert_eq!(one.matchable, many.matchable, "{prompt}");
+        }
     }
 }
 
@@ -1103,10 +1323,12 @@ impl crate::store::Store {
                         std::path::Path::new(&s.source_path),
                         crate::skills::MAX_SKILL_BYTES,
                     )
-                    .map(|c| extract_body_terms(&crate::skills::parse_frontmatter(&c).body))
-                    .unwrap_or_default();
-                    fresh.push((s.id.clone(), s.content_hash.clone(), terms.clone()));
-                    out.insert(s.id.clone(), terms);
+                    .map(|c| extract_body_terms(&crate::skills::parse_frontmatter(&c).body));
+                    // A file that cannot be read now is tried again next time.
+                    if let Some(terms) = &terms {
+                        fresh.push((s.id.clone(), s.content_hash.clone(), terms.clone()));
+                    }
+                    out.insert(s.id.clone(), terms.unwrap_or_default());
                 }
             }
         }
@@ -1155,14 +1377,13 @@ impl crate::store::Store {
             }
             let t = std::time::Instant::now();
             let out = route_skill_records(&skills, &body, &case.prompt, 2);
-            total_us += t.elapsed().as_micros();
             let shown: Vec<String> = out.hits.iter().map(|h| h.skill.name.clone()).collect();
             score_side(&mut rep.router, case, &shown);
             let mut seen_all = shown.clone();
             seen_all.extend(out.shortlist.iter().map(|h| h.skill.name.clone()));
             score_side(&mut rep.with_shortlist, case, &seen_all);
             for (t, side) in sweep.iter_mut() {
-                let g: Vec<String> = gate_candidates(&out.candidates, out.terms.len(), *t, 2)
+                let g: Vec<String> = gate_candidates(&out.candidates, out.matchable, *t, 2)
                     .iter()
                     .map(|h| h.skill.name.clone())
                     .collect();
@@ -1199,17 +1420,18 @@ impl crate::store::Store {
                     top.join(", ")
                 ));
             }
-            let legacy: Vec<String> = self
-                .suggest_skill_block(&case.prompt, 2)?
-                .map(|b| {
-                    b.suggested
-                        .iter()
-                        .filter_map(|id| skills.iter().find(|s| &s.id == id))
-                        .map(|s| s.name.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let legacy: Vec<String> =
+                crate::skills::suggest_skill_block_from(&skills, &body, &case.prompt, 2)
+                    .map(|b| {
+                        b.suggested
+                            .iter()
+                            .filter_map(|id| skills.iter().find(|s| &s.id == id))
+                            .map(|s| s.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
             score_side(&mut rep.context_pack, case, &legacy);
+            total_us += t.elapsed().as_micros();
         }
         rep.sweep = sweep;
         if !cases.is_empty() {

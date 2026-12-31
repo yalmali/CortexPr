@@ -6,14 +6,14 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use crate::checks::NO_EVIDENCE;
+use crate::checks::{NO_EVIDENCE, NO_EVIDENCE_PREFIX};
 use crate::code_index::{is_test_path, read_workspace_text};
 use crate::error::Result;
 use crate::hooks::git;
-use crate::redact::sanitize_untrusted;
+use crate::redact::sanitize_line;
 use crate::store::Store;
 use crate::task::TaskFinishOptions;
-use crate::util::now_ms;
+use crate::util::{now_ms, truncate_chars};
 
 const MAX_FILES: usize = 60;
 const MAX_NAMES: usize = 5;
@@ -27,7 +27,7 @@ fn in_words(definition: &str) -> String {
     } else {
         words
     };
-    sanitize_untrusted(&format!("{words} {file}")).0
+    sanitize_line(&format!("{words} {file}")).0
 }
 
 fn list(names: &[String]) -> String {
@@ -87,7 +87,9 @@ impl Store {
     ) -> Result<Option<String>> {
         // Comparing with the working tree runs the repository's own filters.
         if crate::hygiene::git_status_args(root, &crate::hooks::empty_git_hooks_path()).is_none() {
-            return Ok(None);
+            return Err(crate::error::CortexError::Unavailable(
+                "git could not be asked, or the git config of this repository defines filter programs, which a comparison would run".into(),
+            ));
         }
         // Since the session began, so that commits made on the way count too.
         let base = self
@@ -120,12 +122,12 @@ impl Store {
         if files.is_empty() {
             return Ok(None);
         }
-        let texts: Vec<(String, String, String)> = files
+        let compared = &files[..files.len().min(MAX_FILES)];
+        let objects: Vec<String> = compared.iter().map(|f| format!("{base}:./{f}")).collect();
+        let texts: Vec<(String, String, String)> = compared
             .iter()
-            .take(MAX_FILES)
-            .map(|f| {
-                let old = git(root, &["show", "--no-textconv", &format!("{base}:./{f}")])
-                    .unwrap_or_default();
+            .zip(crate::hooks::git_texts(root, &objects))
+            .map(|(f, old)| {
                 let new = read_workspace_text(root, f, &self.paths().root).unwrap_or_default();
                 (f.to_string(), old, new)
             })
@@ -177,15 +179,15 @@ impl Store {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(", ");
-            let names = sanitize_untrusted(&names).0;
+            let names = sanitize_line(&names).0;
             lines.push(say(
                 format!("Dışarıdan yeni paket eklendi: {names}."),
                 format!("New outside packages: {names}."),
             ));
         } else if manifests {
             lines.push(say(
-                "Paket listesi değişti.".into(),
-                "The list of outside packages changed.".into(),
+                "Bir paket dosyası değişti (package.json veya benzeri).".into(),
+                "A package file changed (package.json or similar).".into(),
             ));
         }
         lines.push(match tests {
@@ -220,7 +222,7 @@ impl Store {
                 "No check is recorded for this change, so it is not proven to work yet.".into(),
             ));
         };
-        let name = sanitize_untrusted(&check.name).0;
+        let name = sanitize_line(&check.name).0;
         // File times and the record may differ by a moment.
         let stale = newest_change > check.created_at + 1_000;
         Ok(match check.result.as_str() {
@@ -232,14 +234,24 @@ impl Store {
                     "The last check ({name}) passed, but files changed after it; run it again."
                 ),
             ),
+            "pass" if !crate::checks::was_observed(&check) => say(
+                format!("Geçtiği bildirildi, ama Cortex çalıştığını görmedi: {name}."),
+                format!("Reported as passed, but Cortex did not see it run: {name}."),
+            ),
             "pass" => say(
                 format!("Son kontrol geçti: {name}."),
                 format!("The last check passed: {name}."),
             ),
-            NO_EVIDENCE => say(
-                format!("Son kontrol ({name}) hiçbir test çalıştırmadı; bu bir kanıt değil."),
-                format!("The last check ({name}) ran no tests, so it proves nothing."),
-            ),
+            NO_EVIDENCE => {
+                // The note says why: no test ran, or the output says some failed.
+                let notes = check.notes.as_deref().unwrap_or_default();
+                let why = notes.strip_prefix(NO_EVIDENCE_PREFIX).unwrap_or(notes);
+                let why = truncate_chars(&sanitize_line(why).0, 200);
+                say(
+                    format!("Son kontrol ({name}) bir şey kanıtlamıyor: {why}."),
+                    format!("The last check ({name}) proves nothing: {why}."),
+                )
+            }
             _ => say(
                 format!("Son kontrol başarısız: {name}."),
                 format!("The last check failed: {name}."),

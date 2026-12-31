@@ -3,6 +3,7 @@ import {
   BRAIN_ENVELOPE,
   CODE_MODULE_TARGET,
   EGO_NEIGHBOR_LIMIT,
+  bothModulePosition,
   buildCodeModules,
   codeNeighbors,
   egoLayout,
@@ -13,6 +14,7 @@ import {
   partitionCodeFiles,
   strongestNeighbors,
 } from '../src/codeLayout';
+import { HRA_ENVELOPE, isInsideHra } from '../src/brain/world';
 import type { CodeGraphEdge, CodeGraphFile } from '../src/types';
 
 const file = (path: string): CodeGraphFile => ({
@@ -31,6 +33,8 @@ const link = (source: string, target: string, calls = 1): CodeGraphEdge => ({
   calls,
   imports: 0,
   weight: 0.5,
+  names: [],
+  nameCount: 0,
 });
 
 test('atlas groups: small projects keep their folders, large ones stay readable', () => {
@@ -126,6 +130,21 @@ test('atlas containment: module, file and ego layouts stay inside the brain enve
   expect(insideBrainEnvelope(moduleOverviewLayout(oneModule, []).get('only')!)).toBe(true);
   expect(insideBrainEnvelope(moduleFilesLayout([file('only/x.rs')]).get('code:only/x.rs')!)).toBe(true);
   expect(BRAIN_ENVELOPE.radii.every((v) => Number.isFinite(v) && v > 0)).toBe(true);
+
+  // Unified HRA world (redesign §1): the envelope IS the HRA atlas hull, and
+  // 100% of Code-layer points — overview, folder lobes, the ego lens and the
+  // Both-layer module anchors — stay inside it. No external rings, ever.
+  expect(BRAIN_ENVELOPE).toEqual(HRA_ENVELOPE);
+  expect([...overview.values()].every((p) => isInsideHra(p))).toBe(true);
+  expect([...lobe.values()].every((p) => isInsideHra(p))).toBe(true);
+  expect([...ego.values()].every((p) => isInsideHra(p))).toBe(true);
+  expect([...wideEgo.values()].every((p) => isInsideHra(p))).toBe(true);
+  for (const m of modules) {
+    expect(isInsideHra(bothModulePosition(`module:${m.key}`))).toBe(true);
+  }
+  // A folder's file lobe around a module anchor stays inside too.
+  const anchoredLobe = moduleFilesLayout(bigFolder, [], overview.get('packages/p0')!);
+  expect([...anchoredLobe.values()].every((p) => isInsideHra(p))).toBe(true);
 });
 
 test('atlas lens: users on the left, dependencies on the right, hubs keep both', () => {

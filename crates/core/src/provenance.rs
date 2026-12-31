@@ -181,6 +181,19 @@ pub enum QuoteCheck {
 }
 
 impl crate::store::Store {
+    /// [`file_changed_with`], with the code index as a shortcut: parsing a large
+    /// file costs more than everything else a search or a session start does.
+    pub(crate) fn linked_file_changed(
+        &self,
+        root_path: Option<&str>,
+        file_path: &str,
+        stored: &str,
+    ) -> bool {
+        file_changed_with(root_path, file_path, stored, &|hash, text| {
+            self.indexed_definitions(file_path, hash, text)
+        })
+    }
+
     /// Check only a node's explicit local file. No source text is returned.
     pub fn check_node_quote(
         &self,
@@ -408,16 +421,14 @@ const MAX_ANCHORS: usize = 8;
 ///
 /// A memory that names none keeps the plain file fingerprint.
 pub fn memory_fingerprint(root_path: Option<&str>, file_path: &str, text: &str) -> Option<String> {
-    let plain = file_fingerprint(root_path, file_path)?;
     let names = named_identifiers(text);
     if names.is_empty() {
-        return Some(plain);
+        return file_fingerprint(root_path, file_path);
     }
-    let state = fingerprint_path(root_path, file_path)
-        .and_then(|(path, meta)| file_state(&path, &meta, file_path, true))
-        // The definitions must come from the bytes just fingerprinted.
-        .filter(|state| plain.ends_with(&state.hash));
-    let Some(symbols) = state.and_then(|state| state.symbols) else {
+    let (path, meta) = fingerprint_path(root_path, file_path)?;
+    let state = file_state(&path, &meta, file_path, true, &|_, _| None)?;
+    let plain = format!("v1:{}:{}:{}", meta.len(), mtime_ns(&meta), state.hash);
+    let Some(symbols) = state.symbols else {
         return Some(plain);
     };
     let anchors: Vec<String> = names
@@ -432,11 +443,17 @@ pub fn memory_fingerprint(root_path: Option<&str>, file_path: &str, text: &str) 
     Some(format!("v2:{base}:{}", anchors.join("|")))
 }
 
+/// A definition as (name, parent, body).
+pub(crate) type Definition = (String, Option<String>, String);
+
+/// Finds the definitions of a text with the given hash without parsing it.
+type Lookup<'a> = &'a dyn Fn(&str, &str) -> Option<Vec<Definition>>;
+
 /// Hash per definition name. Overloads count together, and a type covers its
 /// methods, which in Rust live outside its body.
-fn symbol_hashes(rel_path: &str, text: &str) -> HashMap<String, String> {
+fn symbol_hashes(definitions: Vec<Definition>) -> HashMap<String, String> {
     let mut bodies: HashMap<String, Vec<String>> = HashMap::new();
-    for (name, parent, body) in crate::code_index::symbol_bodies(rel_path, text) {
+    for (name, parent, body) in definitions {
         if let Some(parent) = parent.filter(|p| *p != name) {
             bodies.entry(parent).or_default().push(body.clone());
         }
@@ -468,7 +485,13 @@ thread_local! {
     static FILE_STATES: RefCell<HashMap<PathBuf, FileState>> = RefCell::new(HashMap::new());
 }
 
-fn file_state(path: &Path, meta: &fs::Metadata, rel: &str, symbols: bool) -> Option<FileState> {
+fn file_state(
+    path: &Path,
+    meta: &fs::Metadata,
+    rel: &str,
+    symbols: bool,
+    lookup: Lookup,
+) -> Option<FileState> {
     let (len, mtime) = (meta.len(), mtime_ns(meta));
     let known = FILE_STATES.with_borrow(|states| states.get(path).cloned());
     if let Some(known) = known
@@ -479,14 +502,18 @@ fn file_state(path: &Path, meta: &fs::Metadata, rel: &str, symbols: bool) -> Opt
         return Some(known);
     }
     let bytes = fs::read(path).ok()?;
+    let hash = full_hash(&bytes);
+    let symbols = symbols.then(|| {
+        let text = std::str::from_utf8(&bytes).unwrap_or_default();
+        let definitions =
+            lookup(&hash, text).unwrap_or_else(|| crate::code_index::symbol_bodies(rel, text));
+        Rc::new(symbol_hashes(definitions))
+    });
     let state = FileState {
         len,
         mtime,
-        hash: full_hash(&bytes),
-        symbols: symbols.then(|| {
-            let text = std::str::from_utf8(&bytes).unwrap_or_default();
-            Rc::new(symbol_hashes(rel, text))
-        }),
+        hash,
+        symbols,
     };
     FILE_STATES.with_borrow_mut(|states| {
         if states.len() >= MAX_FILE_STATES {
@@ -567,13 +594,23 @@ fn recent_windows_timestamp(mtime: u128) -> bool {
     now_ns.saturating_sub(mtime) < 3_000_000_000
 }
 
+#[cfg(test)]
+fn file_changed(root_path: Option<&str>, file_path: &str, stored: &str) -> bool {
+    file_changed_with(root_path, file_path, stored, &|_, _| None)
+}
+
 /// True when a stored fingerprint no longer matches the file on disk (or the
 /// file can no longer be fingerprinted). Nodes without a stored fingerprint are
 /// never reported stale. Unchanged size+mtime avoids re-reading the file; when
 /// metadata differs the content hash is compared so a pure touch is not stale.
 /// A fingerprint bound to definitions is stale only when one of them changed,
 /// was renamed or is gone.
-pub fn file_changed(root_path: Option<&str>, file_path: &str, stored: &str) -> bool {
+fn file_changed_with(
+    root_path: Option<&str>,
+    file_path: &str,
+    stored: &str,
+    lookup: Lookup,
+) -> bool {
     let Some((path, meta)) = fingerprint_path(root_path, file_path) else {
         return true;
     };
@@ -586,7 +623,8 @@ pub fn file_changed(root_path: Option<&str>, file_path: &str, stored: &str) -> b
     {
         return false;
     }
-    let Some(state) = file_state(&path, &meta, file_path, !stored.anchors.is_empty()) else {
+    let Some(state) = file_state(&path, &meta, file_path, !stored.anchors.is_empty(), lookup)
+    else {
         return true;
     };
     if state.hash == stored.hash {

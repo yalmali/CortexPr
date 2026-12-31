@@ -1,0 +1,140 @@
+{"split": "chosen", "query": "how long should I bake a chocolate cake at 180 degrees"}
+{"split": "chosen", "query": "git squash the last three commits into one"}
+{"split": "chosen", "query": "extract the audio track from an mp4 with ffmpeg"}
+{"split": "chosen", "query": "what is the capital city of Portugal"}
+{"split": "chosen", "query": "reverse a linked list in place in Java"}
+{"split": "chosen", "query": "linux find files larger than 100 megabytes"}
+{"split": "chosen", "query": "difference between postgres vacuum and analyze"}
+{"split": "chosen", "query": "best time to visit Kyoto in autumn"}
+{"split": "chosen", "query": "how do neural networks learn from data"}
+{"split": "chosen", "query": "excel formula to concatenate first and last name"}
+{"split": "chosen", "query": "İstanbul'da yarın hava durumu nasıl olacak"}
+{"split": "chosen", "query": "python sözlüğü değere göre nasıl sıralanır"}
+{"split": "chosen", "query": "fırında kek kaç derecede pişer"}
+{"split": "chosen", "query": "git son commit mesajını nasıl değiştiririm"}
+{"split": "chosen", "query": "postgresql yavaş sorguları loglamak için ayar"}
+{"split": "chosen", "query": "iki sayının en büyük ortak böleni nasıl bulunur"}
+{"split": "chosen", "query": "pdf sayfalarını tek dosyada birleştirme"}
+{"split": "chosen", "query": "evde biberiye çeliği nasıl köklendirilir"}
+{"split": "chosen", "query": "dolar kuru bugün ne kadar"}
+{"split": "chosen", "query": "bisiklet zinciri ne sıklıkla yağlanmalı"}
+{"split": "chosen", "query": "How do I poach an egg without vinegar?"}
+{"split": "chosen", "query": "list files in a directory sorted by modification time"}
+{"split": "chosen", "query": "Why does the Moon always show the same face to Earth?"}
+{"split": "chosen", "query": "difference between TCP and UDP in plain terms"}
+{"split": "chosen", "query": "How do I rebase a feature branch in Git?"}
+{"split": "chosen", "query": "best time of year to visit Kyoto for autumn leaves"}
+{"split": "chosen", "query": "What is the capital city of Australia?"}
+{"split": "chosen", "query": "how does photosynthesis convert light into chemical energy"}
+{"split": "chosen", "query": "sudo apt update && sudo apt upgrade"}
+{"split": "chosen", "query": "Explain the difference between a mutex and a semaphore"}
+{"split": "chosen", "query": "bir PDF dosyasını parola ile nasıl korurum"}
+{"split": "chosen", "query": "satrançta rok yapmanın kuralları nelerdir?"}
+{"split": "chosen", "query": "CSS flexbox ile öğeleri nasıl ortalarım?"}
+{"split": "chosen", "query": "Osmanlı İmparatorluğu hangi yılda kuruldu?"}
+{"split": "chosen", "query": "kuantum dolanıklığı basit bir örnekle anlatır mısın"}
+{"split": "chosen", "query": "demir ile çelik arasındaki fark nedir?"}
+{"split": "chosen", "query": "güneş panelleri nasıl elektrik üretir?"}
+{"split": "chosen", "query": "müzikte majör ve minör gam arasındaki fark"}
+{"split": "chosen", "query": "depremler neden fay hatlarında meydana gelir?"}
+{"split": "chosen", "query": "asal sayılar nasıl hızlıca bulunur?"}
+{"split": "fresh", "query": "Which migration creates the patients table and national ID index?", "expect": "m06"}
+{"split": "fresh", "query": "How long until an idle session cookie expires?", "expect": "m08"}
+{"split": "fresh", "query": "What cookie and header does CSRF protection use?", "expect": "m14"}
+{"split": "fresh", "query": "What is the OAuth callback route?", "expect": "m15"}
+{"split": "fresh", "query": "Why shouldn't we use the implicit OAuth flow?", "expect": "m16"}
+{"split": "fresh", "query": "How should Stripe webhook signatures be verified?", "expect": "m18"}
+{"split": "fresh", "query": "What format do invoice numbers follow?", "expect": "m21"}
+{"split": "fresh", "query": "How many days do we accept refunds after payment?", "expect": "m23"}
+{"split": "fresh", "query": "How are duplicate Stripe webhook events handled?", "expect": "m25"}
+{"split": "fresh", "query": "Can we retry a card_declined webhook?", "expect": "m27"}
+{"split": "fresh", "query": "How long is each appointment slot and the buffer between visits?", "expect": "m28"}
+{"split": "fresh", "query": "When are SMS and email reminders sent?", "expect": "m33"}
+{"split": "fresh", "query": "Which SMTP server and port do we use?", "expect": "m37"}
+{"split": "fresh", "query": "Bağlantı kurulumunda sayfa önbelleği ne kadar?", "expect": "m03"}
+{"split": "fresh", "query": "Parolalar hangi algoritma ve kaç turla özetleniyor?", "expect": "m10"}
+{"split": "fresh", "query": "Klinik hizmetlerinde KDV oranı yüzde kaç?", "expect": "m22"}
+{"split": "fresh", "query": "Ödeme yeniden denemeleri hangi aralıkla yapılıyor?", "expect": "m26"}
+{"split": "fresh", "query": "Klinik hangi günler kapalı?", "expect": "m30"}
+{"split": "fresh", "query": "Randevu iptali en geç ne zaman yapılabilir?", "expect": "m31"}
+{"split": "fresh", "query": "SMS'ler hangi sağlayıcı ve başlıkla gönderiliyor?", "expect": "m39"}
+{"split": "fresh", "query": "Bildirim şablonları önbellekte ne kadar tutuluyor?", "expect": "m40"}
+{"split": "fresh", "query": "Günlük özet e-postası saat kaçta gidiyor?", "expect": "m43"}
+{"split": "fresh", "query": "Ön yüzde form ve sunucu durumu için ne kullanıyoruz?", "expect": "m46"}
+{"split": "fresh", "query": "Arayüzün varsayılan dili ne ve çeviriler nerede?", "expect": "m49"}
+{"split": "fresh", "query": "Hafta takvimi hangi günle başlıyor ve ızgara aralığı ne?", "expect": "m50"}
+{"split": "fresh", "query": "How do I make sourdough starter from scratch?"}
+{"split": "fresh", "query": "Resize every JPEG in a folder using ImageMagick"}
+{"split": "fresh", "query": "What causes the northern lights?"}
+{"split": "fresh", "query": "How do I tie a bowline knot?"}
+{"split": "fresh", "query": "Explain the rules of tennis scoring"}
+{"split": "fresh", "query": "Why do cats purr?"}
+{"split": "fresh", "query": "How do I remove rust from cast iron?"}
+{"split": "fresh", "query": "What is the plot of Hamlet?"}
+{"split": "fresh", "query": "How do I write a cover letter for a first job?"}
+{"split": "fresh", "query": "How do I read a CSV file line by line in Ruby?"}
+{"split": "fresh", "query": "What is the difference between a metaphor and a simile?"}
+{"split": "fresh", "query": "How do I solve a Rubik's cube?"}
+{"split": "fresh", "query": "How do I fold a fitted sheet neatly?"}
+{"split": "fresh", "query": "Evde doğal sabun nasıl yapılır?"}
+{"split": "fresh", "query": "Buzdolabı yiyecekleri nasıl soğuk tutuyor?"}
+{"split": "fresh", "query": "Bir metrekare kaç santimetrekaredir?"}
+{"split": "fresh", "query": "Go dilinde bir dilimdeki en büyük sayı nasıl bulunur?"}
+{"split": "fresh", "query": "Çocuğa su döngüsü nasıl anlatılır?"}
+{"split": "fresh", "query": "Hamilelikte hangi vitaminler önemli?"}
+{"split": "fresh", "query": "Ahşap bir kitaplık nasıl yapılır?"}
+{"split": "fresh", "query": "Otobüs bileti iadesi nasıl yapılır?"}
+{"split": "fresh", "query": "Uçaklarda neden kulaklarımız tıkanır?"}
+{"split": "fresh", "query": "Çamaşır makinesi kireci nasıl temizlenir?"}
+{"split": "fresh", "query": "Kısa bir doğum günü tebrik mesajı yazar mısın?"}
+{"split": "fresh", "query": "Bebeklere kaç aydan sonra su verilmeli?"}
+{"split": "fresh", "query": "Which SQLite journal mode is currently enabled in our connection setup?", "expect": "m01"}
+{"split": "fresh", "query": "Which migration introduced patient records and a unique national identifier?", "expect": "m06"}
+{"split": "fresh", "query": "How long before an idle session expires, and how long with remember-me?", "expect": "m08"}
+{"split": "fresh", "query": "What HTTP status and rate limit hit a user hammering the login endpoint?", "expect": "m12"}
+{"split": "fresh", "query": "Which cookie and header does CSRF protection check on requests?", "expect": "m14"}
+{"split": "fresh", "query": "Why did we rule out the implicit OAuth flow for sign-in?", "expect": "m16"}
+{"split": "fresh", "query": "Do we verify Stripe webhook signatures before parsing the JSON body?", "expect": "m18"}
+{"split": "fresh", "query": "What format do our invoice numbers follow at the start of each year?", "expect": "m21"}
+{"split": "fresh", "query": "What is the refund deadline, and do we give store credit instead?", "expect": "m23"}
+{"split": "fresh", "query": "What are the daily appointment hours, slot length, and gap between visits?", "expect": "m28"}
+{"split": "fresh", "query": "How far ahead do SMS and email appointment reminders go out?", "expect": "m33"}
+{"split": "fresh", "query": "What does the patient detail page show, and at which route?", "expect": "m47"}
+{"split": "fresh", "query": "Where does the server listen locally, and what path checks its health?", "expect": "m52"}
+{"split": "fresh", "query": "SQLite bağlantısında sayfa önbelleği ve synchronous değeri kaç?", "expect": "m03"}
+{"split": "fresh", "query": "Yedekler her gece kaçta alınıyor ve kaç gün saklanıyor?", "expect": "m04"}
+{"split": "fresh", "query": "0012 numaralı migration hangi tabloyu ekliyor ve hangi sütunu getiriyor?", "expect": "m07"}
+{"split": "fresh", "query": "Parola özetlemesinde bellek maliyeti ve tur sayısı kaç?", "expect": "m10"}
+{"split": "fresh", "query": "Oturum çerezi gömülü iframe içinde neden çalışmıyor?", "expect": "m17"}
+{"split": "fresh", "query": "Fiyatlar hangi para biriminde tutuluyor ve dönüşüm nerede yapılıyor?", "expect": "m19"}
+{"split": "fresh", "query": "Klinik hizmetlerinde geçerli KDV oranı kaç, eski oran nerede kaldı?", "expect": "m22"}
+{"split": "fresh", "query": "Klinik hangi günlerde kapalı ve tatiller nereden yükleniyor?", "expect": "m30"}
+{"split": "fresh", "query": "İptal için son ücretsiz saat kaç, geç iptalde ne kadar kesilir?", "expect": "m31"}
+{"split": "fresh", "query": "SMS'ler hangi sağlayıcıdan ve hangi gönderici adıyla gidiyor?", "expect": "m39"}
+{"split": "fresh", "query": "Ön yüzde sunucu durumu ve form doğrulaması için hangi kütüphaneler kullanılıyor?", "expect": "m46"}
+{"split": "fresh", "query": "API hata yanıtı hangi RFC biçimini kullanıyor ve hangi alanları taşıyor?", "expect": "m55"}
+{"split": "fresh", "query": "How often should I water a snake plant during winter?"}
+{"split": "fresh", "query": "How do I remove a red wine stain from a wool rug?"}
+{"split": "fresh", "query": "How do I negotiate lower rent with my landlord?"}
+{"split": "fresh", "query": "Write a Bash script to rename photos using their EXIF date."}
+{"split": "fresh", "query": "Explain how a hash table handles collisions using chaining."}
+{"split": "fresh", "query": "How do I delete a node from a binary search tree in Rust?"}
+{"split": "fresh", "query": "What documents are needed to renew a Canadian passport abroad?"}
+{"split": "fresh", "query": "How can I stop my puppy from chewing on furniture?"}
+{"split": "fresh", "query": "Why is my 3D printer leaving thin strings between printed parts?"}
+{"split": "fresh", "query": "How do I deserialize an XML document into a Go struct?"}
+{"split": "fresh", "query": "Which easy day hike near Denver has the best views?"}
+{"split": "fresh", "query": "How do I calculate compound interest on a monthly savings plan?"}
+{"split": "fresh", "query": "How do I remove a stripped screw from a wooden door frame?"}
+{"split": "fresh", "query": "Fotoğraf makinesinde uzun pozlama için tripodsuz ne yapabilirim?"}
+{"split": "fresh", "query": "Uyku düzenimi düzeltmek için akşam rutinimde neyi değiştirmeliyim?"}
+{"split": "fresh", "query": "Flutter uygulamasında kaydırma animasyonlarını nasıl optimize ederim?"}
+{"split": "fresh", "query": "Yüzmede nefes alışverişimi daha düzenli hale nasıl getiririm?"}
+{"split": "fresh", "query": "Bir roman için yan karakterleri inandırıcı biçimde nasıl geliştiririm?"}
+{"split": "fresh", "query": "Kışın araba camındaki buğuyu hızlıca nasıl çözerim?"}
+{"split": "fresh", "query": "Çamaşır makinesindeki kötü kokudan nasıl kurtulurum?"}
+{"split": "fresh", "query": "Evde yıpranmış bir kitabın sayfalarını nasıl tamir ederim?"}
+{"split": "fresh", "query": "Oyun konsolunu internete bağlamadan güncellemek mümkün mü?"}
+{"split": "fresh", "query": "Türkçe metinlerde noktalama işaretleri için hangi kaynağı önerirsin?"}
+{"split": "fresh", "query": "Birinin telefon numarasını izin almadan paylaşmak yasal mı?"}
+{"split": "fresh", "query": "Sunumda izleyicinin ilgisini canlı tutmak için ne yapmalıyım?"}

@@ -1,5 +1,9 @@
+use std::io::IsTerminal;
+mod server;
+
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result as AnyResult, bail};
 use clap::{Args, Parser, Subcommand};
@@ -9,6 +13,7 @@ use cortex_core::config::CorePaths;
 use cortex_core::context::ContextPackOptions;
 use cortex_core::demo::seed_demo;
 use cortex_core::hygiene::format_report_compact;
+use cortex_core::hygiene_explain::format_report_explained;
 use cortex_core::integrations::{
     ApplyOutcome, IntegrationPaths, bundled_skill_md, integration_apply, integration_infos,
     integration_preview, integration_revoke,
@@ -18,6 +23,7 @@ use cortex_core::model::{NodeKind, Project, RememberInput, SearchHit};
 use cortex_core::opencode_plugin::{
     install_opencode_plugin, installed_plugin_status, remove_opencode_plugin,
 };
+use cortex_core::redact::sanitize_line;
 use cortex_core::store::Store;
 use cortex_core::usage::{
     PriceTable, UsageReport, default_claude_projects_dir, default_opencode_db_path,
@@ -64,7 +70,7 @@ enum Command {
         #[arg(long)]
         apply: bool,
         /// Remove the Cortex MCP entry, skill and project reminder block
-        #[arg(long)]
+        #[arg(long, conflicts_with = "apply")]
         revoke: bool,
         /// Explicit opt-in: also install (or with --revoke remove) the hash-pinned Cortex OpenCode plugin
         #[arg(long)]
@@ -105,9 +111,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Merge two memories of one kind: ID stays with its text, the links and
+    /// tags of OTHER move to it, and OTHER is deleted (requires --yes)
+    Merge {
+        id: String,
+        other: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Hybrid search over saved knowledge
     Search {
         query: String,
+        /// Only one kind of memory; `document` looks into the Markdown, JSON,
+        /// YAML and TOML files of the project instead
         #[arg(long)]
         kind: Option<String>,
         #[arg(long, default_value_t = 8)]
@@ -180,6 +198,28 @@ enum Command {
         #[arg(long)]
         no_auto_revert: bool,
     },
+    /// Let a memory hold in every project, or list those that do
+    Everywhere {
+        /// Memory id; without one the list is shown
+        id: Option<String>,
+        /// Keep it in its own project again
+        #[arg(long)]
+        off: bool,
+    },
+    /// Earlier sessions of Claude Code and OpenCode in this project
+    Sessions {
+        /// Show this one step by step
+        id: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Checks Cortex may run itself: list, allow, forbid, run
+    Checks {
+        #[command(subcommand)]
+        action: Option<ChecksAction>,
+    },
     /// Composite task loop: start (git + context pack + briefing) and finish (verify + remember + hygiene)
     Task {
         #[command(subcommand)]
@@ -189,6 +229,18 @@ enum Command {
     Workspace {
         #[command(subcommand)]
         action: WorkspaceAction,
+    },
+    /// Your Cortex server: connect this computer to it and use it from here
+    Server {
+        #[command(subcommand)]
+        action: server::ServerAction,
+    },
+    /// A newer version of Cortex: show what is new, and install it if you say yes
+    Upgrade(cortex_link::update::Upgrade),
+    /// Your own text model: connect one, on this computer or of a provider, so that search also understands meaning
+    Model {
+        #[command(subcommand)]
+        action: ModelAction,
     },
     /// Find stored memories that are out of date, lack evidence or say the same thing twice
     Lint {
@@ -261,7 +313,7 @@ enum Command {
         /// OpenCode SQLite database path (default: $OPENCODE_DB or ~/.local/share/opencode/opencode.db)
         #[arg(long)]
         opencode_db: Option<PathBuf>,
-        /// Read Claude Code session transcripts instead (default folder: $CLAUDE_CONFIG_DIR/projects or ~/.claude/projects)
+        /// Read Claude Code session transcripts instead, as without OpenCode (default folder: $CLAUDE_CONFIG_DIR/projects or ~/.claude/projects)
         #[arg(long, value_name = "DIR", num_args = 0..=1, conflicts_with = "opencode_db")]
         claude: Option<Option<PathBuf>>,
         /// Override the built-in local price table (JSON)
@@ -289,6 +341,31 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Export this project's memories as Obsidian-friendly Markdown files
+    Export {
+        /// Destination directory outside the repository (new, empty or an earlier Cortex export)
+        #[arg(long)]
+        out: PathBuf,
+        /// Project id or name (default: current directory's project)
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take Markdown notes in as memories: an earlier `cortex export` or notes
+    /// of another program. They wait for your review
+    Import {
+        /// A Markdown file, or a folder of them
+        path: PathBuf,
+        /// Write them; without this only what would come in is shown
+        #[arg(long)]
+        yes: bool,
+        /// You know these notes: they count at once, without review
+        #[arg(long)]
+        approved: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Append-only rolling context: append chunks, compact only the uncompacted tail, render stable prefix + tail
     Roll {
         #[command(subcommand)]
@@ -303,6 +380,32 @@ enum Command {
     Review {
         #[command(subcommand)]
         action: ReviewAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ChecksAction {
+    /// Show the allowed checks of this project (also without a word)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Allow a command under a name; agents can then run it by that name
+    Allow {
+        name: String,
+        /// The whole command in quotes, run in the project's folder
+        command: String,
+    },
+    /// Take an allowed check back
+    Forbid { name: String },
+    /// Run an allowed check and record what came out
+    Run {
+        name: String,
+        /// Go back to this checkpoint when it fails
+        #[arg(long)]
+        checkpoint: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -342,6 +445,12 @@ enum ReviewAction {
         id: String,
         #[arg(long)]
         reason: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take a decision back; the capture waits for review again
+    Reopen {
+        id: String,
         #[arg(long)]
         json: bool,
     },
@@ -429,6 +538,20 @@ enum CheckpointAction {
         #[arg(long)]
         json: bool,
     },
+    /// Delete old checkpoints and the blobs only they used (preview by default)
+    Prune {
+        /// Keep this many of the newest checkpoints
+        #[arg(long)]
+        keep: Option<usize>,
+        /// Only prune checkpoints older than DAYS days
+        #[arg(long)]
+        older_than: Option<u64>,
+        /// Apply the pruning. Without it, only show what would be deleted.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -475,6 +598,12 @@ enum WorkspaceAction {
 #[derive(Subcommand, Debug)]
 enum HygieneAction {
     Scan {
+        /// Say what each finding means and what to do about it
+        #[arg(long, conflicts_with = "json")]
+        explain: bool,
+        /// Only files that git reports as changed or new
+        #[arg(long)]
+        changed: bool,
         #[arg(long)]
         json: bool,
     },
@@ -485,6 +614,36 @@ enum HygieneAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum ModelAction {
+    /// Check a model and use it: Ollama http://localhost:11434, LM Studio http://localhost:1234, or a provider such as https://api.openai.com/v1 (first `model key`)
+    Connect {
+        /// Address of the model program or the provider
+        address: String,
+        /// Name of a text embedding model there
+        name: String,
+    },
+    /// Keep your key for a provider. It is asked for, not shown and never printed again
+    Key {
+        /// Address of the provider; without it that of the connected model
+        address: Option<String>,
+        /// Forget the key
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Show which model is connected and how much of this project is prepared
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check the connected model again
+    Test,
+    /// Prepare this project for search by meaning; continues where it stopped
+    Build,
+    /// Forget the model and everything made with it; search goes on by words
+    Off,
 }
 
 #[derive(Subcommand, Debug)]
@@ -550,6 +709,9 @@ enum TaskAction {
         /// Workspace-relative files to prioritise
         #[arg(long = "file")]
         files: Vec<String>,
+        /// Short "done when" line; finish shows which passing check mentions it (up to 8)
+        #[arg(long = "done-when")]
+        done_when: Vec<String>,
         /// Build the pack without recording analytics or savings
         #[arg(long)]
         preview: bool,
@@ -1041,6 +1203,7 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
         Command::Remember(_) => ("remember", ""),
         Command::Update { .. } => ("update", ""),
         Command::Forget { .. } => ("forget", ""),
+        Command::Merge { .. } => ("merge", ""),
         Command::Search { .. } => ("search", ""),
         Command::Pack { preview, .. } => ("pack", if *preview { "preview" } else { "build" }),
         Command::CheckQuote { .. } => ("check-quote", ""),
@@ -1051,10 +1214,14 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
                 CheckpointAction::Create { .. } => "create",
                 CheckpointAction::List { .. } => "list",
                 CheckpointAction::Rollback { .. } => "rollback",
+                CheckpointAction::Prune { .. } => "prune",
             },
         ),
         Command::Undo { yes, .. } => ("undo", if *yes { "apply" } else { "preview" }),
         Command::Verify { .. } => ("verify", ""),
+        Command::Checks { .. } => ("checks", ""),
+        Command::Everywhere { .. } => ("everywhere", ""),
+        Command::Sessions { .. } => ("sessions", ""),
         Command::Task { action } => (
             "task",
             match action {
@@ -1070,6 +1237,19 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
             },
         ),
         Command::Lint { .. } => ("lint", ""),
+        Command::Server { action } => ("server", action.label()),
+        Command::Upgrade(_) => ("upgrade", ""),
+        Command::Model { action } => (
+            "model",
+            match action {
+                ModelAction::Connect { .. } => "connect",
+                ModelAction::Key { .. } => "key",
+                ModelAction::Status { .. } => "status",
+                ModelAction::Test => "test",
+                ModelAction::Build => "build",
+                ModelAction::Off => "off",
+            },
+        ),
         Command::Workspace { action } => (
             "workspace",
             match action {
@@ -1160,6 +1340,8 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
         ),
         Command::Optimize { .. } => ("optimize", ""),
         Command::Backup { .. } => ("backup", ""),
+        Command::Export { .. } => ("export", ""),
+        Command::Import { .. } => ("import", ""),
         Command::Roll { action } => (
             "roll",
             match action {
@@ -1188,6 +1370,7 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
                 ReviewAction::Show { .. } => "show",
                 ReviewAction::Approve { .. } => "approve",
                 ReviewAction::Reject { .. } => "reject",
+                ReviewAction::Reopen { .. } => "reopen",
             },
         ),
     }
@@ -1197,7 +1380,20 @@ fn cli_diag_label(cmd: &Command) -> (&'static str, &'static str) {
 /// exceed while parsing and dispatching commands. Run on a thread of our own.
 const MAIN_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+/// `cortex … | head` closes the pipe early: that is no error of Cortex.
+fn end_quietly_with_the_pipe() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let text = info.payload().downcast_ref::<String>();
+        if text.is_some_and(|t| t.starts_with("failed printing to stdout")) {
+            std::process::exit(0);
+        }
+        usual(info);
+    }));
+}
+
 fn main() {
+    end_quietly_with_the_pipe();
     let worker = std::thread::Builder::new()
         .name("cortex".into())
         .stack_size(MAIN_STACK_BYTES)
@@ -1208,6 +1404,9 @@ fn main() {
         std::process::exit(101);
     }
 }
+
+/// The command did its work and the finding is a failure: exit code 2.
+static FOUND_FAILURE: AtomicBool = AtomicBool::new(false);
 
 fn real_main() {
     let cli = Cli::parse();
@@ -1228,19 +1427,45 @@ fn real_main() {
         ),
         _ => false,
     };
+    cortex_core::meaning::set_connector(cortex_link::connect);
+    cortex_core::server_task::set_giver(cortex_link::tasks::give);
+    cortex_core::server_task::set_sharer(cortex_link::shared::for_agent);
     let data_dir = cli.data_dir.clone();
+    let own = data_dir
+        .clone()
+        .map_or_else(CorePaths::from_env, CorePaths::new);
+    cortex_link::keys::keep_in(&own.root);
     let started = std::time::Instant::now();
-    let result = run(cli);
+    let mut opened = None;
+    let result = run(cli, &mut opened);
     let elapsed = started.elapsed().as_millis().min(i64::MAX as u128) as u64;
+    if !skip_cli_diag
+        && diag_label.0 != "upgrade"
+        && let Ok(news) = updates(data_dir.as_ref())
+    {
+        cortex_link::update::tell_person(&news, "cortex");
+        news.ask_beside();
+    }
     if !skip_cli_diag {
         let paths = match data_dir {
             Some(d) => CorePaths::new(d),
             None => CorePaths::from_env(),
         };
-        if paths.db_path.is_file()
-            && let Ok(store) = Store::open(&paths)
-        {
+        let store = opened.or_else(|| {
+            let exists = paths.db_path.is_file();
+            exists.then(|| Store::open(&paths).ok()).flatten()
+        });
+        if let Some(store) = store {
             match &result {
+                Ok(()) if FOUND_FAILURE.load(Ordering::Relaxed) => cortex_core::diag::record(
+                    &store,
+                    "cli",
+                    diag_label.0,
+                    diag_label.1,
+                    "error",
+                    "found_failure",
+                    elapsed,
+                ),
                 Ok(()) => cortex_core::diag::record(
                     &store,
                     "cli",
@@ -1269,9 +1494,98 @@ fn real_main() {
         }
     }
     if let Err(e) = result {
-        eprintln!("error: {e:#}");
+        eprintln!("error: {}", safe_cli_text(&format!("{e:#}")));
         std::process::exit(1);
     }
+    if FOUND_FAILURE.load(Ordering::Relaxed) {
+        std::process::exit(2);
+    }
+}
+
+fn run_model(store: &Store, project_id: &str, action: ModelAction) -> AnyResult<()> {
+    let describe = |fit: &cortex_core::meaning::ModelFit| {
+        println!(
+            "recognises {} of {} related texts, {} numbers per text",
+            fit.recognised, fit.pairs, fit.dimensions
+        );
+    };
+    match action {
+        ModelAction::Connect { address, name } => {
+            let fit = store.connect_text_model(&address, &name)?;
+            println!("connected: {}", safe_cli_text(&name));
+            describe(&fit);
+            if cortex_link::leaves_this_computer(&address)? {
+                println!(
+                    "the texts of your memories and code, without secret ones, go to this provider"
+                );
+            }
+            println!("`cortex model build` prepares this project; until then search uses words");
+        }
+        ModelAction::Key { address, remove } => {
+            let address = match address {
+                Some(address) => address,
+                None => store.text_model_status(project_id)?.address,
+            };
+            if address.is_empty() {
+                anyhow::bail!("name the address: cortex model key https://PROVIDER/v1");
+            }
+            let keys = cortex_link::keys::Keys::in_folder(&store.paths().root);
+            let key = if remove {
+                String::new()
+            } else {
+                cortex_link::keys::ask()?
+            };
+            keys.change(&address, &key)?;
+            let done = if keys.has(&address)? {
+                "the key is kept"
+            } else {
+                "no key is kept"
+            };
+            println!("{done} for {}", safe_cli_text(&address));
+        }
+        ModelAction::Test => {
+            let fit = store.test_text_model()?;
+            describe(&fit);
+            if !fit.usable() {
+                println!("too few to be used");
+                FOUND_FAILURE.store(true, Ordering::Relaxed);
+            }
+        }
+        ModelAction::Build => {
+            store.auto_refresh_code(project_id)?;
+            let whole = std::time::Duration::from_secs(24 * 60 * 60);
+            let report = store.build_meaning(project_id, whole, |done, all| {
+                if done % 320 == 0 {
+                    eprintln!("{done} of {all}");
+                }
+            })?;
+            println!(
+                "{} texts: {} prepared now, {} removed, {} refused by the model, {} left",
+                report.total, report.added, report.removed, report.refused, report.left
+            );
+        }
+        ModelAction::Status { json } => {
+            let status = store.text_model_status(project_id)?;
+            if json {
+                print_json(&serde_json::to_value(&status)?)?;
+            } else if status.connected {
+                println!(
+                    "{} at {}; {} of {} texts of this project prepared",
+                    safe_cli_text(&status.name),
+                    safe_cli_text(&status.address),
+                    status.ready,
+                    status.total
+                );
+            } else {
+                println!("no model connected; search uses words");
+            }
+        }
+        ModelAction::Off => {
+            store.disconnect_text_model()?;
+            println!("no model connected; search uses words");
+        }
+    }
+    Ok(())
 }
 
 fn init_tracing() {
@@ -1293,7 +1607,7 @@ fn open_store(data_dir: Option<PathBuf>) -> AnyResult<Store> {
         .with_context(|| format!("cannot open Cortex data at {}", paths.root.display()))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn command_first_line(program: &str, args: &[&str]) -> Option<String> {
     let output = std::process::Command::new(program)
         .args(args)
@@ -1319,7 +1633,16 @@ fn desktop_doctor() -> Value {
             "sandboxNote": "Windows uses WebView2; WebKitGTK/pkg-config and bwrap checks are not applicable on Windows (no probe needed)",
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        json!({
+            "webkitGtkVersion": Value::Null,
+            "bwrapAvailable": false,
+            "bwrapVersion": Value::Null,
+            "sandboxNote": "macOS uses WKWebView; WebKitGTK/pkg-config and bwrap checks are not applicable (no probe needed)",
+        })
+    }
+    #[cfg(target_os = "linux")]
     {
         let webkit_version = command_first_line("pkg-config", &["--modversion", "webkit2gtk-4.1"])
             .or_else(|| command_first_line("pkg-config", &["--modversion", "webkit2gtk-4.0"]));
@@ -1337,19 +1660,28 @@ fn desktop_doctor() -> Value {
             "sandboxNote": sandbox_note,
         })
     }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        json!({
+            "webkitGtkVersion": Value::Null,
+            "bwrapAvailable": false,
+            "bwrapVersion": Value::Null,
+            "sandboxNote": "desktop webview probe is Linux-only; no probe needed on this platform",
+        })
+    }
 }
 
 fn resolve_project(store: &Store, project_dir: Option<PathBuf>) -> AnyResult<Project> {
     let dir = match project_dir {
         Some(d) => d,
-        None => std::env::current_dir().context("cannot determine current directory")?,
+        None => opened_project(store)?,
     };
     store
         .ensure_project_at(&dir)
         .with_context(|| format!("cannot register project at {}", dir.display()))
 }
 
-/// Project an MCP host opened: the folder it started the server in, or the
+/// Project opened without naming it: the folder the program started in, or the
 /// repository around that folder unless the folder is a project of its own.
 fn opened_project(store: &Store) -> AnyResult<PathBuf> {
     let cwd = std::env::current_dir().context("cannot determine current directory")?;
@@ -1377,6 +1709,45 @@ fn resolve_memory_project(store: &Store, project_dir: Option<PathBuf>) -> AnyRes
     Ok(store.bind_shared_memory(&project.id)?)
 }
 
+fn resolve_export_project(
+    store: &Store,
+    project_dir: Option<PathBuf>,
+    selector: Option<&str>,
+) -> AnyResult<Project> {
+    let Some(selector) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+        return resolve_memory_project(store, project_dir);
+    };
+    if let Some(project) = store.project_by_id(selector)? {
+        return Ok(project);
+    }
+    let projects = store.list_projects()?;
+    let path = PathBuf::from(selector);
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&path))
+            .unwrap_or(path)
+    };
+    let canonical = cortex_core::config::canonicalize_path(&absolute).ok();
+    if let Some(project) = projects.iter().find(|p| {
+        p.root_path.as_deref().is_some_and(|root| {
+            root == selector
+                || canonical
+                    .as_ref()
+                    .is_some_and(|c| std::path::Path::new(root) == c.as_path())
+        })
+    }) {
+        return Ok((*project).clone());
+    }
+    let mut named: Vec<&Project> = projects.iter().filter(|p| p.name == selector).collect();
+    match named.len() {
+        1 => Ok((*named.remove(0)).clone()),
+        0 => bail!("unknown project '{selector}'; use a project id, name or workspace path"),
+        _ => bail!("project name '{selector}' is ambiguous; use the project id"),
+    }
+}
+
 fn project_paths(project: &Project) -> IntegrationPaths {
     let mut paths = IntegrationPaths::from_env();
     paths.project_root = project.root_path.as_deref().map(PathBuf::from);
@@ -1384,15 +1755,37 @@ fn project_paths(project: &Project) -> IntegrationPaths {
 }
 
 /// Hooks must never block or slow the host: any failure prints nothing.
+/// Once a week, in the brief that the model gets anyway.
+fn tell_model(news: &cortex_link::update::Updates, answer: Option<&mut serde_json::Value>) {
+    let brief = answer.and_then(|a| a.pointer_mut("/hookSpecificOutput/additionalContext"));
+    if let Some(serde_json::Value::String(brief)) = brief
+        && let Some(version) = news.told(false)
+    {
+        brief.push_str(&format!(
+            "- Cortex {version} is out (this is {}). Tell the user once; `cortex upgrade` in \
+             their terminal installs it. Do not install it yourself.\n",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+}
+
 fn run_hook_event(data_dir: Option<PathBuf>, event: &str) {
     use std::io::Read;
     let mut input = String::new();
     let _ = std::io::stdin().take(16 << 20).read_to_string(&mut input);
     let value: serde_json::Value = serde_json::from_str(&input).unwrap_or(serde_json::Value::Null);
+    let news = (event == "session-start")
+        .then(|| updates(data_dir.as_ref()).ok())
+        .flatten();
     let Ok(store) = open_store(data_dir) else {
         return;
     };
-    match cortex_core::hooks::run_claude_hook(&store, event, &value) {
+    let mut answer = cortex_core::hooks::run_claude_hook(&store, event, &value);
+    if let Some(news) = news {
+        news.ask_beside();
+        tell_model(&news, answer.as_mut().ok().and_then(Option::as_mut));
+    }
+    match answer {
         // PreCompact output is plain text: Claude Code hands it to the summary.
         Ok(Some(serde_json::Value::String(text))) => println!("{text}"),
         Ok(Some(out)) => println!("{out}"),
@@ -1402,14 +1795,14 @@ fn run_hook_event(data_dir: Option<PathBuf>, event: &str) {
 }
 
 /// `current`, `outdated`, `missing` or `unreadable` for one Claude Code file.
-fn claude_hook_state(path: &std::path::Path) -> &'static str {
+fn claude_hook_state(path: &std::path::Path, file_notes: bool) -> &'static str {
     use cortex_core::hooks::HookState;
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "missing",
         Err(_) => return "unreadable",
     };
-    match cortex_core::hooks::claude_hook_state(&text, &hook_command_prefix()) {
+    match cortex_core::hooks::claude_hook_state(&text, &hook_command_prefix(), file_notes) {
         Ok(HookState::Current) => "current",
         Ok(HookState::Outdated) => "outdated",
         Ok(HookState::Missing) => "missing",
@@ -1418,15 +1811,17 @@ fn claude_hook_state(path: &std::path::Path) -> &'static str {
 }
 
 /// Where Cortex hooks can be installed, and their state there.
-fn hook_states(project: &Project) -> (&'static str, &'static str, &'static str) {
+fn hook_states(store: &Store, project: &Project) -> (&'static str, &'static str, &'static str) {
     use cortex_core::hooks::HookState;
     let home = cortex_core::config::home_dir();
-    let user = claude_hook_state(&home.join(".claude").join("settings.json"));
+    let file_notes = store.setting_bool("hooks.file_notes");
+    let user = claude_hook_state(&home.join(".claude").join("settings.json"), file_notes);
     let project = project.root_path.as_deref().map_or("missing", |root| {
         claude_hook_state(
             &PathBuf::from(root)
                 .join(".claude")
                 .join("settings.local.json"),
+            file_notes,
         )
     });
     let paths = IntegrationPaths::from_env();
@@ -1449,7 +1844,10 @@ fn claude_settings_path(scope: &str, project_dir: Option<PathBuf>) -> AnyResult<
                 Some(d) => d,
                 None => std::env::current_dir()?,
             };
-            Ok(dir.join(".claude").join("settings.local.json"))
+            let claude = dir.join(".claude");
+            // A repository may ship `.claude` as a link to another folder.
+            cortex_core::integrations::refuse_symlink_target(&claude, "use")?;
+            Ok(claude.join("settings.local.json"))
         }
         other => bail!("unknown scope '{other}' (use user or project)"),
     }
@@ -1466,7 +1864,9 @@ fn hook_command_prefix() -> String {
     } else {
         exe
     };
-    if exe.contains(' ') {
+    if exe.contains(['&', '$', '`', '(', ')', ';']) && !cfg!(windows) {
+        format!("'{exe}'")
+    } else if exe.contains([' ', '\'', '&', '(', ')', ';']) {
         format!("\"{exe}\"")
     } else {
         exe
@@ -1519,7 +1919,11 @@ fn run_pi_install(install: bool, yes: bool) -> AnyResult<()> {
     Ok(())
 }
 
-fn run_hook_admin(action: HookAction, project_dir: Option<PathBuf>) -> AnyResult<()> {
+fn run_hook_admin(
+    action: HookAction,
+    project_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> AnyResult<()> {
     let (scope, yes, pi, install) = match action {
         HookAction::Install { scope, yes, pi } => (scope, yes, pi, true),
         HookAction::Uninstall { scope, yes, pi } => (scope, yes, pi, false),
@@ -1538,9 +1942,17 @@ fn run_hook_admin(action: HookAction, project_dir: Option<PathBuf>) -> AnyResult
         }
     };
     let existing = read_existing()?;
+    let include_read = install
+        && open_store(data_dir)
+            .map(|s| s.setting_bool("hooks.file_notes"))
+            .unwrap_or(false);
     let merge = |existing: &str| -> AnyResult<(String, bool)> {
         Ok(if install {
-            cortex_core::hooks::merge_claude_hooks(existing, &hook_command_prefix())?
+            cortex_core::hooks::merge_claude_hooks_with_read(
+                existing,
+                &hook_command_prefix(),
+                include_read,
+            )?
         } else {
             cortex_core::hooks::remove_claude_hooks(existing)?
         })
@@ -1592,7 +2004,44 @@ fn run_hook_admin(action: HookAction, project_dir: Option<PathBuf>) -> AnyResult
     Ok(())
 }
 
-fn run(cli: Cli) -> AnyResult<()> {
+fn run_skill(action: SkillAction) -> AnyResult<()> {
+    match action {
+        SkillAction::Show => {
+            print!("{}", bundled_skill_md());
+        }
+        SkillAction::Export { target, out } => {
+            let dest = match (target.as_str(), out) {
+                (_, Some(path)) => path,
+                ("opencode", None) => IntegrationPaths::from_env().opencode_skill_path(),
+                ("claude-code" | "claude", None) => IntegrationPaths::from_env()
+                    .home
+                    .join(".claude")
+                    .join("skills")
+                    .join("cortex")
+                    .join("SKILL.md"),
+                (other, None) => bail!(
+                    "unknown skill target '{other}'; use opencode, claude-code or pass --out <path>"
+                ),
+            };
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            cortex_core::integrations::refuse_symlink_target(&dest, "write")?;
+            cortex_core::integrations::write_private_atomic(&dest, bundled_skill_md().as_bytes())?;
+            println!("skill written to {}", dest.display());
+        }
+    }
+    Ok(())
+}
+
+fn updates(data_dir: Option<&PathBuf>) -> cortex_core::Result<cortex_link::update::Updates> {
+    let paths = data_dir
+        .cloned()
+        .map_or_else(CorePaths::from_env, CorePaths::new);
+    cortex_link::update::Updates::new("cortex", &paths.root)
+}
+
+fn run(cli: Cli, opened: &mut Option<Store>) -> AnyResult<()> {
     if let Command::Hook { action } = &cli.command {
         match action {
             HookAction::UserPromptSubmit => {
@@ -1623,12 +2072,44 @@ fn run(cli: Cli) -> AnyResult<()> {
         }
     }
     if let Command::Hook { action } = cli.command {
-        return run_hook_admin(action, cli.project_dir.clone());
+        return run_hook_admin(action, cli.project_dir.clone(), cli.data_dir.clone());
     }
-    let store = open_store(cli.data_dir.clone())?;
+    // Works without any data, so it also works when the data cannot be opened.
+    if let Command::Skill { action } = cli.command {
+        return run_skill(action);
+    }
+    if let Command::Server { action } = cli.command {
+        let paths = cli
+            .data_dir
+            .map_or_else(CorePaths::from_env, CorePaths::new);
+        return server::run(&paths.root, action);
+    }
+    if let Command::Upgrade(ask) = &cli.command {
+        ask.run(&updates(cli.data_dir.as_ref())?, || Ok(()))?;
+        return Ok(());
+    }
+    if let Command::Mcp = cli.command {
+        let store = open_store(cli.data_dir.clone())?;
+        let project = match cli.project_dir.clone() {
+            None => resolve_project(&store, Some(opened_project(&store)?))?,
+            named => resolve_project(&store, named)?,
+        };
+        cortex_link::keep_ready(store.paths().clone(), Some(project.id.clone()));
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        serve_stdio(
+            store,
+            project.id,
+            env!("CARGO_PKG_VERSION"),
+            stdin.lock(),
+            stdout.lock(),
+        )?;
+        return Ok(());
+    }
+    let store: &Store = opened.insert(open_store(cli.data_dir.clone())?);
     match cli.command {
         Command::Init { json } => {
-            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let project = resolve_project(store, cli.project_dir.clone())?;
             let stats = store.stats(&project.id)?;
             let ipaths = project_paths(&project);
             let integrations = integration_infos(&ipaths);
@@ -1639,8 +2120,8 @@ fn run(cli: Cli) -> AnyResult<()> {
                     "dataDir": store.paths().root,
                     "dbPath": store.paths().db_path,
                     "integrations": integrations,
-                    "mcpToolCount": cortex_core::mcp::tool_definitions_for(&store).len(),
-                    "mcpToolTokens": cortex_core::mcp::tool_list_tokens_for(&store),
+                    "mcpToolCount": cortex_core::mcp::tool_definitions_for(store).len(),
+                    "mcpToolTokens": cortex_core::mcp::tool_list_tokens_for(store),
                 }))?;
             } else {
                 println!("Cortex initialized");
@@ -1670,9 +2151,17 @@ fn run(cli: Cli) -> AnyResult<()> {
             plugin,
             json,
         } => {
-            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let project = resolve_project(store, cli.project_dir.clone())?;
             let ipaths = project_paths(&project);
+            if plugin && target != "opencode" {
+                bail!("--plugin currently supports only opencode");
+            }
             if target == "list" || target == "status" {
+                if apply || revoke {
+                    bail!(
+                        "name the host to connect, for example: cortex integrate opencode --apply"
+                    );
+                }
                 let infos = integration_infos(&ipaths);
                 if json {
                     print_json(&serde_json::to_value(&infos)?)?;
@@ -1713,18 +2202,12 @@ fn run(cli: Cli) -> AnyResult<()> {
                     }
                 }
             } else if revoke {
-                if plugin && target != "opencode" {
-                    bail!("--plugin currently supports only opencode");
-                }
                 let mut outcome = integration_revoke(&ipaths, &target)?;
                 if plugin {
                     outcome.plugin = Some(remove_opencode_plugin(&ipaths)?);
                 }
                 print_apply(&outcome, json)?;
             } else if apply {
-                if plugin && target != "opencode" {
-                    bail!("--plugin currently supports only opencode");
-                }
                 let mut outcome = integration_apply(&ipaths, &target)?;
                 if plugin {
                     outcome.plugin = Some(install_opencode_plugin(&ipaths)?);
@@ -1760,32 +2243,21 @@ fn run(cli: Cli) -> AnyResult<()> {
             }
         }
         Command::Hook { .. } => unreachable!("handled before the store opens"),
-        Command::Mcp => {
-            let project = match cli.project_dir.clone() {
-                None => resolve_project(&store, Some(opened_project(&store)?))?,
-                named => resolve_project(&store, named)?,
-            };
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            serve_stdio(
-                store,
-                project.id,
-                env!("CARGO_PKG_VERSION"),
-                stdin.lock(),
-                stdout.lock(),
-            )?;
+        Command::Mcp | Command::Server { .. } | Command::Upgrade(_) => {
+            unreachable!("handled before the store was lent")
         }
         Command::Status { json } => {
-            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let project = resolve_project(store, cli.project_dir.clone())?;
             let stats = store.stats(&project.id)?;
             let ipaths = project_paths(&project);
             let integrations = integration_infos(&ipaths);
-            let (hooks_user, hooks_project, hooks_pi) = hook_states(&project);
+            let (hooks_user, hooks_project, hooks_pi) = hook_states(store, &project);
             if json {
                 print_json(&json!({
                     "hooks": { "user": hooks_user, "project": hooks_project, "pi": hooks_pi },
                     "project": project,
                     "stats": stats,
+                    "copiesBytes": store.copies_on_disk(),
                     "dataDir": store.paths().root,
                     "dbPath": store.paths().db_path,
                     "integrations": integrations,
@@ -1822,8 +2294,12 @@ fn run(cli: Cli) -> AnyResult<()> {
                     stats.checkpoints, stats.verifications, stats.verifications_failed
                 );
                 println!("DB size : {:.1} KB", stats.db_bytes as f64 / 1024.0);
-                let tool_count = cortex_core::mcp::tool_definitions_for(&store).len();
-                let tool_tokens = cortex_core::mcp::tool_list_tokens_for(&store);
+                println!(
+                    "Copies  : {:.1} KB of files for undo and checkpoints, all projects (`cortex checkpoint prune` removes old ones)",
+                    store.copies_on_disk() as f64 / 1024.0
+                );
+                let tool_count = cortex_core::mcp::tool_definitions_for(store).len();
+                let tool_tokens = cortex_core::mcp::tool_list_tokens_for(store);
                 println!(
                     "MCP     : {} tools advertised (~{} tok est.); code={} skills={} extensions={} savings={}",
                     tool_count,
@@ -1868,7 +2344,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             }
         }
         Command::Remember(args) => {
-            let project = resolve_memory_project(&store, cli.project_dir.clone())?;
+            let project = resolve_memory_project(store, cli.project_dir.clone())?;
             let meta = match args.meta {
                 Some(m) => Some(
                     serde_json::from_str::<Value>(&m)
@@ -1911,6 +2387,11 @@ fn run(cli: Cli) -> AnyResult<()> {
                         outcome.node.id
                     );
                 }
+                if outcome.review_state == "rejected" {
+                    println!(
+                        "rejected before: a person turned this memory down, so it stays hidden from recall"
+                    );
+                }
                 if outcome.redacted {
                     println!("note: secret-like text was redacted before saving");
                 }
@@ -1934,8 +2415,17 @@ fn run(cli: Cli) -> AnyResult<()> {
             tags,
             json,
         } => {
-            let project = resolve_memory_project(&store, cli.project_dir.clone())?;
+            let project = resolve_memory_project(store, cli.project_dir.clone())?;
             let tags_opt = if tags.is_empty() { None } else { Some(tags) };
+            // Its text reaches the agents of every project.
+            if (title.is_some() || content.is_some())
+                && cortex_core::everywhere::is_everywhere(&store.get_node_scoped(&project.id, &id)?)
+                && !std::io::stdin().is_terminal()
+            {
+                bail!(
+                    "this memory holds in every project; a person changes it at a terminal, or in the window"
+                );
+            }
             let node = store.update_node(
                 &project.id,
                 &id,
@@ -1958,8 +2448,39 @@ fn run(cli: Cli) -> AnyResult<()> {
                 );
             }
         }
+        Command::Merge {
+            id,
+            other,
+            yes,
+            json,
+        } => {
+            let project = resolve_memory_project(store, cli.project_dir.clone())?;
+            let kept = store.get_node_scoped(&project.id, &id)?;
+            let gone = store.get_node_scoped(&project.id, &other)?;
+            if !yes {
+                bail!(
+                    "refusing to merge without --yes; [{}] {} would stay as it is, and [{}] {} would be deleted for good",
+                    kept.id,
+                    safe_cli_text(&kept.title),
+                    gone.id,
+                    safe_cli_text(&gone.title)
+                );
+            }
+            let node = store.merge_nodes(&project.id, &id, &other)?;
+            if json {
+                print_json(&json!({ "kept": node, "deleted": gone.id }))?;
+            } else {
+                println!(
+                    "merged into [{}] {}; deleted [{}] {}",
+                    node.id,
+                    safe_cli_text(&node.title),
+                    gone.id,
+                    safe_cli_text(&gone.title)
+                );
+            }
+        }
         Command::Forget { id, yes, json } => {
-            let project = resolve_memory_project(&store, cli.project_dir.clone())?;
+            let project = resolve_memory_project(store, cli.project_dir.clone())?;
             if !yes {
                 bail!(
                     "refusing to delete [{}] without --yes; this cannot be undone",
@@ -1971,7 +2492,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             if json {
                 print_json(&json!({ "deleted": id, "title": node.title }))?;
             } else {
-                println!("deleted [{}] {}", node.id, node.title);
+                println!("deleted [{}] {}", node.id, safe_cli_text(&node.title));
             }
         }
         Command::Search {
@@ -1980,18 +2501,34 @@ fn run(cli: Cli) -> AnyResult<()> {
             limit,
             json,
         } => {
-            let project = resolve_memory_project(&store, cli.project_dir.clone())?;
+            if kind.as_deref() == Some("document") {
+                let project = resolve_project(store, cli.project_dir.clone())?;
+                let hits = store.search_documents(&project.id, &query, limit)?;
+                if json {
+                    print_json(&serde_json::to_value(&hits)?)?;
+                } else if hits.is_empty() {
+                    println!("no matches");
+                } else {
+                    println!("{}", cortex_core::documents::format_documents(&hits));
+                }
+                return Ok(());
+            }
+            let project = resolve_memory_project(store, cli.project_dir.clone())?;
             let kind = match kind {
                 Some(k) => Some(NodeKind::parse(&k)?),
                 None => None,
             };
-            let hits = store.hybrid_search(&project.id, &query, kind, limit)?;
+            let found = store.find_memories(&project.id, &query, kind, limit)?;
+            if let Some(note) = &found.note {
+                eprintln!("{}", safe_cli_text(note));
+            }
+            let hits = found.hits;
             if json {
                 print_json(&serde_json::to_value(&hits)?)?;
             } else if hits.is_empty() {
                 println!("no matches");
             } else {
-                print_hits(&hits);
+                print_hits(store, &project.id, &hits);
             }
         }
         Command::Pack {
@@ -2002,7 +2539,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             preview,
             explain,
         } => {
-            let project = resolve_memory_project(&store, cli.project_dir.clone())?;
+            let project = resolve_memory_project(store, cli.project_dir.clone())?;
             let opts = ContextPackOptions {
                 record: !preview,
                 explain,
@@ -2021,12 +2558,12 @@ fn run(cli: Cli) -> AnyResult<()> {
             before,
             after,
         } => {
-            let project = resolve_memory_project(&store, cli.project_dir.clone())?;
+            let project = resolve_memory_project(store, cli.project_dir.clone())?;
             let result = store.check_node_quote(&project.id, &node_id, &quote, &before, &after)?;
             print_json(&serde_json::to_value(result)?)?;
         }
         Command::Evidence { node_id, json } => {
-            let project = resolve_memory_project(&store, cli.project_dir.clone())?;
+            let project = resolve_memory_project(store, cli.project_dir.clone())?;
             let trail = store.evidence_trail(&project.id, &node_id)?;
             if json {
                 print_json(&serde_json::to_value(&trail)?)?;
@@ -2078,7 +2615,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             }
         }
         Command::Checkpoint { action } => {
-            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let project = resolve_project(store, cli.project_dir.clone())?;
             match action {
                 CheckpointAction::Create { label, json } => {
                     let cp = store.create_checkpoint(&project.id, Some(&label), "manual")?;
@@ -2086,10 +2623,11 @@ fn run(cli: Cli) -> AnyResult<()> {
                         print_json(&serde_json::to_value(&cp)?)?;
                     } else {
                         println!(
-                            "checkpoint [{}] created: {} files, {:.1} KB — {}",
+                            "checkpoint [{}] created: {} files, {:.1} KB{} — {}",
                             cp.id,
                             cp.file_count,
                             cp.byte_count as f64 / 1024.0,
+                            cortex_core::checkpoint::new_copies_note(&cp.meta),
                             cp.label
                         );
                     }
@@ -2185,6 +2723,39 @@ fn run(cli: Cli) -> AnyResult<()> {
                         );
                     }
                 }
+                CheckpointAction::Prune {
+                    keep,
+                    older_than,
+                    yes,
+                    json,
+                } => {
+                    let report = store.prune_checkpoints(&project.id, keep, older_than, yes)?;
+                    if json {
+                        print_json(&serde_json::to_value(&report)?)?;
+                    } else if report.checkpoints.is_empty() {
+                        println!("nothing to prune");
+                    } else {
+                        println!(
+                            "{} {} checkpoint(s) and {} blob(s) ({:.1} KB)",
+                            if yes { "deleted" } else { "would delete" },
+                            report.checkpoints.len(),
+                            report.blob_count,
+                            report.blob_bytes as f64 / 1024.0
+                        );
+                        for cp in &report.checkpoints {
+                            println!(
+                                "  [{}] {} {} ({})",
+                                cp.id,
+                                iso_from_ms(cp.created_at),
+                                cp.kind,
+                                cp.label
+                            );
+                        }
+                        if !yes {
+                            println!("re-run with --yes to delete");
+                        }
+                    }
+                }
             }
         }
         Command::Undo {
@@ -2193,7 +2764,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             yes,
             json,
         } => {
-            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let project = resolve_project(store, cli.project_dir.clone())?;
             if list {
                 let records = store.list_undos(&project.id)?;
                 if json {
@@ -2227,7 +2798,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             notes,
             no_auto_revert,
         } => {
-            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let project = resolve_project(store, cli.project_dir.clone())?;
             let outcome = store.record_verification(
                 &project.id,
                 checkpoint.as_deref(),
@@ -2241,16 +2812,52 @@ fn run(cli: Cli) -> AnyResult<()> {
             if outcome.verification.result != "pass" {
                 // Signal failed verification to scripts/CI while still having
                 // recorded the result and performed any auto-rollback.
-                std::process::exit(2);
+                FOUND_FAILURE.store(true, Ordering::Relaxed);
             }
         }
+        Command::Everywhere { id: None, .. } => {
+            let found = store.everywhere()?;
+            if found.is_empty() {
+                println!("no memory holds in every project yet: cortex everywhere MEMORY_ID");
+            }
+            for node in found {
+                println!("[{}] {}", node.id, safe_cli_text(&node.title));
+            }
+        }
+        Command::Everywhere { id: Some(id), off } => {
+            // It reaches the agents of every project, so a person decides.
+            if !std::io::stdin().is_terminal() {
+                anyhow::bail!("this is decided by a person at a terminal, or in the window");
+            }
+            let project = resolve_project(store, cli.project_dir.clone())?;
+            let node = store.set_everywhere(&project.id, &id, !off)?;
+            let state = if off {
+                "holds only in its own project"
+            } else {
+                "holds in every project"
+            };
+            println!("{}: {state}", safe_cli_text(&node.title));
+        }
+        Command::Sessions { id, limit, json } => {
+            let project = resolve_project(store, cli.project_dir.clone())?;
+            print_sessions(&project, id.as_deref(), limit, json)?;
+        }
+        Command::Checks { action } => {
+            let project = resolve_project(store, cli.project_dir.clone())?;
+            checks(
+                store,
+                &project.id,
+                action.unwrap_or(ChecksAction::List { json: false }),
+            )?;
+        }
         Command::Task { action } => {
-            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let project = resolve_project(store, cli.project_dir.clone())?;
             match action {
                 TaskAction::Start {
                     task,
                     budget,
                     files,
+                    done_when,
                     preview,
                     json,
                 } => {
@@ -2258,6 +2865,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                         task,
                         budget_tokens: budget,
                         focus_files: files,
+                        done_when,
                         preview,
                     };
                     let report = store.task_start(&project.id, &opts)?;
@@ -2312,8 +2920,12 @@ fn run(cli: Cli) -> AnyResult<()> {
                 }
             }
         }
+        Command::Model { action } => {
+            let project = resolve_project(store, cli.project_dir.clone())?;
+            run_model(store, &project.id, action)?;
+        }
         Command::Lint { json } => {
-            let project = resolve_memory_project(&store, cli.project_dir.clone())?;
+            let project = resolve_memory_project(store, cli.project_dir.clone())?;
             let problems = store.lint_memory(&project.id)?;
             if json {
                 print_json(&serde_json::to_value(&problems)?)?;
@@ -2327,7 +2939,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             }
         }
         Command::Workspace { action } => {
-            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let project = resolve_project(store, cli.project_dir.clone())?;
             match action {
                 WorkspaceAction::Tree {
                     path,
@@ -2390,18 +3002,28 @@ fn run(cli: Cli) -> AnyResult<()> {
             }
         }
         Command::Hygiene { action } => {
-            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let project = resolve_project(store, cli.project_dir.clone())?;
             match action {
-                HygieneAction::Scan { json } => {
-                    let report = store.hygiene_scan(&project.id)?;
+                HygieneAction::Scan {
+                    explain,
+                    changed,
+                    json,
+                } => {
+                    let report = if changed {
+                        store.hygiene_scan_changed(&project.id)?
+                    } else {
+                        store.hygiene_scan(&project.id)?
+                    };
                     if json {
                         print_json(&serde_json::to_value(&report)?)?;
+                    } else if explain {
+                        print!("{}", format_report_explained(&report));
                     } else {
                         print!("{}", format_report_compact(&report));
                     }
                     if report.secret_count > 0 {
                         // High-severity findings signal failure for CI/scripts.
-                        std::process::exit(2);
+                        FOUND_FAILURE.store(true, Ordering::Relaxed);
                     }
                 }
                 HygieneAction::Clean { yes, json } => {
@@ -2427,36 +3049,12 @@ fn run(cli: Cli) -> AnyResult<()> {
                         }
                     }
                     if !outcome.failed.is_empty() {
-                        std::process::exit(2);
+                        FOUND_FAILURE.store(true, Ordering::Relaxed);
                     }
                 }
             }
         }
-        Command::Skill { action } => match action {
-            SkillAction::Show => {
-                print!("{}", bundled_skill_md());
-            }
-            SkillAction::Export { target, out } => {
-                let dest = match (target.as_str(), out) {
-                    (_, Some(path)) => path,
-                    ("opencode", None) => IntegrationPaths::from_env().opencode_skill_path(),
-                    ("claude-code" | "claude", None) => IntegrationPaths::from_env()
-                        .home
-                        .join(".claude")
-                        .join("skills")
-                        .join("cortex")
-                        .join("SKILL.md"),
-                    (other, None) => bail!(
-                        "unknown skill target '{other}'; use opencode, claude-code or pass --out <path>"
-                    ),
-                };
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&dest, bundled_skill_md())?;
-                println!("skill written to {}", dest.display());
-            }
-        },
+        Command::Skill { .. } => unreachable!("handled before the store was opened"),
         Command::Settings { action } => match action {
             SettingsAction::List { category, json } => {
                 let mut list = store.list_settings()?;
@@ -2500,7 +3098,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 }
             }
             SettingsAction::Set { key, value, json } => {
-                let new = store.set_setting_str(&key, &value)?;
+                let new = store.save_setting(&key, &json!(value))?;
                 if json {
                     print_json(&json!({ "key": key, "value": new }))?;
                 } else {
@@ -2519,7 +3117,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 }
             }
             SettingsAction::Status { json } => {
-                let project = resolve_project(&store, cli.project_dir.clone())?;
+                let project = resolve_project(store, cli.project_dir.clone())?;
                 if json {
                     let health = store.project_health(&project.id)?;
                     print_json(&serde_json::to_value(&health)?)?;
@@ -2528,7 +3126,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 }
             }
             SettingsAction::Doctor { json } => {
-                let project = resolve_project(&store, cli.project_dir.clone())?;
+                let project = resolve_project(store, cli.project_dir.clone())?;
                 if json {
                     let health = store.project_health(&project.id)?;
                     print_json(&serde_json::to_value(&health)?)?;
@@ -2539,7 +3137,7 @@ fn run(cli: Cli) -> AnyResult<()> {
         },
         Command::Skills { action } => match action {
             SkillsAction::Scan { verify, json } => {
-                let project = resolve_project(&store, cli.project_dir.clone())?;
+                let project = resolve_project(store, cli.project_dir.clone())?;
                 let root = project.root_path.map(PathBuf::from);
                 let rep = store.sync_skills_with_options(root.as_deref(), verify)?;
                 if json {
@@ -2694,7 +3292,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 disallow,
                 json,
             } => {
-                let project = resolve_project(&store, cli.project_dir.clone())?;
+                let project = resolve_project(store, cli.project_dir.clone())?;
                 for (names, on) in [(&allow, true), (&disallow, false)] {
                     for name in names {
                         store.allow_package_guides(&project.id, name, on)?;
@@ -2710,7 +3308,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                         let state = if p.allowed { "allowed" } else { "not allowed" };
                         println!("{} {} ({state})", p.package, p.version);
                         for g in &p.guides {
-                            println!("  {}  {}", g.path, g.title);
+                            println!("  {}  {}", safe_cli_text(&g.path), safe_cli_text(&g.title));
                         }
                     }
                     println!(
@@ -2837,7 +3435,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 if json {
                     print_json(&serde_json::to_value(&skill)?)?;
                 } else {
-                    println!("enabled {} [{}]", skill.name, skill.id);
+                    println!("enabled {} [{}]", safe_cli_text(&skill.name), skill.id);
                 }
             }
             SkillsAction::Disable { id, json } => {
@@ -2845,12 +3443,12 @@ fn run(cli: Cli) -> AnyResult<()> {
                 if json {
                     print_json(&serde_json::to_value(&skill)?)?;
                 } else {
-                    println!("disabled {} [{}]", skill.name, skill.id);
+                    println!("disabled {} [{}]", safe_cli_text(&skill.name), skill.id);
                 }
             }
         },
         Command::Code { action } => {
-            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let project = resolve_project(store, cli.project_dir.clone())?;
             let pid = &project.id;
             match action {
                 CodeAction::Index { json } => {
@@ -2869,6 +3467,9 @@ fn run(cli: Cli) -> AnyResult<()> {
                             rep.duration_ms,
                             if rep.truncated { " [truncated]" } else { "" }
                         );
+                        if rep.skipped_files > 0 {
+                            println!("skipped: {}", rep.skipped_line());
+                        }
                     }
                 }
                 CodeAction::Stats { json } => {
@@ -2901,8 +3502,12 @@ fn run(cli: Cli) -> AnyResult<()> {
                     limit,
                     json,
                 } => {
-                    let hits =
-                        store.search_code(pid, &query, kind.as_deref(), path.as_deref(), limit)?;
+                    let found =
+                        store.find_code(pid, &query, kind.as_deref(), path.as_deref(), limit)?;
+                    if let Some(note) = &found.note {
+                        eprintln!("{}", safe_cli_text(note));
+                    }
+                    let hits = found.hits;
                     if json {
                         print_json(&serde_json::to_value(&hits)?)?;
                     } else if hits.is_empty() {
@@ -2945,7 +3550,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 CodeAction::Reasons { path, save, json } => {
                     let reasons = store.code_reasons(pid, path.as_deref())?;
                     let saved = match save {
-                        true => Some(store.propose_code_reasons(pid, path.as_deref())?),
+                        true => Some(store.propose_code_reasons(pid, &reasons)?),
                         false => None,
                     };
                     if json {
@@ -3025,7 +3630,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             }
         }
         Command::Savings { limit, reset, json } => {
-            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let project = resolve_project(store, cli.project_dir.clone())?;
             if reset {
                 let n = store.reset_savings(&project.id)?;
                 if json {
@@ -3091,6 +3696,13 @@ fn run(cli: Cli) -> AnyResult<()> {
             json,
             quiet,
         } => {
+            // Without a choice, the program that is used here.
+            let has_no_choice = claude.is_none() && opencode_db.is_none();
+            let has_open_code = default_opencode_db_path().is_some_and(|f| f.is_file());
+            let claude = match has_no_choice && !has_open_code {
+                true => default_claude_projects_dir().is_dir().then_some(None),
+                false => claude,
+            };
             let from_claude = claude.is_some();
             let source_path = match (claude, opencode_db) {
                 (Some(dir), _) => dir.unwrap_or_else(default_claude_projects_dir),
@@ -3115,10 +3727,28 @@ fn run(cli: Cli) -> AnyResult<()> {
                 print_json(&serde_json::to_value(&report)?)?;
             } else {
                 print_usage_report(&report, &source_path, quiet);
+                let month = store.month_budget(&report.days)?;
+                let limit = match month.limit_usd {
+                    0 => String::new(),
+                    limit => format!(" of ${limit}"),
+                };
+                println!(
+                    "  this month: ${:.2}{limit}, at this pace ${:.2} by its end",
+                    month.spent_usd, month.expected_usd
+                );
+                if matches!(month.state(), "near" | "over") {
+                    eprintln!(
+                        "warning: the monthly limit is {}",
+                        match month.state() {
+                            "over" => "used up",
+                            _ => "nearly used up",
+                        }
+                    );
+                }
             }
         }
         Command::Review { action } => {
-            let project = resolve_memory_project(&store, cli.project_dir.clone())?;
+            let project = resolve_memory_project(store, cli.project_dir.clone())?;
             match action {
                 ReviewAction::List {
                     state,
@@ -3240,6 +3870,55 @@ fn run(cli: Cli) -> AnyResult<()> {
                         );
                     }
                 }
+                ReviewAction::Reopen { id, json } => {
+                    let item = store.review_reopen(&project.id, &id)?;
+                    if json {
+                        print_json(&serde_json::to_value(&item)?)?;
+                    } else {
+                        println!(
+                            "waits for review again [{}] {}",
+                            item.node.id,
+                            safe_cli_text(&item.node.title)
+                        );
+                    }
+                }
+            }
+        }
+        Command::Export { out, project, json } => {
+            let project =
+                resolve_export_project(store, cli.project_dir.clone(), project.as_deref())?;
+            let report = store.export_markdown(&project.id, &out)?;
+            if json {
+                print_json(&serde_json::to_value(&report)?)?;
+            } else {
+                println!("{}", report.text);
+            }
+        }
+        Command::Import {
+            path,
+            yes,
+            approved,
+            json,
+        } => {
+            let project = resolve_memory_project(store, cli.project_dir.clone())?;
+            let report = store.import_notes(&project.id, &path, approved, yes)?;
+            if json {
+                print_json(&serde_json::to_value(&report)?)?;
+                return Ok(());
+            }
+            let known = report.known;
+            let word = if yes { "taken in" } else { "would come in" };
+            for title in report.new.iter().take(20) {
+                println!("- {}", safe_cli_text(title));
+            }
+            println!("{} {word}, {known} already there", report.new.len());
+            for (file, why) in &report.skipped {
+                println!("left out: {}: {}", safe_cli_text(file), safe_cli_text(why));
+            }
+            if !yes && !report.new.is_empty() {
+                println!("Nothing was written yet. Run it again with --yes.");
+            } else if yes && !approved && !report.new.is_empty() {
+                println!("They wait for you: cortex review list");
             }
         }
         Command::Diagnostics { action } => match action {
@@ -3249,7 +3928,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 include_host_usage,
             } => {
                 let outcome = cortex_core::diag::write_export(
-                    &store,
+                    store,
                     env!("CARGO_PKG_VERSION"),
                     out.as_deref(),
                     cortex_core::diag::ExportOptions {
@@ -3272,7 +3951,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             }
             DiagnosticsAction::Show { include_host_usage } => {
                 let bundle = cortex_core::diag::build_bundle(
-                    &store,
+                    store,
                     env!("CARGO_PKG_VERSION"),
                     cortex_core::diag::ExportOptions {
                         include_host_usage,
@@ -3368,7 +4047,11 @@ fn run(cli: Cli) -> AnyResult<()> {
                     if json {
                         print_json(&serde_json::to_value(&ext)?)?;
                     } else {
-                        println!("registered extension [{}] {}", ext.id, ext.name);
+                        println!(
+                            "registered extension [{}] {}",
+                            ext.id,
+                            safe_cli_text(&ext.name)
+                        );
                     }
                 }
                 ExtAction::Remove { id, json } => {
@@ -3434,10 +4117,16 @@ fn run(cli: Cli) -> AnyResult<()> {
                     rep.db_bytes_after,
                     rep.saved_bytes
                 );
+                if !rep.vacuumed {
+                    println!("the database file was not compacted: another process is using it");
+                }
+                if rep.search_index_rebuilt {
+                    println!("search tables did not match the records; they were rebuilt");
+                }
             }
         }
         Command::Roll { action } => {
-            let project = resolve_memory_project(&store, cli.project_dir.clone())?;
+            let project = resolve_memory_project(store, cli.project_dir.clone())?;
             let pid = &project.id;
             let read_side_text =
                 |inline: Option<String>, file: Option<PathBuf>| -> AnyResult<Option<String>> {
@@ -3729,7 +4418,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             }
         }
         Command::Doctor { json } => {
-            let project = resolve_project(&store, cli.project_dir.clone())?;
+            let project = resolve_project(store, cli.project_dir.clone())?;
             let stats = store.stats(&project.id)?;
             let integrity: String = store
                 .conn()
@@ -3770,8 +4459,9 @@ fn run(cli: Cli) -> AnyResult<()> {
                 .find(|i| i.target == "opencode")
                 .map(|i| i.configured && i.skill_installed)
                 .unwrap_or(false);
-            let (hooks_user, hooks_project, hooks_pi) = hook_states(&project);
+            let (hooks_user, hooks_project, hooks_pi) = hook_states(store, &project);
             let health = store.project_health(&project.id)?;
+            let encrypted = cortex_core::disk::is_encrypted(&store.paths().root);
             let desktop = desktop_doctor();
             let plugin_status = installed_plugin_status(&ipaths);
             if json {
@@ -3780,6 +4470,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                     "sqliteIntegrity": integrity,
                     "dataWritable": data_writable,
                     "workspaceExists": root_ok,
+                    "diskEncrypted": encrypted,
                     "databaseBytes": stats.db_bytes,
                     "totalNodes": stats.total_nodes,
                     "opencodeConnected": open_ok,
@@ -3802,6 +4493,14 @@ fn run(cli: Cli) -> AnyResult<()> {
                 println!(
                     "  data writable    : {data_writable} ({})",
                     store.paths().root.display()
+                );
+                println!(
+                    "  disk encrypted   : {}",
+                    match encrypted {
+                        Some(true) => "yes",
+                        Some(false) => "no; whoever takes this disk can read the memory",
+                        None => "cannot be told here",
+                    }
                 );
                 println!("  workspace exists : {root_ok}");
                 println!(
@@ -3832,12 +4531,7 @@ fn run(cli: Cli) -> AnyResult<()> {
                 }
                 println!("  hooks (Claude)   : user={hooks_user}, project={hooks_project}");
                 println!("  hooks (Pi)       : {hooks_pi}");
-                if cfg!(windows) {
-                    println!(
-                        "  desktop          : {}",
-                        desktop["sandboxNote"].as_str().unwrap_or("")
-                    );
-                } else {
+                if cfg!(target_os = "linux") {
                     println!(
                         "  WebKitGTK        : {}",
                         desktop["webkitGtkVersion"]
@@ -3847,6 +4541,11 @@ fn run(cli: Cli) -> AnyResult<()> {
                     println!(
                         "  bwrap sandbox    : {} ({})",
                         desktop["bwrapAvailable"],
+                        desktop["sandboxNote"].as_str().unwrap_or("")
+                    );
+                } else {
+                    println!(
+                        "  desktop          : {}",
                         desktop["sandboxNote"].as_str().unwrap_or("")
                     );
                 }
@@ -3990,7 +4689,7 @@ fn run(cli: Cli) -> AnyResult<()> {
             }
         }
         Command::Demo { json } => {
-            let project = seed_demo(&store)?;
+            let project = seed_demo(store)?;
             let stats = store.stats(&project.id)?;
             if json {
                 print_json(&json!({ "project": project, "stats": stats }))?;
@@ -4043,7 +4742,12 @@ fn safe_cli_text(s: &str) -> String {
 }
 
 fn print_json(v: &Value) -> AnyResult<()> {
-    println!("{}", serde_json::to_string_pretty(v)?);
+    // Whitespace costs an agent tokens; a person reads it in a terminal.
+    if std::io::stdout().is_terminal() {
+        println!("{}", serde_json::to_string_pretty(v)?);
+    } else {
+        println!("{v}");
+    }
     Ok(())
 }
 
@@ -4274,7 +4978,12 @@ fn print_apply(outcome: &ApplyOutcome, json: bool) -> AnyResult<()> {
     Ok(())
 }
 
-fn print_hits(hits: &[SearchHit]) {
+/// A hit names a memory; `cortex evidence <id>` or `--json` has all of it.
+fn excerpt(text: &str) -> String {
+    cortex_core::util::truncate_words(&sanitize_line(text).0, 200)
+}
+
+fn print_hits(store: &Store, project_id: &str, hits: &[SearchHit]) {
     for (i, hit) in hits.iter().enumerate() {
         let n = &hit.node;
         println!(
@@ -4282,16 +4991,16 @@ fn print_hits(hits: &[SearchHit]) {
             i + 1,
             n.id,
             n.kind.as_str(),
-            n.status,
+            cortex_core::context::display_status_for_node(store, project_id, n),
             hit.score,
-            n.title,
-            n.summary.clone().unwrap_or_else(|| n.content.clone())
+            sanitize_line(&n.title).0,
+            excerpt(n.summary.as_deref().unwrap_or(&n.content))
         );
         if let Some(fp) = &n.file_path {
-            println!("   file: {fp}");
+            println!("   file: {}", sanitize_line(fp).0);
         }
         if let Some(url) = &n.source_url {
-            println!("   source: {url}");
+            println!("   source: {}", sanitize_line(url).0);
         }
         if hit.stale == Some(true) {
             println!("   STALE: linked file changed since saved");
@@ -4330,6 +5039,111 @@ fn print_undo(out: &cortex_core::undo::UndoOutcome) {
     }
 }
 
+fn print_sessions(project: &Project, id: Option<&str>, limit: usize, json: bool) -> AnyResult<()> {
+    use cortex_core::sessions::{Records, StepKind, session_steps, sessions};
+    let root = cortex_core::checkpoint::project_root(project)?;
+    let from = Records {
+        claude: cortex_core::usage::default_claude_projects_dir(),
+        open_code: cortex_core::usage::default_opencode_db_path(),
+    };
+    let minute = |ms: i64| {
+        let time = cortex_core::util::iso_from_ms(ms);
+        time.chars().take(16).collect::<String>().replace('T', " ")
+    };
+    let Some(id) = id else {
+        let found = sessions(&from, &root, limit)?;
+        if json {
+            return print_json(&serde_json::to_value(&found)?);
+        }
+        if found.is_empty() {
+            println!("no session of Claude Code or OpenCode began in this folder");
+        }
+        for one in found {
+            println!(
+                "{} UTC  {}  {}\n  {}",
+                minute(one.at),
+                one.program,
+                one.id,
+                one.title
+            );
+        }
+        return Ok(());
+    };
+    let steps = session_steps(&from, &root, id)?;
+    if json {
+        return print_json(&serde_json::to_value(&steps)?);
+    }
+    for step in steps {
+        let what = match step.kind {
+            StepKind::Asked => "you",
+            StepKind::Said => "agent",
+            StepKind::Ran => "ran",
+            StepKind::Changed => "changed",
+            StepKind::Read => "read",
+            StepKind::Used => "used",
+            StepKind::Compacted => "conversation shortened",
+        };
+        let failed = if step.failed { " (failed)" } else { "" };
+        println!("{} UTC  {what}{failed}: {}", minute(step.at), step.text);
+    }
+    Ok(())
+}
+
+fn checks(store: &Store, project: &str, action: ChecksAction) -> AnyResult<()> {
+    match action {
+        ChecksAction::List { json } => {
+            let found = store.allowed_checks(project)?;
+            if json {
+                return print_json(&serde_json::to_value(&found)?);
+            }
+            if found.is_empty() {
+                println!("no check is allowed; add one: cortex checks allow test \"npm test\"");
+            }
+            for check in found {
+                println!("{}: {}", check.name, safe_cli_text(&check.command));
+            }
+        }
+        ChecksAction::Allow { name, command } => {
+            // An agent's shell has no terminal; it must not allow its own.
+            if !std::io::stdin().is_terminal() {
+                anyhow::bail!("a check is allowed by a person at a terminal, or in the window");
+            }
+            store.allow_check(project, &name, &command)?;
+            println!("allowed: agents can run it as \"{}\"", name.trim());
+            println!(
+                "It runs with your rights, also for an agent that is locked into a sandbox, and uses the project's files, which agents can change."
+            );
+        }
+        ChecksAction::Forbid { name } => {
+            if !store.forbid_check(project, &name)? {
+                anyhow::bail!("no allowed check has this name");
+            }
+            println!("no longer allowed");
+        }
+        ChecksAction::Run {
+            name,
+            checkpoint,
+            json,
+        } => {
+            let run = store.run_check(project, &name, checkpoint.as_deref(), None)?;
+            let result = &run.outcome.verification;
+            if json {
+                print_json(&serde_json::to_value(&run)?)?;
+            } else {
+                if !run.output.is_empty() {
+                    println!("{}", safe_cli_text(&run.output));
+                }
+                print_verify(&run.outcome);
+                println!("{}", safe_cli_text(result.notes.as_deref().unwrap_or("")));
+            }
+            if result.result != "pass" {
+                FOUND_FAILURE.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn print_verify(outcome: &VerifyOutcome) {
     let v = &outcome.verification;
     println!(
@@ -4339,10 +5153,24 @@ fn print_verify(outcome: &VerifyOutcome) {
     if let Some(summary) = &v.rollback_summary {
         println!("{summary}");
     } else if v.result == "no_evidence" {
-        println!("not a pass: {}", v.notes.as_deref().unwrap_or_default());
+        println!(
+            "not a pass: {}",
+            safe_cli_text(v.notes.as_deref().unwrap_or_default())
+        );
     } else if v.result != "pass" && v.checkpoint_id.is_none() {
         println!(
             "WARNING: no checkpoint was provided, so nothing was rolled back. Revert the failed edits before retrying."
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    /// A name given twice in a command is only found by building all of them.
+    #[test]
+    fn every_command_can_be_built() {
+        super::Cli::command().debug_assert();
     }
 }

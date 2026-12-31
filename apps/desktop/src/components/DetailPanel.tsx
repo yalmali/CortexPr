@@ -4,6 +4,7 @@ import {
   ArrowDownLeft,
   ArrowUpRight,
   CheckCircle2,
+  Crosshair,
   FileCode2,
   Globe,
   Link2,
@@ -12,12 +13,13 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import { useI18n, kindNameKey, statusNameKey } from '../i18n';
+import { useI18n, kindNameKey, relationNameKey, statusNameKey } from '../i18n';
 import { relationColor } from '../theme';
 import type { LinkView, NodeDetail } from '../types';
 import {
   cx,
   formatDateTime,
+  formatPercent,
   formatRelative,
   hexToRgba,
   isEmptyMeta,
@@ -41,6 +43,8 @@ export function DetailPanel({
   refreshKey = 0,
   onClose,
   onSelectNode,
+  onLocate,
+  why,
   className,
 }: {
   projectId: string;
@@ -48,6 +52,10 @@ export function DetailPanel({
   refreshKey?: number;
   onClose: () => void;
   onSelectNode: (id: string) => void;
+  /** Brain Map: frame this item in the 3D brain without changing layer. */
+  onLocate?: () => void;
+  /** Brain Map: "Why is this here?" provenance disclosure. */
+  why?: React.ReactNode;
   className?: string;
 }) {
   const { t, lang } = useI18n();
@@ -94,9 +102,11 @@ export function DetailPanel({
     [onClose],
   );
 
+  // Only on opening: following a connection must not move the focus again.
+  const isOpen = Boolean(nodeId);
   useEffect(() => {
-    if (nodeId) panelRef.current?.focus({ preventScroll: true });
-  }, [nodeId]);
+    if (isOpen) panelRef.current?.focus({ preventScroll: true });
+  }, [isOpen]);
 
   if (!nodeId) return null;
 
@@ -144,12 +154,26 @@ export function DetailPanel({
     >
       <header className="detail-head">
         <span className="detail-eyebrow">{t('detail.inspector')}</span>
-        <button type="button" className="icon-btn" onClick={onClose} aria-label={t('common.close')}>
-          <X size={17} aria-hidden="true" />
-        </button>
+        <span className="detail-head-actions">
+          {onLocate && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onLocate}
+              aria-label={t('brain.locate')}
+              title={t('brain.locate')}
+            >
+              <Crosshair size={16} aria-hidden="true" />
+            </button>
+          )}
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('common.close')}>
+            <X size={17} aria-hidden="true" />
+          </button>
+        </span>
       </header>
+      {why}
 
-      {error && !detail && (
+      {error && (
         <div className="detail-state">
           <InlineError
             message={`${t('detail.loadError')} ${error}`}
@@ -184,7 +208,7 @@ export function DetailPanel({
               <div className="detail-confidence-row">
                 <span className="detail-label">{t('detail.confidence')}</span>
                 <span className="detail-confidence-value">
-                  {((node.confidence ?? 0.5) * 100).toFixed(0)}%
+                  {formatPercent(node.confidence ?? 0.5, lang)}
                 </span>
               </div>
               <ConfidenceBar value={node.confidence ?? 0.5} height={6} color={relationColor('references')} />
@@ -307,7 +331,7 @@ function LinkRow({
   link: LinkView;
   onSelectNode: (id: string) => void;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const { edge, other, direction } = link;
   const color = relationColor(edge.relation);
   const pct = Math.round(Math.min(1, Math.max(0, edge.weight)) * 100);
@@ -317,23 +341,22 @@ function LinkRow({
       type="button"
       className="link-row"
       onClick={() => onSelectNode(other.id)}
-      aria-label={t('detail.selectNode', { title: other.title })}
     >
       <span className="link-row-top">
         <span
           className="relation-chip"
           style={{ color, background: hexToRgba(color, 0.12), borderColor: hexToRgba(color, 0.32) }}
         >
-          {edge.relation}
+          {t(relationNameKey(edge.relation))}
         </span>
         <span
           className={cx('link-dir', direction === 'in' && 'is-in')}
           title={direction === 'out' ? t('detail.outgoing') : t('detail.incoming')}
         >
           <OutIcon size={13} aria-hidden="true" />
-          {direction}
+          {direction === 'out' ? t('detail.outgoing') : t('detail.incoming')}
         </span>
-        <span className="link-weight" title={t('detail.weight')}>{pct}%</span>
+        <span className="link-weight" title={t('detail.weight')}>{formatPercent(pct / 100, lang)}</span>
       </span>
       <span className="link-row-name">{other.title}</span>
       <span className="link-row-meta">

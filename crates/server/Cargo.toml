@@ -1,0 +1,50 @@
+[package]
+name = "cortex-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cortex server edition for Linux: starts from its icon or without a desktop, used in the browser."
+
+[lib]
+name = "cortex_server"
+
+[[bin]]
+name = "cortex-server"
+path = "src/main.rs"
+
+[features]
+default = ["page"]
+# The page for the browser and the entry in the application menu.
+page = []
+
+[dependencies]
+cortex-core.workspace = true
+cortex-desk = { path = "../desk", version = "0.1.0" }
+cortex-link = { workspace = true, features = ["terminal"] }
+cortex-privd.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
+tempfile.workspace = true
+http = "1"
+httparse = "1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+flate2 = "1.1"
+rawzip = "0.5.3"
+rustix = { version = "1.1", features = ["fs", "param", "process"] }
+percent-encoding = "2"
+feed-rs = { version = "3.1.1", default-features = false }
+ical-rs = { version = "0.7.3", features = ["tzdb"] }
+jiff = "1"
+mailparse = "0.20"
+shlex = "2"
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+quick-xml = { version = "0.42", features = ["escape-html"] }

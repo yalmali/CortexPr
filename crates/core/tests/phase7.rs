@@ -362,6 +362,7 @@ fn invalidated_nodes_close_validity_and_leave_retrieval() {
     assert!(
         !f.store
             .fts_candidates(&f.project_id, "walx strategy", 10)
+            .unwrap()
             .iter()
             .any(|id| id == &node.id),
         "retired node must not occupy FTS candidate slots"
@@ -614,7 +615,7 @@ fn future_memories_stay_out_of_retrieval_until_valid() {
         },
     );
     assert_eq!(
-        f.store.fts_candidates(&f.project_id, query, 5),
+        f.store.fts_candidates(&f.project_id, query, 5).unwrap(),
         std::slice::from_ref(&node.id)
     );
     f.store
@@ -625,7 +626,12 @@ fn future_memories_stay_out_of_retrieval_until_valid() {
         )
         .unwrap();
     assert!(f.store.get_node(&node.id).unwrap().is_some());
-    assert!(f.store.fts_candidates(&f.project_id, query, 5).is_empty());
+    assert!(
+        f.store
+            .fts_candidates(&f.project_id, query, 5)
+            .unwrap()
+            .is_empty()
+    );
     for kind in [None, Some(cortex_core::model::NodeKind::Fact)] {
         assert!(
             f.store

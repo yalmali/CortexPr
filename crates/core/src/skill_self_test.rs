@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::error::Result;
 use crate::redact::sanitize_untrusted;
-use crate::skill_route::{doc_terms, route_skill_records};
+use crate::skill_route::{RouteDocs, doc_terms};
 use crate::skills::{SkillRecord, read_limited_utf8};
 use crate::store::Store;
 use crate::util::truncate_words;
@@ -84,6 +84,7 @@ impl Store {
     pub fn skill_self_test(&self) -> Result<SkillSelfTest> {
         let skills = self.list_skills(true)?;
         let extras = self.skill_route_extras(&skills)?;
+        let docs = RouteDocs::new(&skills, &extras);
         let mut report = SkillSelfTest {
             skills: skills.len(),
             ..Default::default()
@@ -92,7 +93,7 @@ impl Store {
             let prompts = own_prompts(skill);
             report.skills_with_prompts += usize::from(!prompts.is_empty());
             for (prompt, meant) in prompts {
-                let routed = route_skill_records(&skills, &extras, &prompt, 2);
+                let routed = docs.route(&skills, &prompt, 2);
                 let named: Vec<&str> = routed.hits.iter().map(|h| h.skill.name.as_str()).collect();
                 let first = named.first().is_some_and(|n| *n == skill.name);
                 let problem = if meant {
@@ -106,8 +107,9 @@ impl Store {
                     })
                 } else {
                     report.not_meant += 1;
-                    report.wrongly_named += usize::from(first);
-                    first.then(|| "was named although it is not meant".to_string())
+                    let any = named.contains(&skill.name.as_str());
+                    report.wrongly_named += usize::from(any);
+                    any.then(|| "was named although it is not meant".to_string())
                 };
                 if let Some(problem) = problem {
                     let line = format!(

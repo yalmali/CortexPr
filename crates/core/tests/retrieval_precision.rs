@@ -93,8 +93,13 @@ fn fts_candidates_handles_zero_and_one_candidate_queries() {
         "SQLite WAL concurrent readers",
         "Write-ahead logging lets readers continue while a writer commits frames.",
     );
-    assert!(store.fts_candidates(&pid, "zzzxq plmnb", 10).is_empty());
-    let one = store.fts_candidates(&pid, "sqlite wal", 10);
+    assert!(
+        store
+            .fts_candidates(&pid, "zzzxq plmnb", 10)
+            .unwrap()
+            .is_empty()
+    );
+    let one = store.fts_candidates(&pid, "sqlite wal", 10).unwrap();
     assert_eq!(one.len(), 1);
 }
 

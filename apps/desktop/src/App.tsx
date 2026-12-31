@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   History,
+  Keyboard,
   Layers,
   LayoutDashboard,
   Network,
@@ -14,22 +15,18 @@ import {
 } from 'lucide-react';
 import { api, isTauri } from './api';
 import { AddMemoryModal } from './components/AddMemoryModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { CommandPalette } from './components/CommandPalette';
 import { ProjectSwitcher } from './components/ProjectSwitcher';
 import { BrandMark, Spinner } from './components/ui';
+import { ShortcutsDialog } from './components/ShortcutsDialog';
+import { REVIEW_CHANGED, laterIds } from './reviewLater';
 import { useI18n, type TKey } from './i18n';
 import { useToast } from './toast';
 import type { BootState, Project, ViewId } from './types';
 import { cx, normalizeError } from './utils';
 import type { BrainSelection } from './views/BrainMap';
-import { CheckpointsView } from './views/Checkpoints';
-import { ConnectView } from './views/Connect';
-import { ContextLabView } from './views/ContextLab';
-import { OnboardingView } from './views/Onboarding';
 import { OverviewView } from './views/Overview';
-import { SettingsView } from './views/Settings';
-import { TruthLedgerView } from './views/TruthLedger';
-import { WorkspaceView } from './views/Workspace';
 
 const NAV_MAIN: Array<{ view: ViewId; labelKey: TKey; icon: LucideIcon }> = [
   { view: 'overview', labelKey: 'nav.overview', icon: LayoutDashboard },
@@ -46,7 +43,36 @@ const BrainMapView = lazy(() =>
   import('./views/BrainMap').then((m) => ({ default: m.BrainMapView })),
 );
 
+// Every non-default view loads on demand; Overview (the landing view) stays
+// eager. This keeps their code out of the initial chunk until first visit.
+const SettingsView = lazy(() =>
+  import('./views/Settings').then((m) => ({ default: m.SettingsView })),
+);
+const ConnectView = lazy(() =>
+  import('./views/Connect').then((m) => ({ default: m.ConnectView })),
+);
+const TruthLedgerView = lazy(() =>
+  import('./views/TruthLedger').then((m) => ({ default: m.TruthLedgerView })),
+);
+const CheckpointsView = lazy(() =>
+  import('./views/Checkpoints').then((m) => ({ default: m.CheckpointsView })),
+);
+const WorkspaceView = lazy(() =>
+  import('./views/Workspace').then((m) => ({ default: m.WorkspaceView })),
+);
+const ContextLabView = lazy(() =>
+  import('./views/ContextLab').then((m) => ({ default: m.ContextLabView })),
+);
+const OnboardingView = lazy(() =>
+  import('./views/Onboarding').then((m) => ({ default: m.OnboardingView })),
+);
+
+const WAITING_LIMIT = 100;
 const LAST_PROJECT_KEY = 'cortex.lastProject';
+const LAST_VIEW_KEY = 'cortex.lastView';
+const VALID_VIEWS: ViewId[] = [
+  'overview', 'brain', 'context', 'truth', 'checkpoints', 'workspace', 'connect', 'settings',
+];
 
 function readLastProject(): string | null {
   try {
@@ -56,17 +82,35 @@ function readLastProject(): string | null {
   }
 }
 
+function readLastView(): ViewId {
+  try {
+    const saved = localStorage.getItem(LAST_VIEW_KEY) as ViewId | null;
+    return saved && VALID_VIEWS.includes(saved) ? saved : 'overview';
+  } catch {
+    return 'overview';
+  }
+}
+
 export default function App() {
   const { t, lang, setLang } = useI18n();
   const { toast } = useToast();
 
   const [bootState, setBootState] = useState<BootState>({ status: 'loading' });
-  const [view, setView] = useState<ViewId>('overview');
+  const [view, setView] = useState<ViewId>(readLastView);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAST_VIEW_KEY, view);
+    } catch {
+      // Storage disabled; view simply won't be remembered.
+    }
+  }, [view]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [selection, setSelection] = useState<BrainSelection | null>(null);
   const [addMemoryOpen, setAddMemoryOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [bootAttempt, setBootAttempt] = useState(0);
 
   const boot = bootState.status === 'ready' ? bootState.boot : null;
@@ -110,6 +154,8 @@ export default function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
+        // One dialog at a time: Escape would close the one underneath.
+        if (document.querySelector('[aria-modal="true"]:not(.palette-card)')) return;
         if (bootState.status === 'ready') setPaletteOpen((open) => !open);
       }
     };
@@ -132,14 +178,75 @@ export default function App() {
         return res.projects[0]?.id ?? null;
       });
       return res;
-    } catch {
+    } catch (err) {
+      toast('error', `${t('common.refreshFailed')} ${normalizeError(err)}`);
       return null;
     }
+  }, [toast, t]);
+
+  // How many captures wait for a decision, for the window title and the menu.
+  const [waiting, setWaiting] = useState(0);
+  // A full page may hide older ones, so the number is only a lower bound.
+  const [moreWaiting, setMoreWaiting] = useState(false);
+  useEffect(() => {
+    setMoreWaiting(false);
+    if (!activeProjectId) {
+      setWaiting(0);
+      return;
+    }
+    let seq = 0;
+    const count = () => {
+      const mine = ++seq;
+      api
+        .reviewQueue(activeProjectId, 'pending', undefined, WAITING_LIMIT)
+        .then((items) => {
+          if (mine !== seq) return;
+          const later = laterIds(activeProjectId);
+          setWaiting(items.filter((item) => !later.has(item.node.id)).length);
+          setMoreWaiting(items.length >= WAITING_LIMIT);
+        })
+        .catch(() => {
+          // The review page shows the error; a wrong number would mislead.
+          if (mine === seq) setWaiting(0);
+        });
+    };
+    count();
+    window.addEventListener('focus', count);
+    window.addEventListener(REVIEW_CHANGED, count);
+    return () => {
+      seq = -1;
+      window.removeEventListener('focus', count);
+      window.removeEventListener(REVIEW_CHANGED, count);
+    };
+  }, [activeProjectId, refreshKey, view]);
+  const hasWaiting = waiting > 0 || moreWaiting;
+  const waitingText = `${waiting}${moreWaiting ? '+' : ''}`;
+
+  useEffect(() => {
+    const count = hasWaiting ? `(${waitingText}) ` : '';
+    document.title = `${count}${t(`nav.${view}`)} · Cortex`;
+  }, [view, t, hasWaiting, waitingText]);
+
+  // `?` lists the keys, on every page.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== '?' || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      if ((event.target as HTMLElement | null)?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      event.preventDefault();
+      setShortcutsOpen(true);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, []);
 
   // ------------------------------------------------------------ actions
   const handleNavigate = useCallback((next: ViewId) => {
     setView(next);
+    // An item opened once must not be selected again on every later visit.
+    if (next !== 'brain') setSelection(null);
+    // Without this a screen reader stays on the old sidebar button.
+    requestAnimationFrame(() => document.getElementById('main-content')?.focus({ preventScroll: true }));
   }, []);
 
   const handleOpenBrain = useCallback((nodeId: string) => {
@@ -263,6 +370,9 @@ export default function App() {
           </span>
           <h1 className="boot-title boot-title-sm">{t('app.bootError')}</h1>
           <p className="boot-error-msg">{bootState.message}</p>
+          <p className="boot-error-msg">
+            {t('app.bootErrorHint')} <code>cortex doctor</code>
+          </p>
           <button type="button" className="btn btn-primary" onClick={() => setBootAttempt((n) => n + 1)}>
             <RefreshCw size={15} aria-hidden="true" />
             {t('common.retry')}
@@ -289,8 +399,8 @@ export default function App() {
       case 'overview':
         return (
           <OverviewView
+            key={activeProject.id}
             project={activeProject}
-            boot={boot}
             refreshKey={refreshKey}
             onNavigate={handleNavigate}
             onOpenBrain={handleOpenBrain}
@@ -300,35 +410,25 @@ export default function App() {
         );
       case 'brain':
         return (
-          <Suspense
-            fallback={
-              <div className="view">
-                <div className="glass panel-card p3-loading">
-                  <Spinner size={18} /> {t('common.loading')}
-                </div>
-              </div>
-            }
-          >
-            <BrainMapView
-              project={activeProject}
-              projects={boot.projects}
-              selection={selection}
-              refreshKey={refreshKey}
-              onSelectProject={handleSelectProject}
-              onAddMemory={handleAddMemory}
-              onSeedDemo={handleSeedDemo}
-              onNavigate={handleNavigate}
-            />
-          </Suspense>
+          <BrainMapView
+            project={activeProject}
+            projects={boot.projects}
+            selection={selection}
+            refreshKey={refreshKey}
+            onSelectProject={handleSelectProject}
+            onAddMemory={handleAddMemory}
+            onSeedDemo={handleSeedDemo}
+            onNavigate={handleNavigate}
+          />
         );
       case 'context':
-        return <ContextLabView project={activeProject} refreshKey={refreshKey} onRefresh={handleRefresh} />;
+        return <ContextLabView key={activeProject.id} project={activeProject} refreshKey={refreshKey} />;
       case 'truth':
-        return <TruthLedgerView project={activeProject} refreshKey={refreshKey} />;
+        return <TruthLedgerView key={activeProject.id} project={activeProject} refreshKey={refreshKey} onAddMemory={handleAddMemory} />;
       case 'checkpoints':
-        return <CheckpointsView project={activeProject} refreshKey={refreshKey} onRefresh={handleRefresh} />;
+        return <CheckpointsView key={activeProject.id} project={activeProject} refreshKey={refreshKey} onRefresh={handleRefresh} onNavigate={handleNavigate} />;
       case 'workspace':
-        return <WorkspaceView project={activeProject} refreshKey={refreshKey} onRefresh={handleRefresh} />;
+        return <WorkspaceView key={activeProject.id} project={activeProject} refreshKey={refreshKey} onRefresh={handleRefresh} />;
       default:
         return null;
     }
@@ -347,10 +447,19 @@ export default function App() {
         className={cx('nav-item', active && 'is-active', extraClass)}
         onClick={() => handleNavigate(item.view)}
         aria-current={active ? 'page' : undefined}
-        aria-label={t(item.labelKey)}
+        aria-label={
+          item.view === 'truth' && hasWaiting
+            ? `${t(item.labelKey)}, ${t('nav.waiting', { count: waitingText })}`
+            : t(item.labelKey)
+        }
       >
         <Icon size={17} aria-hidden="true" />
         <span>{t(item.labelKey)}</span>
+        {item.view === 'truth' && hasWaiting && (
+          <span className="nav-count" aria-hidden="true">
+            {waitingText}
+          </span>
+        )}
         {active && <span className="nav-active-bar" aria-hidden="true" />}
       </button>
     );
@@ -396,6 +505,16 @@ export default function App() {
             </div>
           )}
           {navButton({ view: 'settings', labelKey: 'nav.settings', icon: SettingsIcon }, 'nav-item-settings')}
+          <button
+            type="button"
+            className="nav-item"
+            onClick={() => setShortcutsOpen(true)}
+            aria-label={t('shortcuts.title')}
+            aria-keyshortcuts="?"
+          >
+            <Keyboard size={17} aria-hidden="true" />
+            <span>{t('shortcuts.title')}</span>
+          </button>
           <div className="lang-toggle" role="group" aria-label={t('settings.language')}>
             <button
               type="button"
@@ -417,16 +536,28 @@ export default function App() {
         </div>
       </aside>
 
-      <main className={cx('app-main', `view-${view}`)} id="main-content">
-        {showOnboarding ? (
-          <OnboardingView
-            onOpenProject={handleOpenProjectByPath}
-            onSeedDemo={handleSeedDemo}
-            onNavigate={handleNavigate}
-          />
-        ) : (
-          renderView()
-        )}
+      <main className={cx('app-main', `view-${view}`)} id="main-content" tabIndex={-1}>
+        <ErrorBoundary resetKey={`${view}:${activeProjectId}`} message={t('common.viewFailed')}>
+        <Suspense
+          fallback={
+            <div className="view">
+              <div className="glass panel-card p3-loading">
+                <Spinner size={18} /> {t('common.loading')}
+              </div>
+            </div>
+          }
+        >
+          {showOnboarding ? (
+            <OnboardingView
+              onOpenProject={handleOpenProjectByPath}
+              onSeedDemo={handleSeedDemo}
+              onNavigate={handleNavigate}
+            />
+          ) : (
+            renderView()
+          )}
+        </Suspense>
+        </ErrorBoundary>
       </main>
 
       {activeProject && (
@@ -437,6 +568,8 @@ export default function App() {
           onCreated={handleMemoryCreated}
         />
       )}
+
+      <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
       <CommandPalette
         open={paletteOpen}

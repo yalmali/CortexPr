@@ -28,10 +28,10 @@ _Current R15 footprint, mirroring the current figures gated by `docs_truth` in R
 
 | Item | Size | When paid |
 |---|---|---|
-| MCP `tools/list` (14 tools default; 13 with `roll` off, 10 with modules off) | 12,171 bytes JSON ≈ 3,043 tokens (chars/4); 10,518 B with `roll` off; 7,753 B with modules off | Directly only if the host exposes full tool schemas. OpenCode Code Mode instead catalogs MCP tools compactly: R17's live OpenCode 2.5.0/2.6.3 measurement showed only ~9 / ~2 marginal tokens per request. |
+| MCP `tools/list` (all 14 tools; default 13 with `roll` off, 10 with modules off) | 12,791 bytes JSON ≈ 3,198 tokens (chars/4); 11,191 B with `roll` off; 8,448 B with modules off | Directly only if the host exposes full tool schemas. OpenCode Code Mode instead catalogs MCP tools compactly: R17's live OpenCode 2.5.0/2.6.3 measurement showed only ~9 / ~2 marginal tokens per request. |
 | `initialize.instructions` | 458 chars (~115 tokens at chars/4) | Once per MCP session if the host includes it in the system prompt. |
 | Skill entry in system prefix | `description` 117 chars (~30 tokens at chars/4; 30–50 in provider tokenizers) | Always (per installed skill; only when `cortex` skill is allowed/visible). |
-| Skill body `SKILL.md` | 1,988 bytes (~500 tokens; see `ARCHITECTURE.md` for the gated figure) | Only when the agent loads the skill (progressive disclosure). |
+| Skill body `SKILL.md` | 1,983 bytes (~499 tokens; see `ARCHITECTURE.md` for the gated figure) | Only when the agent loads the skill (progressive disclosure). |
 | `cortex://protocol` resource | same as skill body | Only if a client reads the resource explicitly. |
 | `context_pack` call | 300–8000 tokens, default 1200; typical focused pack 300–800 | Per task start. Replaces broad exploration reads and repeated memory questions. |
 
@@ -45,7 +45,7 @@ Design choices behind the low footprint: 14 compact tools (7 in the v0.1 baselin
 - `cortex integrate opencode --apply --revoke` works from PowerShell; use `--plugin` for the pinned OpenCode plugin. New skills/plugin files are written LF so Git `core.autocrlf` checkouts keep the pinned SHA-256.
 - `cortex integrate codex` emits TOML-safe escaped strings, so Windows paths with backslashes and spaces can be pasted into `%USERPROFILE%\.codex\config.toml` without breaking TOML escapes. Claude Code commands/snippets use PowerShell quoting and `New-Item` on Windows.
 - `cortex doctor` reports a Windows WebView2 note instead of Linux WebKitGTK/bwrap guidance on Windows; Windows mtime fast paths re-verify recent or same-tick edits for provenance staleness and code reindexing.
-- The optional OpenCode plugin (v0.3.4) normalizes Windows project paths (case-insensitive, slash/verbatim prefix) so project lookup succeeds regardless of drive-letter casing or separator style.
+- The optional OpenCode plugin (v0.4.0) normalizes Windows project paths (case-insensitive, slash/verbatim prefix) so project lookup succeeds regardless of drive-letter casing or separator style.
 - Extension-hub helpers (`curl`/`tar`/probe) run hidden (`CREATE_NO_WINDOW`) inside a Windows Job Object that kills the whole process tree on timeout or exit, matching Unix process-group cleanup.
 - `cargo test --locked -p cortex-core -p cortex-cli` runs on `windows-latest` in CI in addition to Linux.
 
@@ -110,7 +110,7 @@ and copy `skills/cortex/SKILL.md` (`cortex skill show`) to `<repo>/.opencode/ski
 ### Optional hash-pinned plugin (explicit opt-in, P1-3)
 
 ```bash
-cortex integrate opencode --apply --plugin    # installs config + skill + plugin v0.3.4
+cortex integrate opencode --apply --plugin    # installs config + skill + plugin v0.4.0
 cortex integrate opencode --revoke --plugin   # removes all three
 ```
 
@@ -130,12 +130,12 @@ The plugin is written to `~/.config/opencode/plugins/cortex/` (`index.js` + `man
 
 Cortex repeats one short instruction through every channel an agent actually reads, without adding a tool or telemetry:
 
-- **MCP `initialize` instructions** (server-supplied, host support varies): start with `task`/`context_pack`, record durable findings with `remember` as you work, `capture != belief` (`capture:true` for unverified; verified needs evidence), never store secrets, checkpoint/verify, finish with `task action=finish`.
+- **MCP `initialize` instructions** (server-supplied, host support varies): start with `task`/`context_pack`, record durable findings with `remember` as you work, `capture != belief` (`capture:true` for unverified; verified needs evidence), never store secrets, checkpoint/verify, finish with `task action=finish`, saving only what the code and git do not show.
 - **Bundled skill** (`skills/cortex/SKILL.md`): says to write memories as you go, include `file_path`/evidence, and not wait to be asked.
 - **Project instruction block**: `cortex integrate <host> --apply` (CLI or GUI Connect, bound project) writes the same reminder into `AGENTS.md` and `CLAUDE.md` with idempotent managed markers, a backup when editing existing content, symlink/dangling-marker refusal and `--revoke` cleanup. Files are 0644 atomic; the block costs ~125 tokens.
 - **Claude Code hooks (R17, R18)**: run `cortex hook install --yes` again after an update. R17 added `PreCompact` and the `fork` event; R18 added `PreToolUse`, `PostToolUseFailure` and a wider `PostToolUse`. `cortex status` and `cortex doctor` name outdated entries.
 - **Claude Code hooks**: `cortex hook session-start` appends a one-line `remember` reminder to the project brief (existing `hook install` / `--scope project`).
-- **OpenCode plugin v0.3.4**: the persistent instruction card (already re-asserted after compaction) always keeps the `Record findings with Cortex remember as you work (capture != belief); finish task.` line and latest checkpoint id while truncating long decisions to the 380-char budget; install with `cortex integrate opencode --apply --plugin`.
+- **OpenCode plugin v0.4.0**: the persistent instruction card (already re-asserted after compaction) always keeps the `Record findings with Cortex remember as you work (capture != belief); finish task.` line and latest checkpoint id while truncating long decisions to the 380-char budget; install with `cortex integrate opencode --apply --plugin`.
 
 ## Claude Code
 
@@ -153,11 +153,11 @@ Set `CORTEX_PROJECT_DIR` in the server env if Claude Code launches MCP outside t
 
 ## Cursor
 
-Add to `~/.cursor/mcp.json` (or project `.cursor/mcp.json`):
+Add to the project's `.cursor/mcp.json`:
 ```json
 { "mcpServers": { "cortex": { "command": "cortex", "args": ["mcp"] } } }
 ```
-`cortex integrate cursor --apply` and `codex --apply` write a user-wide config that names one project; the tools answer about that project everywhere. For several projects use the project files. Cursor usually starts MCP servers in the workspace folder; if not, add `"env": { "CORTEX_PROJECT_DIR": "/abs/path/to/project" }`.
+`cortex integrate cursor --apply` writes the project's own `.cursor/mcp.json`; run it once in every project. Cursor runs a server of the user-wide file once for all its windows, so such a server cannot know which project asks ([Cursor forum](https://forum.cursor.com/t/mcp-roots-list-from-a-shared-user-level-stdio-server-returns-another-windows-workspace-folder/179537)). An entry that an older version left in `~/.cursor/mcp.json` is named in the preview, and `--revoke` removes it. The project file holds paths of this computer: keep it out of git if others use the repository.
 
 ## Codex CLI
 
@@ -167,7 +167,9 @@ Append to `~/.codex/config.toml`:
 command = "cortex"
 args = ["mcp"]
 ```
-Optional: mention in `AGENTS.md` that the agent should follow the Cortex protocol (`context_pack` first, `remember` findings, checkpoint before risky edits, `verify` after checks). Keep that file short — large instruction files cost tokens and research shows mixed benefit.
+Codex starts the server in the folder of the session, so this one entry serves every project (read in the Codex source on 30 Dec 2026, not tried with Codex itself).
+
+Optional: mention in `AGENTS.md` that the agent should follow the Cortex protocol (one `task` start, one `task` finish that carries the findings and the check result, a checkpoint only before risky edits). Keep that file short — large instruction files cost tokens and research shows mixed benefit.
 
 ## Pi coding agent (R18)
 
@@ -182,6 +184,33 @@ This writes `extensions/cortex.js` and an entry in `mcp.json` under `~/.pi/agent
 ## Any other MCP host
 
 Configure a local stdio server named `cortex` with command `cortex`, args `["mcp"]`, working directory = project root, env `CORTEX_HOME` only if non-default. Then either install the skill where the host discovers skills, or paste the short protocol (`cortex skill show`) into the host's custom instructions.
+
+Example for Gemini CLI, in `~/.gemini/settings.json` (from its documentation, not tried here):
+
+```json
+{ "mcpServers": { "cortex": { "command": "cortex", "args": ["mcp"] } } }
+```
+
+## Your own text model
+
+Optional. Cortex contains no model; without one everything works as before. With one, `search`, `code action=search` and the search of the app also find texts that say the same in other words.
+
+1. Start your model program and get a text embedding model in it. Examples: Ollama (`http://localhost:11434`), LM Studio (`http://localhost:1234`), a llama.cpp server started for embeddings (`http://localhost:8080`). Any program with `POST /v1/embeddings` fits.
+2. `cortex model connect http://localhost:11434 embeddinggemma`, or Settings → "Your own text model" in the app. Cortex tests the model first and refuses it when it cannot tell related texts from unrelated ones.
+3. `cortex model status` shows how much is prepared. The MCP server and the app prepare the rest in the background.
+
+`cortex model off` disconnects it and deletes what was prepared. Without a graphics card, a large project takes some minutes to prepare, once; searches work meanwhile. For a model on another machine of yours, open a tunnel, for example `ssh -L 11434:localhost:11434 that-machine`.
+
+### A model of a provider
+
+Any provider with the common requests of OpenAI (`POST /v1/embeddings`) fits, over `https://` only:
+
+1. `cortex model key https://api.openai.com/v1` asks for your key and does not show it. In the app, enter the address in Settings first; then a field for the key appears below it.
+2. `cortex model connect https://api.openai.com/v1 text-embedding-3-small`
+
+The provider then gets the texts of your memories and code, except those marked as secret, and may charge for them. The key is kept in `model-keys.json` in Cortex's data folder, readable by you only, and is sent to that provider only. `cortex model key ADDRESS --remove` forgets it. `CORTEX_MODEL_KEY` in the environment is used when no key is kept.
+
+The chat of the Cortex server has a model of its own, chosen on its page under Server or with `cortex-server model`. From a computer that is connected to the server, `cortex server key` changes the key of its provider.
 
 ## Uninstall / cleanup
 
@@ -225,7 +254,7 @@ Built-in **DeskDive** integration:
 
 ## Phase 4 — Rolling context tool & host usage
 
-Cortex now exposes up to **12 MCP tools** by default: the previous 11 plus `roll` (hidden when `rolling.enabled=false`; hiding removes its ~1,275 bytes from `tools/list`).
+Cortex now exposes up to **12 MCP tools**: the previous 11 plus `roll` (off by default since 29 Dec 2026, hidden when `rolling.enabled=false`; hiding removes its ~1,275 bytes from `tools/list`).
 
 - `roll` actions: `append` (chunks[] or single text+kind), `compact` (optional `summary` of ONLY the uncompacted tail; omit for deterministic extractive compaction with `keep_recent_tokens`), `render` (stable prefix + raw tail), `status`, `rebase` (explicit, invalidates prefix once), `list`.
 - Intended host loop: append raw tool output/notes during a long session → when tail grows, ask the model to summarize only those tail chunks → `roll compact` with that summary → `roll render` supplies the stable prefix (earlier blocks unchanged) + new tail. This keeps the prefix cacheable across requests. Use `rebase` only if block count grows past `rolling.rebase_after_blocks` (default 8), accepting one cache invalidation.
