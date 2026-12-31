@@ -260,6 +260,28 @@ has "the record is whole" '"whole":true' "$(ask '{"do":"log"}')"
 sed -i '2s/a1/a9/' /var/lib/cortex-privd/record.jsonl
 has "a changed line is noticed" '"whole":false' "$(ask '{"do":"log"}')"
 
+# A new version that did not work in two starts. The one before is the same
+# program here: what counts is that it is put in place, by the helper as well.
+data=/var/lib/cortex-server/data
+folder=/usr/local/lib/cortex
+backup=$(api POST /api/backup | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["name"])')
+version=$($mine --version | cut -d' ' -f2)
+systemctl stop cortex-server.service
+mkdir -m 755 $folder/.cortex-before
+cp -p $mine $folder/.cortex-before/
+echo -n 0.0.9 > $folder/.cortex-before/version
+before=$(stat -c %i $folder/.cortex-before/cortex-server)
+echo "{\"trial\":{\"version\":\"$version\",\"backup\":\"$data/backups/$backup\",\"starts\":2}}" > $data/update.json
+chown 1000:1000 $data/update.json
+systemctl start cortex-server.service
+for _ in $(seq 30); do [ -e $folder/.cortex-before ] || break; sleep 1; done
+sleep 3
+key=$(cat $data/terminal-key)
+is "the program of before is in place" "$before" "$(stat -c %i $mine)"
+is "the service runs again" "active" "$(systemctl is-active cortex-server.service)"
+has "with the data of before and its key" '"admin":true' "$(api GET /api/agent)"
+has "that version is not offered again" "\"left\":\"$version\"" "$(cat $data/update.json)"
+
 # Taking it back
 has "taken back" "taken back" "$(SUDO_UID=1000 /usr/local/lib/cortex/cortex-privd off 2>&1)"
 is "nothing is left but the record" "/var/lib/cortex-privd" \

@@ -1,6 +1,0 @@
-# Where new versions of Cortex come from, for `crates/link/src/update.rs`.
-# `scripts/release.sh setup` writes both lines below. While they are missing, no
-# program ever asks the internet for a new version.
-#
-# address https://…/release.json
-# key     the public key that every release is signed with, in base64

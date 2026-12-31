@@ -26,12 +26,18 @@ const PLACES: [(&str, &str); 9] = [
     ("Mistral", "https://api.mistral.ai/v1"),
 ];
 
-/// The two models; they are chosen independently of each other.
+/// Each model is chosen independently; the one of the chat also does the work
+/// that has none of its own.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Role {
     Chat,
     Search,
+    Jobs,
+    News,
+    Mail,
 }
+
+const WORK: [Role; 3] = [Role::Jobs, Role::News, Role::Mail];
 
 /// What is typed for a model that is not connected yet.
 struct Typed {
@@ -61,11 +67,17 @@ impl Typed {
 
 #[derive(Default)]
 pub struct State {
-    typed: [Typed; 2],
+    typed: [Typed; 5],
     /// The role whose key is being replaced, and the new key.
     changing: Option<(Role, String)>,
     /// Prices and limit as they are typed.
-    amounts: Option<[String; 3]>,
+    amounts: Option<Amounts>,
+}
+
+/// The limit, and the prices for the chat and for `WORK`.
+struct Amounts {
+    limit: String,
+    prices: [[String; 2]; 4],
 }
 
 fn is_far(address: &str) -> bool {
@@ -73,15 +85,32 @@ fn is_far(address: &str) -> bool {
 }
 
 impl Role {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Search => "search",
+            Self::Jobs => "jobs",
+            Self::News => "news",
+            Self::Mail => "mail",
+        }
+    }
+
     fn text(self, name: &str) -> &'static str {
-        let role = if self == Self::Chat { "chat" } else { "search" };
-        t(&format!("models.{role}.{name}"))
+        t(&format!("models.{}.{name}", self.word()))
+    }
+
+    /// Its model, as the server tells it.
+    fn model(self, state: &Value) -> &Value {
+        match self {
+            Self::Chat => &state["model"],
+            _ => &state[format!("{}Model", self.word())],
+        }
     }
 
     fn path(self) -> &'static str {
         match self {
-            Self::Chat => "/api/model",
             Self::Search => "/api/search-model",
+            _ => "/api/model",
         }
     }
 
@@ -92,7 +121,7 @@ impl Role {
 
 /// Connect a model, or with empty texts disconnect the one that is in use.
 fn use_model(shell: &mut Shell, role: Role, address: &str, name: &str, key: &str) {
-    let input = json!({ "address": address, "name": name, "key": key });
+    let input = json!({ "address": address, "name": name, "key": key, "for": role.word() });
     let name = name.to_string();
     shell.call("POST", role.path(), input, move |shell, _| {
         *role.typed(shell) = Typed::default();
@@ -105,16 +134,22 @@ fn use_model(shell: &mut Shell, role: Role, address: &str, name: &str, key: &str
 }
 
 pub fn show(ui: &mut Ui, shell: &mut Shell, state: &Value, role: Role) {
-    let model = &state[if role == Role::Chat {
-        "model"
-    } else {
-        "searchModel"
-    }];
+    let model = role.model(state);
     if model.is_null() {
         look::section(ui, role.text("title"), |ui| choose(ui, shell, role));
     } else {
         connected(ui, shell, role, model);
     }
+}
+
+/// Other models for some work, folded away: most people need one.
+pub fn show_work(ui: &mut Ui, shell: &mut Shell, state: &Value) {
+    ui.collapsing(t("workModels"), |ui| {
+        look::note(ui, t("workModelsText"));
+        for role in WORK {
+            show(ui, shell, state, role);
+        }
+    });
 }
 
 fn choose(ui: &mut Ui, shell: &mut Shell, role: Role) {
@@ -281,17 +316,18 @@ fn amount(text: &str) -> Option<Option<f64>> {
 
 pub fn spending(ui: &mut Ui, shell: &mut Shell, state: &Value) {
     let spent = &state["spending"];
-    if !state["model"].is("far") && spent.whole("read") == 0 {
+    let far = WORK.map(|r| r.model(state).is("far"));
+    if !state["model"].is("far") && !far.contains(&true) && spent.whole("read") == 0 {
         return;
     }
     let typed = |v: &Value| v.as_f64().map(|n| n.to_string()).unwrap_or_default();
-    let price = &spent["price"];
+    let price = |p: &Value| [typed(&p["read"]), typed(&p["written"])];
     let amounts = shell.there.model.amounts.get_or_insert_with(|| {
-        [
-            typed(&price["read"]),
-            typed(&price["written"]),
-            typed(&spent["limit"]),
-        ]
+        let [jobs, news, mail] = WORK.map(|r| price(&spent["others"][r.word()]));
+        Amounts {
+            limit: typed(&spent["limit"]),
+            prices: [price(&spent["price"]), jobs, news, mail],
+        }
     });
     let mut save = false;
     look::section(ui, t("spending"), |ui| {
@@ -302,30 +338,31 @@ pub fn spending(ui: &mut Ui, shell: &mut Shell, state: &Value) {
             look::note(ui, &tf("unpriced", &[&number(spent.count("unpriced"))]));
         }
         look::note(ui, t("spendingText"));
-        for (title, text) in ["priceRead", "priceWritten", "limit"]
-            .into_iter()
-            .zip(&mut *amounts)
-        {
-            look::field(ui, t(title), text, "");
+        for (at, price) in amounts.prices.iter_mut().enumerate() {
+            // The first is that of the chat.
+            if let Some(work) = at.checked_sub(1) {
+                if !far[work] {
+                    continue;
+                }
+                look::strong(ui, WORK[work].text("title"));
+            }
+            // Each price needs fields of its own.
+            let id = ui.make_id(("price", at));
+            ui.scope_id(id, |ui| {
+                look::field(ui, t("priceRead"), &mut price[0], "");
+                look::field(ui, t("priceWritten"), &mut price[1], "");
+            });
         }
+        look::field(ui, t("limit"), &mut amounts.limit, "");
         look::note(ui, t("limitText"));
         save = look::main_button(ui, t("saveAmounts"));
     });
     if !save {
         return;
     }
-    let read = [
-        amount(&amounts[0]),
-        amount(&amounts[1]),
-        amount(&amounts[2]),
-    ];
-    let [Some(read), Some(written), Some(limit)] = read else {
+    let Some(input) = spending_input(amounts, far) else {
         return shell.say(t("amountWrong"));
     };
-    if read.is_none() != written.is_none() {
-        return shell.say(t("amountWrong"));
-    }
-    let input = json!({ "read": read, "written": written, "limit": limit });
     shell.call("POST", "/api/spending", input, |shell, changed| {
         if let (Some(state), Some(changed)) = (&mut shell.state, changed.as_object()) {
             let state = Arc::make_mut(state);
@@ -338,6 +375,21 @@ pub fn spending(ui: &mut Ui, shell: &mut Shell, state: &Value) {
     });
 }
 
+/// What is sent for these amounts; none if one is no amount or half a price.
+fn spending_input(amounts: &Amounts, far: [bool; 3]) -> Option<Value> {
+    let price = |[read, written]: &[String; 2]| {
+        let (read, written) = (amount(read)?, amount(written)?);
+        (read.is_none() == written.is_none()).then(|| json!({ "read": read, "written": written }))
+    };
+    let mut input = price(&amounts.prices[0])?;
+    input["limit"] = json!(amount(&amounts.limit)?);
+    input["others"] = json!({});
+    for (at, role) in WORK.iter().enumerate().filter(|w| far[w.0]) {
+        input["others"][role.word()] = price(&amounts.prices[at + 1])?;
+    }
+    Some(input)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,6 +400,26 @@ mod tests {
         assert_eq!(fitting(Role::Search, &all, "").0, ["text-embed-1"]);
         assert_eq!(fitting(Role::Chat, &all, "gpt").0, ["gpt-x", "gpt"]);
         assert_eq!(fitting(Role::Chat, &all, "gpt-x").0, ["gpt-x"]);
+    }
+
+    #[test]
+    fn only_prices_that_are_shown_are_sent() {
+        let pair = |a: &str, b: &str| [a.to_string(), b.to_string()];
+        let mut amounts = Amounts {
+            limit: "5".into(),
+            prices: [
+                pair("1", "2"),
+                pair("", "3"),
+                pair("0,1", "0"),
+                pair("", ""),
+            ],
+        };
+        let input = spending_input(&amounts, [false, true, false]).unwrap();
+        let news = json!({ "news": { "read": 0.1, "written": 0.0 } });
+        assert_eq!((&input["limit"], &input["others"]), (&json!(5.0), &news));
+        assert!(spending_input(&amounts, [true, true, false]).is_none());
+        amounts.limit = "x".into();
+        assert!(spending_input(&amounts, [false; 3]).is_none());
     }
 
     #[test]

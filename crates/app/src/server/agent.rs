@@ -147,7 +147,7 @@ pub fn card(ui: &mut Ui, shell: &mut Shell, action: &Value, output: &str, chat: 
             if tool == "give_file" && state == "done" {
                 if look::main_button(ui, t("download")) {
                     let path = cortex_link::files::encode(action["input"].text("path"));
-                    files::download(shell, &path);
+                    files::download(shell, &path, false);
                 }
             } else if matches!(state, "done" | "failed" | "stopped") {
                 printed(ui, shell, action);
@@ -173,6 +173,8 @@ fn decisions(ui: &mut Ui, shell: &mut Shell, action: &Value, chat: Option<i64>) 
     });
     if outside {
         look::note(ui, t("outsideText"));
+    } else if action.is("fetched") {
+        look::note(ui, t("fetchedText"));
     }
 }
 

@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::reading::Read;
 use crate::store::now_ms;
 use crate::web::App;
 
@@ -77,12 +76,8 @@ pub fn news(app: &App, rest_until: &mut Instant) -> Result<()> {
     }
     app.chats.acts.tend_connections()?;
     app.chats.acts.tend_health()?;
-    while !*stop.borrow() && Instant::now() >= *rest_until {
-        match app.store.read_one()? {
-            Read::One => {}
-            Read::Nothing => break,
-            Read::Later(_) => *rest_until = Instant::now() + LATER,
-        }
+    if Instant::now() >= *rest_until && !app.store.read_waiting(|| !*stop.borrow())? {
+        *rest_until = Instant::now() + LATER;
     }
     Ok(())
 }

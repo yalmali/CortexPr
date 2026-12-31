@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use cortex_link::client::Client;
 use cortex_link::files::{decode, encode};
+use cortex_link::folders::{self, Sum};
 use rust_glass::prelude::*;
 use serde_json::{Value, json};
 
@@ -45,6 +46,7 @@ impl Place {
     }
 }
 
+#[derive(Default)]
 struct Transfer {
     id: u64,
     name: String,
@@ -54,10 +56,21 @@ struct Transfer {
     /// On the server: the folder to write into, or the file to fetch.
     far: String,
     replace: bool,
+    /// With everything below it.
+    folder: bool,
+    /// Its place on the server is written into the message to the agent.
+    named: bool,
     size: u64,
     have: u64,
     stop: Arc<AtomicBool>,
-    end: Option<Result<String, Refused>>,
+    end: Option<Result<Done, Refused>>,
+}
+
+/// Where it is now, and for a folder what became of its files.
+#[derive(Clone)]
+struct Done {
+    place: String,
+    sum: Option<Sum>,
 }
 
 #[derive(Default)]
@@ -177,55 +190,76 @@ fn choose(shell: &mut Shell, entry: &Value) {
     });
 }
 
-pub fn download(shell: &mut Shell, path: &str) {
-    let folder = shell.downloads.clone();
+pub fn download(shell: &mut Shell, path: &str, folder: bool) {
+    let near = shell.downloads.clone();
     let name = decode(path);
     let name = name.trim_end_matches('/').rsplit('/').next();
     let name = name.filter(|n| !n.is_empty()).unwrap_or("server");
-    let name = pick::free_name(&folder, name);
-    add(shell, name, true, folder, path.to_string(), 0, false);
+    let name = pick::free_name(&near, name);
+    add(
+        shell,
+        Transfer {
+            name,
+            down: true,
+            local: near,
+            far: path.to_string(),
+            folder,
+            ..Transfer::default()
+        },
+    );
 }
 
-/// Send files of this computer into the folder that is open.
+/// Send files and folders of this computer into the folder that is open.
 pub fn send_files(shell: &mut Shell, files: Vec<PathBuf>) {
     let folder = shell.there.files.place.path.clone();
+    send_into(shell, files, folder, false);
+}
+
+/// Choose files and folders for the agent. They go into the home folder of the
+/// server, and the message says where they are.
+pub fn send_with_message(shell: &mut Shell) {
+    shell.pick_many(t("app.sendFiles"), |shell, files| {
+        shell.call("GET", "/api/files", Value::Null, |shell, home| {
+            send_into(shell, files, home.text("path").to_string(), true);
+        });
+    });
+}
+
+pub fn send_into(shell: &mut Shell, files: Vec<PathBuf>, far: String, named: bool) {
     for file in files {
         let name = file
             .file_name()
             .and_then(|n| n.to_str())
             .map(str::to_string);
-        let size = std::fs::metadata(&file).ok().filter(|m| m.is_file());
-        match (name, size) {
+        let meta = std::fs::metadata(&file).ok();
+        let meta = meta.filter(|m| m.is_file() || m.is_dir());
+        match (name, meta) {
             (Some(name), Some(meta)) => {
-                add(shell, name, false, file, folder.clone(), meta.len(), false);
+                let next = Transfer {
+                    name,
+                    local: file,
+                    far: far.clone(),
+                    folder: meta.is_dir(),
+                    named,
+                    size: if meta.is_dir() { 0 } else { meta.len() },
+                    ..Transfer::default()
+                };
+                add(shell, next);
             }
             _ => shell.say(t("fileErrors.wrong_kind")),
         }
     }
 }
 
-fn add(
-    shell: &mut Shell,
-    name: String,
-    down: bool,
-    local: PathBuf,
-    far: String,
-    size: u64,
-    replace: bool,
-) {
+fn add(shell: &mut Shell, next: Transfer) {
     let mine = &mut shell.there.files;
     mine.next += 1;
     mine.transfers.push(Transfer {
         id: mine.next,
-        name,
-        down,
-        local,
-        far,
-        replace,
-        size,
         have: 0,
         stop: Arc::default(),
         end: None,
+        ..next
     });
     if mine.transfers.iter().filter(|t| t.end.is_none()).count() == 1 {
         start(shell);
@@ -239,12 +273,23 @@ fn start(shell: &mut Shell) {
     let Some(next) = next else { return };
     let (id, stop, down) = (next.id, next.stop.clone(), next.down);
     let (name, local, far) = (next.name.clone(), next.local.clone(), next.far.clone());
-    let (size, replace) = (next.size, next.replace);
+    let (size, replace, folder) = (next.size, next.replace, next.folder);
     let teller = shell.work.teller();
     shell.with_server(
         move |client| {
+            if folder && !down {
+                let size = folders::measure(&local);
+                teller.tell(move |shell| {
+                    let list = &mut shell.there.files.transfers;
+                    if let Some(transfer) = list.iter_mut().find(|t| t.id == id) {
+                        transfer.size = size;
+                    }
+                });
+            }
             let mut progress = progress(teller, id, stop);
-            Ok(if down {
+            Ok(if folder {
+                carry(client, &name, &local, &far, down, replace, &mut progress)
+            } else if down {
                 receive(client, &name, &local, &far, &mut progress)
             } else {
                 send(client, &name, &local, &far, size, replace, &mut progress)
@@ -254,6 +299,14 @@ fn start(shell: &mut Shell) {
             let mine = &mut shell.there.files;
             if let Some(transfer) = mine.transfers.iter_mut().find(|t| t.id == id) {
                 transfer.end = Some(end.and_then(|e| e));
+                if let (true, Some(Ok(done))) = (transfer.named, &transfer.end) {
+                    let draft = &mut shell.there.chat.draft;
+                    if !draft.is_empty() && !draft.ends_with('\n') {
+                        draft.push('\n');
+                    }
+                    draft.push_str(&done.place);
+                    draft.push('\n');
+                }
             }
             let place = &mine.place;
             if !down && shell.page == Page::Files && !place.trash && place.wanted.is_empty() {
@@ -300,12 +353,40 @@ fn receive(
     folder: &std::path::Path,
     path: &str,
     progress: &mut dyn FnMut(u64) -> bool,
-) -> Result<String, Refused> {
+) -> Result<Done, Refused> {
     let body = json!({ "path": path });
     let made = ask_server(client, "POST", "/api/files/download", &body)?;
     let done = client.receive(made.text("ticket"), name, folder, progress);
-    done.map(|path| path.display().to_string())
-        .map_err(|e| broke(&e))
+    done.map(|path| Done {
+        place: path.display().to_string(),
+        sum: None,
+    })
+    .map_err(|e| broke(&e))
+}
+
+/// A folder with everything below it, to the server or back.
+fn carry(
+    client: &Client,
+    name: &str,
+    local: &std::path::Path,
+    far: &str,
+    down: bool,
+    replace: bool,
+    progress: &mut dyn FnMut(u64) -> bool,
+) -> Result<Done, Refused> {
+    let done = if down {
+        let target = local.join(name);
+        let got = client.receive_folder(far, &target, progress);
+        got.map(|sum| (target.display().to_string(), sum))
+    } else {
+        let sent = client.send_folder(local, far, replace, progress);
+        sent.map(|(place, sum)| (decode(&place), sum))
+    };
+    done.map(|(place, sum)| Done {
+        place,
+        sum: Some(sum),
+    })
+    .map_err(|e| broke(&e))
 }
 
 fn send(
@@ -316,12 +397,17 @@ fn send(
     size: u64,
     replace: bool,
     progress: &mut dyn FnMut(u64) -> bool,
-) -> Result<String, Refused> {
+) -> Result<Done, Refused> {
     let body = json!({ "folder": folder, "name": name, "size": size, "replace": replace });
     let up = ask_server(client, "POST", "/api/files/upload", &body)?;
     let mut file = File::open(file).map_err(|e| broke(&e.into()))?;
     let done = client.send_pieces(&mut file, up, progress);
-    done.map(|()| String::new()).map_err(|e| broke(&e))
+    let folder = decode(folder);
+    done.map(|()| Done {
+        place: format!("{}/{name}", folder.trim_end_matches('/')),
+        sum: None,
+    })
+    .map_err(|e| broke(&e))
 }
 
 fn copy(shell: &mut Shell, input: Value) {
@@ -474,8 +560,8 @@ fn path_line(ui: &mut Ui, shell: &mut Shell, place: &Place) {
 
 fn toolbar(ui: &mut Ui, shell: &mut Shell, place: &Place) {
     ui.horizontal(|ui| {
-        if look::main_button(ui, t("upload")) {
-            shell.pick_file(t("upload"), |shell, file| send_files(shell, vec![file]));
+        if look::main_button(ui, t("app.sendFiles")) {
+            shell.pick_many(t("app.sendFiles"), send_files);
         }
         if look::small_button(ui, t("newFolder")) {
             let folder = place.path.clone();
@@ -601,10 +687,13 @@ fn actions(ui: &mut Ui, shell: &mut Shell, place: &Place, entry: &Value) {
     let kind = entry.text("kind");
     ui.horizontal(|ui| {
         if kind == "file" && look::main_button(ui, t("download")) {
-            download(shell, &path);
+            download(shell, &path, false);
         }
-        if kind == "folder" && look::main_button(ui, t("downloadZip")) {
-            download(shell, &path);
+        if kind == "folder" && look::main_button(ui, t("download")) {
+            download(shell, &path, true);
+        }
+        if kind == "folder" && look::small_button(ui, t("downloadZip")) {
+            download(shell, &path, false);
         }
         if look::small_button(ui, t("rename")) {
             let path = path.clone();
@@ -768,7 +857,7 @@ fn share(have: u64, size: u64) -> f64 {
 }
 
 /// What moves between the two computers, and what the server copies itself.
-fn transfers(ui: &mut Ui, shell: &mut Shell) {
+pub fn transfers(ui: &mut Ui, shell: &mut Shell) {
     let copies = shell.there.files.copies.clone();
     let copies = copies.as_ref().map_or(&[][..], |c| c.list("copies"));
     if copies.is_empty() && shell.there.files.transfers.is_empty() {
@@ -800,8 +889,42 @@ fn transfers(ui: &mut Ui, shell: &mut Shell) {
     }
     if let Some(at) = mine.transfers.iter().position(|t| Some(t.id) == again) {
         let old = mine.transfers.remove(at);
-        add(shell, old.name, false, old.local, old.far, old.size, true);
+        let replace = true;
+        add(shell, Transfer { replace, ..old });
     }
+}
+
+/// What became of the files of a folder.
+fn summary(sum: &Sum) -> String {
+    const TOLD: usize = 4;
+    let names = |all: &[String]| {
+        let more = if all.len() > TOLD { ", …" } else { "" };
+        all[..all.len().min(TOLD)].join(", ") + more
+    };
+    let mut parts = vec![tf(
+        "app.folder.files",
+        &[&number(sum.files), &size(sum.bytes)],
+    )];
+    if sum.same > 0 {
+        parts.push(tf("app.folder.same", &[&number(sum.same)]));
+    }
+    if sum.skipped > 0 {
+        parts.push(tf("app.folder.links", &[&number(sum.skipped)]));
+    }
+    if !sum.other.is_empty() {
+        let count = number(sum.other.len() as u64);
+        parts.push(tf("app.folder.other", &[&count, &names(&sum.other)]));
+    }
+    if !sum.failed.is_empty() {
+        let failed = sum
+            .failed
+            .iter()
+            .map(|(name, why)| format!("{name} ({why})"));
+        let failed: Vec<_> = failed.take(TOLD + 1).collect();
+        let count = number(sum.failed.len() as u64);
+        parts.push(tf("app.folder.failed", &[&count, &names(&failed)]));
+    }
+    parts.join("\n")
 }
 
 /// Whether it is to end or go from the list, and whether to replace the file
@@ -809,14 +932,26 @@ fn transfers(ui: &mut Ui, shell: &mut Shell) {
 fn transfer_row(ui: &mut Ui, transfer: &Transfer) -> (bool, bool) {
     let mut close = false;
     let mut replace = false;
-    let taken = matches!(&transfer.end, Some(Err(why)) if why.code == "exists");
+    let taken = match &transfer.end {
+        Some(Err(why)) => why.code == "exists",
+        Some(Ok(done)) => !transfer.down && done.sum.as_ref().is_some_and(|s| !s.other.is_empty()),
+        None => false,
+    };
     let text = match &transfer.end {
         None if transfer.size > 0 => {
             format!("{} / {}", size(transfer.have), size(transfer.size))
         }
         None => size(transfer.have),
-        Some(Ok(path)) if transfer.down => tf("app.savedAs", &[path]),
-        Some(Ok(_)) => t("transferEnd.done").to_string(),
+        Some(Ok(done)) => {
+            let key = if transfer.down {
+                "app.savedAs"
+            } else {
+                "app.sentAs"
+            };
+            let place = tf(key, &[&done.place]);
+            let sum = done.sum.as_ref().map(summary);
+            sum.map_or(place.clone(), |sum| format!("{place}\n{sum}"))
+        }
         Some(Err(why)) if why.code == "stopped" => t("transferEnd.stopped").to_string(),
         Some(Err(_)) if taken => tf("replace", &[&transfer.name]),
         Some(Err(why)) => {

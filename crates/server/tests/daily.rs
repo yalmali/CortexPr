@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use common::{Running, model, start, using};
 use cortex_server::acts::AskWhen;
+use cortex_server::chat::Purpose;
 use cortex_server::clock;
 use cortex_server::jobs::Plan;
 use cortex_server::reading::Read as Reading;
@@ -215,13 +216,20 @@ async fn the_model_reads_what_is_new_without_tools_and_up_to_a_limit() {
     blocking(&r, move |app| {
         let store = &app.store;
         let id = store.add_source(&s.at("/f"), true, false).unwrap().unwrap();
-        assert_eq!(store.read_one().unwrap(), Reading::Later("no_model".into()));
+        assert_eq!(
+            store.read_one(None).unwrap(),
+            Reading::Later(Purpose::News, "no_model".into())
+        );
         store.set_model(&address, "m").unwrap().unwrap();
         store.set_reading("Rust", 2).unwrap();
         store.set_language("tr").unwrap();
-        assert_eq!(store.read_one().unwrap(), Reading::One);
-        assert_eq!(store.read_one().unwrap(), Reading::One);
-        assert_eq!(store.read_one().unwrap(), Reading::Nothing, "two on a day");
+        assert_eq!(store.read_one(None).unwrap(), Reading::One);
+        assert_eq!(store.read_one(None).unwrap(), Reading::One);
+        assert_eq!(
+            store.read_one(None).unwrap(),
+            Reading::Nothing,
+            "two on a day"
+        );
         let items = store.items(From::Source(id), "", i64::MAX).unwrap();
         let states: Vec<&str> = items.iter().map(|i| i.note_state.as_str()).collect();
         // Of a new feed only three are read; the last one is old.
@@ -243,6 +251,91 @@ async fn the_model_reads_what_is_new_without_tools_and_up_to_a_limit() {
         let system = asked[0]["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("in Turkish") && system.contains("Rust"));
         assert!(!system.contains("Text of"));
+    })
+    .await;
+}
+
+/// Jobs, news and mail can have a model of their own; what has none is done by
+/// the one of the chat, and one that does not work holds up only its own work.
+#[tokio::test]
+async fn each_kind_of_work_can_have_its_own_model() {
+    let r = start().await;
+    let s = site();
+    s.put("/f", "200 OK", &feed(&[("a", "One")]));
+    s.put("/m", "200 OK", &feed(&[("b", "Two")]));
+    let note = json!({ "summary": "s", "why": "", "doubt": "", "importance": 0 });
+    let note = json!({ "content": note.to_string() });
+    let (chats, by_chat) = model(vec![json!({ "content": "chat" }), note.clone()]);
+    let (jobs, by_jobs) = model(vec![
+        json!({ "content": "job" }),
+        json!({ "content": "more of the job" }),
+    ]);
+    let (mails, by_mail) = model(vec![note]);
+    blocking(&r, move |app| {
+        let store = &app.store;
+        let choose = |purpose, address: &str| {
+            let done = store.set_model_for(purpose, address, "m");
+            done.unwrap().unwrap();
+        };
+        choose(Purpose::Chat, &chats);
+        choose(Purpose::Jobs, &jobs);
+        choose(Purpose::Mail, &mails);
+        choose(Purpose::News, "http://127.0.0.1:1");
+        let plan = Plan::Days {
+            days: vec![1, 2, 3, 4, 5, 6, 7],
+            time: "09:00".into(),
+        };
+        store
+            .put_job(None, "J", "do", &plan, false)
+            .unwrap()
+            .unwrap();
+        let db = rusqlite::Connection::open(app_db(app)).unwrap();
+        db.execute("UPDATE jobs SET next_at = ?1", [now_ms() - 1_000])
+            .unwrap();
+        app.chats.do_jobs().unwrap();
+        let chat = store.jobs().unwrap()[0].runs[0].chat.unwrap();
+        let said = |chat: i64, what: &str| {
+            until(|| {
+                let shown = app.chats.chat(chat).unwrap().unwrap();
+                let last = shown.messages.last().unwrap();
+                assert_ne!(last.state, "failed", "{}", last.error);
+                last.state == "done" && last.text == what
+            });
+        };
+        said(chat, "job");
+        // The owner goes on with it: still work of that model.
+        until(|| {
+            app.chats
+                .send(Some(chat), "", true, "and?")
+                .unwrap()
+                .is_ok()
+        });
+        said(chat, "more of the job");
+        let own = app.chats.send(None, "", false, "hello").unwrap().unwrap();
+        said(own, "chat");
+
+        store.add_source(&s.at("/f"), true, false).unwrap().unwrap();
+        let mail = store.add_source(&s.at("/m"), true, false).unwrap().unwrap();
+        db.execute("UPDATE sources SET kind = 'mail' WHERE id = ?1", [mail])
+            .unwrap();
+        let states = || {
+            let sql = "SELECT s.kind = 'mail', i.note_state FROM items i
+                       JOIN sources s ON s.id = i.source_id ORDER BY 1";
+            let mut stmt = db.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1)).unwrap();
+            rows.map(Result::unwrap).collect::<Vec<_>>()
+        };
+        assert!(!store.read_waiting(|| true).unwrap(), "something is left");
+        assert_eq!(states(), ["waiting", "done"]);
+        // Without one of its own the news go to the model of the chat.
+        store.set_model_for(Purpose::News, "", "").unwrap().unwrap();
+        assert!(store.read_waiting(|| true).unwrap());
+        assert_eq!(states(), ["done", "done"]);
+        let count = |asked: &Mutex<Vec<Value>>| asked.lock().unwrap().len();
+        assert_eq!(
+            (count(&by_chat), count(&by_jobs), count(&by_mail)),
+            (2, 2, 1)
+        );
     })
     .await;
 }

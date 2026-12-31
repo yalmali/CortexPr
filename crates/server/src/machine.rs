@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use cortex_privd::account::as_owner;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Long enough for a number that means something, short enough to wait for.
 const MEASURED: Duration = Duration::from_millis(400);
@@ -425,6 +425,89 @@ pub fn services() -> Option<Vec<Service>> {
     };
     found.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name)));
     any.then_some(found)
+}
+
+/// The tool of the agent for what its shut-in commands cannot ask: systemd and
+/// the kernel answer over sockets, which are closed to them.
+pub const NAME: &str = "machine";
+
+pub fn agent_tool() -> (&'static str, &'static str, Value, Value) {
+    (
+        NAME,
+        "The services of this computer and the ports where it waits for connections. \
+         `systemctl` and `ss` do not work in `look`; use this. `services` gives the failed and \
+         the running ones, with a `name` the state and the last lines of that one.",
+        json!({
+            "show": { "type": "string", "enum": ["services", "ports"] },
+            "name": { "type": "string", "description": "A service, such as ssh.service" },
+        }),
+        json!(["show"]),
+    )
+}
+
+/// What the agent gets. It only reads.
+pub fn for_agent(input: &Value) -> String {
+    if input["show"] == "ports" {
+        let line = |p: &Port| {
+            let from = if p.outside {
+                "from outside, too"
+            } else {
+                "only from here"
+            };
+            format!("{} {}: {from} {}", p.port, p.kind, p.program)
+        };
+        let all: Vec<_> = ports().iter().map(line).collect();
+        return all.join("\n");
+    }
+    let name = input["name"].as_str().unwrap_or_default().trim();
+    if !name.is_empty() {
+        return one_service(name);
+    }
+    let Some(all) = services() else {
+        return "This system has no systemd.".into();
+    };
+    let of = |state: &str| {
+        let some = all.iter().filter(|s| s.active == state);
+        let some = some.map(|s| {
+            let own = if s.own { " (of the user)" } else { "" };
+            format!("{}{own}: {}, {}", s.name, s.detail, s.text)
+        });
+        let some: Vec<_> = some.collect();
+        let count = some.len();
+        format!("{state}: {count}\n{}\n", some.join("\n"))
+    };
+    ["failed", "activating", "active"].map(of).join("\n")
+}
+
+fn one_service(name: &str) -> String {
+    let name = if name.contains('.') {
+        name.to_string()
+    } else {
+        format!("{name}.service")
+    };
+    if !is_unit(&name) {
+        return "This is not the name of a service.".into();
+    }
+    let mut found = Vec::new();
+    for scope in ["--system", "--user"] {
+        let args = [scope, "status", "--no-pager", "--full", "--lines=20", &name];
+        // 4: there is no such service.
+        if let Some((out, _, code)) = tool("systemctl", &args)
+            && code != 4
+            && !out.trim().is_empty()
+        {
+            let whose = if scope == "--user" {
+                "Of the user"
+            } else {
+                "Of the system"
+            };
+            found.push(format!("{whose}:\n{out}"));
+        }
+    }
+    if found.is_empty() {
+        return format!("There is no service {name}.");
+    }
+    found.join("\n")
 }
 
 /// A name of systemd, and no option of its commands.

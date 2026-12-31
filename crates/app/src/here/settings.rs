@@ -86,6 +86,7 @@ fn general(ui: &mut Ui, shell: &mut Shell) {
             shell.change_language();
         }
     });
+    crate::feel::show(ui, shell);
     look::section(ui, t("settings.colors"), |ui| {
         let mut on = look::has_safe_colors();
         if ui

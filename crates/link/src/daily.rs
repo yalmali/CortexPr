@@ -183,6 +183,9 @@ fn notice(n: &Value) -> String {
         "tools_broken" => "the program does not work any more",
         "mail_broken" => "the mailbox does not work any more",
         "draft" => "the agent wrote a draft",
+        "update_failed" => {
+            "this new version did not work, so the one before is back; it is not offered again"
+        }
         other => other,
     };
     format!("{what}: {detail}")

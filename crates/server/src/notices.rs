@@ -25,7 +25,7 @@ pub struct Notice {
     pub at: i64,
     /// `approval`, `proposed`, `job_done`, `job_failed`, `job_missed`,
     /// `source_broken`, `event_soon`, `news_important`, `mail_broken`,
-    /// `mail_important` or `draft`.
+    /// `mail_important`, `draft` or `update_failed`.
     pub kind: String,
     /// The title of what it is about.
     pub detail: String,

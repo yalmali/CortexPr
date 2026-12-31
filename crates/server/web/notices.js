@@ -74,6 +74,7 @@ function goToNotice(n) {
       openProgram = n.target;
       show('tools');
     } else if (n.kind === 'draft') show('mail');
+    else if (n.kind === 'update_failed') show('server');
     else if (n.kind === 'source_broken') {
       openSource = n.target;
       sources = null;

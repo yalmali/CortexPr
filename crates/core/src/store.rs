@@ -1503,6 +1503,18 @@ impl Store {
         Ok(out)
     }
 
+    /// Projects with neither a memory nor a file in the code index, such as a
+    /// folder in which an agent only once ran a command.
+    pub fn empty_projects(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM projects p
+             WHERE NOT EXISTS (SELECT 1 FROM nodes WHERE project_id = p.id)
+               AND NOT EXISTS (SELECT 1 FROM code_files WHERE project_id = p.id)",
+        )?;
+        let ids = stmt.query_map([], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn touch_project(&self, id: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE projects SET updated_at = ?1 WHERE id = ?2",

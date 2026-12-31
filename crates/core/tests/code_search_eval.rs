@@ -19,14 +19,14 @@ fn questions_in_plain_words_find_the_right_file() {
     let store = Store::open(&paths).unwrap();
     let pid = store.ensure_project_at(&root).unwrap().id;
     store.index_code(&pid).unwrap();
-    // The server, the way to it and the new window came after the questions, and their own
-    // names (`secret`, `App`) are fair answers to some of them. Without them the
-    // numbers follow the ranking, not the growth of the repository.
+    // The server, the way to it, the new window and the vendored window kit came after the
+    // questions, and their own names (`secret`, `App`) are fair answers to some of them.
+    // Without them the numbers follow the ranking, not the growth of the repository.
     let db = rusqlite::Connection::open(&paths.db_path).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     let left_out = db.execute(
         "DELETE FROM code_files WHERE path LIKE 'crates/server/%' OR path LIKE 'crates/app/%'
-         OR path LIKE 'crates/link/%'",
+         OR path LIKE 'crates/link/%' OR path LIKE 'vendor/%'",
         [],
     );
     assert!(left_out.unwrap() > 0);

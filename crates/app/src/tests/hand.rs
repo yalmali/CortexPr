@@ -30,6 +30,7 @@ impl Hand {
         let folder = tempfile::tempdir().unwrap();
         let mut head = Screen::new()?;
         let mut shell = Shell::new(CorePaths::new(folder.path().join("cortex")), page).unwrap();
+        super::choose_text(&mut shell);
         super::speak();
         shell.downloads = folder.path().to_path_buf();
         head.ctx.set_accessibility(true);

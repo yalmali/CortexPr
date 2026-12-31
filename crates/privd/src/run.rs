@@ -16,7 +16,7 @@ pub const UNITS: &str = "cortex-act-";
 const PROGRAM: &str = "systemd-run";
 
 /// What a command that only looks is shut out of.
-const LOOK: [&str; 15] = [
+const LOOK: [&str; 14] = [
     "ProtectSystem=strict",
     "ProtectHome=read-only",
     "ReadOnlyPaths=/proc",
@@ -26,9 +26,10 @@ const LOOK: [&str; 15] = [
     // Disks could be read there without asking the file system.
     "PrivateDevices=yes",
     "PrivateNetwork=yes",
-    "RestrictAddressFamilies=none",
     "SystemCallArchitectures=native",
-    "SystemCallFilter=~kill tkill tgkill pidfd_send_signal rt_sigqueueinfo rt_tgsigqueueinfo \
+    // No sockets of any kind. `RestrictAddressFamilies=none` says the same, but
+    // `systemd-run` of systemd 262 cannot pass it on, and then nothing runs.
+    "SystemCallFilter=~socket kill tkill tgkill pidfd_send_signal rt_sigqueueinfo rt_tgsigqueueinfo \
      io_uring_setup @debug",
     "SystemCallErrorNumber=EPERM",
     "LockPersonality=yes",
@@ -116,17 +117,33 @@ fn finish(mut command: Command, script: &str) -> Command {
     command
 }
 
-/// As the user of the server, who calls this. `change` is for a command that
-/// was approved or needs no approval by the owner's choice.
-pub fn as_user(order: &Order, change: bool) -> Command {
+/// What a command of the agent can reach.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reach {
+    /// It can only look.
+    Look,
+    /// It can change what the user can, but has no network.
+    Offline,
+    All,
+}
+
+/// As the user of the server, who calls this. All but `Look` is for a command
+/// that was approved or needs no approval by the owner's choice.
+pub fn as_user(order: &Order, reach: Reach) -> Command {
     let mut command = start(order, as_owner(PROGRAM));
     command.args(["--user", "-p", "NoNewPrivileges=yes"]);
     hide(&mut command, order.hidden);
-    if !change {
-        for property in LOOK {
-            command.args(["-p", property]);
+    match reach {
+        Reach::Look => {
+            for property in LOOK {
+                command.args(["-p", property]);
+            }
+            command.arg("--setenv=TMPDIR=/var/tmp");
         }
-        command.arg("--setenv=TMPDIR=/var/tmp");
+        Reach::Offline => {
+            command.args(["-p", "PrivateNetwork=yes"]);
+        }
+        Reach::All => {}
     }
     finish(command, order.script)
 }

@@ -234,7 +234,7 @@ function readingSection() {
     'section',
     null,
     make('h2', null, t.reading),
-    make('p', null, state.model ? t.readingText : t.readingNoModel),
+    make('p', null, state.model || state.newsModel || state.mailModel ? t.readingText : t.readingNoModel),
     input(sources, 'interests', t.interests, { type: 'textarea' }),
     input(sources, 'most', t.mostRead, { type: 'number', min: '0', max: '1000' }),
     make(

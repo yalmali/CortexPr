@@ -16,6 +16,7 @@ pub mod desk;
 pub mod fetch;
 pub mod fhir;
 pub mod files;
+pub mod folders;
 pub mod keys;
 #[cfg(feature = "terminal")]
 pub mod know_words;

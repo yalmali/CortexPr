@@ -45,6 +45,11 @@ def texts(folder):
     return found
 
 
+def is_library(package):
+    """Not a part of Cortex: from a registry, or a changed copy in `vendor`."""
+    return bool(package["source"]) or "vendor" in pathlib.Path(package["manifest_path"]).parts
+
+
 def main():
     words = sys.argv[1:]
     options = []
@@ -54,8 +59,8 @@ def main():
     folder, packages = pathlib.Path(words[0]), words[1:]
     wanted = inside(packages, options)
     known = json.loads(cargo("metadata", "--format-version", "1"))["packages"]
-    own = {p["name"] for p in known if p["source"] is None}
-    libraries = [p for p in known if (p["name"], p["version"]) in wanted and p["source"]]
+    own = {p["name"] for p in known if not is_library(p)}
+    libraries = [p for p in known if (p["name"], p["version"]) in wanted and is_library(p)]
     libraries.sort(key=lambda p: (p["name"], p["version"]))
     missing = wanted - {(p["name"], p["version"]) for p in known}
     if missing or not libraries:

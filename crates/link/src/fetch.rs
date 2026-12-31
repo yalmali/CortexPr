@@ -243,6 +243,16 @@ fn pour(
 
 /// Pour a file of at most `most` bytes into `to`. The caller checks what it is.
 pub fn download(address: &str, most: u64, to: &mut dyn std::io::Write) -> Result<()> {
+    match try_download(address, most, to)? {
+        200 => Ok(()),
+        status => Err(CortexError::Unavailable(format!(
+            "the site answers {status}"
+        ))),
+    }
+}
+
+/// The same; gives the answer of the site, which only sent the file with 200.
+pub fn try_download(address: &str, most: u64, to: &mut dyn std::io::Write) -> Result<u16> {
     const TIME: Duration = Duration::from_secs(30 * 60);
     let mut url = clean(address)?;
     let mut local = is_local(&url);
@@ -264,13 +274,8 @@ pub fn download(address: &str, most: u64, to: &mut dyn std::io::Write) -> Result
             Ok(())
         })?;
         match head.status {
-            200 => return Ok(()),
             301 | 302 | 303 | 307 | 308 => (url, local) = leads_to(&url, local, &head)?,
-            status => {
-                return Err(CortexError::Unavailable(format!(
-                    "the site answers {status}"
-                )));
-            }
+            status => return Ok(status),
         }
     }
     Err(CortexError::Unavailable("the site leads in circles".into()))

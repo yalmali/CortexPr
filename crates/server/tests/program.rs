@@ -7,6 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use cortex_server::store::ServerStore;
+
 struct Home {
     dir: tempfile::TempDir,
     port: u16,
@@ -350,4 +352,131 @@ fn the_window_opens_or_else_the_browser() {
     let mut stopped = home.command_of(&program, &["stop"]);
     stopped.env("CORTEX_SERVER_PORT", home.port.to_string());
     assert!(stopped.output().unwrap().status.success());
+}
+
+/// A new version that ends at every start, as after a fault in it. The one
+/// before is a stand-in that says how it was started.
+#[test]
+fn a_new_version_that_does_not_start_gives_its_place_back() {
+    let home = Home::new();
+    let data = home.dir.path().join("data");
+    let (programs, before) = (home.dir.path().join("programs"), "programs/.cortex-before");
+    let before = home.dir.path().join(before);
+    std::fs::create_dir_all(&before).unwrap();
+    let program = programs.join("cortex-server");
+    std::fs::copy(env!("CARGO_BIN_EXE_cortex-server"), &program).unwrap();
+    let earlier = "#!/bin/sh\necho \"$*\" > \"$HOME/earlier\"\n";
+    std::fs::write(before.join("cortex-server"), earlier).unwrap();
+    std::fs::set_permissions(
+        before.join("cortex-server"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(before.join("version"), "0.0.9").unwrap();
+
+    let store = ServerStore::open(&data).unwrap();
+    let link = store.new_link().unwrap();
+    let device = store.sign_in(&link, "laptop").unwrap().unwrap();
+    store.set_reading("before", 1).unwrap();
+    let backup = data.join("backups").join(store.backup().unwrap().name);
+    store.set_reading("after", 2).unwrap();
+    drop(store);
+    let trial = serde_json::json!({ "trial": {
+        "version": env!("CARGO_PKG_VERSION"), "backup": backup, "starts": 0 } });
+    std::fs::write(data.join("update.json"), trial.to_string()).unwrap();
+
+    // Another program holds its port, so it ends.
+    let _held = TcpListener::bind(("127.0.0.1", home.port)).unwrap();
+    let port = home.port.to_string();
+    let args = [
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--port",
+        &port,
+        "serve",
+    ];
+    for _ in 0..2 {
+        let out = home.command_of(&program, &args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(!home.dir.path().join("earlier").exists(), "too early");
+    }
+    let out = home.command_of(&program, &args).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    let earlier = std::fs::read_to_string(home.dir.path().join("earlier")).unwrap();
+    assert_eq!(earlier.trim(), args.join(" "));
+    assert!(!before.exists());
+    let store = ServerStore::open(&data).unwrap();
+    assert_eq!(store.reading().unwrap().0, "before", "the data of then");
+    assert!(store.device(&device).unwrap().is_some(), "still signed in");
+    let state = std::fs::read_to_string(data.join("update.json")).unwrap();
+    let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["trial"], serde_json::Value::Null);
+    assert_eq!(
+        state["left"],
+        env!("CARGO_PKG_VERSION"),
+        "not offered again"
+    );
+    let kept = std::fs::read_dir(&data).unwrap().flatten();
+    let kept = kept.filter(|e| e.file_name().to_string_lossy().contains("before-restore"));
+    assert_eq!(kept.count(), 1, "nothing is lost");
+}
+
+#[test]
+fn a_new_version_that_ends_in_order_has_proven_itself() {
+    let home = Home::new();
+    let programs = home.dir.path().join("programs");
+    std::fs::create_dir_all(programs.join(".cortex-before")).unwrap();
+    std::fs::write(programs.join(".cortex-before/version"), "0.0.9").unwrap();
+    let program = programs.join("cortex-server");
+    std::fs::copy(env!("CARGO_BIN_EXE_cortex-server"), &program).unwrap();
+    let data = home.dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let trial = serde_json::json!({ "trial": {
+        "version": env!("CARGO_PKG_VERSION"), "backup": "/none", "starts": 1 } });
+    std::fs::write(data.join("update.json"), trial.to_string()).unwrap();
+    let port = home.port.to_string();
+    let run = |what: &str| {
+        let args = ["--data-dir", data.to_str().unwrap(), "--port", &port, what];
+        home.command_of(&program, &args).output().unwrap()
+    };
+    let started = run("start");
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert!(run("stop").status.success());
+    let state = std::fs::read_to_string(data.join("update.json")).unwrap();
+    assert!(state.contains("\"trial\":null"), "{state}");
+}
+
+/// The scripts of the page share one space for names: a second function with
+/// the same name takes the place of the first without a word.
+#[test]
+fn the_scripts_of_the_page_declare_each_name_once() {
+    let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
+    let mut seen = std::collections::HashMap::new();
+    for entry in std::fs::read_dir(web).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "js") {
+            continue;
+        }
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            let line = line.strip_prefix("async ").unwrap_or(line);
+            let kinds = ["function ", "const ", "let ", "class "];
+            let Some(rest) = kinds.iter().find_map(|k| line.strip_prefix(k)) else {
+                continue;
+            };
+            let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_' && c != '$');
+            let name = rest[..end.unwrap_or(rest.len())].to_string();
+            let before = seen.insert(name.clone(), file.clone());
+            assert!(
+                name.is_empty() || before.is_none(),
+                "{name}: {before:?} and {file}"
+            );
+        }
+    }
+    assert!(seen.len() > 100);
 }

@@ -551,3 +551,37 @@ fn the_memory_is_replayed_from_its_beginning() {
     hand.sees("Open on Sundays");
     hand.sees("Everything until today");
 }
+
+#[test]
+fn a_swipe_scrolls_as_fast_as_was_chosen_and_glides_on() {
+    use crate::feel::Scrolling;
+    use rust_glass::prelude::vec2;
+    let Some(mut hand) = Hand::new(Page::Settings) else {
+        return;
+    };
+    let ctx = &mut hand.head.ctx;
+    let mut frame = |scrolling: &mut Scrolling, moved: f32| {
+        ctx.time += 1.0 / 60.0;
+        ctx.dt = 1.0 / 60.0;
+        ctx.input.scroll = vec2(0.0, moved);
+        scrolling.apply(ctx, 2.0);
+        ctx.input.scroll.y
+    };
+    let mut touchpad = Scrolling::default();
+    let swiped: f32 = (0..10).map(|_| frame(&mut touchpad, -12.0)).sum();
+    assert_eq!(swiped, -240.0);
+    let glided: f32 = (0..300).map(|_| frame(&mut touchpad, 0.0)).sum();
+    assert!(glided < -150.0 && glided > -900.0, "{glided}");
+    assert_eq!(frame(&mut touchpad, 0.0), 0.0, "it comes to rest");
+
+    // A slow movement stops where the finger stops, and a wheel that clicks
+    // does not glide either.
+    for moved in [-1.0, -56.0] {
+        let mut slow = Scrolling::default();
+        for _ in 0..10 {
+            frame(&mut slow, moved);
+        }
+        let after: f32 = (0..100).map(|_| frame(&mut slow, 0.0)).sum();
+        assert_eq!(after, 0.0, "{moved}");
+    }
+}

@@ -37,6 +37,7 @@ pub fn show(ui: &mut Ui, shell: &mut Shell) {
     running(ui, shell, &state);
     crate::update::show(ui, shell, true);
     model::show(ui, shell, &state, model::Role::Chat);
+    model::show_work(ui, shell, &state);
     agent::settings(ui, shell);
     model::spending(ui, shell, &state);
     model::show(ui, shell, &state, model::Role::Search);

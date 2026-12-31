@@ -10,7 +10,7 @@ members = [
     "crates/privd",
     "crates/server",
 ]
-exclude = ["apps/desktop"]
+exclude = ["apps/desktop", "vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -61,3 +61,7 @@ panic = "abort"
 [profile.server]
 inherits = "release"
 panic = "unwind"
+
+# rust-glass with a zoom for the size of the text; see vendor/rust-glass/CORTEX.md.
+[patch.crates-io]
+rust-glass = { path = "vendor/rust-glass" }

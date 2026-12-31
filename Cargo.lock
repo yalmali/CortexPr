@@ -1271,7 +1271,6 @@ dependencies = [
 name = "cortex-link"
 version = "0.1.0"
 dependencies = [
- "aws-lc-rs",
  "clap",
  "cortex-core",
  "data-encoding",
@@ -4594,8 +4593,6 @@ dependencies = [
 [[package]]
 name = "rust-glass"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0351bf6c5b8454cd9c4e54423ceeab9462614cdce9e8539d3cdbec248994f3ef"
 dependencies = [
  "accesskit",
  "accesskit_winit",

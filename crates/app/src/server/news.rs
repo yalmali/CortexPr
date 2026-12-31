@@ -419,7 +419,11 @@ fn source_actions(ui: &mut Ui, shell: &mut Shell, source: &Value) {
 }
 
 fn reading(ui: &mut Ui, shell: &mut Shell) {
-    let has_model = shell.state.as_ref().is_some_and(|s| !s["model"].is_null());
+    let has_model = shell.state.as_ref().is_some_and(|s| {
+        ["model", "newsModel", "mailModel"]
+            .iter()
+            .any(|m| !s[*m].is_null())
+    });
     look::section(ui, t("reading"), |ui| {
         ui.label(t(if has_model {
             "readingText"

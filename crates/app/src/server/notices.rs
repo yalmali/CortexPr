@@ -107,6 +107,7 @@ fn open(shell: &mut Shell, notice: &Value) {
             shell.there.news.open_source = Some(target);
             shell.show(Page::News);
         }
+        "update_failed" => shell.show(Page::Server),
         "event_soon" | "job_missed" => shell.show(Page::Calendar),
         "change_waits" | "change_failed" | "decision_proposed" => {
             shell.there.projects.wanted = Some(target);

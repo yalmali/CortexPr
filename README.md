@@ -231,10 +231,10 @@ cortex server status             # does it answer, which models does it use
 cortex server open               # its page in the browser of this computer
 cortex server chat "a question"  # or without a question, a conversation
 cortex server files Documents    # a folder of the server; `--find NAME` searches names, `--text WORDS` contents
-cortex server get Documents/a.pdf   # fetch a file, or a folder as ZIP
-cortex server put b.pdf --into Documents   # send files; both go on after a break
+cortex server get Documents   # fetch a file or a whole folder (--zip: as one ZIP file)
+cortex server put b.pdf photos --into Documents   # send files and folders; again after a break: only what is missing
 cortex server machine            # how the machine does; also: services, log, ports, updates
-cortex server chat --agent "why is the disk full?"   # lets the model work on the server
+cortex server chat "why is the disk full?"   # the model works on the server; --only-talk if not
 cortex server task "find last month's invoice"   # a task for its agent; files come back
 cortex server agent list         # what it did; also: allow, deny, undo, keep, stop
 cortex server news               # news it read, with notes; `news add example.com`, `news sources`
@@ -257,7 +257,7 @@ With the window, a click on the icon opens it. Where it cannot be drawn, for exa
 
 It has chat with a model of your choice, either of a provider with your own key or one that runs on the server (Ollama, LM Studio, llama.cpp), what that costs with an optional monthly limit, the list of signed-in browsers, start with the computer, and backups. For a chat you can choose a project; the memories that fit a question then go to the model with it, and the answer names them. In such a chat the model has no tools and gets no files.
 
-**The agent.** In a chat with "Let it work on the server" (`chat --agent` in the terminal) the model works on that computer: it looks at files, logs and services by itself, and it writes files, runs commands, updates and repairs. By default it asks you before each command and each change to a system file; you can have it ask always, or never. What you allow counts for that one action, for the text that you saw. Everything it did is listed, files that it wrote can be undone, and one button stops all of it.
+**The agent.** In a chat with "Let it work on the server" (switched on for new chats; `chat --only-talk` in the terminal is the other kind) the model works on that computer: it looks at files, logs and services by itself, and it writes files, runs commands, updates and repairs. By default it asks you before each command and each change to a system file; you can have it ask always, or never. What you allow counts for that one action, for the text that you saw. Everything it did is listed, files that it wrote can be undone, and one button stops all of it.
 
 It starts with the rights of your user. For the whole system run `sudo cortex-privd on` once on the server; `sudo cortex-privd off` takes that back. Then changes in `/etc` can be undone, too, and a change to SSH, the firewall or the network goes back by itself after five minutes unless you confirm that the server can still be reached. Other effects of a command, such as deleted files or removed packages, cannot be undone. The server then runs as a system user of its own, `cortex-server`, so that other programs of yours cannot use these rights; its data moves to `/var/lib/cortex-server`, and `off` brings it back. In the terminal its commands need `sudo` from then on (`sudo cortex-server status`), and a browser is signed in once with `sudo cortex-server link`.
 
@@ -279,7 +279,7 @@ It starts with the rights of your user. For the whole system run `sudo cortex-pr
 
 Its page also has a file manager for the whole machine (look, search by name or content, download, upload, rename, copy, move, trash) and shows processor, memory, disks, services, log, open ports and waiting updates, with a list of what needs your attention. It can do there what your user can do; files of the system stay read-only or closed. Its own keys and sign-ins are never shown.
 
-**New versions.** `cortex upgrade` and `cortex-server upgrade` look for one, show what is new and install it after you say yes; `upgrade back` returns to the one before, `upgrade off` stops looking. Otherwise Cortex looks once a week and says so in one line, in the window with a small mark. Only files that the makers signed are accepted, and the agent cannot install any. A copy that you built yourself does not know where new versions lie and asks nobody. If a new version has changed the data, the one before cannot open it; restore the backup that was made before the upgrade.
+**New versions.** Once a week Cortex asks the public repository on GitHub whether there is a newer release and says so in one line, in the window with a small mark. No account is needed. `cortex upgrade` and `cortex-server upgrade` look at once, show what is new and install it after you say yes; `upgrade back` returns to the one before, `upgrade off` stops looking. Each file is compared with its checksum, and the agent cannot install any. If a new version of the server does not work, the one before comes back by itself with its data. If you go back by hand and the new version has changed the data, restore the backup that was made before the upgrade. A copy that you built here says so instead. To publish a version, make a release on GitHub with a tag such as `v0.2.0` and attach the files that `scripts/package.sh` made.
 
 It listens on this computer only. `cortex-server uninstall` takes everything back except your data; run it before you remove the package.
 

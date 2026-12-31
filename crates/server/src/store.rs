@@ -691,15 +691,22 @@ fn check(path: &Path) -> Result<()> {
 /// again: one that was signed out after the backup must not come back.
 pub fn restore(dir: &Path, backup: &Path) -> Result<Option<PathBuf>> {
     let _lock = lock(dir)?.context("stop the Cortex server first")?;
+    put_back(dir, backup, true)
+}
+
+/// The same for a caller that holds the lock. After an update that did not work
+/// the devices stay signed in: the backup is only as old as the update.
+pub(crate) fn put_back(dir: &Path, backup: &Path, sign_out: bool) -> Result<Option<PathBuf>> {
     let staged = tempfile::NamedTempFile::new_in(dir)?;
     std::fs::copy(backup, staged.path())
         .with_context(|| format!("cannot read {}", backup.display()))?;
     check(staged.path())?;
     {
         let conn = Connection::open(staged.path())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = DELETE; DELETE FROM devices; DELETE FROM links;",
-        )?;
+        conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
+        if sign_out {
+            conn.execute_batch("DELETE FROM devices; DELETE FROM links;")?;
+        }
     }
     staged.as_file().sync_all()?;
     let live = dir.join("server.db");

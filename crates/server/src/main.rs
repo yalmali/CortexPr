@@ -75,8 +75,11 @@ enum Action {
         /// Use the memories of this Cortex project, for a new chat
         #[arg(long, conflicts_with = "chat")]
         project: Option<String>,
-        /// Let the model of a new chat work on the server: look, run commands, write files
+        /// Only talk in a new chat. Otherwise the model works on the server: it looks, runs commands and writes files
         #[arg(long, conflicts_with = "chat")]
+        only_talk: bool,
+        /// Says what is usual now
+        #[arg(long, hide = true, conflicts_with_all = ["chat", "only_talk"])]
         agent: bool,
         question: Vec<String>,
     },
@@ -94,7 +97,7 @@ enum Action {
         #[arg(long)]
         delete: Option<i64>,
     },
-    /// The models: one answers in the chat, one compares texts for search
+    /// The models: one answers in the chat, one compares texts for search, and jobs, news and mail can have their own
     #[command(subcommand)]
     Model(ModelAction),
     /// What the model of a provider cost this month; set its prices and a limit
@@ -105,9 +108,12 @@ enum Action {
         /// Dollars for a million tokens that the model writes
         #[arg(long, requires = "read")]
         written: Option<f64>,
-        /// Dollars in a month; then no question is sent any more
+        /// Dollars in a month, for all models together; then no question is sent any more
         #[arg(long, requires = "read")]
         limit: Option<f64>,
+        /// These are the prices of the model for this work
+        #[arg(long = "for", value_parser = WORK, requires = "read", conflicts_with = "limit")]
+        work: Option<String>,
     },
     /// Let one of your computers in: prints a code for `cortex server connect`, valid for ten minutes
     Pair {
@@ -203,6 +209,9 @@ enum ModelAction {
         address: String,
         #[arg(long)]
         search: bool,
+        /// Only for this work; the model of the chat does what has none of its own
+        #[arg(long = "for", value_parser = WORK, conflicts_with = "search")]
+        work: Option<String>,
     },
     /// Keep your key for a provider. It is asked for, not shown and never printed again
     Key {
@@ -215,8 +224,14 @@ enum ModelAction {
     Off {
         #[arg(long)]
         search: bool,
+        /// The model of the chat does this work again
+        #[arg(long = "for", value_parser = WORK, conflicts_with = "search")]
+        work: Option<String>,
     },
 }
+
+/// Work that can have a model of its own.
+const WORK: [&str; 3] = ["jobs", "news", "mail"];
 
 /// The keys of providers.
 const KEYS: &str = "model-keys.json";
@@ -287,12 +302,13 @@ fn run(cli: Cli) -> Result<()> {
         Action::Chat {
             chat,
             project,
-            agent,
+            only_talk,
+            agent: _,
             question,
         } => {
             ensure_running(&dir, &host, cli.port)?;
             let question = question.join(" ");
-            Ok(terminal(&dir, cli.port)?.chat(chat, project.as_deref(), agent, &question)?)
+            Ok(terminal(&dir, cli.port)?.chat(chat, project.as_deref(), !only_talk, &question)?)
         }
         Action::Machine {
             what,
@@ -417,9 +433,14 @@ fn run(cli: Cli) -> Result<()> {
             read,
             written,
             limit,
+            work,
         } => {
             ensure_running(&dir, &host, cli.port)?;
-            spending(&terminal(&dir, cli.port)?, read, written, limit)
+            let terminal = terminal(&dir, cli.port)?;
+            if let Some(price) = read.zip(written) {
+                set_prices(&terminal, price, limit, work.as_deref())?;
+            }
+            spending(&terminal)
         }
         Action::Model(action) => {
             ensure_running(&dir, &host, cli.port)?;
@@ -474,7 +495,7 @@ fn run(cli: Cli) -> Result<()> {
             let updates = upgrade::updates(&dir)?;
             let before = || {
                 let kept = ServerStore::open(&dir).and_then(|s| s.backup());
-                kept.map(|_| ())
+                kept.map(|kept| Some(dir.join("backups").join(kept.name)))
                     .map_err(|e| cortex_core::CortexError::Unavailable(format!("{e:#}")))
             };
             if ask.run(&updates, before)? && !account::is_apart() {
@@ -627,15 +648,17 @@ fn status(dir: &Path, host: &Host, port: u16) -> Result<()> {
         Some(name) => println!("model: {name}; ask it with `cortex-server chat`"),
         None => println!("no model; see `cortex-server model --help`"),
     }
-    if let Some(name) = state["searchModel"]["name"].as_str() {
-        println!("model for search: {name}");
+    for work in ["search", "jobs", "news", "mail"] {
+        if let Some(name) = state[format!("{work}Model")]["name"].as_str() {
+            println!("model for {work}: {name}");
+        }
     }
     Ok(())
 }
 
 fn model(terminal: &Client, action: ModelAction) -> Result<()> {
-    let connect = |address: &str, name: &str, search: bool| {
-        let input = json!({ "address": address, "name": name });
+    let connect = |address: &str, name: &str, search: bool, work: Option<&str>| {
+        let input = json!({ "address": address, "name": name, "for": work.unwrap_or("chat") });
         let path = if search {
             "/api/search-model"
         } else {
@@ -655,15 +678,24 @@ fn model(terminal: &Client, action: ModelAction) -> Result<()> {
             name,
             address,
             search,
+            work,
         } => {
-            connect(&address, &name, search)?;
-            let task = if search { "compares texts" } else { "answers" };
+            connect(&address, &name, search, work.as_deref())?;
+            let task = match work.as_deref() {
+                Some("jobs") => "does the jobs",
+                Some("news") => "reads the news",
+                Some(_) => "reads the mail",
+                None if search => "compares texts",
+                None => "answers",
+            };
             println!("{name} {task} from now on");
             if cortex_link::leaves_this_computer(&address)? {
-                let what = if search {
-                    "The texts of your memories and code, without secret ones,"
-                } else {
-                    "What you ask, and the memories that you let it use,"
+                let what = match work.as_deref() {
+                    Some("jobs") => "What your jobs ask, and what they find for it,",
+                    Some("news") => "New entries of your sources, and what you care about,",
+                    Some(_) => "The letters that it reads for you, and what you care about,",
+                    None if search => "The texts of your memories and code, without secret ones,",
+                    None => "What you ask, and the memories that you let it use,",
                 };
                 println!("{what} go to this provider.");
             }
@@ -686,24 +718,38 @@ fn model(terminal: &Client, action: ModelAction) -> Result<()> {
                 }
             );
         }
-        ModelAction::Off { search } => {
-            connect("", "", search)?;
+        ModelAction::Off { search, work } => {
+            connect("", "", search, work.as_deref())?;
             println!("disconnected");
         }
     }
     Ok(())
 }
 
-fn spending(
+fn set_prices(
     terminal: &Client,
-    read: Option<f64>,
-    written: Option<f64>,
+    (read, written): (f64, f64),
     limit: Option<f64>,
+    work: Option<&str>,
 ) -> Result<()> {
-    if read.is_some() {
-        let input = json!({ "read": read, "written": written, "limit": limit });
-        terminal.ask("POST", "/api/spending", &input)?;
-    }
+    let price = json!({ "read": read, "written": written });
+    let input = match work {
+        None => json!({ "read": read, "written": written, "limit": limit }),
+        // The other amounts stay as they are.
+        Some(work) => {
+            let known = terminal.ask("GET", "/api/state", &Value::Null)?;
+            let known = &known["spending"];
+            json!({
+                "read": known["price"]["read"], "written": known["price"]["written"],
+                "limit": known["limit"], "others": { work: price },
+            })
+        }
+    };
+    terminal.ask("POST", "/api/spending", &input)?;
+    Ok(())
+}
+
+fn spending(terminal: &Client) -> Result<()> {
     let state = terminal.ask("GET", "/api/state", &Value::Null)?;
     let spent = &state["spending"];
     println!(
@@ -724,6 +770,11 @@ fn spending(
             p["read"], p["written"]
         ),
         None => println!("no price is set"),
+    }
+    for (work, p) in spent["others"].as_object().into_iter().flatten() {
+        if p.is_object() {
+            println!("for {work}: {} read, {} written", p["read"], p["written"]);
+        }
     }
     match spent["limit"].as_f64() {
         Some(limit) => println!("limit for a month: {limit} dollars"),
@@ -821,7 +872,31 @@ fn ensure_running(dir: &Path, host: &Host, port: u16) -> Result<()> {
         );
     }
     let usual = *dir == host.default_data_dir() && port == DEFAULT_PORT;
-    if usual && host.has_user_services() {
+    let service = usual && host.has_user_services();
+    let updates = upgrade::updates(dir)?;
+    // A new version that does not work goes back after some starts.
+    let patience = if updates.is_on_trial() { 90 } else { 0 };
+    let started = Instant::now();
+    begin(dir, host, port, service)?;
+    while !wait_until_ready(dir, port)? {
+        if started.elapsed() >= Duration::from_secs(patience) {
+            let log = std::fs::read_to_string(dir.join("server.log")).unwrap_or_default();
+            bail!("the server did not start. {}", log.trim());
+        }
+        // systemd starts a service again itself.
+        if !service && !is_running(dir)? {
+            begin(dir, host, port, service)?;
+        }
+    }
+    let runs = &terminal(dir, port)?.state()?["version"];
+    if patience > 0 && runs != env!("CARGO_PKG_VERSION") {
+        eprintln!("the new version did not work; version {runs} is back in place");
+    }
+    Ok(())
+}
+
+fn begin(dir: &Path, host: &Host, port: u16, service: bool) -> Result<()> {
+    if service {
         if host.has_service() {
             host.refresh_service()?;
         } else {
@@ -845,11 +920,7 @@ fn ensure_running(dir: &Path, host: &Host, port: u16) -> Result<()> {
             .process_group(0)
             .spawn()?;
     }
-    if wait_until_ready(dir, port)? {
-        return Ok(());
-    }
-    let log = std::fs::read_to_string(dir.join("server.log")).unwrap_or_default();
-    bail!("the server did not start. {}", log.trim())
+    Ok(())
 }
 
 #[tokio::main]
@@ -857,7 +928,12 @@ async fn run_server(dir: &Path, host: Host, port: u16, network_port: u16) -> Res
     use tokio::signal::unix::{SignalKind, signal};
     let _lock = lock(dir)?.context("the server is already running")?;
     let (stop, stopped) = tokio::sync::watch::channel(false);
+    let updates = upgrade::updates(dir)?;
+    upgrade::before_start(dir, port, &updates)?;
     let store = Arc::new(ServerStore::open(dir)?);
+    if let Some(version) = updates.take_failed()? {
+        store.notice("update_failed", &version, None)?;
+    }
     store.end_interrupted()?;
     store.end_interrupted_runs()?;
     store.end_interrupted_mail()?;
@@ -913,6 +989,7 @@ async fn run_server(dir: &Path, host: Host, port: u16, network_port: u16) -> Res
         }
         stop.send_replace(true);
     });
+    app.chats.take_up()?;
     clock::start(&app);
     eprintln!("cortex-server: http://127.0.0.1:{port}");
     serve(listener, app.clone(), stopped).await;
@@ -924,6 +1001,10 @@ async fn run_server(dir: &Path, host: Host, port: u16, network_port: u16) -> Res
         }
     })
     .await?;
+    // It came as far as its orderly end.
+    if updates.is_on_trial() {
+        updates.proven()?;
+    }
     Ok(())
 }
 

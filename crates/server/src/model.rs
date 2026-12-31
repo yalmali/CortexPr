@@ -11,7 +11,7 @@ use cortex_link::ModelLink;
 use cortex_link::keys::Keys;
 use serde::Serialize;
 
-use crate::chat::{Model, memories, names_of};
+use crate::chat::{Model, Purpose, memories, names_of};
 use crate::store::ServerStore;
 
 #[derive(Debug, Serialize)]
@@ -43,8 +43,9 @@ impl Models<'_> {
         }
     }
 
-    pub fn for_chat(&self) -> Result<Option<ShownModel>> {
-        Ok(self.store.model()?.map(|m| self.shown(m)))
+    /// The one that was chosen for this; none if that of the chat does it.
+    pub fn own(&self, purpose: Purpose) -> Result<Option<ShownModel>> {
+        Ok(self.store.own_model(purpose)?.map(|m| self.shown(m)))
     }
 
     pub fn for_search(&self) -> cortex_core::Result<Option<ShownModel>> {
@@ -67,9 +68,11 @@ impl Models<'_> {
     pub fn change_key(&self, address: &str, key: &str) -> cortex_core::Result<()> {
         // Some providers show their list of models to everybody, so there only
         // a question tells whether the key is good.
+        let mut models = Purpose::ALL
+            .into_iter()
+            .filter_map(|p| self.store.own_model(p).ok().flatten());
         if !key.is_empty()
-            && let Ok(Some(model)) = self.store.model()
-            && cortex_link::same_place(&model.address, address)
+            && let Some(model) = models.find(|m| cortex_link::same_place(&m.address, address))
         {
             let link = ModelLink::new(&model.address, &model.name)?.with_key(key)?;
             if link.is_far() {
@@ -79,9 +82,11 @@ impl Models<'_> {
         self.keys().change(address, key)
     }
 
-    /// Let this model answer in the chat, or none with an empty address.
-    pub fn use_for_chat(
+    /// Let this model do that work, or with an empty address the one of the chat;
+    /// for the chat itself that means none.
+    pub fn use_for(
         &self,
+        purpose: Purpose,
         address: &str,
         name: &str,
         key: &str,
@@ -92,7 +97,7 @@ impl Models<'_> {
         {
             return Ok(Err(e));
         }
-        self.store.set_model(address, name)
+        self.store.set_model_for(purpose, address, name)
     }
 
     fn try_and_keep(&self, address: &str, name: &str, key: &str) -> cortex_core::Result<()> {

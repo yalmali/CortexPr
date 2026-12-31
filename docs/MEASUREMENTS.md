@@ -332,9 +332,9 @@ Unchanged and measured for the first time: memory search top 1 16/24 and top 5 1
 
 ## Brain Map v2 — second brain FPS (28 Dec 2026)
 
-Protocol: Playwright Chromium, 179 `requestAnimationFrame` + `performance.now()` gaps with an injected `pointermove` every 250 ms so `ACTIVE_MS = 1200` idle throttling cannot skew the sample; 2.4 s intro-tween warm-up; Both layer default and Code layer focus. Raw R16 log: [`apps/desktop/tests/brain-perf-baseline.log`](../apps/desktop/tests/brain-perf-baseline.log) (reproduced from commit `c92d592` with `git archive HEAD apps/desktop` + identical measurement spec).
+Protocol: Playwright Chromium, 179 `requestAnimationFrame` + `performance.now()` gaps with an injected `pointermove` every 250 ms so `ACTIVE_MS = 1200` idle throttling cannot skew the sample; 2.4 s intro-tween warm-up; Both layer default and Code layer focus. Raw R16 log: [`apps/desktop/tests/brain-perf-baseline.log`](../apps/desktop/tests/brain-perf-baseline.log) (reproduced from commit `0c8d958` with `git archive HEAD apps/desktop` + identical measurement spec).
 
-| Layer | R16 baseline (`c92d592`, SwiftShader) | v2 SwiftShader | v2 hardware GPU |
+| Layer | R16 baseline (`0c8d958`, SwiftShader) | v2 SwiftShader | v2 hardware GPU |
 |---|---|---|---|
 | Both | 6.7 fps (avg 149.82 ms, p50 145.80, p95 179.60) | 24.0 fps (avg 41.69, p95 61.30) | **59.8 fps** (avg 16.72, p50 16.70, p95 17.30) |
 | Code | 6.8 fps (avg 147.47 ms, p50 147.40, p95 166.80) | 31.1 fps (avg 32.18, p95 35.40) | **59.3 fps** (avg 16.87, p50 16.70, p95 17.80) |

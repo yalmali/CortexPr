@@ -146,15 +146,18 @@ fn an_answer_is_written_and_the_next_question_carries_the_conversation() {
         .iter()
         .map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
         .collect();
+    // It knows that it cannot look at the server, and what the owner can do.
+    assert_eq!(said[0].0, "system");
+    assert!(said[0].1.contains("Let it work on the server"));
     assert_eq!(
-        said,
+        said[1..],
         [
             ("user", "Selam\nikinci satır"),
             ("assistant", "Merhaba ğ"),
             ("user", "Devam")
         ]
     );
-    // The model gets no tools and nothing about the server.
+    // The model gets no tools.
     let mut keys: Vec<&String> = second.as_object().unwrap().keys().collect();
     keys.sort();
     assert_eq!(keys, ["messages", "model", "reasoning_effort", "stream"]);
@@ -177,7 +180,7 @@ fn a_model_that_reads_little_gets_only_what_fits_and_the_page_says_so() {
     assert_eq!(f.ended(chat).left_out, 2);
     let _ = p.asked.recv().unwrap();
     let second = p.asked.recv().unwrap();
-    assert_eq!(second["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(second["messages"].as_array().unwrap().len(), 2);
 }
 
 #[test]

@@ -9,7 +9,7 @@ use crate::look;
 use crate::shell::Shell;
 use crate::value::Read;
 use crate::when::when;
-use crate::words::{self, t, tf};
+use crate::words::{t, tf};
 
 /// What `view` says, and what came of the last press.
 #[derive(Default)]
@@ -64,7 +64,7 @@ fn here(shell: &mut Shell, what: &'static str) {
                 "look" => updates.look().map(|_| None),
                 "on" | "off" => updates.set_off(what == "off").map(|()| None),
                 "back" => updates.back().map(|_| Some(Installed::Done)),
-                _ => updates.install().map(Some),
+                _ => updates.install(None).map(Some),
             };
             (done.map_err(|e| e.to_string()), updates.view())
         },
@@ -117,18 +117,14 @@ pub fn show(ui: &mut Ui, shell: &mut Shell, of_server: bool) {
         return;
     }
     let (busy, waits, command) = (state.busy, state.waits, state.command.clone());
-    let set = view.is("set");
     let look_now = |ui: &mut Ui| {
-        if set && !busy && look::small_button(ui, t("upgrade.look")) {
+        if !busy && look::small_button(ui, t("upgrade.look")) {
             press(shell, "look");
         }
     };
     look::card(ui, t("upgrade.title"), look_now, |ui| {
         let version = view.text("version");
         look::note(ui, &tf("upgrade.version", &[&version]));
-        if !set {
-            look::note(ui, t("upgrade.notSet"));
-        }
         if busy {
             look::note(ui, t("upgrade.busy"));
         }
@@ -145,9 +141,7 @@ pub fn show(ui: &mut Ui, shell: &mut Shell, of_server: bool) {
             look::copy_box(ui, command);
         }
     });
-    if set {
-        look::panel(ui, |ui| newer(ui, shell, &view, busy || waits, press));
-    }
+    look::panel(ui, |ui| newer(ui, shell, &view, busy || waits, press));
 }
 
 fn newer(
@@ -170,8 +164,7 @@ fn newer(
         }
     } else {
         look::strong(ui, &tf("upgrade.newer", &[&newer.text("version")]));
-        let language = if words::is_turkish() { "tr" } else { "en" };
-        look::note(ui, newer["notes"].text(language));
+        look::note(ui, newer.text("notes"));
         match view.text("place") {
             _ if busy => {}
             "system" => {

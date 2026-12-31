@@ -2085,7 +2085,7 @@ fn run(cli: Cli, opened: &mut Option<Store>) -> AnyResult<()> {
         return server::run(&paths.root, action);
     }
     if let Command::Upgrade(ask) = &cli.command {
-        ask.run(&updates(cli.data_dir.as_ref())?, || Ok(()))?;
+        ask.run(&updates(cli.data_dir.as_ref())?, || Ok(None))?;
         return Ok(());
     }
     if let Command::Mcp = cli.command {

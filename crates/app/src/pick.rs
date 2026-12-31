@@ -1,6 +1,7 @@
-//! Choosing a file or a folder of this computer. The kit has no such window,
+//! Choosing files and folders of this computer. The kit has no such window,
 //! and a file cannot be dropped into it under Wayland.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use cortex_core::config::home_dir;
@@ -8,9 +9,9 @@ use rust_glass::prelude::*;
 
 use crate::look;
 use crate::shell::Shell;
-use crate::words::t;
+use crate::words::{t, tf};
 
-type Then = Box<dyn FnOnce(&mut Shell, PathBuf)>;
+type Then = Box<dyn FnOnce(&mut Shell, Vec<PathBuf>)>;
 
 struct Choice {
     title: String,
@@ -19,6 +20,8 @@ struct Choice {
     entries: Vec<(String, bool)>,
     problem: Option<String>,
     folders_only: bool,
+    /// Where several can be chosen: these are.
+    marked: Option<BTreeSet<PathBuf>>,
     typed: String,
     dots: bool,
     then: Option<Then>,
@@ -60,14 +63,25 @@ impl Choice {
 
 impl Shell {
     pub fn pick_file(&mut self, title: &str, then: impl FnOnce(&mut Self, PathBuf) + 'static) {
-        self.pick(title, false, Box::new(then));
+        self.pick(title, false, None, one(then));
     }
 
     pub fn pick_folder(&mut self, title: &str, then: impl FnOnce(&mut Self, PathBuf) + 'static) {
-        self.pick(title, true, Box::new(then));
+        self.pick(title, true, None, one(then));
     }
 
-    fn pick(&mut self, title: &str, folders_only: bool, then: Then) {
+    /// Several files and folders, also of more than one folder.
+    pub fn pick_many(&mut self, title: &str, then: impl FnOnce(&mut Self, Vec<PathBuf>) + 'static) {
+        self.pick(title, false, Some(BTreeSet::new()), Box::new(then));
+    }
+
+    fn pick(
+        &mut self,
+        title: &str,
+        folders_only: bool,
+        marked: Option<BTreeSet<PathBuf>>,
+        then: Then,
+    ) {
         // Where the last choice was made.
         let last = self.picking.choice.take().map(|c| c.folder);
         let folder = last.filter(|f| f.is_dir()).unwrap_or_else(home_dir);
@@ -77,6 +91,7 @@ impl Shell {
             entries: Vec::new(),
             problem: None,
             folders_only,
+            marked,
             typed: String::new(),
             dots: false,
             then: Some(then),
@@ -87,6 +102,14 @@ impl Shell {
             open: true,
         };
     }
+}
+
+fn one(then: impl FnOnce(&mut Shell, PathBuf) + 'static) -> Then {
+    Box::new(|shell, paths| {
+        if let Some(path) = paths.into_iter().next() {
+            then(shell, path);
+        }
+    })
 }
 
 pub fn show(ctx: &mut Context, shell: &mut Shell) {
@@ -116,7 +139,7 @@ pub fn show(ctx: &mut Context, shell: &mut Shell) {
             if look::small_button(ui, t("app.go")) {
                 let typed = PathBuf::from(choice.typed.trim());
                 if typed.is_file() && !choice.folders_only {
-                    chosen = Some(typed);
+                    chosen = Some(vec![typed]);
                 } else {
                     enter = Some(typed);
                 }
@@ -129,6 +152,9 @@ pub fn show(ctx: &mut Context, shell: &mut Shell) {
         if count == 0 {
             look::note(ui, t("folderEmpty"));
         }
+        if choice.marked.is_some() {
+            look::small(ui, t("app.markNote"));
+        }
         // Another folder begins at its top.
         ui.scope_id(Id::new(&choice.folder), |ui| {
             let list = ScrollArea::new().id("entries").height(height);
@@ -136,14 +162,36 @@ pub fn show(ctx: &mut Context, shell: &mut Shell) {
                 ui.spacing = ROW - 32.0;
                 for (name, is_folder) in &choice.entries[seen] {
                     let icon = if *is_folder { Icon::Folder } else { Icon::Copy };
-                    if look::row(ui, icon, name, false) {
-                        let path = choice.folder.join(name);
-                        if *is_folder {
-                            enter = Some(path);
-                        } else {
-                            chosen = Some(path);
+                    let path = choice.folder.join(name);
+                    let Some(marked) = &mut choice.marked else {
+                        if look::row(ui, icon, name, false) {
+                            if *is_folder {
+                                enter = Some(path);
+                            } else {
+                                chosen = Some(vec![path]);
+                            }
                         }
-                    }
+                        continue;
+                    };
+                    ui.horizontal(|ui| {
+                        let was = marked.contains(&path);
+                        let mut on = was;
+                        let mark = ui.add(Checkbox::new(&mut on, ""));
+                        ui.ctx.access_label(mark.id, tf("app.markIt", &[name]));
+                        let row = Fill::new().show(ui, |ui| look::row(ui, icon, name, was));
+                        if row {
+                            if *is_folder {
+                                enter = Some(path.clone());
+                            } else {
+                                on = !was;
+                            }
+                        }
+                        if on && !was {
+                            marked.insert(path);
+                        } else if was && !on {
+                            marked.remove(&path);
+                        }
+                    });
                 }
             });
         });
@@ -158,7 +206,15 @@ pub fn show(ctx: &mut Context, shell: &mut Shell) {
             |ui| {
                 close |= look::small_button(ui, t("cancel"));
                 if choice.folders_only && look::main_button(ui, t("app.takeFolder")) {
-                    chosen = Some(choice.folder.clone());
+                    chosen = Some(vec![choice.folder.clone()]);
+                }
+                let Some(marked) = &choice.marked else { return };
+                if marked.is_empty() {
+                    if look::small_button(ui, t("app.sendThisFolder")) {
+                        chosen = Some(vec![choice.folder.clone()]);
+                    }
+                } else if look::main_button(ui, &tf("app.sendMarked", &[&marked.len()])) {
+                    chosen = Some(marked.iter().cloned().collect());
                 }
             },
         );
@@ -166,10 +222,10 @@ pub fn show(ctx: &mut Context, shell: &mut Shell) {
     if let Some(folder) = enter {
         choice.enter(folder);
     }
-    if let Some(path) = chosen {
+    if let Some(paths) = chosen {
         picking.open = false;
         if let Some(then) = choice.then.take() {
-            then(shell, path);
+            then(shell, paths);
         }
     }
     picking.open &= !close;

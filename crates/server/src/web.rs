@@ -21,7 +21,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 
 use crate::acts::AskWhen;
-use crate::chat::{Chats, Refused};
+use crate::chat::{Chats, Purpose, Refused};
 use crate::copy::Copies;
 use crate::daily;
 use crate::files::Files;
@@ -368,7 +368,10 @@ fn api(
             "thisDevice": this,
             "devices": app.store.devices()?,
             "backups": app.store.backups()?,
-            "model": app.models().for_chat()?,
+            "model": app.models().own(Purpose::Chat)?,
+            "jobsModel": app.models().own(Purpose::Jobs)?,
+            "newsModel": app.models().own(Purpose::News)?,
+            "mailModel": app.models().own(Purpose::Mail)?,
             "searchModel": app.models().for_search().unwrap_or_default(),
             "spending": app.store.spending()?,
             "language": app.store.setting("language")?,
@@ -560,8 +563,11 @@ fn chat_api(app: &App, method: &Method, path: &str, input: &Value) -> Result<Ans
         },
         ("POST", ["model"]) => {
             let (address, name, key) = (text("address"), text("name"), text("key"));
-            match app.models().use_for_chat(address, name, key)? {
-                Ok(()) => ok(json!({ "model": app.models().for_chat()? })),
+            let Some(purpose) = Purpose::of(input["for"].as_str().unwrap_or("chat")) else {
+                return Ok(error(StatusCode::BAD_REQUEST, "not_understood"));
+            };
+            match app.models().use_for(purpose, address, name, key)? {
+                Ok(()) => ok(json!({ "model": app.models().own(purpose)? })),
                 Err(e) => refused(e),
             }
         }
@@ -577,11 +583,20 @@ fn chat_api(app: &App, method: &Method, path: &str, input: &Value) -> Result<Ans
             Err(e) => refused(e),
         },
         ("POST", ["spending"]) => {
-            let amount = |name: &str| input[name].as_f64();
-            let price = amount("read")
-                .zip(amount("written"))
-                .map(|(read, written)| Price { read, written });
-            if app.store.set_spending(price, amount("limit"))? {
+            let price = |of: &Value| {
+                let (read, written) = (of["read"].as_f64(), of["written"].as_f64());
+                read.zip(written)
+                    .map(|(read, written)| Price { read, written })
+            };
+            let mut prices = vec![(Purpose::Chat, price(input))];
+            for (word, of) in input["others"].as_object().into_iter().flatten() {
+                let purpose = Purpose::of(word).filter(|p| *p != Purpose::Chat);
+                let Some(purpose) = purpose else {
+                    return Ok(error(StatusCode::BAD_REQUEST, "not_understood"));
+                };
+                prices.push((purpose, price(of)));
+            }
+            if app.store.set_spending(&prices, input["limit"].as_f64())? {
                 ok(json!({ "spending": app.store.spending()? }))
             } else {
                 Ok(error(StatusCode::BAD_REQUEST, "amount"))

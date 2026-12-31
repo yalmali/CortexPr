@@ -3,9 +3,11 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
-use cortex_link::update::{Installed, Updates};
+use anyhow::{Result, bail};
+use cortex_link::client::Client;
+use cortex_link::update::{Installed, Start, Updates};
 use cortex_privd::SOCKET;
 use cortex_privd::account::is_apart;
 use cortex_privd::ask::ask;
@@ -13,6 +15,7 @@ use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use crate::acts::new_id;
+use crate::store::{put_back, terminal_key};
 use crate::web::{Answer, App, data, error};
 
 const PACKAGE: &str = if cfg!(feature = "page") {
@@ -20,6 +23,11 @@ const PACKAGE: &str = if cfg!(feature = "page") {
 } else {
     "cortex-server"
 };
+
+/// A new version has to answer for this long.
+const PROOF: Duration = Duration::from_secs(20);
+/// Longest time until it answers; it may have much data to change first.
+const PATIENCE: Duration = Duration::from_secs(10 * 60);
 
 /// `dir` is the folder of the server.
 pub fn updates(dir: &Path) -> Result<Updates> {
@@ -29,6 +37,58 @@ pub fn updates(dir: &Path) -> Result<Updates> {
     } else {
         updates
     })
+}
+
+/// Before anything reads the data: a new version that did not work gives its
+/// place back to the one before, with the data of then. That one knows neither
+/// what the new one did to the data, nor could it undo that.
+pub fn before_start(dir: &Path, port: u16, updates: &Updates) -> Result<()> {
+    match updates.start()? {
+        Start::Usual => {}
+        Start::OnTrial => {
+            let (dir, updates) = (dir.to_path_buf(), self::updates(dir)?);
+            std::thread::spawn(move || watch(&dir, port, &updates));
+        }
+        Start::Failed(backup) => {
+            eprintln!("cortex-server: this version did not work; the one before comes back");
+            if let Some(kept) = put_back(dir, &backup, false)? {
+                eprintln!("cortex-server: its data is kept in {}", kept.display());
+            }
+            updates.fall_back()?;
+            if is_apart() {
+                // The helper starts the service again, which ends this program.
+                std::thread::sleep(Duration::from_secs(60));
+                bail!("the version before was not started");
+            }
+            use std::os::unix::process::CommandExt;
+            let mut before = Command::new(updates.program());
+            return Err(before.args(std::env::args_os().skip(1)).exec().into());
+        }
+    }
+    Ok(())
+}
+
+/// Ends a server that does not answer; that counts as a start that failed.
+fn watch(dir: &Path, port: u16, updates: &Updates) {
+    let begun = Instant::now();
+    let mut answers_since = None;
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let key = terminal_key(dir).unwrap_or_default();
+        let answer = Client::here(port, key).ask("GET", "/api/chats", &Value::Null);
+        if answer.is_err() {
+            answers_since = None;
+        } else if answers_since.get_or_insert_with(Instant::now).elapsed() >= PROOF {
+            if let Err(e) = updates.proven() {
+                eprintln!("cortex-server: {e}");
+            }
+            return;
+        }
+        if begun.elapsed() >= PATIENCE {
+            eprintln!("cortex-server: the new version does not answer");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn as_root(script: &str) -> std::result::Result<(), String> {
@@ -75,9 +135,10 @@ fn answer(app: &App, method: &Method, input: &Value) -> Result<Answer> {
             Some(word @ ("on" | "off")) => updates.set_off(word == "off"),
             Some(word @ ("install" | "back")) => {
                 app.landing.backup()?;
-                app.store.backup()?;
+                let backup = app.store.backup()?.name;
+                let backup = app.store.dir().join("backups").join(backup);
                 let done = if word == "install" {
-                    updates.install()
+                    updates.install(Some(&backup))
                 } else {
                     updates.back().map(|_| Installed::Done)
                 };

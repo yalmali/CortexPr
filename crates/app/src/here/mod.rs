@@ -1,7 +1,7 @@
 //! The pages of this computer's own memory: the open project, and what its
 //! pages have read from it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cortex_core::Store;
@@ -270,16 +270,24 @@ fn load_boot(shell: &mut Shell) {
     let asked = shell.here.boot.ask();
     shell.with_store_or(
         "bootstrap",
-        |store| boot(store, env!("CARGO_PKG_VERSION")),
+        |store| {
+            let boot = boot(store, env!("CARGO_PKG_VERSION"))?;
+            Ok((boot, store.empty_projects()?))
+        },
         move |shell, result| {
+            let (result, empty) = match result {
+                Ok((boot, empty)) => (Ok(boot), empty),
+                Err(why) => (Err(why), Vec::new()),
+            };
             shell.here.boot.take(asked, result);
             let Some(boot) = shell.here.boot.get() else {
                 return;
             };
             let now = shell.here.project.as_ref().map(|p| p.id.clone());
-            let wanted = now.or(shell.here.wanted.clone());
-            let known = boot.projects.iter();
-            let next = known.clone().find(|p| Some(&p.id) == wanted.as_ref());
+            let next = match now {
+                Some(now) => boot.projects.iter().find(|p| p.id == now),
+                None => first_project(&boot.projects, &empty, shell.here.wanted.as_deref()),
+            };
             match (next.or(boot.projects.first()), &shell.here.project) {
                 (Some(next), Some(open)) if next.id == open.id => {
                     shell.here.project = Some(next.clone());
@@ -289,6 +297,33 @@ fn load_boot(shell: &mut Shell) {
             }
         },
     );
+}
+
+/// The project to begin with: the one of the last time, or the last one that
+/// was worked on. An empty one, such as a folder inside of a project in which an
+/// agent ran a command, steps back for the project around it, or for the next
+/// one that holds something.
+fn first_project<'a>(
+    projects: &'a [Project],
+    empty: &[String],
+    wanted: Option<&str>,
+) -> Option<&'a Project> {
+    let holds = |p: &&Project| !empty.contains(&p.id);
+    let Some(wanted) = projects.iter().find(|p| Some(p.id.as_str()) == wanted) else {
+        return projects.iter().find(holds).or(projects.first());
+    };
+    let root = wanted.root_path.as_deref().map(Path::new);
+    let around = |p: &&Project| {
+        let outer = p.root_path.as_deref().filter(|r| !r.is_empty());
+        root.zip(outer)
+            .is_some_and(|(r, outer)| r.starts_with(outer))
+    };
+    if holds(&wanted) {
+        return Some(wanted);
+    }
+    let mut outer: Vec<&Project> = projects.iter().filter(holds).filter(around).collect();
+    outer.sort_by_key(|p| p.root_path.as_ref().map(String::len));
+    Some(outer.pop().unwrap_or(wanted))
 }
 
 pub fn use_project(shell: &mut Shell, project: Project) {
@@ -500,5 +535,40 @@ pub fn counted(key: &str, n: u64) -> String {
     match words::find(&format!("{key}One")) {
         Some(_) if n == 1 => tf(&format!("{key}One"), &[&1]),
         _ => count(key, n),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(id: &str, root: &str) -> Project {
+        Project {
+            id: id.into(),
+            name: id.into(),
+            root_path: Some(root.into()),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn an_empty_folder_of_a_project_steps_back_for_the_project() {
+        let all = [
+            project("core", "/w/cortex/crates/core"),
+            project("home", "/w"),
+            project("cortex", "/w/cortex"),
+            project("lonely", "/elsewhere"),
+        ];
+        let empty = ["core".to_string(), "lonely".to_string()];
+        let first = |wanted| first_project(&all, &empty, wanted).unwrap().id.as_str();
+        assert_eq!(first(Some("core")), "cortex");
+        // Nothing lies around it: the choice of the user stays.
+        assert_eq!(first(Some("lonely")), "lonely");
+        assert_eq!(first(Some("cortex")), "cortex");
+        // A first start does not begin with an empty one.
+        assert_eq!(first(None), "home");
+        assert_eq!(first(Some("gone")), "home");
+        assert!(first_project(&[], &[], None).is_none());
     }
 }

@@ -1,6 +1,7 @@
 //! Cortex in a window: the memory of this computer, and the user's own server.
 
 mod ask;
+mod feel;
 mod here;
 mod look;
 mod menu;
@@ -36,7 +37,7 @@ fn done(result: std::io::Result<String>) {
 
 fn main() {
     let page = match std::env::args().nth(1).as_deref() {
-        None => Page::Overview,
+        None => Page::Map,
         // The edition for a server has no other pages of interest.
         Some("--server") => Page::Chat,
         Some("--version") => return println!("cortex-app {}", env!("CARGO_PKG_VERSION")),

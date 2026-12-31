@@ -227,6 +227,11 @@ async function send(transfer) {
     if (error.message !== 'exists' || !confirm(TEXT[lang].replace(file.name))) throw error;
     up = await begin(true);
   }
+  return pieces(transfer, file, up, 0);
+}
+
+/** The content of a file whose upload has begun. `before` is what already went of its folder. */
+async function pieces(transfer, file, up, before) {
   let failed = 0;
   while (!up.done) {
     if (transfer.stopped) {
@@ -242,21 +247,108 @@ async function send(transfer) {
       if (!(error instanceof TypeError) || ++failed === TRIES) throw error;
       await new Promise((done) => setTimeout(done, 500 * 2 ** failed));
     }
-    transfer.have = up.have;
+    transfer.have = before + up.have;
     drawTransfers();
   }
   return true;
 }
 
-async function upload(files) {
-  const folder = place.path;
-  const added = [...files].map((file) => ({ file, folder, have: 0 }));
+/** Everything in a folder of the server, by its name. */
+async function thingsIn(path) {
+  const all = new Map();
+  for (;;) {
+    const list = await ask('GET', `/api/files?path=${path}&dots=true&from=${all.size}`);
+    for (const entry of list.entries) all.set(entry.name, entry);
+    if (!list.entries.length || all.size >= list.total) return all;
+  }
+}
+
+/**
+ * Send files with their paths below a chosen folder. What is there already stays, so that the same
+ * folder sent again only sends what is missing.
+ */
+async function sendFolder(transfer) {
+  const sum = { files: 0, same: 0, other: [], failed: [] };
+  // Path below the chosen place: where it is on the server, and what was in it before.
+  const folders = new Map([['', { path: transfer.folder, there: await thingsIn(transfer.folder) }]]);
+  const open = async (path) => {
+    if (folders.has(path)) return folders.get(path);
+    const cut = path.lastIndexOf('/');
+    const above = await open(path.slice(0, Math.max(cut, 0)));
+    const name = path.slice(cut + 1);
+    const old = above.there.get(name);
+    let folder;
+    if (old && old.kind !== 'folder') throw new Error('exists');
+    if (old) folder = { path: old.path, there: await thingsIn(old.path) };
+    else folder = { path: (await ask('POST', '/api/files/folder', { folder: above.path, name })).path, there: new Map() };
+    folders.set(path, folder);
+    return folder;
+  };
+  let before = 0;
+  for (const { file, path } of transfer.files) {
+    if (transfer.stopped) return false;
+    try {
+      const folder = await open(path.slice(0, path.lastIndexOf('/')));
+      const old = folder.there.get(file.name);
+      if (old?.kind === 'file' && old.size === file.size) sum.same += 1;
+      else if (old) sum.other.push(path);
+      else {
+        const up = await ask('POST', '/api/files/upload', { folder: folder.path, name: file.name, size: file.size, replace: false });
+        if (!(await pieces(transfer, file, up, before))) return false;
+        sum.files += 1;
+      }
+    } catch (error) {
+      if (error instanceof TypeError) throw error;
+      sum.failed.push(`${path} (${reason(error)})`);
+    }
+    before += file.size;
+    transfer.have = before;
+    drawTransfers();
+  }
+  transfer.why = TEXT[lang].folderSum(sum);
+  return true;
+}
+
+/** The files of a dropped folder, with their paths. */
+async function filesOf(entry, above = '') {
+  const path = `${above}${entry.name}`;
+  if (entry.isFile) return [{ path, file: await new Promise((done, failed) => entry.file(done, failed)) }];
+  const reader = entry.createReader();
+  const found = [];
+  for (;;) {
+    // The browser gives them in portions, and an empty one at the end.
+    const some = await new Promise((done, failed) => reader.readEntries(done, failed));
+    if (!some.length) return found;
+    for (const inner of some) found.push(...(await filesOf(inner, `${path}/`)));
+  }
+}
+
+const uploadFolder = (files) =>
+  startAll([{ file: { name: files[0].path.split('/')[0], size: files.reduce((all, { file }) => all + file.size, 0) }, files, folder: place.path, have: 0 }]);
+
+async function dropped(items) {
+  // The list is empty after the first wait.
+  const entries = [...items].map((item) => item.webkitGetAsEntry()).filter(Boolean);
+  const plain = [];
+  for (const entry of entries) {
+    const files = await filesOf(entry);
+    if (entry.isFile) plain.push(files[0].file);
+    else if (files.length) uploadFolder(files);
+  }
+  if (plain.length) await upload(plain);
+}
+
+const upload = (files) => startAll([...files].map((file) => ({ file, folder: place.path, have: 0 })));
+
+async function startAll(added) {
+  if (!added.length) return;
+  const { folder } = added[0];
   transfers.push(...added);
   drawTransfers();
   // One after the other: together they would only share the same line.
   for (const transfer of added) {
     try {
-      transfer.end = (await send(transfer)) ? 'done' : 'stopped';
+      transfer.end = (await (transfer.files ? sendFolder : send)(transfer)) ? 'done' : 'stopped';
     } catch (error) {
       transfer.end = 'failed';
       transfer.why = reason(error);
@@ -359,6 +451,11 @@ function toolbar() {
   const t = TEXT[lang];
   const input = make('input', { type: 'file', multiple: '', hidden: '' });
   input.addEventListener('change', () => upload(input.files));
+  const whole = make('input', { type: 'file', webkitdirectory: '', hidden: '' });
+  whole.addEventListener('change', () => {
+    if (whole.files.length) uploadFolder([...whole.files].map((file) => ({ file, path: file.webkitRelativePath })));
+    else say(t.folderEmpty);
+  });
   const sort = make(
     'select',
     { 'aria-label': t.sort },
@@ -386,6 +483,8 @@ function toolbar() {
     { class: 'actions' },
     make('button', { type: 'button', onclick: () => input.click() }, t.upload),
     input,
+    button(t.uploadFolder, () => whole.click()),
+    whole,
     button(t.newFolder, async () => {
       const name = prompt(t.folderName);
       if (name) await change('folder', { folder: place.path, name });
@@ -432,7 +531,7 @@ function drawFiles() {
     section.addEventListener('dragover', (event) => event.preventDefault());
     section.addEventListener('drop', (event) => {
       event.preventDefault();
-      if (event.dataTransfer.files.length) upload(event.dataTransfer.files);
+      dropped(event.dataTransfer.items).catch((error) => say(reason(error)));
     });
   }
   main.replaceChildren(make('ul', { id: 'transfers' }), section);

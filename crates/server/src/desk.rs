@@ -99,6 +99,15 @@ impl ServerStore {
         Ok(())
     }
 
+    /// A command of the agent had the network, so the chat can have a text from
+    /// there. That is less than what `mark_outside` is for: it only ends that
+    /// nobody is asked.
+    pub(crate) fn mark_fetched(&self, chat: i64) -> Result<()> {
+        let sql = "UPDATE chats SET outside = 2 WHERE id = ?1 AND outside = 0";
+        self.conn().execute(sql, [chat])?;
+        Ok(())
+    }
+
     /// What a tool gives back to the agent.
     pub(crate) fn at_desk(&self, chat: i64, tool: &str, input: &Value) -> Result<String> {
         match tool {

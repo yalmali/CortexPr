@@ -41,6 +41,18 @@ Shipped since: search in documents and settings files, import of Markdown notes 
 3. **File vault,** keyword search first.
 4. **Connectors,** read-only.
 
+**Later for the server.** Ideas from a review of similar projects, mainly [Janus](https://github.com/thomasniebler/janus) (31 Dec 2026; ideas only, no code). Four of that review are built: approvals that survive a restart, text that a command fetched, the way back from an update that does not work, and a model of its own for jobs, news and mail. The rest, in the proposed order:
+
+| Idea | What it means here | To settle first |
+|---|---|---|
+| Use from a phone | The page on the home screen of a phone, a sign when something waits, and approving from there. Today another device needs the Cortex program or an SSH tunnel, and a phone only gets "there is a notice" | How a phone reaches the server safely (own VPN, or a code as for computers). The page is never opened to the internet directly |
+| One page "Waiting for you" | Approvals, drafts of mail and proposed jobs in one list, answered there. Today the bell tells of them and they are on separate pages | Nothing; small |
+| Jobs that an event starts | A job begins when mail comes or another service sends a signed request, with a filter and a limit for each hour. Today only the clock starts jobs | Strangers can cause the event, so such a job only reads and proposes |
+| Writing while an answer runs | A message waits its turn or joins the running work; files and pictures can be added. Today the chat refuses it | What joining means for an action that waits for approval |
+| Short notes of long chats | The old part becomes a note of what is open and what is done; the original stays and can be searched. Today old messages are left out | The note never counts as an approval; which model writes it |
+| Learn from chats | The server proposes memories, each with the sentence of the owner as evidence, into the review queue. Today it reads memories and writes none | Only sentences of the owner count, never text of strangers |
+| Propose skills | The same order of tools three times or more becomes a proposed skill, found without asking a model | How often such a proposal is useful |
+
 ### 3. Brain Map
 
 Shipped: real HRA/NIH `3DPX-020960` surface-sampled atlas (GLB SHA-256 `2b9ad5b5…`, 656,268 triangles), one world for memories and code, label levels, occluder and x-ray. Measured: 59.8/59.3 fps on an AMD Radeon and 59.3 fps on WebKitGTK 2.54.6. Since R22 a link names the functions behind it and how it was found, and the links between folders are also a list. Python imports are followed. Open: a macOS measurement, a task test with 5 to 8 people. **Single-corpus rule (user decision):** later phases extend the same files; there is never a second corpus.
@@ -60,7 +72,7 @@ Since 30 Dec 2026 the interface is a native window (`crates/app`, `rust-glass`),
 | Several reviewers for one change | More reviewers find more and raise more false alarms (arXiv 2505.17928). Needs a trial with paid models first. |
 | Code search at 87% without a model | 67% now, 83% with a connected model; weighing rare words and whole files did not help. |
 | Cursor, Codex, Windows and macOS in real use | Needs those programs and machines. |
-| Editor extension, phone app, voice notes | The page of the server already works on a phone; the rest waits for a wish. |
+| Editor extension, voice notes | Wait for a wish. Use from a phone is in the list of the server above. |
 
 Decided against: a fixed short card per file (`code outline` gives the same when it is needed, and only then), pointer cards that expire (memories about a changed file are already marked as stale), encrypting the database (see Architecture), sending traces to OpenTelemetry (its names for AI work are still experimental; sessions are shown from local records instead), `cargo-fuzz` (300,000 damaged inputs run in the normal tests).
 
@@ -193,7 +205,7 @@ In the synthetic `budgeted_archives_are_paged_and_bound_to_the_stream_generation
 
 ## Record — Phase 6 Plan v4 (19 Dec 2026)
 
-**Authoritative plan:** `docs/PHASE6-PLAN.md` (in the git history up to `c92d592`) v4 — evidence-based revision after the independent adversarial review of v3 and follow-up checks. Phase 6 v4 supersedes the overlapping items in the “v0.2 (next)” list below where they conflict.
+**Authoritative plan:** `docs/PHASE6-PLAN.md` (in the git history up to `0c8d958`) v4 — evidence-based revision after the independent adversarial review of v3 and follow-up checks. Phase 6 v4 supersedes the overlapping items in the “v0.2 (next)” list below where they conflict.
 
 - **P0 — small measured trust fixes (done 19 Dec 2026, commits `3f97d88`…`beb8319` + cleanup; 137 tests):** Git hook suppression (`core.hooksPath`, `--no-optional-locks`) + `.git` symlink check; `hygiene clean` fail-closed and removed from MCP destructive actions; installer env hardening; docs-truth gate (63 Tauri commands, catalog/skill sizes); onboarding absolute binary + `--project-dir` + spawn self-test; honest savings ledger (selected-items baseline, overhead, potential vs measured, no-op=0); context pack truth (active `roll_decisions`, `sourced` vs `verified`, zero-memory header, no imperative footer, `pack_items` cleanup); `skills.suggest=false` + margin gate; split hygiene secret reporter; Turkish `ı/İ` normalization; `cortex backup` (`VACUUM INTO`). See `STATUS.md` for the per-item evidence table.
 - **P1 — done 19–20 Dec 2026 (commits `d6c8ebe`…`bdaeb82` + docs; 159 tests):** roll attribution + `expected_active` CAS (schema v7; 8-writer test 1 winner/7 structured conflicts); `tools/list` snapshot at initialize + deterministic catalog hash; hash-pinned fail-open OpenCode V2 plugin (explicit `--apply --plugin`, Bun harness; real two-host-session automation not run); contentless FTS5 + stable `nodes.seq` (schema v8; 10k DB −26.87%, search p95 22.1→14.9 ms); deterministic frozen eval v1 (14 fixtures; original baseline 5/14 exposed semantic-noise + weak-BM25 leakage, post-P1 precision gates now 14/14 with the same fixture hash and Recall@5/MRR 1.0); RRF behind off-by-default flag, A/B 5/14 vs 0/14 → not promoted (post-fix both 14/14, still `kept=false`); desktop release gate (AppManifest 63 + capability + freezePrototype/devCsp + doctor WebKit/bwrap + zero-egress static gate; packaging still P2); CI `--locked` + cargo-deny/zizmor/golden v1/v3/v5/v6/v7 DB fixtures/proptest. See `STATUS.md` for evidence and the maintenance-v2 migration fix found via a live-DB copy. Next is **P2 by trigger only**.

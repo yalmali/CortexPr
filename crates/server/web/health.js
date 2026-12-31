@@ -111,7 +111,7 @@ function measureSection() {
   return make('section', null, make('h2', null, t.measures), words, list);
 }
 
-function entryRow(r) {
+function healthEntryRow(r) {
   const t = TEXT[lang];
   const value = r.value === null ? '' : `: ${amount(r.value)} ${r.unit}`;
   const about = [t.healthKinds[r.kind], r.at ? when(r.at) : null, usual(r), r.source];
@@ -145,7 +145,7 @@ function entrySection() {
     null,
     make('h2', null, t.healthRecords),
     make('div', { class: 'actions' }, kind, form),
-    entries.length ? make('ul', null, ...entries.map(entryRow)) : make('p', null, t.noNews),
+    entries.length ? make('ul', null, ...entries.map(healthEntryRow)) : make('p', null, t.noNews),
     entries.length && !entries.whole ? button(t.olderNews, () => loadHealth(true)) : null,
   );
 }

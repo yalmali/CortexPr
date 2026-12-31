@@ -19,9 +19,9 @@ pub struct State {
     list: Arc<Value>,
     /// The open chat; None for a new one.
     pub open: Option<Arc<Value>>,
-    draft: String,
-    /// Whether a new chat is one of the agent.
-    with_agent: bool,
+    pub draft: String,
+    /// A new chat is one of the agent, unless the owner only wants to talk.
+    only_talks: bool,
     /// Its place in the list of projects, after "none".
     project: usize,
     /// Raised with each chat that is opened, so that only one is followed.
@@ -146,7 +146,7 @@ fn send(shell: &mut Shell) {
     let input = json!({
         "chat": mine.open.as_ref().map(|c| c.whole("id")),
         "project": project.map_or("", |p| p.text("id")),
-        "agent": mine.with_agent,
+        "agent": !mine.only_talks,
         "text": text,
     });
     shell.call("POST", "/api/chats", input, |shell, sent| {
@@ -257,6 +257,7 @@ fn chat_list(ui: &mut Ui, shell: &mut Shell, chats: &Value) {
 }
 
 fn composer(ui: &mut Ui, shell: &mut Shell) {
+    super::files::transfers(ui, shell);
     let id = Id::new("draft focus");
     let typing: bool = ui.ctx.get(id);
     // Enter sends; with Shift it begins a new line.
@@ -277,6 +278,9 @@ fn composer(ui: &mut Ui, shell: &mut Shell) {
                 ui.ctx.set_focus(Some(field.id));
             }
         });
+        if look::small_button(ui, t("app.sendFiles")) {
+            super::files::send_with_message(shell);
+        }
         if running {
             if look::small_button(ui, t("stopAnswer")) {
                 stop(shell);
@@ -316,7 +320,9 @@ fn beginning(ui: &mut Ui, shell: &mut Shell) {
             "askText.no"
         };
         ui.label(&tf(key, &[&model.text("name")]));
-        ui.add(Toggle::new(&mut shell.there.chat.with_agent).label(t("agentChoice")));
+        let mut works = !shell.there.chat.only_talks;
+        ui.add(Toggle::new(&mut works).label(t("agentChoice")));
+        shell.there.chat.only_talks = !works;
         look::note(ui, t("agentChoiceText"));
         let projects = state.list("projects");
         if projects.is_empty() {

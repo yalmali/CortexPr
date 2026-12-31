@@ -43,8 +43,11 @@ pub enum ServerAction {
         /// Let a new chat use the memories of this project of the server
         #[arg(long, conflicts_with = "chat")]
         project: Option<String>,
-        /// Let the model of a new chat work on the server: look, run commands, write files
+        /// Only talk in a new chat. Otherwise the model works on the server: it looks, runs commands and writes files
         #[arg(long, conflicts_with = "chat")]
+        only_talk: bool,
+        /// Says what is usual now
+        #[arg(long, hide = true, conflicts_with_all = ["chat", "only_talk"])]
         agent: bool,
         #[arg(long)]
         server: Option<String>,
@@ -117,16 +120,21 @@ pub enum ServerAction {
         #[arg(long)]
         server: Option<String>,
     },
-    /// Fetch a file from the server, or a folder as a ZIP file
+    /// Fetch a file or a whole folder from the server. If the folder is here
+    /// already, only what it lacks
     Get {
         path: String,
+        /// A folder as one ZIP file
+        #[arg(long)]
+        zip: bool,
         /// Folder of this computer; without it the current one
         #[arg(long, default_value = ".")]
         into: PathBuf,
         #[arg(long)]
         server: Option<String>,
     },
-    /// Send files to the server
+    /// Send files or whole folders to the server. After a break, the same command
+    /// again only sends what is missing
     Put {
         #[arg(required = true)]
         files: Vec<PathBuf>,
@@ -309,13 +317,14 @@ pub fn run(folder: &Path, action: ServerAction) -> Result<()> {
         ServerAction::Chat {
             chat,
             project,
-            agent,
+            only_talk,
+            agent: _,
             server,
             question,
         } => servers.find(server.as_deref())?.client().chat(
             chat,
             project.as_deref(),
-            agent,
+            !only_talk,
             &question.join(" "),
         )?,
         ServerAction::Task {
@@ -367,8 +376,17 @@ pub fn run(folder: &Path, action: ServerAction) -> Result<()> {
                 _ => client.list_files(&folder, all)?,
             }
         }
-        ServerAction::Get { path, into, server } => {
+        ServerAction::Get {
+            path,
+            zip,
+            into,
+            server,
+        } => {
             let client = servers.find(server.as_deref())?.client();
+            if !zip && let Some((place, sum)) = client.get_folder(&path, &into)? {
+                println!("{place}");
+                return told(&sum);
+            }
             println!("{}", client.fetch(&path, &into)?.display());
         }
         ServerAction::Put {
@@ -379,9 +397,12 @@ pub fn run(folder: &Path, action: ServerAction) -> Result<()> {
         } => {
             let client = servers.find(server.as_deref())?.client();
             for file in files {
-                let sent = client.send(&file, &into, replace);
-                sent.with_context(|| format!("{} was not sent", file.display()))?;
+                let sent = client.put(&file, &into, replace);
+                let sum = sent.with_context(|| format!("{} was not sent", file.display()))?;
                 println!("sent: {}", file.display());
+                if file.is_dir() {
+                    told(&sum)?;
+                }
             }
         }
         ServerAction::Machine {
@@ -545,4 +566,13 @@ fn open_browser(address: &str) -> bool {
     command.args(first).arg(address);
     command.stdout(Stdio::null()).stderr(Stdio::null());
     command.status().is_ok_and(|s| s.success())
+}
+
+/// What became of a folder. A file that did not arrive is a failure.
+fn told(sum: &cortex_link::folders::Sum) -> anyhow::Result<()> {
+    for line in sum.lines() {
+        eprintln!("{line}");
+    }
+    anyhow::ensure!(sum.failed.is_empty(), "some files were not transferred");
+    Ok(())
 }

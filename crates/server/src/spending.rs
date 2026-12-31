@@ -8,12 +8,14 @@
 //!
 //! Money is counted in millionths of a dollar.
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use cortex_link::chat::Usage;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use crate::chat::{Model, Refused};
+use crate::chat::{Model, Purpose, Refused};
 use crate::store::{ServerStore, now_ms};
 
 const MILLION: f64 = 1_000_000.0;
@@ -46,7 +48,10 @@ pub struct Spending {
     pub written: i64,
     /// Answers whose cost is not known, because no price was entered.
     pub unpriced: i64,
+    /// Of the model for the chat.
     pub price: Option<Price>,
+    /// Of the models that were chosen for something else.
+    pub others: BTreeMap<&'static str, Option<Price>>,
     pub limit: Option<f64>,
 }
 
@@ -60,15 +65,35 @@ impl ServerStore {
         Ok(self.setting(key)?.parse().ok())
     }
 
-    fn price(&self) -> Result<Option<Price>> {
-        let (read, written) = (self.amount("price.read")?, self.amount("price.written")?);
+    fn price(&self, purpose: Purpose) -> Result<Option<Price>> {
+        let read = self.amount(&purpose.key("price", "read"))?;
+        let written = self.amount(&purpose.key("price", "written"))?;
         Ok(read
             .zip(written)
             .map(|(read, written)| Price { read, written }))
     }
 
+    /// The prices belong to one model and go with it. The same model for two
+    /// purposes needs them only once.
+    fn price_of(&self, model: &Model) -> Result<Option<Price>> {
+        for purpose in Purpose::ALL {
+            if self.own_model(purpose)?.as_ref() == Some(model)
+                && let Some(price) = self.price(purpose)?
+            {
+                return Ok(Some(price));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn spending(&self) -> Result<Spending> {
-        let (price, limit) = (self.price()?, self.amount("limit.month")?);
+        let (price, limit) = (self.price(Purpose::Chat)?, self.amount("limit.month")?);
+        let mut others = BTreeMap::new();
+        for purpose in Purpose::ALL.into_iter().skip(1) {
+            if self.own_model(purpose)?.is_some() {
+                others.insert(purpose.word(), self.price(purpose)?);
+            }
+        }
         let sql = format!(
             "SELECT COALESCE(SUM(micros), 0), COALESCE(SUM(read), 0), COALESCE(SUM(written), 0),
                     COUNT(*) - COUNT(micros) FROM spending WHERE {THIS_MONTH}"
@@ -80,26 +105,40 @@ impl ServerStore {
                 written: r.get(2)?,
                 unpriced: r.get(3)?,
                 price,
+                others,
                 limit,
             })
         })?;
         Ok(row)
     }
 
-    /// Set prices and limit; None forgets one. False if an amount makes no
-    /// sense, or a limit has no price to count with.
-    pub fn set_spending(&self, price: Option<Price>, limit: Option<f64>) -> Result<bool> {
-        let amounts = [price.map(|p| p.read), price.map(|p| p.written), limit];
-        let sensible = |a: &f64| (0.0..=MOST).contains(a);
-        if !amounts.iter().flatten().all(sensible) || (limit.is_some() && price.is_none()) {
+    /// Set these prices and the limit; None forgets one. False if an amount makes
+    /// no sense, or a limit has no price to count with.
+    pub fn set_spending(
+        &self,
+        prices: &[(Purpose, Option<Price>)],
+        limit: Option<f64>,
+    ) -> Result<bool> {
+        let mut amounts = vec![("limit.month".to_string(), limit)];
+        let mut is_priced = false;
+        for purpose in Purpose::ALL {
+            let new = prices.iter().find(|p| p.0 == purpose);
+            is_priced |= match new {
+                Some((_, price)) => price.is_some(),
+                None => self.price(purpose)?.is_some(),
+            };
+            if let Some((_, price)) = new {
+                amounts.push((purpose.key("price", "read"), price.map(|p| p.read)));
+                amounts.push((purpose.key("price", "written"), price.map(|p| p.written)));
+            }
+        }
+        let sensible = |a: f64| (0.0..=MOST).contains(&a);
+        if !amounts.iter().filter_map(|a| a.1).all(sensible) || (limit.is_some() && !is_priced) {
             return Ok(false);
         }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        for (key, amount) in ["price.read", "price.written", "limit.month"]
-            .iter()
-            .zip(amounts)
-        {
+        for (key, amount) in amounts {
             tx.execute(
                 "INSERT INTO settings(key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -112,7 +151,7 @@ impl ServerStore {
 
     /// Enter a question of this many characters before it is sent.
     pub(crate) fn plan(&self, model: &Model, chars: usize) -> Result<Result<i64, Refused>> {
-        let (price, limit) = (self.price()?, self.amount("limit.month")?);
+        let (price, limit) = (self.price_of(model)?, self.amount("limit.month")?);
         let (read, written) = (tokens(chars), LONG_ANSWER);
         let micros = price.map(|p| p.micros(read, written));
         let mut conn = self.conn();
@@ -149,19 +188,28 @@ impl ServerStore {
     /// the provider its length counts; a question that got no answer at all is
     /// taken as refused, and costs nothing.
     pub(crate) fn settle(&self, planned: i64, usage: Option<Usage>, answer: usize) -> Result<()> {
-        let price = self.price()?;
-        let conn = self.conn();
         if usage.is_none() && answer == 0 {
-            conn.execute("DELETE FROM spending WHERE id = ?1", [planned])?;
+            self.conn()
+                .execute("DELETE FROM spending WHERE id = ?1", [planned])?;
             return Ok(());
         }
-        let read: Option<i64> = conn
-            .query_row("SELECT read FROM spending WHERE id = ?1", [planned], |r| {
-                r.get(0)
-            })
+        let asked = self
+            .conn()
+            .query_row(
+                "SELECT read, address, model FROM spending WHERE id = ?1",
+                [planned],
+                |r| {
+                    let (address, name) = (r.get(1)?, r.get(2)?);
+                    Ok((r.get::<_, i64>(0)?, Model { address, name }))
+                },
+            )
             .optional()?;
+        let Some((read, model)) = asked else {
+            return Ok(());
+        };
+        let price = self.price_of(&model)?;
         let usage = usage.unwrap_or(Usage {
-            read: read.unwrap_or_default() as u64,
+            read: read as u64,
             written: tokens(answer),
             dollars: None,
         });
@@ -169,7 +217,7 @@ impl ServerStore {
             Some(dollars) => Some((dollars * MILLION).ceil() as i64),
             None => price.map(|p| p.micros(usage.read, usage.written)),
         };
-        conn.execute(
+        self.conn().execute(
             "UPDATE spending SET read = ?1, written = ?2, micros = ?3 WHERE id = ?4",
             params![usage.read as i64, usage.written as i64, micros, planned],
         )?;
@@ -193,14 +241,58 @@ mod tests {
             address: "https://provider.example/v1".into(),
             name: "m".into(),
         };
+        store.set_model(&model.address, "m").unwrap().unwrap();
         (dir, store, model)
+    }
+
+    fn chat(price: Option<Price>) -> [(Purpose, Option<Price>); 1] {
+        [(Purpose::Chat, price)]
+    }
+
+    #[test]
+    fn each_model_has_its_own_prices_and_all_share_the_limit() {
+        let (_dir, store, model) = store();
+        let small = Model {
+            name: "small".into(),
+            ..model.clone()
+        };
+        let choose = |purpose, m: &Model| {
+            let done = store.set_model_for(purpose, &m.address, &m.name);
+            done.unwrap().unwrap();
+        };
+        choose(Purpose::News, &small);
+        let cheap = Price {
+            read: 0.0,
+            written: 1.0,
+        };
+        let prices = [(Purpose::Chat, Some(PRICE)), (Purpose::News, Some(cheap))];
+        assert!(store.set_spending(&prices, Some(0.05)).unwrap());
+        // 0.04 and 0.004 dollars; the next would be too much.
+        store.plan(&model, 0).unwrap().unwrap();
+        let news = store.plan(&small, 0).unwrap().unwrap();
+        assert_eq!(store.spending().unwrap().dollars, 0.044);
+        assert_eq!(store.plan(&model, 0).unwrap(), Err(Refused::Limit));
+        store.settle(news, None, 2_000).unwrap();
+        assert_eq!(store.spending().unwrap().dollars, 0.041);
+        // Prices that are not named stay, and the same model needs no second.
+        assert!(store.set_spending(&chat(Some(PRICE)), Some(9.0)).unwrap());
+        assert_eq!(store.spending().unwrap().others["news"], Some(cheap));
+        choose(Purpose::Mail, &small);
+        assert_eq!(store.price_of(&small).unwrap(), Some(cheap));
+        // Another model for the news does not get them.
+        let other = Model {
+            name: "other".into(),
+            ..model
+        };
+        choose(Purpose::News, &other);
+        assert_eq!(store.plan(&other, 0).unwrap(), Err(Refused::NoPrice));
     }
 
     #[test]
     fn questions_at_once_cannot_all_pass_the_limit() {
         let (_dir, store, model) = store();
         // Each is expected to cost 0.04 + 0.001 dollars.
-        assert!(store.set_spending(Some(PRICE), Some(0.1)).unwrap());
+        assert!(store.set_spending(&chat(Some(PRICE)), Some(0.1)).unwrap());
         let first = store.plan(&model, 2_000).unwrap().unwrap();
         store.plan(&model, 2_000).unwrap().unwrap();
         let third = store.plan(&model, 2_000).unwrap();
@@ -240,9 +332,12 @@ mod tests {
             (Some(PRICE), Some(-1.0)),
             (Some(PRICE), Some(f64::NAN)),
         ] {
-            assert!(!store.set_spending(price, limit).unwrap(), "{limit:?}");
+            assert!(
+                !store.set_spending(&chat(price), limit).unwrap(),
+                "{limit:?}"
+            );
         }
-        assert!(store.set_spending(Some(PRICE), Some(5.0)).unwrap());
+        assert!(store.set_spending(&chat(Some(PRICE)), Some(5.0)).unwrap());
         store.plan(&model, 100).unwrap().unwrap();
         store
             .conn()

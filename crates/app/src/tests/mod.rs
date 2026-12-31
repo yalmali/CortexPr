@@ -25,6 +25,14 @@ static SIZE: LazyLock<(u32, u32)> = LazyLock::new(|| {
     sides.unwrap_or((1240, 800))
 });
 
+/// `CORTEX_APP_TEXT=4` draws with the largest text.
+fn choose_text(shell: &mut Shell) {
+    let wanted = std::env::var("CORTEX_APP_TEXT").ok();
+    if let Some(at) = wanted.and_then(|w| w.parse::<u8>().ok()) {
+        shell.keep("textSize", at.into());
+    }
+}
+
 /// All tests share one language: only one that runs alone may change it.
 fn speak() {
     words::use_turkish(std::env::var_os("CORTEX_APP_TURKISH").is_some());
@@ -114,6 +122,7 @@ fn every_page_is_drawn() {
     let folder = tempfile::tempdir().unwrap();
     let paths = CorePaths::new(folder.path());
     let mut shell = Shell::new(paths, Page::Chat).unwrap();
+    choose_text(&mut shell);
     let Some(mut head) = Screen::new() else {
         return;
     };

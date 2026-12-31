@@ -146,7 +146,7 @@ function updateSection() {
     });
     return make('button', { type: 'button', class: what === 'back' ? 'quiet' : '', onclick }, text);
   };
-  const { newer, off, set, before, place, problem, command } = update;
+  const { newer, off, before, place, problem, command } = update;
   const waits = 'restarts' in update;
   let found = null;
   if (newer) {
@@ -154,7 +154,7 @@ function updateSection() {
       'div',
       null,
       make('h2', null, u.newer(newer.version)),
-      make('p', { class: 'lines' }, newer.notes[lang] || ''),
+      make('p', { class: 'lines' }, newer.notes || ''),
       place === 'system' ? make('p', null, u.bySystem) : null,
       place === 'built' ? make('p', null, u.built) : null,
       place !== 'system' && place !== 'built' && !waits ? sure(u.install, u.sure, 'install') : null,
@@ -171,25 +171,22 @@ function updateSection() {
       'div',
       { class: 'row' },
       make('div', null, make('h2', null, u.title), make('p', null, u.version(update.version))),
-      set ? make('button', { type: 'button', class: 'quiet', onclick: press('look') }, u.look) : null,
+      make('button', { type: 'button', class: 'quiet', onclick: press('look') }, u.look),
     ),
-    set ? null : make('p', null, u.notSet),
     waits ? make('p', { role: 'status' }, u.waitsServer) : null,
     command ? make('div', null, make('p', null, u.command), copyBox(command)) : null,
     found,
     before && !waits ? sure(u.back(before), u.sureBack, 'back') : null,
-    set
-      ? make(
-          'div',
-          { class: 'row' },
-          make('div', null, make('h2', null, u.weekly), make('p', null, u.weeklyText)),
-          make(
-            'button',
-            { type: 'button', class: off ? '' : 'quiet', 'aria-label': `${u.weekly}: ${off ? t.turnOn : t.turnOff}`, onclick: press(off ? 'on' : 'off') },
-            off ? t.turnOn : t.turnOff,
-          ),
-        )
-      : null,
+    make(
+      'div',
+      { class: 'row' },
+      make('div', null, make('h2', null, u.weekly), make('p', null, u.weeklyText)),
+      make(
+        'button',
+        { type: 'button', class: off ? '' : 'quiet', 'aria-label': `${u.weekly}: ${off ? t.turnOn : t.turnOff}`, onclick: press(off ? 'on' : 'off') },
+        off ? t.turnOn : t.turnOff,
+      ),
+    ),
   );
 }
 
@@ -254,8 +251,9 @@ function drawServer() {
     ),
     updateSection(),
     modelSection('chat'),
+    workModels(),
     agentSection(),
-    state.model?.far || state.spending.read ? spendingSection() : null,
+    costs() ? spendingSection() : null,
     modelSection('search'),
     computerSection(choice),
     make(

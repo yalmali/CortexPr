@@ -20,11 +20,16 @@ function blank() {
   return { address: PLACES[0][1], key: '', wanted: '', names: null };
 }
 
-/** The two models; they are chosen independently of each other. */
+/** Each model is chosen independently; the one of the chat also does the work in
+ *  WORK that has none of its own. */
 const ROLES = {
   chat: { field: 'model', path: '/api/model', typed: blank() },
   search: { field: 'searchModel', path: '/api/search-model', typed: blank() },
+  jobs: { field: 'jobsModel', path: '/api/model', typed: blank() },
+  news: { field: 'newsModel', path: '/api/model', typed: blank() },
+  mail: { field: 'mailModel', path: '/api/model', typed: blank() },
 };
+const WORK = ['jobs', 'news', 'mail'];
 /** Address whose key is being replaced. */
 let keyFor = null;
 
@@ -45,7 +50,7 @@ function modelSection(name) {
   const model = state[role.field];
   const use = (address, model, key = '') =>
     action(async () => {
-      await ask('POST', role.path, { address, name: model, key });
+      await ask('POST', role.path, { address, name: model, key, for: name });
       role.typed = blank();
       amounts = null;
       await load();
@@ -213,19 +218,39 @@ function connectedModel(words, model, use) {
   );
 }
 
+/** Other models for some work, folded away: most people need one. */
+function workModels() {
+  const t = TEXT[lang];
+  const own = WORK.filter((name) => state[ROLES[name].field]);
+  const title = own.length ? `${t.workModels} (${own.length})` : t.workModels;
+  return make('section', null, fold('work-models', title, make('p', null, t.workModelsText), ...WORK.map(modelSection)));
+}
+
+/** Something is asked of a provider, or was this month. */
+function costs() {
+  return ['chat', ...WORK].some((name) => state[ROLES[name].field]?.far) || state.spending.read;
+}
+
 /** Amounts as they are typed, until they are saved. */
 let amounts = null;
 
 function spendingSection() {
   const t = TEXT[lang];
   const spent = state.spending;
-  amounts ??= { read: spent.price?.read, written: spent.price?.written, limit: spent.limit };
+  amounts ??= {
+    read: spent.price?.read,
+    written: spent.price?.written,
+    limit: spent.limit,
+    others: Object.fromEntries(Object.entries(spent.others).map(([name, price]) => [name, { ...price }])),
+  };
+  const far = WORK.filter((name) => state[ROLES[name].field]?.far);
   const count = (n) => n.toLocaleString(lang);
   const dollars = spent.dollars.toLocaleString(lang, { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
-  const amount = (name, title) =>
-    field(`amount-${name}`, title, amounts[name] ?? '', { type: 'number', min: '0', step: 'any' }, (value) => {
-      amounts[name] = value === '' ? null : Number(value);
+  const amount = (name, title, of = amounts, id = name) =>
+    field(`amount-${id}`, title, of[name] ?? '', { type: 'number', min: '0', step: 'any' }, (value) => {
+      of[name] = value === '' ? null : Number(value);
     });
+  const half = (of) => (of.read ?? null) === null !== ((of.written ?? null) === null);
   return make(
     'section',
     null,
@@ -235,6 +260,11 @@ function spendingSection() {
     make('p', null, t.spendingText),
     ...amount('read', t.priceRead),
     ...amount('written', t.priceWritten),
+    ...far.flatMap((name) => [
+      make('p', null, make('strong', null, t.models[name].title)),
+      ...amount('read', t.priceRead, amounts.others[name], `${name}-read`),
+      ...amount('written', t.priceWritten, amounts.others[name], `${name}-written`),
+    ]),
     ...amount('limit', t.limit),
     make('p', null, t.limitText),
     make(
@@ -242,7 +272,7 @@ function spendingSection() {
       {
         type: 'button',
         onclick: action(async () => {
-          if ((amounts.read ?? null) === null !== ((amounts.written ?? null) === null)) throw new Error('amount');
+          if ([amounts, ...Object.values(amounts.others)].some(half)) throw new Error('amount');
           Object.assign(state, await ask('POST', '/api/spending', amounts));
           amounts = null;
           draw();

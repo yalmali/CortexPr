@@ -157,6 +157,7 @@ pub struct Shell {
     pub picking: pick::Picking,
     pub page: Page,
     kept: Kept,
+    scrolling: crate::feel::Scrolling,
     says: Vec<String>,
     pub copies: Vec<String>,
     pub opens: Vec<String>,
@@ -205,6 +206,7 @@ impl Shell {
             state: None,
             there: Default::default(),
             kept,
+            scrolling: Default::default(),
             paths,
         };
         look::use_safe_colors(shell.kept("safeColors") == true);
@@ -549,6 +551,9 @@ impl App for Shell {
     fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
         const SIDE: f32 = 216.0;
         const MARGIN: f32 = 12.0;
+        crate::feel::use_text_size(ctx, self);
+        let speed = crate::feel::speed(self);
+        self.scrolling.apply(ctx, speed);
         self.deliver(ctx);
         ctx.theme.dates = server::calendar::dates();
         look::backdrop(ctx);

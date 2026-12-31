@@ -35,6 +35,8 @@ const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 /// End of the output of a running command that the page shows.
 const SHOWN_OUTPUT: usize = 2_000;
 const MAX_RUNS: usize = 4;
+/// State of an answer that is being written.
+pub(crate) const RUNNING: &str = "running";
 const TITLE_CHARS: usize = 60;
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 /// Room for memories, in tokens; about a tenth of what a small model can read.
@@ -46,7 +48,46 @@ const ANSWER_ROOM: usize = 1_000;
 const NAMES_TIME: Duration = Duration::from_secs(5);
 const NAMES_TIME_FAR: Duration = Duration::from_secs(15);
 
-#[derive(Debug, Serialize, PartialEq)]
+/// What a model is asked for. Each can have a model of its own; without one that
+/// of the chat does it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Chat,
+    Jobs,
+    News,
+    Mail,
+}
+
+impl Purpose {
+    pub const ALL: [Self; 4] = [Self::Chat, Self::Jobs, Self::News, Self::Mail];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Jobs => "jobs",
+            Self::News => "news",
+            Self::Mail => "mail",
+        }
+    }
+
+    pub fn of(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.word() == word)
+    }
+
+    fn of_chat(is_job: bool) -> Self {
+        if is_job { Self::Jobs } else { Self::Chat }
+    }
+
+    /// The setting: `model.address` for the chat, `model.jobs.address` for jobs.
+    pub(crate) fn key(self, group: &str, name: &str) -> String {
+        match self {
+            Self::Chat => format!("{group}.{name}"),
+            _ => format!("{group}.{}.{name}", self.word()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Model {
     pub address: String,
     pub name: String,
@@ -188,18 +229,40 @@ impl ServerStore {
         Ok(())
     }
 
-    /// The connected model.
+    /// The model that answers in the chat.
     pub fn model(&self) -> Result<Option<Model>> {
+        self.own_model(Purpose::Chat)
+    }
+
+    /// The model that was chosen for this, if one was.
+    pub fn own_model(&self, purpose: Purpose) -> Result<Option<Model>> {
         let model = Model {
-            address: self.setting("model.address")?,
-            name: self.setting("model.name")?,
+            address: self.setting(&purpose.key("model", "address"))?,
+            name: self.setting(&purpose.key("model", "name"))?,
         };
         Ok((!model.address.is_empty() && !model.name.is_empty()).then_some(model))
     }
 
+    /// The model that does this: that of the chat, unless another was chosen.
+    pub fn model_for(&self, purpose: Purpose) -> Result<Option<Model>> {
+        match self.own_model(purpose)? {
+            Some(model) => Ok(Some(model)),
+            None => self.model(),
+        }
+    }
+
+    pub fn set_model(&self, address: &str, name: &str) -> Result<Result<(), CortexError>> {
+        self.set_model_for(Purpose::Chat, address, name)
+    }
+
     /// Connect a model, or none with an empty address. The inner error is for
     /// an address that is not allowed.
-    pub fn set_model(&self, address: &str, name: &str) -> Result<Result<(), CortexError>> {
+    pub fn set_model_for(
+        &self,
+        purpose: Purpose,
+        address: &str,
+        name: &str,
+    ) -> Result<Result<(), CortexError>> {
         if !address.is_empty() {
             if name.is_empty() {
                 return Ok(Err(CortexError::validation("choose a model")));
@@ -212,12 +275,20 @@ impl ServerStore {
         let tx = conn.transaction()?;
         // The prices are those of the earlier model.
         tx.execute(
-            "DELETE FROM settings WHERE key IN ('price.read', 'price.written') AND NOT (
-                 EXISTS (SELECT 1 FROM settings WHERE key = 'model.address' AND value = ?1)
-                 AND EXISTS (SELECT 1 FROM settings WHERE key = 'model.name' AND value = ?2))",
-            [address, name],
+            "DELETE FROM settings WHERE key IN (?3, ?4) AND NOT (
+                 EXISTS (SELECT 1 FROM settings WHERE key = ?5 AND value = ?1)
+                 AND EXISTS (SELECT 1 FROM settings WHERE key = ?6 AND value = ?2))",
+            [
+                address,
+                name,
+                &purpose.key("price", "read"),
+                &purpose.key("price", "written"),
+                &purpose.key("model", "address"),
+                &purpose.key("model", "name"),
+            ],
         )?;
-        for (key, value) in [("model.address", address), ("model.name", name)] {
+        for (key, value) in [("address", address), ("name", name)] {
+            let key = &purpose.key("model", key);
             tx.execute(
                 "INSERT INTO settings(key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -373,14 +444,42 @@ impl ServerStore {
     }
 
     /// Answers that a crash or a power cut left open. Only for the server
-    /// itself, before it starts to answer.
+    /// itself, before it starts to answer. One that waits for the owner goes on
+    /// waiting (`Chats::take_up`). What was allowed but had not begun is asked
+    /// for again: days can lie between. What had begun is never repeated.
     pub fn end_interrupted(&self) -> Result<()> {
         self.conn().execute_batch(
-            "UPDATE messages SET state = 'stopped' WHERE state = 'running';
+            "BEGIN IMMEDIATE;
              UPDATE actions SET state = 'stopped'
-             WHERE state IN ('waiting', 'allowed', 'running');",
+             WHERE state = 'running' OR (state IN ('waiting', 'allowed') AND NOT EXISTS (
+                 SELECT 1 FROM messages WHERE id = message_id AND state = 'running'));
+             UPDATE actions SET state = 'waiting', who = '' WHERE state = 'allowed';
+             UPDATE messages SET state = 'stopped'
+             WHERE state = 'running' AND NOT EXISTS (
+                 SELECT 1 FROM actions WHERE message_id = messages.id AND state = 'waiting');
+             COMMIT;",
         )?;
         Ok(())
+    }
+
+    /// Answers that wait for the owner since before the server started, with
+    /// their chats and actions.
+    fn left_waiting(&self) -> Result<Vec<(i64, i64, i64)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT m.chat_id, m.id, MAX(a.id) FROM messages m JOIN actions a ON a.message_id = m.id
+             WHERE m.state = 'running' AND a.state = 'waiting' GROUP BY m.id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn give_up(&self, answer: i64, text: &str, why: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE actions SET state = 'stopped' WHERE message_id = ?1 AND state = 'waiting'",
+            [answer],
+        )?;
+        self.save(answer, text, "failed", why)
     }
 }
 
@@ -503,6 +602,11 @@ impl Hearing {
         locked(&self.text).len()
     }
 
+    /// Store what there is until now.
+    pub(crate) fn keep(&self, store: &ServerStore, answer: i64) -> Result<()> {
+        store.save(answer, &locked(&self.text), RUNNING, "")
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         locked(&self.text).trim().is_empty()
     }
@@ -525,6 +629,34 @@ impl Hearing {
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the model is told first in a chat in which it only talks. Without it a
+/// model says that it has no computer, and the owner looks for the mistake.
+const ONLY_TALKS: &str = "You answer in Cortex, on the page of the owner's own server. In this chat \
+     you only talk: you cannot see the server, its files or its hardware, and you cannot run \
+     anything there. If the owner wants to know something about the server or wants something done \
+     on it, do not make it up. Say that this chat was begun without \"Let it work on the server\" (in \
+     Turkish: \"Sunucuda çalışabilsin\"), and that a new chat with it can do that. Answer in the \
+     language of the owner.";
+
+/// An answer that has to be written.
+struct Task {
+    run: Arc<Hearing>,
+    answer: i64,
+    /// The conversation; the agent reads its own.
+    messages: Vec<Message>,
+    question: String,
+    project: String,
+    agent: bool,
+    chosen: Model,
+    model: ModelLink,
+    /// Characters that fit into the model.
+    room: usize,
+    /// Number of the estimate of what it costs.
+    planned: Option<i64>,
+    /// The action with which an earlier start of the server left it.
+    waited: Option<i64>,
 }
 
 type Runs = Arc<Mutex<HashMap<i64, Arc<Hearing>>>>;
@@ -642,7 +774,11 @@ impl Chats {
         if text.chars().count() > MAX_TEXT_CHARS {
             return Ok(Err(Refused::TooLong));
         }
-        let Some(chosen) = self.store.model()? else {
+        let is_job = match chat {
+            Some(chat) => self.store.is_of_job(chat)?,
+            None => matches!(by, By::Job(..)),
+        };
+        let Some(chosen) = self.store.model_for(Purpose::of_chat(is_job))? else {
             return Ok(Err(Refused::NoModel));
         };
         let model = ModelLink::new(&chosen.address, &chosen.name)?;
@@ -681,7 +817,7 @@ impl Chats {
             } else {
                 MEMORY_BUDGET * 4
             };
-            let chars = (before + text.chars().count()).min(room) + notes;
+            let chars = (before + text.chars().count()).min(room) + notes + ONLY_TALKS.len();
             match self.store.plan(&chosen, chars)? {
                 Ok(planned) => Some(planned),
                 Err(why) => return Ok(Err(why)),
@@ -695,15 +831,83 @@ impl Chats {
             }
             return Ok(Err(Refused::NotFound));
         };
-        let project = used;
-        let (mut messages, _) = to_send(&self.store.messages(chat)?, room);
+        let (messages, _) = to_send(&self.store.messages(chat)?, room);
         let run = Arc::new(Hearing::new(chat));
         runs.insert(answer, run.clone());
         drop(runs);
+        self.write(Task {
+            run,
+            answer,
+            messages,
+            question: text.to_string(),
+            project: used,
+            agent,
+            chosen,
+            model,
+            room,
+            planned,
+            waited: None,
+        });
+        Ok(Ok(chat))
+    }
+
+    /// Go on with the answers that waited for the owner when the server ended.
+    /// Once, before the server answers anybody.
+    pub fn take_up(&self) -> Result<()> {
+        for (chat, answer, action) in self.store.left_waiting()? {
+            let messages = self.store.messages(chat)?;
+            let at = messages.iter().position(|m| m.id == answer);
+            let (before, rest) = messages.split_at(at.unwrap_or_default());
+            let text = rest.first().map(|m| m.text.as_str()).unwrap_or_default();
+            let question = before.last().map(|m| m.text.clone());
+            let project = self.store.about_chat(chat)?.map(|c| c.1);
+            let purpose = Purpose::of_chat(self.store.is_of_job(chat)?);
+            let Some(chosen) = self.store.model_for(purpose)? else {
+                self.store.give_up(answer, text, Refused::NoModel.code())?;
+                continue;
+            };
+            let model = ModelLink::new(&chosen.address, &chosen.name)?;
+            let project = project.unwrap_or_default();
+            let run = Hearing::new(chat);
+            *locked(&run.text) = text.to_string();
+            run.waits.store(true, Ordering::Relaxed);
+            let run = Arc::new(run);
+            locked(&self.runs).insert(answer, run.clone());
+            self.write(Task {
+                run,
+                answer,
+                messages: Vec::new(),
+                question: question.unwrap_or_default(),
+                room: room(&model, !project.is_empty(), true),
+                project,
+                agent: true,
+                chosen,
+                model,
+                planned: None,
+                waited: Some(action),
+            });
+        }
+        Ok(())
+    }
+
+    /// Write an answer in the background.
+    fn write(&self, task: Task) {
         let (store, runs) = (self.store.clone(), self.runs.clone());
         let (memory, acts) = (self.memory.clone(), self.acts.clone());
-        let mut question = text.to_string();
         std::thread::spawn(move || {
+            let Task {
+                run,
+                answer,
+                mut messages,
+                mut question,
+                project,
+                agent,
+                chosen,
+                model,
+                room,
+                planned,
+                waited,
+            } = task;
             let with_memories = !project.is_empty();
             let ready = if with_memories {
                 // Two questions after each other are one for the model.
@@ -725,15 +929,23 @@ impl Chats {
                         hearing: &run,
                         link: &model,
                         model: &chosen,
-                        chat,
+                        chat: run.chat,
                         answer,
                         room,
                         question: with_memories.then_some(question),
+                        waited,
                     });
                     let (state, error) = done.unwrap_or_else(|e| ("failed", format!("{e:#}")));
                     (state, error, None)
                 }
-                Ok(()) => write_answer(&store, answer, &run, &model, &messages, with_memories),
+                Ok(()) => {
+                    let first = Message {
+                        role: "system",
+                        content: ONLY_TALKS.into(),
+                    };
+                    messages.insert(0, first);
+                    write_answer(&store, answer, &run, &model, &messages, with_memories)
+                }
                 Err(e) => (
                     "failed",
                     format!("the memories could not be read: {e:#}"),
@@ -752,7 +964,6 @@ impl Chats {
             // After the text is stored: a page that asks finds one or the other.
             locked(&runs).remove(&answer);
         });
-        Ok(Ok(chat))
     }
 
     pub fn chat(&self, id: i64) -> Result<Option<Chat>> {
@@ -862,8 +1073,10 @@ impl Chats {
         done
     }
 
-    /// Stop all answers and wait until what they have is stored.
+    /// Stop all answers and wait until what they have is stored. What waits
+    /// for the owner is left for the next start.
     pub fn end(&self) {
+        self.acts.end();
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(5) {
             let runs = locked(&self.runs);

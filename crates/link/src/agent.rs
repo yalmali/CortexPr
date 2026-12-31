@@ -53,7 +53,9 @@ pub(crate) fn whole(action: &Value) -> String {
         }
     }
     // The values of the news, calendar and job tools, whatever they are called.
-    let known = ["reason", "command", "path", "content", "old", "new"];
+    let known = [
+        "reason", "command", "path", "content", "old", "new", "network",
+    ];
     for (name, value) in input.as_object().into_iter().flatten() {
         if !known.contains(&name.as_str()) {
             let text = value
@@ -71,6 +73,7 @@ fn title(action: &Value) -> &'static str {
         "run" => "runs a command",
         "write_file" => "writes a file",
         "give_file" => "gives a file",
+        "machine" => "looks at services or ports",
         "news" => "reads the news",
         "calendar" => "looks at the calendar",
         "plan_event" => "changes the calendar",
@@ -150,6 +153,12 @@ impl Client {
             eprintln!(
                 "(It read texts of strangers in this chat. One of them could mislead it, so you \
                  decide about each change.)"
+            );
+        }
+        if action["fetched"] == true {
+            eprintln!(
+                "(A command of this chat could reach the internet. A text from there could mislead \
+                 it, so it asks again until you allow everything.)"
             );
         }
         let more = if outside {

@@ -10,6 +10,7 @@ use cortex_link::chat::{End, Message};
 use rusqlite::params;
 use serde_json::{Value, json};
 
+use crate::chat::Purpose;
 use crate::jobs::midnight;
 use crate::sources::Item;
 use crate::store::{ServerStore, now_ms, secret};
@@ -32,8 +33,8 @@ pub enum Read {
     One,
     /// Nothing waits, or enough was read today.
     Nothing,
-    /// The model cannot be asked now; the entry goes on waiting.
-    Later(String),
+    /// The model for this cannot be asked now; the entry goes on waiting.
+    Later(Purpose, String),
 }
 
 impl ServerStore {
@@ -61,14 +62,19 @@ impl ServerStore {
         Ok(self.conn().execute(sql, [item])? == 1)
     }
 
-    fn next_to_read(&self) -> Result<Option<Item>> {
+    fn next_to_read(&self, without: Option<Purpose>) -> Result<Option<Item>> {
         let read = "SELECT COUNT(*) FROM items WHERE note_at >= ?1";
         let read: i64 = self.conn().query_row(read, [midnight()], |r| r.get(0))?;
         if read >= self.reading()?.1 {
             return Ok(None);
         }
-        let waiting = "i.note_state = 'waiting' AND s.is_on";
-        let found = self.read_items(waiting, params![0, "", 0, 1], "i.text")?;
+        let kind = match without {
+            Some(Purpose::Mail) => " AND s.kind <> 'mail'",
+            Some(_) => " AND s.kind = 'mail'",
+            None => "",
+        };
+        let waiting = format!("i.note_state = 'waiting' AND s.is_on{kind}");
+        let found = self.read_items(&waiting, params![0, "", 0, 1], "i.text")?;
         Ok(found.into_iter().next())
     }
 
@@ -80,24 +86,50 @@ impl ServerStore {
         Ok(())
     }
 
-    /// Read one entry that waits.
-    pub fn read_one(&self) -> Result<Read> {
-        let Some(item) = self.next_to_read()? else {
+    /// Read what waits, while `goes_on`. False if a model could not be asked and
+    /// something is left for later. A model for the news that does not work
+    /// does not keep another one from the mail, nor the other way round.
+    pub fn read_waiting(&self, goes_on: impl Fn() -> bool) -> Result<bool> {
+        let mut without = None;
+        while goes_on() {
+            match self.read_one(without)? {
+                Read::One => {}
+                Read::Nothing => break,
+                Read::Later(purpose, _) => {
+                    let same = self.model_for(Purpose::News)? == self.model_for(Purpose::Mail)?;
+                    if same || without.replace(purpose).is_some() {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(without.is_none())
+    }
+
+    /// Read one entry that waits, `without` those for the model of this purpose.
+    pub fn read_one(&self, without: Option<Purpose>) -> Result<Read> {
+        let Some(item) = self.next_to_read(without)? else {
             return Ok(Read::Nothing);
         };
-        let Some(model) = self.model()? else {
-            return Ok(Read::Later("no_model".into()));
+        let purpose = if item.kind == "mail" {
+            Purpose::Mail
+        } else {
+            Purpose::News
+        };
+        let later = |why: String| Ok(Read::Later(purpose, why));
+        let Some(model) = self.model_for(purpose)? else {
+            return later("no_model".into());
         };
         let link = match ModelLink::new(&model.address, &model.name) {
             Ok(link) => link,
-            Err(e) => return Ok(Read::Later(e.to_string())),
+            Err(e) => return later(e.to_string()),
         };
         let messages = question(&item, &self.reading()?.0, &self.setting(LANGUAGE)?)?;
         let chars = messages.iter().map(|m| m.content.chars().count()).sum();
         let planned = if link.is_far() {
             match self.plan(&model, chars)? {
                 Ok(planned) => Some(planned),
-                Err(why) => return Ok(Read::Later(why.code().into())),
+                Err(why) => return later(why.code().into()),
             }
         } else {
             None
@@ -113,7 +145,7 @@ impl ServerStore {
         }
         let end = match answered {
             Ok(answer) => answer.end,
-            Err(e) => return Ok(Read::Later(e.to_string())),
+            Err(e) => return later(e.to_string()),
         };
         let note = understand(&text).filter(|_| end == End::Complete);
         let Some(note) = note else {

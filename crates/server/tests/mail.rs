@@ -199,7 +199,7 @@ async fn a_mail_cannot_make_the_agent_do_or_send_anything() {
     store.set_model(&address, "m").unwrap().unwrap();
     store.set_ask_when(AskWhen::Never).unwrap();
     let reading = store.clone();
-    let read = tokio::task::spawn_blocking(move || reading.read_one().unwrap()).await;
+    let read = tokio::task::spawn_blocking(move || reading.read_one(None).unwrap()).await;
     assert_eq!(read.unwrap(), Reading::One);
     assert_eq!(store.notices().unwrap()[0].kind, "mail_important");
 

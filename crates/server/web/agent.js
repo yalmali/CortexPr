@@ -1,7 +1,7 @@
 'use strict';
 
 /** Whether a new chat is one of the agent. */
-let agentChosen = false;
+let agentChosen = true;
 /** Settings of the agent and what it did, once somebody looked. */
 let agent = null;
 let deeds = null;
@@ -9,7 +9,7 @@ let deeds = null;
 const opened = new Map();
 
 function forgetAgent() {
-  agentChosen = false;
+  agentChosen = true;
   agent = null;
   deeds = null;
   opened.clear();
@@ -64,6 +64,7 @@ function decisions(a, changed) {
     button(t.allow, decide('allow'), ''),
     button(t.deny, decide('deny'), 'quiet danger'),
     a.outside ? make('p', { class: 'note' }, t.outsideText) : button(t.allowAll, decide('allow', { all: true })),
+    a.fetched ? make('p', { class: 'note' }, t.fetchedText) : null,
   );
 }
 

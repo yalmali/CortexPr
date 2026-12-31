@@ -1,11 +1,9 @@
 //! New versions of Cortex itself: whether there is one, and putting it in place.
 //!
-//! One small file on the internet names the newest version and the hashes of
-//! its packages, and the whole of it is signed. So neither the site nor the
-//! network can offer something else, and not an old version as a new one
-//! either (compare CVE-2026-95625, where the version was outside the
-//! signature). The request for it is the same for everybody and says nothing
-//! about the user. Nothing is installed until a person wants it.
+//! The newest release of the repository on GitHub is asked for, and a person is
+//! told when it is newer. Each package is compared with the checksum that
+//! GitHub made of it. The question is the same for everybody and says nothing
+//! about the user; nobody needs an account. Nothing is installed until a person wants it.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -13,9 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use cortex_core::{CortexError, Result};
-use data_encoding::{BASE64, HEXLOWER};
+use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -23,12 +20,17 @@ use sha2::{Digest, Sha256};
 use crate::fetch;
 use crate::keys::read_private;
 
-/// Signed together with the text, so that a signature made for something else
-/// can never be used here.
-const PURPOSE: &str = "cortex release 1\n";
+const REPOSITORY: &str = "yalmali/CortexPr";
+/// A new version of the server gets this many starts to show that it works.
+const STARTS: u32 = 2;
 const WEEK: u64 = 7 * 24 * 60 * 60;
 const DAY: u64 = 24 * 60 * 60;
-const MAX_LIST: u64 = 256 * 1024;
+/// After a question without an answer.
+const LATER: u64 = 6 * 60 * 60;
+/// GitHub answers so many questions of one network in an hour to people without
+/// an account. Cortex never asks for one, so it just asks again later.
+const TOO_MANY: &str = "GitHub answers no more questions of this network now; try it in an hour";
+const MAX_LIST: u64 = 1024 * 1024;
 const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 const STATE: &str = "update.json";
 /// Beside the programs, in the same file system, so that they can be renamed.
@@ -37,33 +39,23 @@ const BEFORE: &str = ".cortex-before";
 /// Turns the weekly question off for everything started with it.
 const NEVER: &str = "CORTEX_NO_UPDATE_CHECK";
 
-/// Whom releases are taken from.
-#[derive(Clone, Default)]
+/// Where releases are: the newest one of the repository on GitHub. Its checksums
+/// come from there too, over an encrypted connection, so nobody on the way can
+/// change a file. Who may make releases in the repository is trusted.
+#[derive(Clone)]
 pub struct Source {
-    pub address: String,
-    /// More than one while the key is being replaced by another.
-    pub keys: Vec<String>,
+    /// Describes the newest release.
+    list: String,
+    /// Its files lie below this address.
+    files: String,
 }
 
 impl Source {
-    fn built_in() -> Self {
-        Self::read(include_str!("../release-from.txt"))
-    }
-
-    fn read(text: &str) -> Self {
-        let named = |name: &'static str| {
-            text.lines()
-                .filter_map(move |l| l.strip_prefix(name)?.strip_prefix(' '))
-                .map(|v| v.trim().to_string())
-        };
+    fn github(repository: &str) -> Self {
         Self {
-            address: named("address").next().unwrap_or_default(),
-            keys: named("key").collect(),
+            list: format!("https://api.github.com/repos/{repository}/releases/latest"),
+            files: format!("https://github.com/{repository}/releases/download/"),
         }
-    }
-
-    fn is_set(&self) -> bool {
-        !self.address.is_empty() && !self.keys.is_empty()
     }
 }
 
@@ -73,24 +65,39 @@ pub struct Release {
     pub version: String,
     /// Day on which it came out.
     pub date: String,
-    /// What is new, for people: `en` and `tr`.
-    pub notes: std::collections::BTreeMap<String, String>,
-    pub files: Vec<Package>,
+    /// What is new, for people.
+    pub notes: String,
+    files: Vec<Package>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Package {
-    /// `cortex`, `cortex-server` or `cortex-server-desktop`
-    pub package: String,
-    /// As `uname -m` calls it.
-    pub arch: String,
-    /// `tar.gz` or `deb`
-    pub kind: String,
-    /// Beside the list.
-    pub name: String,
-    pub size: u64,
-    pub sha256: String,
+struct Package {
+    name: String,
+    size: u64,
+    sha256: String,
+    address: String,
+}
+
+/// A new version is on trial until it has answered for a while.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Trial {
+    version: String,
+    /// The data as it was before.
+    backup: PathBuf,
+    /// How often it was started.
+    starts: u32,
+}
+
+/// What a server that starts has to do about its version.
+#[derive(Debug, PartialEq)]
+pub enum Start {
+    Usual,
+    /// It is new: `proven` when it works.
+    OnTrial,
+    /// It did not work: put this backup back, then `fall_back`.
+    Failed(PathBuf),
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -102,13 +109,13 @@ struct State {
     answered_at: u64,
     /// Why the last question had no good answer.
     problem: String,
-    /// Newest version that was ever offered. A list with an older one is not
-    /// believed: somebody could keep a correction away in this way.
-    highest: String,
     newest: Option<Release>,
     /// The user went back from this one.
     left: String,
     told_at: u64,
+    trial: Option<Trial>,
+    /// The version that did not work, until the owner was told.
+    failed: String,
 }
 
 /// How this copy of Cortex came here, and so how a new one gets here.
@@ -169,32 +176,53 @@ fn unavailable(text: impl Into<String>) -> CortexError {
     CortexError::Unavailable(text.into())
 }
 
-/// The list, if one of `keys` signed it.
-fn open_list(data: &[u8], keys: &[String]) -> Result<Release> {
+/// What GitHub says about a release. Files that it has no checksum for, or that
+/// lie somewhere else, are left out.
+fn read_release(data: &[u8], source: &Source) -> Result<Release> {
     #[derive(Deserialize)]
-    struct Signed {
-        signed: String,
-        signature: String,
+    struct Told {
+        tag_name: String,
+        published_at: Option<String>,
+        body: Option<String>,
+        assets: Vec<Asset>,
     }
-    let bad = |what: &str| CortexError::security(format!("the list of versions {what}"));
-    let list: Signed = serde_json::from_slice(data).map_err(|_| bad("cannot be read"))?;
-    let signature = BASE64.decode(list.signature.as_bytes());
-    let signature = signature.map_err(|_| bad("has no signature"))?;
-    let text = format!("{PURPOSE}{}", list.signed);
-    let good = keys.iter().any(|key| {
-        BASE64.decode(key.as_bytes()).is_ok_and(|key| {
-            let key = UnparsedPublicKey::new(&ED25519, key);
-            key.verify(text.as_bytes(), &signature).is_ok()
+    #[derive(Deserialize)]
+    struct Asset {
+        name: String,
+        size: u64,
+        digest: Option<String>,
+        browser_download_url: String,
+    }
+    let told: Told = serde_json::from_slice(data)
+        .map_err(|_| unavailable("the newest release cannot be understood"))?;
+    let version = told.tag_name.trim_start_matches('v').to_string();
+    if numbers(&version).is_none() {
+        return Err(unavailable(format!(
+            "the newest release is called {} and not by a version such as v1.2.3",
+            crate::client::plain(&told.tag_name)
+        )));
+    }
+    let files = told.assets.into_iter().filter_map(|a| {
+        let sha256 = a.digest?.strip_prefix("sha256:")?.to_lowercase();
+        let near = a.browser_download_url.starts_with(&source.files);
+        near.then_some(Package {
+            name: a.name,
+            size: a.size,
+            sha256,
+            address: a.browser_download_url,
         })
     });
-    if !good {
-        return Err(bad("is not signed by the makers of Cortex"));
-    }
-    let release: Release = serde_json::from_str(&list.signed).map_err(|_| bad("is not clear"))?;
-    if numbers(&release.version).is_none() {
-        return Err(bad("names no version"));
-    }
-    Ok(release)
+    Ok(Release {
+        version,
+        date: told
+            .published_at
+            .unwrap_or_default()
+            .chars()
+            .take(10)
+            .collect(),
+        notes: told.body.unwrap_or_default().trim().replace('\r', ""),
+        files: files.collect(),
+    })
 }
 
 fn quoted(path: &Path) -> String {
@@ -260,7 +288,7 @@ impl Updates {
         }
         Ok(Self {
             as_root: None,
-            source: Source::built_in(),
+            source: Source::github(REPOSITORY),
             folder: folder.to_path_buf(),
             package,
             program,
@@ -336,11 +364,12 @@ impl Updates {
         self.change(|state| state.off = off).map(|_| ())
     }
 
-    /// Whether the weekly question is due. Never where nobody set up releases,
-    /// in automatic builds, or when the user turned it off.
+    /// Whether the weekly question is due. Never in automatic builds, for a copy
+    /// in the folder where it was built, or when the user turned it off.
     pub fn is_due(&self) -> bool {
         let quiet = [NEVER, "CI"].iter().any(|v| std::env::var_os(v).is_some());
-        if quiet || !self.source.is_set() {
+        let mut above = self.program.ancestors();
+        if quiet || above.any(|p| p.join(".rustc_info.json").exists()) {
             return false;
         }
         let state = self.state().unwrap_or_default();
@@ -373,58 +402,52 @@ impl Updates {
     /// Ask whether there is a newer version. The question is the same for
     /// everybody: one GET of one file.
     pub fn ask(&self) -> Result<Option<Release>> {
-        if !self.source.is_set() {
-            return Err(unavailable(
-                "this copy of Cortex does not know where new versions come from",
-            ));
-        }
         self.change(|state| state.asked_at = now())?;
         let asked = self.newest();
-        let state = self.change(|state| match &asked {
+        self.change(|state| match &asked {
             Ok(release) => {
                 state.answered_at = now();
                 state.problem = String::new();
-                state.highest = release.version.clone();
-                state.newest = Some(release.clone());
+                state.newest = release.clone();
             }
-            Err(why) => state.problem = why.to_string(),
+            Err(why) => {
+                let is_limit = matches!(why, CortexError::Unavailable(w) if w == TOO_MANY);
+                state.problem = if is_limit {
+                    String::new()
+                } else {
+                    why.to_string()
+                };
+                state.asked_at = now() - WEEK + LATER;
+            }
         })?;
         asked?;
-        drop(state);
         Ok(self.known())
     }
 
-    fn newest(&self) -> Result<Release> {
+    /// None while there is no release.
+    fn newest(&self) -> Result<Option<Release>> {
         let mut data = Vec::new();
-        fetch::download(&self.source.address, MAX_LIST, &mut data)?;
-        let release = open_list(&data, &self.source.keys)?;
-        let highest = self.state().unwrap_or_default().highest;
-        if is_newer(&highest, &release.version) {
-            return Err(CortexError::security(format!(
-                "the list names version {}, but {highest} was there before",
-                release.version
-            )));
+        match fetch::try_download(&self.source.list, MAX_LIST, &mut data)? {
+            200 => read_release(&data, &self.source).map(Some),
+            404 => Ok(None),
+            403 | 429 => Err(unavailable(TOO_MANY)),
+            status => Err(unavailable(format!("GitHub answers {status}"))),
         }
-        Ok(release)
     }
 
-    /// Fetch the package of `kind` and compare it with what was signed.
+    /// Fetch the package of `kind` and compare it with its checksum. The names
+    /// are those that `scripts/package.sh` gives.
     fn package(&self, release: &Release, kind: &str) -> Result<PathBuf> {
-        let arch = std::env::consts::ARCH;
-        let mine = |p: &&Package| p.package == self.package && p.arch == arch && p.kind == kind;
-        let package = release.files.iter().find(mine).ok_or_else(|| {
-            unavailable(format!(
-                "version {} has no {kind} for this computer",
-                release.version
-            ))
-        })?;
-        let name = Path::new(&package.name);
-        if name.file_name() != Some(name.as_os_str()) || package.size > MAX_PACKAGE {
-            return Err(CortexError::security("the list names a strange file"));
-        }
-        let address = url::Url::parse(&self.source.address)
-            .and_then(|list| list.join(&package.name))
-            .map_err(|_| unavailable("the address of the package is not one"))?;
+        let (package, version) = (self.package, &release.version);
+        let name = match (kind, std::env::consts::ARCH) {
+            ("deb", "x86_64") => format!("{package}_{version}_amd64.deb"),
+            ("deb", "aarch64") => format!("{package}_{version}_arm64.deb"),
+            (_, arch) => format!("{package}-{version}-linux-{arch}.{kind}"),
+        };
+        let found = release.files.iter().find(|f| f.name == name);
+        let package = found
+            .filter(|f| f.size <= MAX_PACKAGE)
+            .ok_or_else(|| unavailable(format!("version {version} has no file {name}")))?;
         let folder = self.folder.join("update");
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder)?;
@@ -434,14 +457,14 @@ impl Updates {
             hash: Sha256::new(),
             size: 0,
         };
-        let fetched = fetch::download(address.as_str(), package.size, &mut file);
-        let same = file.size == package.size
-            && HEXLOWER.encode(&file.hash.finalize()) == package.sha256.to_lowercase();
+        let fetched = fetch::download(&package.address, package.size, &mut file);
+        let same =
+            file.size == package.size && HEXLOWER.encode(&file.hash.finalize()) == package.sha256;
         if fetched.is_err() || !same {
             let _ = fs::remove_dir_all(&folder);
             fetched?;
             return Err(CortexError::security(
-                "the package is not the one that was signed",
+                "the package does not have the checksum that GitHub names",
             ));
         }
         file.file.sync_all()?;
@@ -487,8 +510,10 @@ impl Updates {
             .ok_or_else(|| unavailable("no newer version is known"))
     }
 
-    /// Put the new version in place. What runs goes on with the old one.
-    pub fn install(&self) -> Result<Installed> {
+    /// Put the new version in place. What runs goes on with the old one. With a
+    /// `backup` of its data, a server goes back by itself if the new version
+    /// does not work; a package of the system has no version before.
+    pub fn install(&self, backup: Option<&Path>) -> Result<Installed> {
         let folder = match self.place() {
             Place::Folder(folder) => folder,
             Place::Deb => {
@@ -503,7 +528,7 @@ impl Updates {
                 return Ok(Installed::Done);
             }
             Place::Apart(folder) => {
-                self.install_apart(&folder)?;
+                self.install_apart(&folder, backup)?;
                 return Ok(Installed::Done);
             }
             Place::System => {
@@ -527,20 +552,29 @@ impl Updates {
             }
             let before = folder.join(BEFORE);
             let _ = fs::remove_dir_all(&before);
-            swap(&names, &new, &folder, &before)?;
+            // The programs before it: a crash in between must not leave a new
+            // version without its trial.
+            fs::create_dir_all(&before)?;
             fs::write(before.join("version"), &self.current)?;
-            Ok(())
+            self.put_on_trial(&release, backup)?;
+            swap(&names, &new, &folder, &before).inspect_err(|_| {
+                let _ = fs::remove_file(before.join("version"));
+            })
         });
         let _ = fs::remove_dir_all(&new);
+        if done.is_err() {
+            self.proven()?;
+        }
         done?;
         Ok(Installed::Done)
     }
 
     /// The server ends with the last line and starts again as the new one.
-    fn install_apart(&self, folder: &Path) -> Result<()> {
+    fn install_apart(&self, folder: &Path, backup: Option<&Path>) -> Result<()> {
         let release = self.wanted()?;
         let new = self.folder.join("update-programs");
         let done = self.programs(&release, &new).and_then(|_| {
+            self.put_on_trial(&release, backup)?;
             self.as_root(&format!(
                 "set -e; cd {}; rm -rf {BEFORE}; mkdir -m 755 {BEFORE}\n\
                  for p in cortex*; do\n\
@@ -555,7 +589,71 @@ impl Updates {
             ))
         });
         let _ = fs::remove_dir_all(&new);
+        if done.is_err() {
+            self.proven()?;
+        }
         done
+    }
+
+    fn put_on_trial(&self, release: &Release, backup: Option<&Path>) -> Result<()> {
+        let trial = backup.map(|backup| Trial {
+            version: release.version.clone(),
+            backup: backup.to_path_buf(),
+            starts: 0,
+        });
+        self.change(|state| state.trial = trial).map(|_| ())
+    }
+
+    /// Whether a new version still has to show that it works.
+    pub fn is_on_trial(&self) -> bool {
+        self.state().is_ok_and(|state| state.trial.is_some())
+    }
+
+    /// For a server, before it touches its data.
+    pub fn start(&self) -> Result<Start> {
+        let Some(trial) = self.state().unwrap_or_default().trial else {
+            return Ok(Start::Usual);
+        };
+        if trial.version != self.current || self.before().is_none() {
+            self.proven()?;
+            return Ok(Start::Usual);
+        }
+        if trial.starts >= STARTS {
+            return Ok(Start::Failed(trial.backup));
+        }
+        self.change(|state| {
+            state.trial = Some(Trial {
+                starts: trial.starts + 1,
+                ..trial
+            });
+        })?;
+        Ok(Start::OnTrial)
+    }
+
+    /// The version works, another one runs now, or it did not get in place.
+    pub fn proven(&self) -> Result<()> {
+        self.change(|state| state.trial = None).map(|_| ())
+    }
+
+    /// The version that runs did not work: put the one before in place, and
+    /// remember it for the owner.
+    pub fn fall_back(&self) -> Result<String> {
+        // First: with administrator rights the last step ends this program.
+        self.change(|state| {
+            state.trial = None;
+            state.failed = self.current.clone();
+        })?;
+        self.back()
+    }
+
+    /// A version that did not work, once, for a notice to the owner.
+    pub fn take_failed(&self) -> Result<Option<String>> {
+        let failed = self.state().unwrap_or_default().failed;
+        if failed.is_empty() || failed == self.current {
+            return Ok(None);
+        }
+        self.change(|state| state.failed = String::new())?;
+        Ok(Some(failed))
     }
 
     /// Version that is kept beside this one.
@@ -619,7 +717,6 @@ impl Updates {
         let state = self.state().unwrap_or_default();
         json!({
             "version": self.current,
-            "set": self.source.is_set(),
             "off": state.off,
             "answeredAt": state.answered_at * 1000,
             "problem": state.problem,
@@ -668,9 +765,14 @@ pub struct Upgrade {
 
 #[cfg(feature = "terminal")]
 impl Upgrade {
-    /// `before` is called right before something is put in place. Gives whether
+    /// `before` is called right before something is put in place, and gives the
+    /// backup of the data that it made, if any. Gives whether
     /// other programs are in place now.
-    pub fn run(&self, updates: &Updates, before: impl FnOnce() -> Result<()>) -> Result<bool> {
+    pub fn run(
+        &self,
+        updates: &Updates,
+        before: impl FnOnce() -> Result<Option<PathBuf>>,
+    ) -> Result<bool> {
         match self.what.as_deref() {
             Some("quietly") => {
                 if updates.is_due() {
@@ -701,9 +803,7 @@ impl Upgrade {
             return Ok(false);
         };
         println!("version {} of {} is there", found.version, found.date);
-        let turkish = std::env::var("LANG").is_ok_and(|l| l.starts_with("tr"));
-        let notes = found.notes.get(if turkish { "tr" } else { "en" });
-        for line in notes.map(String::as_str).unwrap_or_default().lines() {
+        for line in found.notes.lines() {
             println!("  {}", crate::client::plain(line));
         }
         if self.what.is_some() {
@@ -712,8 +812,7 @@ impl Upgrade {
         if !crate::shared_words::person_says_yes("Install it?")? {
             return Ok(false);
         }
-        before()?;
-        match updates.install()? {
+        match updates.install(before()?.as_deref())? {
             Installed::Done => {
                 println!("version {} is in place", found.version);
                 println!("`upgrade back` returns to {}", updates.current);
@@ -743,21 +842,14 @@ pub fn tell_person(updates: &Updates, program: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use std::os::unix::fs::PermissionsExt;
 
-    fn signed(pair: &Ed25519KeyPair, purpose: &str, release: &Value) -> Vec<u8> {
-        let text = release.to_string();
-        let signature = pair.sign(format!("{purpose}{text}").as_bytes());
-        let signature = BASE64.encode(signature.as_ref());
-        serde_json::to_vec(&json!({ "signed": text, "signature": signature })).unwrap()
-    }
-
     /// A site with these files, until the test ends.
-    fn site(files: Vec<(&'static str, Vec<u8>)>) -> String {
+    fn site(make: impl FnOnce(&str) -> Vec<(&'static str, u16, Vec<u8>)>) -> String {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}/release.json", listener.local_addr().unwrap());
+        let address = format!("http://{}/", listener.local_addr().unwrap());
+        let files = make(&address);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut line = String::new();
@@ -765,10 +857,11 @@ mod tests {
                 reader.read_line(&mut line).unwrap();
                 let mut head = String::new();
                 while reader.read_line(&mut head).unwrap() > 2 {}
-                assert!(!head.to_lowercase().contains("cookie"));
+                let head = head.to_lowercase();
+                assert!(!head.contains("cookie") && !head.contains("authorization"));
                 let name = line.split(' ').nth(1).unwrap().trim_start_matches('/');
-                let body = files.iter().find(|(n, _)| *n == name).map(|(_, b)| b);
-                let (status, body) = body.map_or((404, &[][..]), |b| (200, b));
+                let found = files.iter().find(|(n, ..)| *n == name);
+                let (status, body) = found.map_or((404, &[][..]), |(_, s, b)| (*s, b));
                 let _ = write!(
                     &stream,
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -780,12 +873,11 @@ mod tests {
         address
     }
 
-    struct Trial {
+    struct Computer {
         dir: tempfile::TempDir,
-        pair: Ed25519KeyPair,
     }
 
-    impl Trial {
+    impl Computer {
         /// An installed version 0.1.0 of the two programs.
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
@@ -793,8 +885,7 @@ mod tests {
             for name in ["cortex", "cortex-app"] {
                 program(&dir.path().join("bin").join(name), "0.1.0");
             }
-            let pair = Ed25519KeyPair::generate().unwrap();
-            Self { dir, pair }
+            Self { dir }
         }
 
         fn archive(&self, version: &str) -> Vec<u8> {
@@ -815,8 +906,8 @@ mod tests {
             Updates {
                 as_root: None,
                 source: Source {
-                    address,
-                    keys: vec![BASE64.encode(self.pair.public_key().as_ref())],
+                    list: format!("{address}latest"),
+                    files: address,
                 },
                 folder: self.dir.path().join("data"),
                 package: "cortex",
@@ -838,174 +929,182 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    fn release(version: &str, archive: &[u8]) -> Value {
+    /// What GitHub answers, with the parts that are read.
+    fn release(site: &str, version: &str, archive: &[u8]) -> Value {
+        let name = format!("cortex-{version}-linux-{}.tar.gz", std::env::consts::ARCH);
         json!({
-            "version": version, "date": "2027-01-02",
-            "notes": { "en": "Better.", "tr": "Daha iyi." },
-            "files": [{
-                "package": "cortex", "arch": std::env::consts::ARCH, "kind": "tar.gz",
-                "name": "it.tar.gz", "size": archive.len(),
-                "sha256": HEXLOWER.encode(&Sha256::digest(archive)),
+            "tag_name": format!("v{version}"), "published_at": "2027-01-02T10:00:00Z",
+            "body": "Better.\r\nDaha iyi.", "prerelease": false,
+            "assets": [{
+                "name": name, "size": archive.len(), "state": "uploaded",
+                "digest": format!("sha256:{}", HEXLOWER.encode(&Sha256::digest(archive))),
+                "browser_download_url": format!("{site}it.tar.gz"),
             }],
+        })
+    }
+
+    /// GitHub with this version; `sent` is the file that really comes.
+    fn github(version: &str, named: &[u8], sent: Vec<u8>) -> String {
+        site(|address| {
+            let list = release(address, version, named).to_string().into_bytes();
+            vec![("latest", 200, list), ("it.tar.gz", 200, sent)]
         })
     }
 
     #[test]
     fn a_new_version_gets_in_place_and_goes_back() {
-        let trial = Trial::new();
-        let archive = trial.archive("0.2.0");
-        let list = signed(&trial.pair, PURPOSE, &release("0.2.0", &archive));
-        let mut updates = trial.updates(site(vec![("release.json", list), ("it.tar.gz", archive)]));
+        let computer = Computer::new();
+        let archive = computer.archive("0.2.0");
+        let mut updates = computer.updates(github("0.2.0", &archive, archive.clone()));
         assert!(updates.known().is_none());
-        assert_eq!(updates.ask().unwrap().unwrap().version, "0.2.0");
+        let found = updates.ask().unwrap().unwrap();
+        assert_eq!(
+            (&*found.version, &*found.date, &*found.notes),
+            ("0.2.0", "2027-01-02", "Better.\nDaha iyi.")
+        );
         assert!(!updates.is_due(), "asked again within the week");
         assert_eq!(updates.told(true).as_deref(), Some("0.2.0"));
         assert_eq!(updates.told(true), None, "told twice on one day");
-        assert!(matches!(updates.install().unwrap(), Installed::Done));
-        assert_eq!(trial.says("cortex"), "cortex 0.2.0");
-        assert_eq!(trial.says("cortex-app"), "cortex 0.2.0");
+        assert!(matches!(updates.install(None).unwrap(), Installed::Done));
+        assert!(!updates.is_on_trial(), "without data there is no trial");
+        assert_eq!(computer.says("cortex"), "cortex 0.2.0");
+        assert_eq!(computer.says("cortex-app"), "cortex 0.2.0");
         assert_eq!(updates.before().as_deref(), Some("0.1.0"));
         updates.current = "0.2.0".into();
         assert!(updates.known().is_none());
         assert_eq!(updates.back().unwrap(), "0.1.0");
         updates.current = "0.1.0".into();
-        assert_eq!(trial.says("cortex"), "cortex 0.1.0");
+        assert_eq!(computer.says("cortex"), "cortex 0.1.0");
         assert!(updates.ask().unwrap().is_none(), "offered again by itself");
         assert_eq!(updates.look().unwrap().unwrap().version, "0.2.0");
-        let left = fs::read_dir(trial.dir.path().join("bin")).unwrap().count();
-        assert_eq!(left, 2, "something is left beside the programs");
+        let left = fs::read_dir(computer.dir.path().join("bin")).unwrap();
+        assert_eq!(left.count(), 2, "something is left beside the programs");
     }
 
     #[test]
-    fn only_what_was_signed_is_believed() {
-        let trial = Trial::new();
-        let archive = trial.archive("0.2.0");
-        let good = release("0.2.0", &archive);
-        let list = signed(&trial.pair, PURPOSE, &good);
-        let text = String::from_utf8(list.clone()).unwrap();
-        let keys = trial.updates(String::new()).source.keys;
-        assert!(open_list(&list, &keys).is_ok());
-        let changed = text.replace("0.2.0", "0.9.0");
-        assert!(open_list(changed.as_bytes(), &keys).is_err());
-        let other = Ed25519KeyPair::generate().unwrap();
-        assert!(open_list(&signed(&other, PURPOSE, &good), &keys).is_err());
-        assert!(open_list(&signed(&trial.pair, "", &good), &keys).is_err());
-        assert!(open_list(good.to_string().as_bytes(), &keys).is_err());
+    fn a_new_version_that_does_not_work_goes_back_and_is_not_offered_again() {
+        let computer = Computer::new();
+        let archive = computer.archive("0.2.0");
+        let mut updates = computer.updates(github("0.2.0", &archive, archive.clone()));
+        updates.ask().unwrap();
+        let backup = Path::new("/data/before.db");
+        updates.install(Some(backup)).unwrap();
+        updates.current = "0.2.0".into();
+        for _ in 0..STARTS {
+            assert_eq!(updates.start().unwrap(), Start::OnTrial);
+        }
+        let end = updates.start().unwrap();
+        assert_eq!(end, Start::Failed(backup.to_path_buf()));
+        assert_eq!(updates.fall_back().unwrap(), "0.1.0");
+        assert_eq!(updates.take_failed().unwrap(), None, "said by itself");
+        updates.current = "0.1.0".into();
+        assert_eq!(computer.says("cortex"), "cortex 0.1.0");
+        assert_eq!(updates.start().unwrap(), Start::Usual);
+        assert_eq!(updates.take_failed().unwrap().as_deref(), Some("0.2.0"));
+        assert_eq!(updates.take_failed().unwrap(), None, "told twice");
+        assert!(updates.ask().unwrap().is_none(), "offered again by itself");
 
-        // Another package than the signed one.
+        // One that works stays, however often it starts.
+        updates.look().unwrap();
+        updates.install(Some(backup)).unwrap();
+        updates.current = "0.2.0".into();
+        assert_eq!(updates.start().unwrap(), Start::OnTrial);
+        updates.proven().unwrap();
+        for _ in 0..=STARTS {
+            assert_eq!(updates.start().unwrap(), Start::Usual);
+        }
+        assert_eq!(updates.before().as_deref(), Some("0.1.0"));
+    }
+
+    #[test]
+    fn a_file_with_another_checksum_or_from_elsewhere_is_not_installed() {
+        let computer = Computer::new();
+        let archive = computer.archive("0.2.0");
         let mut wrong = archive.clone();
         *wrong.last_mut().unwrap() ^= 1;
-        let updates = trial.updates(site(vec![("release.json", list), ("it.tar.gz", wrong)]));
+        let updates = computer.updates(github("0.2.0", &archive, wrong));
         updates.ask().unwrap();
-        assert!(updates.install().is_err());
-        assert_eq!(trial.says("cortex"), "cortex 0.1.0");
+        let why = updates.install(None).err().unwrap().to_string();
+        assert!(why.contains("checksum"), "{why}");
+
+        let source = Source::github("a/b");
+        let mut told = release("https://github.com/a/b/releases/download/", "0.2.0", b"x");
+        let read = |told: &Value| read_release(told.to_string().as_bytes(), &source);
+        assert_eq!(read(&told).unwrap().files.len(), 1);
+        for (name, value) in [
+            (
+                "browser_download_url",
+                json!("https://github.com/a/c/releases/download/x"),
+            ),
+            ("digest", Value::Null),
+            ("digest", json!("md5:00")),
+        ] {
+            let mut other = told.clone();
+            other["assets"][0][name] = value;
+            assert!(read(&other).unwrap().files.is_empty(), "{name}");
+        }
+        told["tag_name"] = json!("latest");
+        assert!(read(&told).is_err());
+        assert_eq!(computer.says("cortex"), "cortex 0.1.0");
     }
 
     #[test]
-    fn an_older_version_is_never_offered() {
-        let trial = Trial::new();
-        let old = signed(&trial.pair, PURPOSE, &release("0.0.9", b""));
-        let updates = trial.updates(site(vec![("release.json", old)]));
+    fn no_release_an_older_one_or_a_busy_github_are_no_reason_to_worry() {
+        let computer = Computer::new();
+        let updates = computer.updates(github("0.0.9", b"", Vec::new()));
         assert!(updates.ask().unwrap().is_none());
-        // A list from before one that was already seen.
-        updates.change(|s| s.highest = "0.3.0".into()).unwrap();
+        let updates = computer.updates(site(|_| Vec::new()));
+        assert!(updates.ask().unwrap().is_none());
+        assert_eq!(updates.view()["problem"], "");
+        for status in [403, 429] {
+            let updates = computer.updates(site(|_| vec![("latest", status, Vec::new())]));
+            assert!(updates.ask().is_err());
+            assert_eq!(
+                updates.view()["problem"],
+                "",
+                "nobody can do anything about it"
+            );
+            let next = updates.state().unwrap().asked_at + WEEK;
+            assert!(next > now() && next <= now() + LATER, "asked again soon");
+        }
+        let updates = computer.updates(site(|_| vec![("latest", 500, Vec::new())]));
         assert!(updates.ask().is_err());
-        assert!(!updates.view()["problem"].as_str().unwrap().is_empty());
+        assert!(updates.view()["problem"].as_str().unwrap().contains("500"));
     }
 
     #[test]
     fn a_version_that_does_not_run_here_changes_nothing() {
-        let trial = Trial::new();
-        // It says another version than the list.
-        let archive = trial.archive("0.3.0");
-        let list = signed(&trial.pair, PURPOSE, &release("0.2.0", &archive));
-        let updates = trial.updates(site(vec![("release.json", list), ("it.tar.gz", archive)]));
+        let computer = Computer::new();
+        // It says another version than the release.
+        let archive = computer.archive("0.3.0");
+        let updates = computer.updates(github("0.2.0", &archive, archive.clone()));
         updates.ask().unwrap();
-        assert!(updates.install().is_err());
-        assert_eq!(trial.says("cortex-app"), "cortex 0.1.0");
+        assert!(updates.install(Some(Path::new("/x"))).is_err());
+        assert!(!updates.is_on_trial());
+        assert_eq!(computer.says("cortex-app"), "cortex 0.1.0");
     }
 
     #[test]
-    fn nobody_is_asked_where_no_releases_are_set_up() {
-        let trial = Trial::new();
-        let mut updates = trial.updates(String::new());
-        assert!(!updates.is_due());
-        updates.source.address = "http://127.0.0.1:9/".into();
-        if std::env::var_os("CI").is_none() {
+    fn the_weekly_question_can_be_turned_off() {
+        let computer = Computer::new();
+        let updates = computer.updates(String::new());
+        if std::env::var_os("CI").is_none() && std::env::var_os(NEVER).is_none() {
             assert!(updates.is_due());
+            fs::write(computer.dir.path().join(".rustc_info.json"), "{}").unwrap();
+            assert!(!updates.is_due(), "asked where it was built");
         }
         updates.set_off(true).unwrap();
         assert!(!updates.is_due());
-        let text = "# address no\naddress https://a/r.json\nkey A=\nkey B=\n";
-        let source = Source::read(text);
-        assert_eq!(
-            (source.address.as_str(), source.keys.len()),
-            ("https://a/r.json", 2)
-        );
     }
 
-    /// The script of the makers and this program have to understand each other.
+    /// The script that packs and this program have to use the same names.
     #[test]
-    fn what_the_release_script_signs_is_believed() {
-        let there = |name: &str| Command::new(name).arg("version").output().is_ok();
-        if !there("openssl") || !there("python3") {
-            eprintln!("skipped: openssl or python3 is missing");
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        for name in ["scripts/release.sh", "crates/link/release-from.txt"] {
-            let to = dir.path().join(name);
-            fs::create_dir_all(to.parent().unwrap()).unwrap();
-            fs::copy(root.join(name), to).unwrap();
-        }
-        let packages = dir.path().join("packages");
-        fs::create_dir(&packages).unwrap();
-        fs::write(packages.join("cortex-0.2.0-linux-x86_64.tar.gz"), "one").unwrap();
-        fs::write(packages.join("cortex-server_0.2.0_amd64.deb"), "two").unwrap();
-        fs::write(dir.path().join("en"), "Better \"search\".\nFaster.\n").unwrap();
-        fs::write(dir.path().join("tr"), "Daha iyi arama, ığüşöç.\n").unwrap();
-        let script = |args: &[&str]| {
-            succeeds(
-                Command::new("bash")
-                    .arg(dir.path().join("scripts/release.sh"))
-                    .args(args)
-                    .env("CORTEX_RELEASE_KEY", dir.path().join("key/key.pem"))
-                    .env("CORTEX_RELEASE_PASSWORD", "only for this test"),
-            )
-        };
-        let path = |name: &str| dir.path().join(name).display().to_string();
-        let (en, tr, folder) = (path("en"), path("tr"), path("packages"));
-        let make = ["make", &en, &tr, &folder];
-        assert!(script(&make).is_err(), "signed without a key");
-        assert!(script(&["setup", "http://example.org/release.json"]).is_err());
-        script(&["setup", "https://example.org/release.json"]).unwrap();
-        let key = fs::read(path("key/key.pem")).unwrap();
-        assert!(String::from_utf8_lossy(&key).contains("ENCRYPTED"));
-        script(&["setup", "https://example.org/x/release.json"]).unwrap();
-        assert_eq!(
-            fs::read(path("key/key.pem")).unwrap(),
-            key,
-            "the key was replaced"
-        );
-        script(&make).unwrap();
-
-        let source = fs::read_to_string(path("crates/link/release-from.txt")).unwrap();
-        let source = Source::read(&source);
-        assert!(source.is_set() && source.address.ends_with("/x/release.json"));
-        let list = fs::read(packages.join("release.json")).unwrap();
-        let release = open_list(&list, &source.keys).unwrap();
-        assert_eq!(release.version, "0.2.0");
-        assert_eq!(release.notes["tr"], "Daha iyi arama, ığüşöç.");
-        let found: Vec<_> = release
-            .files
-            .iter()
-            .map(|f| (&*f.package, &*f.arch, &*f.kind))
-            .collect();
-        assert!(found.contains(&("cortex", "x86_64", "tar.gz")), "{found:?}");
+    fn packages_have_the_names_that_are_asked_for() {
+        let script = include_str!("../../../scripts/package.sh");
+        assert!(script.contains("deb=${package}_${version}_$arch.deb"));
         assert!(
-            found.contains(&("cortex-server", "x86_64", "deb")),
-            "{found:?}"
+            script.contains("name=$package-$version-linux-$(uname -m)"),
+            "see `package`"
         );
     }
 

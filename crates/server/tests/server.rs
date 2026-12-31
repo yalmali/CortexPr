@@ -191,7 +191,7 @@ async fn every_answer_forbids_foreign_scripts() {
     }
 }
 
-/// This copy was built here and knows no address for new versions.
+/// This copy was built here, and it does not ask GitHub in a test.
 #[tokio::test]
 async fn the_owner_sees_the_version_and_can_end_the_weekly_look() {
     let server = start().await;
@@ -200,15 +200,12 @@ async fn the_owner_sees_the_version_and_can_end_the_weekly_look() {
     let (status, view) = server.ask("GET /api/update", &secret, json!({})).await;
     assert_eq!(status, 200);
     assert_eq!(view["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(
-        (&view["set"], &view["newer"]),
-        (&json!(false), &serde_json::Value::Null)
-    );
+    assert_eq!(view["newer"], serde_json::Value::Null);
     let press = |what| server.ask("POST /api/update", &secret, json!({ "do": what }));
     assert_eq!(press("off").await.1["off"], true);
     assert_eq!(press("on").await.1["off"], false);
     assert_eq!(press("else").await.0, 400);
-    for what in ["look", "install", "back"] {
+    for what in ["install", "back"] {
         let (status, why) = press(what).await;
         assert_eq!((status, &why["error"]), (409, &json!("upgrade")), "{what}");
     }

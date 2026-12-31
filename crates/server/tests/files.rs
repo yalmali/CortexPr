@@ -547,3 +547,85 @@ async fn a_folder_with_the_secrets_is_not_copied() {
     assert_eq!(o.copy(all, to.path(), "all", true).await, "not_allowed");
     assert!(all.join("data/server.db").exists());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_goes_there_and_comes_back_with_all_below_it() {
+    let o = owner().await;
+    let (port, secret) = (o.server.port, o.secret.clone());
+    let (far, near) = (o.folder.clone(), tempfile::tempdir().unwrap());
+    let work = move || {
+        let client = Client::here(port, secret);
+        let made = near.path().join("Fotoğraflar 2026");
+        std::fs::create_dir_all(made.join("yaz/ağustos")).unwrap();
+        std::fs::create_dir(made.join("empty")).unwrap();
+        std::fs::write(made.join("bir.txt"), "one").unwrap();
+        std::fs::write(made.join(".gizli"), "dot").unwrap();
+        std::fs::write(made.join("yaz/ağustos/iki 100%.txt"), "two").unwrap();
+        std::fs::write(made.join("nothing"), "").unwrap();
+        std::fs::write(near.path().join("secret"), "outside").unwrap();
+        symlink(near.path().join("secret"), made.join("link")).unwrap();
+        symlink(near.path(), made.join("round")).unwrap();
+
+        let into = encode(&far);
+        let mut last = 0;
+        let mut seen = |n| {
+            last = n;
+            true
+        };
+        let (place, sum) = client.send_folder(&made, &into, false, &mut seen).unwrap();
+        assert_eq!(last, cortex_link::folders::measure(&made));
+        let there = far.join("Fotoğraflar 2026");
+        assert_eq!(place, encode(&there));
+        assert_eq!((sum.files, sum.bytes, sum.skipped), (4, 9, 2));
+        assert!(sum.failed.is_empty() && sum.other.is_empty());
+        assert!(there.join("empty").is_dir());
+        assert!(!there.join("link").exists() && !there.join("round").exists());
+        let two = there.join("yaz/ağustos/iki 100%.txt");
+        assert_eq!(std::fs::read(&two).unwrap(), b"two");
+
+        // Again: only what is missing, and a different one is left alone.
+        std::fs::remove_file(&two).unwrap();
+        std::fs::write(there.join("bir.txt"), "changed there").unwrap();
+        let again = |replace| {
+            let sent = client.send_folder(&made, &into, replace, &mut |_| true);
+            sent.unwrap().1
+        };
+        let sum = again(false);
+        assert_eq!((sum.files, sum.same), (1, 2));
+        assert_eq!(sum.other, ["bir.txt"]);
+        let one = || std::fs::read_to_string(there.join("bir.txt")).unwrap();
+        assert_eq!(one(), "changed there");
+        assert_eq!(again(true).files, 4);
+        assert_eq!(one(), "one");
+
+        // Back, where a link on the server is not followed either.
+        symlink("/etc/hostname", there.join("away")).unwrap();
+        std::fs::write(there.join(".cortex-upload-1"), "half").unwrap();
+        let back = near.path().join("back");
+        let fetch = || client.receive_folder(&place, &back, &mut |_| true).unwrap();
+        let sum = fetch();
+        assert_eq!((sum.files, sum.bytes, sum.skipped), (4, 9, 1));
+        assert!(back.join("empty").is_dir() && !back.join(".cortex-upload-1").exists());
+        let two = back.join("yaz/ağustos/iki 100%.txt");
+        assert_eq!(std::fs::read(&two).unwrap(), b"two");
+        std::fs::remove_file(&two).unwrap();
+        std::fs::write(back.join("bir.txt"), "mine now").unwrap();
+        let sum = fetch();
+        assert_eq!((sum.files, sum.same), (1, 2));
+        assert_eq!(sum.other, ["bir.txt"]);
+
+        // A link in the place of a folder leads nowhere.
+        std::fs::remove_dir_all(back.join("yaz")).unwrap();
+        let outside = near.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        symlink(&outside, back.join("yaz")).unwrap();
+        assert_eq!(fetch().failed.len(), 1);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        // The user can stop it.
+        std::fs::remove_dir_all(&there).unwrap();
+        let why = client.send_folder(&made, &into, false, &mut |_| false);
+        assert!(cortex_link::folders::is_stopped(&why.unwrap_err()));
+    };
+    tokio::task::spawn_blocking(work).await.unwrap();
+}

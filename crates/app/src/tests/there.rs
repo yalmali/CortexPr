@@ -63,6 +63,7 @@ fn a_question_is_sent_and_answered() {
     s.hand.press("Send");
     s.hand.sees("ls -la");
     s.hand.sees("Done.");
+    super::save(&mut s.hand.head, "Chat-answered");
     assert!(s.hand.is_seen("How do I list files?"));
     s.hand.press("Delete chat");
     s.hand.sees("Delete for good?");
@@ -83,7 +84,6 @@ fn a_command_runs_only_after_a_press() {
         served::using("run", input),
         json!({ "content": "Then I leave it." }),
     ]);
-    s.hand.press("Let it work on the server");
     s.hand.types("Write a message", "Make a file");
     s.hand.press("Send");
     s.hand.sees("To see whether it works.");
@@ -105,7 +105,7 @@ fn files_go_there_and_come_back() {
     let data: Vec<u8> = (0..9_000_000u32).map(|n| (n % 251) as u8).collect();
     let near = s.hand.folder.path().join("sent.bin");
     std::fs::write(&near, &data).unwrap();
-    s.hand.sees("Upload");
+    s.hand.sees("Send files");
     files::go(&mut s.hand.shell, Place::at(far.display().to_string()));
     s.hand.sees("This folder is empty.");
     files::send_files(&mut s.hand.shell, vec![near.clone()]);
@@ -233,7 +233,7 @@ fn every_form_opens_and_closes() {
         s.hand.misses("Cancel");
     }
     s.hand.shell.show(Page::Files);
-    s.hand.press("Upload");
+    s.hand.press("Send files");
     s.hand.sees("Cancel");
     for _ in 0..60 {
         s.hand.step(&[]);
@@ -389,4 +389,55 @@ fn every_page_of_the_server_has_names_and_room() {
         faults.extend(s.hand.faults(&format!("{page:?}")));
     }
     assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
+#[test]
+fn chosen_files_and_folders_go_there_and_a_folder_comes_back() {
+    let Some(mut s) = served(Page::Files) else {
+        return;
+    };
+    // Not the home folder of the server: here that is the one of the developer.
+    let far = s.server.dir.path().join("far");
+    std::fs::create_dir(&far).unwrap();
+    files::go(&mut s.hand.shell, Place::at(far.display().to_string()));
+    s.hand.sees("This folder is empty.");
+    let near = s.hand.folder.path().join("things");
+    std::fs::create_dir_all(near.join("photos/summer")).unwrap();
+    std::fs::write(near.join("photos/summer/a.txt"), "a").unwrap();
+    std::fs::write(near.join("photos/b.txt"), "b").unwrap();
+    std::fs::write(near.join("one.txt"), "1").unwrap();
+    std::fs::write(near.join("stays.txt"), "2").unwrap();
+
+    s.hand.press("Send files");
+    s.hand.types("Folder", near.to_str().unwrap());
+    s.hand.press("Go");
+    s.hand.press("Choose photos");
+    s.hand.press("Choose one.txt");
+    super::save(&mut s.hand.head, "Form-Chosen");
+    s.hand.press("Send 2 chosen");
+    s.hand.sees("Actions for one.txt");
+    s.hand.sees("Actions for photos");
+    let there = |name: &str| std::fs::read_to_string(far.join(name)).unwrap_or_default();
+    assert_eq!(there("photos/summer/a.txt"), "a");
+    assert_eq!(there("photos/b.txt") + &there("one.txt"), "b1");
+    assert!(!far.join("stays.txt").exists());
+
+    s.hand.press("Actions for photos");
+    s.hand.press("Download");
+    let back = s.hand.folder.path().join("photos/summer/a.txt");
+    let is_there = |s: &mut Served, done: &dyn Fn(&Served) -> bool| {
+        (0..2000).any(|_| {
+            s.hand.step(&[]);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            done(s)
+        })
+    };
+    assert!(is_there(&mut s, &|_| back.exists()));
+
+    // From the chat, the message says where it is.
+    let two = near.join("stays.txt");
+    let place = cortex_link::files::encode(far.to_str().unwrap());
+    files::send_into(&mut s.hand.shell, vec![two], place, true);
+    let line = format!("{}\n", far.join("stays.txt").display());
+    assert!(is_there(&mut s, &|s| s.hand.shell.there.chat.draft == line));
 }

@@ -231,7 +231,7 @@ fn hand(ui: &mut Ui, answer: &Response, mine: &mut State) -> bool {
     let wheel = ui.scroll_wheel(answer.id, answer.rect, false, true).y;
     if wheel != 0.0 {
         mine.goal = None;
-        let radius = mine.look.radius * (-wheel * 0.0022).exp();
+        let radius = mine.look.radius * (-wheel * 0.0011).exp();
         mine.look.radius = radius.clamp(NEAREST, FARTHEST);
         is_moving = true;
     }

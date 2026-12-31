@@ -30,11 +30,11 @@ fn broken(why: impl std::fmt::Display) -> CortexError {
     CortexError::Unavailable(why.to_string())
 }
 
-fn stopped() -> CortexError {
+pub(crate) fn stopped() -> CortexError {
     CortexError::invalid("stopped")
 }
 
-fn taken(path: &Path) -> CortexError {
+pub(crate) fn taken(path: &Path) -> CortexError {
     CortexError::invalid(format!("{} is there already", path.display()))
 }
 
@@ -68,7 +68,7 @@ pub fn decode(path: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"];
     let step = (bytes.max(1).ilog2() as usize / 10).min(units.len() - 1);
     let value = bytes as f64 / 1024f64.powi(step as i32);
@@ -131,7 +131,7 @@ impl<R: Read> Read for Pieces<R> {
 impl Client {
     /// Where a typed path leads: without `/` at the beginning, into the home
     /// folder of the server.
-    fn place(&self, path: &str) -> Result<String> {
+    pub(crate) fn place(&self, path: &str) -> Result<String> {
         if path.starts_with('/') {
             return Ok(encode(path));
         }

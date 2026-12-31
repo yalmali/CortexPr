@@ -16,7 +16,7 @@ const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Message {
-    /// `user` or `assistant`.
+    /// `system`, `user` or `assistant`.
     pub role: &'static str,
     pub content: String,
 }
@@ -61,24 +61,29 @@ pub struct Call {
 
 impl Answer {
     pub fn calls(&self) -> Vec<Call> {
-        let calls = self.message["tool_calls"].as_array();
-        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-        let one = |call: &Value| {
-            let written = text(&call["function"]["arguments"]);
-            // Some models leave the braces out when a tool needs nothing.
-            let written = if written.trim().is_empty() {
-                "{}"
-            } else {
-                &written
-            };
-            Call {
-                id: text(&call["id"]),
-                tool: text(&call["function"]["name"]),
-                input: serde_json::from_str(written).ok().filter(Value::is_object),
-            }
-        };
-        calls.into_iter().flatten().map(one).collect()
+        calls_of(&self.message)
     }
+}
+
+/// The tools that a message of a model asks for.
+pub fn calls_of(message: &Value) -> Vec<Call> {
+    let calls = message["tool_calls"].as_array();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let one = |call: &Value| {
+        let written = text(&call["function"]["arguments"]);
+        // Some models leave the braces out when a tool needs nothing.
+        let written = if written.trim().is_empty() {
+            "{}"
+        } else {
+            &written
+        };
+        Call {
+            id: text(&call["id"]),
+            tool: text(&call["function"]["name"]),
+            input: serde_json::from_str(written).ok().filter(Value::is_object),
+        }
+    };
+    calls.into_iter().flatten().map(one).collect()
 }
 
 /// Puts the parts of a streamed message together. Fields that providers add

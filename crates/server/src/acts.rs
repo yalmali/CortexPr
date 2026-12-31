@@ -8,6 +8,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use cortex_link::keys::Keys;
 use cortex_privd::account::as_owner;
 use cortex_privd::ask::ask;
 use cortex_privd::kept::{Kept, No};
-use cortex_privd::run::{self, Order};
+use cortex_privd::run::{self, Order, Reach};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -25,6 +26,7 @@ use crate::bench;
 use crate::files::Files;
 use crate::health::{self, Health};
 use crate::landing::Landing;
+use crate::machine;
 use crate::mail;
 use crate::skills;
 use crate::store::{ServerStore, now_ms, secret};
@@ -92,6 +94,9 @@ pub struct Action {
     pub returns_at: Option<i64>,
     /// Each change in this chat is asked for: it has text of strangers.
     pub outside: bool,
+    /// Commands of this chat had the network. Until the owner allows everything
+    /// again, "never ask" and an earlier "allow everything" do not count here.
+    pub fetched: bool,
     /// The end of what it printed; all that was kept is asked for separately.
     pub output: String,
 }
@@ -101,6 +106,8 @@ pub struct Action {
 pub struct Done {
     pub ok: bool,
     pub output: String,
+    /// The server ends before the owner decided. The action goes on waiting.
+    pub left: bool,
     undo: bool,
     returns_in: Option<i64>,
 }
@@ -132,7 +139,20 @@ pub struct New<'a> {
 }
 
 const COLUMNS: &str = "id, chat_id, place, tool, input, admin, state, who, at, undo, returns_at, \
-                       COALESCE((SELECT outside FROM chats WHERE chats.id = chat_id), 0)";
+                       COALESCE((SELECT outside = 1 FROM chats WHERE chats.id = chat_id), 0), \
+                       COALESCE((SELECT outside = 2 AND trusted <> 2 FROM chats \
+                                 WHERE chats.id = chat_id), 0)";
+
+/// What the owner decided about a whole chat, and what came into it.
+#[derive(Default)]
+struct Trust {
+    /// Everything in it may pass.
+    all: bool,
+    /// It has text of strangers, whatever the owner decided.
+    outside: bool,
+    /// It can have text from the network that the owner does not know of yet.
+    fetched: bool,
+}
 
 impl ServerStore {
     fn actions(&self, filter: &str, value: i64, output: &str) -> Result<Vec<Action>> {
@@ -154,7 +174,8 @@ impl ServerStore {
                 undo: r.get(9)?,
                 returns_at: r.get(10)?,
                 outside: r.get(11)?,
-                output: r.get(12)?,
+                fetched: r.get(12)?,
+                output: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -200,7 +221,7 @@ impl ServerStore {
         let decided = self.step(id, "waiting", to, who)?;
         if decided && allow && all {
             self.conn().execute(
-                "UPDATE chats SET trusted = 1
+                "UPDATE chats SET trusted = CASE outside WHEN 2 THEN 2 ELSE 1 END
                  WHERE id = (SELECT chat_id FROM actions WHERE id = ?1)",
                 [id],
             )?;
@@ -208,13 +229,20 @@ impl ServerStore {
         Ok(decided)
     }
 
-    /// Whether the owner lets everything in this chat pass, and whether it has
-    /// text of strangers in it.
-    fn is_trusted(&self, chat: i64) -> Result<(bool, bool)> {
+    /// `trusted` is 2 when the owner knew that commands had the network, and
+    /// `outside` is 2 when only commands could bring something.
+    fn trust(&self, chat: i64) -> Result<Trust> {
         let sql = "SELECT trusted, outside FROM chats WHERE id = ?1";
         let trusted = self
             .conn()
-            .query_row(sql, [chat], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(sql, [chat], |r| {
+                let (trusted, outside): (i64, i64) = (r.get(0)?, r.get(1)?);
+                Ok(Trust {
+                    all: trusted != 0,
+                    outside: outside == 1,
+                    fetched: outside == 2 && trusted != 2,
+                })
+            })
             .optional()?;
         Ok(trusted.unwrap_or_default())
     }
@@ -249,6 +277,8 @@ pub struct Acts {
     /// The connected programs.
     pub(crate) running: tools::Running,
     pub health: Health,
+    /// The server ends: what waits for the owner is left as it is.
+    ending: AtomicBool,
 }
 
 impl Acts {
@@ -281,11 +311,16 @@ impl Acts {
             landing: OnceLock::new(),
             running: tools::Running::default(),
             health: Health::new(dir),
+            ending: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn set_landing(&self, landing: &Arc<Landing>) {
         let _ = self.landing.set(Arc::downgrade(landing));
+    }
+
+    pub(crate) fn end(&self) {
+        self.ending.store(true, Ordering::Relaxed);
     }
 
     /// Whether the helper answers, and what waits there for a confirmation.
@@ -315,7 +350,7 @@ impl Acts {
                 folder: &self.home,
                 hidden: &hidden,
             };
-            let out = run::as_user(&order, false).output()?;
+            let out = run::as_user(&order, Reach::Look).output()?;
             let _ = std::fs::remove_file(format!("{path}.new"));
             let said = String::from_utf8_lossy(&out.stdout).into_owned();
             if said.trim() != "end" {
@@ -368,17 +403,23 @@ impl Acts {
                 | "write_mail"
                 | skills::NAME
                 | health::NAME
+                | machine::NAME
         ) {
             return Ok(false);
         }
-        let (trusted, outside) = self.store.is_trusted(new.chat)?;
+        let Trust {
+            all,
+            outside,
+            fetched,
+        } = self.store.trust(new.chat)?;
+        let passes = all && !fetched;
         if new.tool == tools::NAME {
             // The owner decided about each tool, and that also counts after
             // the text of strangers that every connection brings.
             return Ok(match self.store.use_of(new.input)? {
                 None => false,
                 Some(Use::Free) => self.store.ask_when()? == AskWhen::Always,
-                Some(_) => outside || !trusted,
+                Some(_) => outside || !passes,
             });
         }
         // A file in its copy of a shared project reaches others only through the
@@ -387,21 +428,27 @@ impl Acts {
             let path = new.input["path"].as_str().unwrap_or_default();
             return Ok(new.admin || !bench::is_in_copy(&self.home, Path::new(path)));
         }
-        if outside || trusted {
+        if outside || passes {
             return Ok(outside);
         }
         Ok(match self.store.ask_when()? {
+            // The habit of most owners is enough for what a command fetched.
+            AskWhen::Never if fetched => self.asks_usually(new)?,
             AskWhen::Never => false,
             AskWhen::Always => true,
-            AskWhen::Usual if new.tool == "plan_event" => match new.input["id"].as_i64() {
-                Some(id) => !self.store.is_of_agent(id)?,
-                None => false,
-            },
-            AskWhen::Usual => {
-                let path = Path::new(new.input["path"].as_str().unwrap_or_default());
-                new.tool != "write_file" || new.admin || self.starts_something(path)
-            }
+            AskWhen::Usual => self.asks_usually(new)?,
         })
+    }
+
+    fn asks_usually(&self, new: &New) -> Result<bool> {
+        if new.tool == "plan_event" {
+            return match new.input["id"].as_i64() {
+                Some(id) => Ok(!self.store.is_of_agent(id)?),
+                None => Ok(false),
+            };
+        }
+        let path = Path::new(new.input["path"].as_str().unwrap_or_default());
+        Ok(new.tool != "write_file" || new.admin || self.starts_something(path))
     }
 
     /// Files that take effect by themselves: programs, and the hidden files of
@@ -451,12 +498,50 @@ impl Acts {
             self.store
                 .notice("approval", &self.store.title_of(new.chat)?, Some(new.chat))?;
         }
+        Ok((id, self.follow_through(id, &unit, new, waits, news)?))
+    }
+
+    /// Go on with an action that waited for the owner when the server ended.
+    /// Done is what was stored then, not what a model says now.
+    pub fn take_up(&self, id: i64, news: &dyn Fn(&str, bool) -> bool) -> Result<Done> {
+        let action = self.store.action(id)?.context("the action is gone")?;
+        let unit = self.store.unit_of(id)?.context("the action is gone")?;
+        let new = New {
+            chat: action.chat.context("the chat is gone")?,
+            message: 0, // Only for the record, where it is already.
+            place: action.place,
+            tool: &action.tool,
+            input: &action.input,
+            admin: action.admin,
+        };
+        self.follow_through(id, &unit, &new, true, news)
+    }
+
+    fn follow_through(
+        &self,
+        id: i64,
+        unit: &str,
+        new: &New,
+        waits: bool,
+        news: &dyn Fn(&str, bool) -> bool,
+    ) -> Result<Done> {
+        let is_left = || waits && self.ending.load(Ordering::Relaxed);
         while self.store.state_of(id)? == "waiting" {
+            if is_left() {
+                break;
+            }
             if !news("", true) {
                 self.store.step(id, "waiting", "stopped", "")?;
                 break;
             }
             std::thread::sleep(TICK);
+        }
+        // Also one that was allowed a moment ago; it is asked for again.
+        if is_left() {
+            return Ok(Done {
+                left: true,
+                ..Done::default()
+            });
         }
         if waits {
             self.store.see_approvals(new.chat)?;
@@ -467,14 +552,20 @@ impl Acts {
                 "denied" => "The owner did not allow this. Do not try to reach it another way.",
                 _ => "Stopped by the owner.",
             };
-            return Ok((id, Done::failed(why)));
+            return Ok(Done::failed(why));
         }
         let mut done = if self.store.is_halted()? {
             Done::failed("Stopped by the owner.")
         } else {
-            self.carry_out(new, &unit, &|part| news(part, false))
+            self.carry_out(new, unit, &|part| news(part, false))
                 .unwrap_or_else(|e| Done::failed(format!("{e:#}")))
         };
+        // Before the model gets it. An administrator's command always has the
+        // network; there the word of the model counts, which nothing has misled
+        // until then.
+        if new.tool == "run" && new.input["network"] != false {
+            self.store.mark_fetched(new.chat)?;
+        }
         done.output = shorten(&self.without_secrets(&done.output));
         // systemd calls a command that it was told to end a success.
         let stopped = !news("", false) || self.store.is_halted()?;
@@ -493,7 +584,7 @@ impl Acts {
                 done.returns_in.map(|s| now_ms() + s * 1000)
             ],
         )?;
-        Ok((id, done))
+        Ok(done)
     }
 
     fn carry_out(&self, new: &New, unit: &str, news: &dyn Fn(&str) -> bool) -> Result<Done> {
@@ -501,14 +592,12 @@ impl Acts {
         match new.tool {
             "look" | "run" => {
                 let minutes = new.input["minutes"].as_u64().unwrap_or(5).clamp(1, 360);
-                self.command(
-                    new.tool,
-                    text("command"),
-                    minutes * 60,
-                    new.admin,
-                    unit,
-                    news,
-                )
+                let reach = match new.tool {
+                    "look" => Reach::Look,
+                    _ if new.input["network"] == false => Reach::Offline,
+                    _ => Reach::All,
+                };
+                self.command(reach, text("command"), minutes * 60, new.admin, unit, news)
             }
             "write_file" => self.write(new, unit),
             "give_file" => {
@@ -534,6 +623,10 @@ impl Acts {
             }
             skills::NAME => Ok(Done::good(self.store.at_skill(new.input)?)),
             health::NAME => Ok(Done::good(self.at_health(new.chat, new.input)?)),
+            machine::NAME => {
+                let found = machine::for_agent(new.input);
+                Ok(Done::good(self.without_secrets(&found)))
+            }
             tools::NAME => self.at_connection(new.chat, new.input, news),
             tool if mail::NAMES.contains(&tool) => Ok(Done {
                 ok: true,
@@ -550,7 +643,7 @@ impl Acts {
 
     fn command(
         &self,
-        tool: &str,
+        reach: Reach,
         script: &str,
         seconds: u64,
         admin: bool,
@@ -560,11 +653,11 @@ impl Acts {
         if script.trim().is_empty() {
             bail!("the command is empty");
         }
-        let look = tool == "look";
+        let look = reach == Reach::Look;
         // With the helper a look reaches every file of the computer.
         if admin || (look && self.admin().is_some()) {
             let request = json!({
-                "do": tool, "id": unit, "command": script, "seconds": seconds,
+                "do": if look { "look" } else { "run" }, "id": unit, "command": script, "seconds": seconds,
                 "folder": self.home, "hidden": self.hidden,
             });
             let stop = json!({ "do": "stop", "id": unit });
@@ -594,7 +687,7 @@ impl Acts {
             folder: &self.home,
             hidden: &self.hidden,
         };
-        let (output, code) = follow(run::as_user(&order, !look), unit, news)?;
+        let (output, code) = follow(run::as_user(&order, reach), unit, news)?;
         Ok(ended(output, code))
     }
 
@@ -628,7 +721,7 @@ impl Acts {
             ok: true,
             output: format!("Written: {}", path.display()),
             undo: true,
-            returns_in: None,
+            ..Done::default()
         })
     }
 
