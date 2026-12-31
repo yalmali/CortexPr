@@ -7,7 +7,6 @@ const PLACES = [
   ['llama.cpp', 'http://localhost:8080'],
   ['OpenRouter', 'https://openrouter.ai/api/v1'],
   ['OpenAI', 'https://api.openai.com/v1'],
-  ['Anthropic', 'https://api.anthropic.com/v1'],
   ['Google Gemini', 'https://generativelanguage.googleapis.com/v1beta/openai'],
   ['DeepSeek', 'https://api.deepseek.com/v1'],
   ['Mistral', 'https://api.mistral.ai/v1'],

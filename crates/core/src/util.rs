@@ -35,6 +35,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 /// Milliseconds of a UTC time as programs write it: `2026-12-31T08:15:30.250Z`.
+#[cfg(test)]
 pub(crate) fn ms_from_iso(text: &str) -> Option<i64> {
     let part = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
     let (year, month, day) = (part(0, 4)?, part(5, 7)?, part(8, 10)?);

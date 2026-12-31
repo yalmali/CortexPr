@@ -56,7 +56,7 @@ export const SETTING_TR: Record<string, { label: string; desc: string }> = {
   },
   'skills.auto_scan': {
     label: 'MCP başlarken kurulu becerileri tara',
-    desc: 'cortex mcp başladığında OpenCode, Claude Code ve Agent Skills klasörlerindeki becerileri yalnızca okuyarak bulur.',
+    desc: 'cortex mcp başladığında OpenCode ve Agent Skills klasörlerindeki becerileri yalnızca okuyarak bulur.',
   },
   'skills.suggest': {
     label: 'Bağlam paketinde beceri öner',

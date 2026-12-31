@@ -72,12 +72,6 @@ fn ok(out: &Output, what: &str) -> Value {
 #[test]
 fn cli_integrate_apply_preview_revoke_supports_all_hosts() {
     let iso = isolated();
-    // Pre-seed unrelated config to verify merge preserves user content.
-    fs::write(
-        iso.home.join(".claude.json"),
-        "{\n  \"numStartups\": 7,\n  \"mcpServers\": {\n    \"other\": { \"command\": \"other\" }\n  }\n}\n",
-    )
-    .unwrap();
     // Cursor reads one file per project.
     fs::create_dir_all(iso.repo.join(".cursor")).unwrap();
     fs::write(
@@ -92,7 +86,7 @@ fn cli_integrate_apply_preview_revoke_supports_all_hosts() {
     )
     .unwrap();
 
-    for target in ["claude-code", "cursor", "codex"] {
+    for target in ["cursor", "codex"] {
         // Preview shows a generic apply hint for every supported target.
         let preview_out = run(&iso, &["integrate", target]);
         assert!(
@@ -114,21 +108,13 @@ fn cli_integrate_apply_preview_revoke_supports_all_hosts() {
         assert_eq!(applied["target"], target, "{applied}");
         assert_eq!(applied["changed"], true, "{applied}");
         let agents_md = iso.repo.join("AGENTS.md");
-        let claude_md = iso.repo.join("CLAUDE.md");
-        for f in [&agents_md, &claude_md] {
-            let text = fs::read_to_string(f).unwrap_or_else(|e| panic!("{f:?}: {e}"));
-            assert!(text.contains("cortex:instructions:start"), "{text}");
-            assert!(text.contains("do not wait to be asked"), "{text}");
-        }
+        let text = fs::read_to_string(&agents_md).unwrap_or_else(|e| panic!("{agents_md:?}: {e}"));
+        assert!(text.contains("cortex:instructions:start"), "{text}");
+        assert!(text.contains("do not wait to be asked"), "{text}");
         let config_path = PathBuf::from(applied["configPath"].as_str().unwrap());
         assert!(config_path.is_file(), "{config_path:?} missing");
         let merged = fs::read_to_string(&config_path).unwrap();
         match target {
-            "claude-code" => {
-                assert!(merged.contains("\"cortex\""), "{merged}");
-                assert!(merged.contains("\"other\""), "{merged}");
-                assert!(merged.contains("numStartups"), "{merged}");
-            }
             "cursor" => {
                 assert!(merged.contains("\"cortex\""), "{merged}");
                 assert!(merged.contains("\"other\""), "{merged}");
@@ -141,11 +127,6 @@ fn cli_integrate_apply_preview_revoke_supports_all_hosts() {
             }
             _ => unreachable!(),
         }
-        if target == "claude-code" {
-            let skill_path = PathBuf::from(applied["skillPath"].as_str().unwrap());
-            assert!(skill_path.is_file(), "claude skill installed");
-        }
-
         let revoked = ok(
             &run(&iso, &["integrate", target, "--revoke", "--json"]),
             "integrate revoke",
@@ -153,14 +134,8 @@ fn cli_integrate_apply_preview_revoke_supports_all_hosts() {
         assert_eq!(revoked["target"], target, "{revoked}");
         assert_eq!(revoked["changed"], true, "{revoked}");
         assert!(!agents_md.exists(), "block-only AGENTS.md removed");
-        assert!(!claude_md.exists(), "block-only CLAUDE.md removed");
         let after = fs::read_to_string(&config_path).unwrap();
         match target {
-            "claude-code" => {
-                assert!(!after.contains("\"cortex\""), "{after}");
-                assert!(after.contains("\"other\""), "{after}");
-                assert!(after.contains("numStartups"), "{after}");
-            }
             "cursor" => {
                 assert!(!after.contains("\"cortex\""), "{after}");
                 assert!(after.contains("\"other\""), "{after}");
@@ -179,7 +154,7 @@ fn cli_integrate_apply_preview_revoke_supports_all_hosts() {
     let list_out = run(&iso, &["integrate", "list"]);
     assert!(list_out.status.success());
     let list_text = String::from_utf8_lossy(&list_out.stdout);
-    for target in ["opencode", "claude-code", "cursor", "codex"] {
+    for target in ["opencode", "cursor", "codex"] {
         assert!(
             list_text.contains(&format!("cortex integrate {target} --apply")),
             "missing list apply hint for {target}: {list_text}"
@@ -204,8 +179,8 @@ fn cli_doctor_reports_integrations_hooks_and_health_issues() {
 
     let doc = ok(&run(&iso, &["doctor", "--json"]), "doctor json");
     let integrations = doc["integrations"].as_array().expect("integrations array");
-    assert_eq!(integrations.len(), 4, "{doc}");
-    for target in ["opencode", "claude-code", "cursor", "codex"] {
+    assert_eq!(integrations.len(), 3, "{doc}");
+    for target in ["opencode", "cursor", "codex"] {
         let entry = integrations
             .iter()
             .find(|i| i["target"] == target)
@@ -214,51 +189,29 @@ fn cli_doctor_reports_integrations_hooks_and_health_issues() {
         assert!(entry.get("configPath").is_some(), "{entry}");
         assert!(entry.get("skillInstalled").is_some(), "{entry}");
     }
-    assert_eq!(doc["hooks"]["user"], false, "{doc}");
-    assert_eq!(doc["hooks"]["project"], false, "{doc}");
+    assert_eq!(doc["hooks"]["pi"], false, "{doc}");
     let issues = doc["healthIssues"].as_array().expect("healthIssues array");
     let codes: Vec<&str> = issues.iter().filter_map(|i| i["code"].as_str()).collect();
     assert!(codes.contains(&"no_checkpoint"), "{codes:?}");
     assert!(codes.contains(&"no_verification"), "{codes:?}");
 
-    // Project-scoped Claude hooks are detected read-only.
-    let hook_install = run(&iso, &["hook", "install", "--scope", "project", "--yes"]);
+    // Pi hooks are detected read-only.
+    let hook_install = run(&iso, &["hook", "install", "--yes"]);
     assert!(
         hook_install.status.success(),
         "hook install failed: {}",
         String::from_utf8_lossy(&hook_install.stderr)
     );
     let doc2 = ok(&run(&iso, &["doctor", "--json"]), "doctor json after hooks");
-    assert_eq!(doc2["hooks"]["project"], true, "{doc2}");
-    assert_eq!(doc2["hooks"]["user"], false, "{doc2}");
-
-    // User-scope Claude hooks are detected read-only from ~/.claude/settings.json.
-    fs::create_dir_all(iso.home.join(".claude")).unwrap();
-    fs::write(
-        iso.home.join(".claude/settings.json"),
-        json!({
-            "hooks": {
-                "UserPromptSubmit": [{
-                    "hooks": [{ "type": "command", "command": "cortex hook user-prompt-submit" }]
-                }]
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let doc3 = ok(
-        &run(&iso, &["doctor", "--json"]),
-        "doctor json after user hooks",
-    );
-    assert_eq!(doc3["hooks"]["user"], true, "{doc3}");
-    assert_eq!(doc3["hooks"]["project"], true, "{doc3}");
+    assert_eq!(doc2["hooks"]["pi"], true, "{doc2}");
+    assert_eq!(doc2["hooks"]["states"]["pi"], "current", "{doc2}");
 
     // Human-readable output includes all sections.
     let text_out = run(&iso, &["doctor"]);
     assert!(text_out.status.success());
     let text = String::from_utf8_lossy(&text_out.stdout);
     assert!(text.contains("integrations"), "{text}");
-    assert!(text.contains("hooks (Claude)"), "{text}");
+    assert!(text.contains("hooks (Pi)"), "{text}");
     assert!(text.contains("health issues"), "{text}");
     assert!(text.contains("no_checkpoint"), "{text}");
 }

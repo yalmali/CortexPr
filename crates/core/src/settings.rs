@@ -179,7 +179,7 @@ pub const SETTINGS: &[SettingDef] = &[
         "hooks.file_notes",
         "hooks",
         "File decisions and dead ends",
-        "After a file is read or edited, show one decision or dead end recorded for that file once per session. Off by default. Claude Code reports reads only after `cortex hook install` runs again.",
+        "After a file is read or edited, show one decision or dead end recorded for that file once per session. Off by default. Host file-read reports are included after `cortex hook install` runs again.",
         false
     ),
     bool_setting!(
@@ -200,14 +200,14 @@ pub const SETTINGS: &[SettingDef] = &[
         "skills.auto_scan",
         "skills",
         "Scan installed skills at MCP start",
-        "Read-only discovery of skills installed in OpenCode, Claude Code and Agent Skills folders when cortex mcp starts.",
+        "Read-only discovery of skills installed in OpenCode and Agent Skills folders when cortex mcp starts.",
         true
     ),
     bool_setting!(
         "skills.include_project",
         "skills",
         "Include project skills (untrusted)",
-        "Index skills from project folders (.opencode/.claude/.agents skills) in the current workspace. Off by default: repository-controlled skills are untrusted instructions and opt-in only.",
+        "Index skills from project folders (.opencode/.agents skills) in the current workspace. Off by default: repository-controlled skills are untrusted instructions and opt-in only.",
         false
     ),
     bool_setting!(

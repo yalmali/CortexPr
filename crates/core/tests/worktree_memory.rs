@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cortex_core::hooks::run_claude_hook;
+use cortex_core::hooks::run_hook;
 use cortex_core::mcp::call_tool;
 use cortex_core::rolling::RollChunkInput;
 use cortex_core::{CorePaths, Store};
@@ -103,7 +103,7 @@ fn a_linked_worktree_shares_the_memory_of_the_main_checkout() {
         assert!(pack.contains("Login uses signed cookies"), "{pack}");
         assert!(!pack.contains("STALE"), "{pack}");
     }
-    let brief = run_claude_hook(
+    let brief = run_hook(
         &f.store,
         "session-start",
         &json!({"session_id": "s", "cwd": f.linked, "source": "startup"}),
@@ -218,7 +218,7 @@ fn a_change_plan_in_a_worktree_shows_the_shared_memory() {
 fn a_worktree_inside_the_main_checkout_resolves_its_own_files() {
     let f = fixture();
     let main = f.store.ensure_project_at(&f.main).unwrap().id;
-    let nested = f.main.join(".claude/worktrees/x");
+    let nested = f.main.join(".codex/worktrees/x");
     git(
         &f.main,
         &["worktree", "add", "-q", nested.to_str().unwrap(), "-b", "x"],

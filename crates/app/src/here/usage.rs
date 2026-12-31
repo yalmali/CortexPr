@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use cortex_core::usage::{
-    MonthBudget, PriceTable, UsageDayRow, UsageReport, UsageTotals, default_claude_projects_dir,
-    default_opencode_db_path, read_claude_usage, read_opencode_usage,
+    MonthBudget, PriceTable, UsageDayRow, UsageReport, UsageTotals, default_opencode_db_path,
+    read_opencode_usage,
 };
 use rust_glass::prelude::*;
 
@@ -19,10 +19,9 @@ const LIMIT_KEY: &str = "usage.month_limit_usd";
 const SHOWN_DAYS: usize = 30;
 const SHOWN_ROWS: usize = 8;
 
-/// Where the programs keep their records.
+/// Where the program keeps its records.
 #[derive(Clone)]
 pub struct Sources {
-    pub claude: PathBuf,
     pub open_code: Option<PathBuf>,
 }
 
@@ -44,7 +43,6 @@ impl Default for State {
         Self {
             found: Default::default(),
             sources: Sources {
-                claude: default_claude_projects_dir(),
                 open_code: default_opencode_db_path(),
             },
             limit: None,
@@ -55,10 +53,6 @@ impl Default for State {
 fn read(from: &Sources) -> cortex_core::Result<Vec<(&'static str, UsageReport)>> {
     let prices = PriceTable::builtin()?;
     let mut programs = Vec::new();
-    if from.claude.is_dir() {
-        let report = read_claude_usage(&from.claude, None, &prices)?;
-        programs.push(("Claude Code", report));
-    }
     if let Some(file) = from.open_code.as_ref().filter(|f| f.is_file()) {
         let report = read_opencode_usage(file, None, &prices)?;
         programs.push(("OpenCode", report));

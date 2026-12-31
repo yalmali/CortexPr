@@ -183,19 +183,6 @@ fn codex_config_accepts_its_own_result() {
 }
 
 #[test]
-fn claude_hooks_accept_their_own_result() {
-    let seed = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"cortex hook stop\"}]}],\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[]}]},\"env\":{\"A\":\"b\"}}";
-    each(&[seed], |text| {
-        let Ok((merged, _)) = crate::hooks::merge_claude_hooks(text, "/usr/bin/cortex") else {
-            return;
-        };
-        let (_, changed) = crate::hooks::merge_claude_hooks(&merged, "/usr/bin/cortex").unwrap();
-        assert!(!changed, "second merge changed the file");
-        crate::hooks::remove_claude_hooks(&merged).unwrap();
-    });
-}
-
-#[test]
 fn skill_and_source_files_never_crash() {
     each(
         &[
@@ -281,7 +268,6 @@ fn deep_nesting_is_an_error_not_an_overflow() {
     for text in [json.as_str(), objects.as_str()] {
         assert!(integrations::host_json_merge(text, "test", &entry).is_err());
         assert!(integrations::merge_opencode_mcp_entry(text, "cortex", &entry).is_err());
-        assert!(crate::hooks::merge_claude_hooks(text, "cortex").is_err());
     }
     let toml = format!("a = {}{}\n", "[".repeat(deep), "]".repeat(deep));
     assert!(integrations::merge_codex_config(&toml, &paths).is_err());

@@ -7,7 +7,7 @@ use rusqlite::params;
 use serde_json::Value;
 
 /// BLAKE3 of the seeded rows; it guards the data against an accidental edit.
-const DIGEST: &str = "8cd869b989a95761a177fe8ca2f8b88d9195b71f58e7cd7bd46c1e5980fde56e";
+const DIGEST: &str = "7e49c897a23e53ea503b689ae4057ca21413652c89abf4376ebb21949648ee2e";
 
 fn edge_line(from: usize, to: usize, relation: &str, note: &str) -> String {
     format!("{from}\x1f{to}\x1f{relation}\x1f{note}")

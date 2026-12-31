@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use cortex_core::hooks::run_claude_hook;
+use cortex_core::hooks::run_hook;
 use cortex_core::{CorePaths, Store};
 use serde_json::json;
 
@@ -202,12 +202,12 @@ fn prune_keeps_a_conflicted_undo_checkpoint_and_its_blobs() {
         "session_id": "s", "cwd": e.root, "tool_name": "Bash",
         "tool_use_id": "t", "tool_input": {"command": "rm a.rs b.rs"}
     });
-    run_claude_hook(&e.store, "pre-tool-use", &input).unwrap();
+    run_hook(&e.store, "pre-tool-use", &input).unwrap();
     fs::remove_file(e.root.join("a.rs")).unwrap();
     fs::remove_file(e.root.join("b.rs")).unwrap();
     let mut with_response = input.clone();
     with_response["tool_response"] = json!({"stdout": "", "stderr": ""});
-    run_claude_hook(&e.store, "post-tool-use", &with_response).unwrap();
+    run_hook(&e.store, "post-tool-use", &with_response).unwrap();
     fs::write(e.root.join("b.rs"), "conflict").unwrap();
     let first = e.store.undo_command(&e.project, None, true).unwrap();
     assert_eq!(first.conflicts.len(), 1, "{first:?}");

@@ -2,7 +2,7 @@ use std::fs;
 
 use cortex_core::config::CorePaths;
 use cortex_core::diag::{self, ExportOptions};
-use cortex_core::hooks::run_claude_hook;
+use cortex_core::hooks::run_hook;
 use cortex_core::mcp::handle_rpc;
 use cortex_core::model::RememberInput;
 use cortex_core::savings::{LABEL_MEASURED, LABEL_OBSERVED, LABEL_POTENTIAL};
@@ -336,7 +336,7 @@ fn mcp_initialize_tools_and_hooks_record_categorical_activity() {
             "method": "initialize",
             "params": {
                 "protocolVersion": "2025-11-25",
-                "clientInfo": { "name": "Claude Code", "version": "9.9" }
+                "clientInfo": { "name": "OpenCode", "version": "9.9" }
             }
         }),
     );
@@ -344,7 +344,7 @@ fn mcp_initialize_tools_and_hooks_record_categorical_activity() {
     let day = diag::utc_day(cortex_core::util::now_ms());
     f.store.conn().execute(
         "INSERT INTO diag_counters(day, surface, name, action, outcome, error_kind, count, total_ms, max_ms)
-         VALUES (?1, 'mcp', 'initialize', 'claude-code/private-client-version', 'ok', '', 2, 0, 0),
+         VALUES (?1, 'mcp', 'initialize', 'opencode/private-client-version', 'ok', '', 2, 0, 0),
                 (?1, 'private-surface', 'private-name', 'private-action', 'error', 'private-error', 2, 6, 3)",
         [&day],
     ).unwrap();
@@ -380,13 +380,13 @@ fn mcp_initialize_tools_and_hooks_record_categorical_activity() {
     );
 
     // Hooks: skipped prompt, unknown event error; both categorical only.
-    let _ = run_claude_hook(
+    let _ = run_hook(
         &f.store,
         "user-prompt-submit",
         &json!({ "prompt": "/help", "session_id": "s1" }),
     );
-    assert!(run_claude_hook(&f.store, "notification", &json!({})).is_err());
-    let _ = run_claude_hook(
+    assert!(run_hook(&f.store, "notification", &json!({})).is_err());
+    let _ = run_hook(
         &f.store,
         "session-start",
         &json!({ "cwd": f.ws.display().to_string() }),
@@ -410,7 +410,7 @@ fn mcp_initialize_tools_and_hooks_record_categorical_activity() {
                 && c["outcome"] == outcome
         })
     };
-    assert!(has("mcp", "initialize", "claude-code", "ok"));
+    assert!(has("mcp", "initialize", "opencode", "ok"));
     let initialize: Vec<_> = counters
         .iter()
         .filter(|row| row["name"] == "initialize")

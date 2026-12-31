@@ -8,7 +8,7 @@ Include: affected version/commit, operating system, reproduction steps or a proo
 
 ## Scope
 
-In scope: the Rust core (`crates/core`, `crates/cli`), the Tauri backend (`crates/gui`) and desktop frontend (`apps/desktop`), the bundled skill (`skills/cortex`), and the OpenCode/Claude Code/Cursor/Codex integration commands.
+In scope: the Rust core (`crates/core`, `crates/cli`), the Tauri backend (`crates/gui`) and desktop frontend (`apps/desktop`), the bundled skill (`skills/cortex`), and the OpenCode/Cursor/Codex integration commands.
 
 Out of scope: vulnerabilities in third-party hosts or model providers, issues requiring a compromised local user account or physical access to an unlocked machine, and social-engineering scenarios that do not involve Cortex code.
 

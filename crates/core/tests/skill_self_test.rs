@@ -54,7 +54,7 @@ fn skills_are_tested_with_their_own_prompts() {
 
     let store = Store::open(&CorePaths::new(tmp.path().join("data"))).unwrap();
     store
-        .sync_skills_from_roots(&[SkillRoot::new(&root, "global", "claude")])
+        .sync_skills_from_roots(&[SkillRoot::new(&root, "global", "agents")])
         .unwrap();
     let report = store.skill_self_test().unwrap();
     assert_eq!(

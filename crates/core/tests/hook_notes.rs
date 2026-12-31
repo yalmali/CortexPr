@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cortex_core::hooks::run_claude_hook;
+use cortex_core::hooks::run_hook;
 use cortex_core::model::RememberInput;
 use cortex_core::{CorePaths, Store};
 use serde_json::{Value, json};
@@ -81,7 +81,7 @@ impl Env {
 
     fn read(&self, session: &str, path: &str) -> String {
         note(
-            run_claude_hook(
+            run_hook(
                 &self.store,
                 "post-tool-use",
                 &json!({
@@ -98,7 +98,7 @@ impl Env {
     fn write_file(&self, session: &str, path: &str, text: &str) -> String {
         write(&self.root, path, text);
         note(
-            run_claude_hook(
+            run_hook(
                 &self.store,
                 "post-tool-use",
                 &json!({
@@ -117,7 +117,7 @@ impl Env {
         let text = fs::read_to_string(&file).unwrap().replacen(old, new, 1);
         fs::write(&file, text).unwrap();
         note(
-            run_claude_hook(
+            run_hook(
                 &self.store,
                 "post-tool-use",
                 &json!({

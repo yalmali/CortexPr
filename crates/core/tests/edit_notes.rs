@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cortex_core::hooks::run_claude_hook;
+use cortex_core::hooks::run_hook;
 use cortex_core::{CorePaths, Store};
 use serde_json::{Value, json};
 
@@ -54,7 +54,7 @@ fn note(out: Option<Value>) -> String {
 impl Env {
     fn prompt(&self, session: &str, text: &str) -> String {
         note(
-            run_claude_hook(
+            run_hook(
                 &self.store,
                 "user-prompt-submit",
                 &json!({"session_id": session, "cwd": self.root, "prompt": text}),
@@ -73,7 +73,7 @@ impl Env {
         for (k, v) in who.as_object().unwrap() {
             input[k] = v.clone();
         }
-        note(run_claude_hook(&self.store, "post-tool-use", &input).unwrap())
+        note(run_hook(&self.store, "post-tool-use", &input).unwrap())
     }
 
     fn edit(&self, path: &str, old: &str, new: &str) -> String {
@@ -81,7 +81,7 @@ impl Env {
         let text = fs::read_to_string(&file).unwrap().replacen(old, new, 1);
         fs::write(&file, text).unwrap();
         note(
-            run_claude_hook(
+            run_hook(
                 &self.store,
                 "post-tool-use",
                 &json!({"session_id": "s", "cwd": self.root, "tool_name": "Edit",
@@ -125,7 +125,7 @@ fn weak_matches_and_known_names_stay_silent() {
         assert_eq!(e.prompt("s", prompt), "", "{prompt}");
     }
     // An agent that already uses the code index needs no pointer to it.
-    run_claude_hook(
+    run_hook(
         &e.store,
         "post-tool-use",
         &json!({"session_id": "s", "cwd": e.root, "tool_name": "mcp__cortex__code", "tool_input": {"action": "search"}}),
@@ -328,7 +328,7 @@ fn each_agent_gets_five_notes_and_a_fresh_allowance_after_compaction() {
     assert_eq!(run(json!({}), 0), 5);
     assert_eq!(run(json!({"agent_id": "sub-1"}), 0), 5);
     assert_eq!(run(json!({}), 20), 0);
-    run_claude_hook(
+    run_hook(
         &e.store,
         "session-start",
         &json!({"session_id": "s", "cwd": e.root, "source": "compact"}),

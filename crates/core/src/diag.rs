@@ -107,7 +107,7 @@ fn category(raw: &str, allowed: &'static str) -> &'static str {
 pub(crate) fn host_category(raw: &str) -> &'static str {
     category(
         raw,
-        "claude-code claude opencode cursor codex gemini-cli vscode windsurf cline roo-code zed unknown",
+        "opencode cursor codex gemini-cli vscode windsurf cline roo-code zed unknown",
     )
 }
 

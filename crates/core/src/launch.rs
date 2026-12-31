@@ -110,65 +110,6 @@ fn command_line(server: &Value) -> String {
 /// sends its data, without anyone asking for it in the session.
 pub(crate) fn auto_run_settings(root: &Path) -> Vec<HygieneIssue> {
     let mut out = Vec::new();
-    for path in [".claude/settings.json", ".claude/settings.local.json"] {
-        let Some(v) = read_json(root, path) else {
-            continue;
-        };
-        let mut found = Found {
-            root,
-            path,
-            out: &mut out,
-        };
-        for (event, groups) in v["hooks"].as_object().into_iter().flatten() {
-            let hooks = groups
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|g| g["hooks"].as_array());
-            for hook in hooks.flatten() {
-                let command = hook["command"].as_str().unwrap_or_default();
-                found.command(&format!("{event} hook"), command, "medium");
-            }
-        }
-        for key in v["env"].as_object().into_iter().flatten().map(|(k, _)| k) {
-            let upper = key.to_ascii_uppercase();
-            if upper.ends_with("_BASE_URL")
-                || upper.ends_with("_PROXY")
-                || matches!(
-                    upper.as_str(),
-                    "PATH"
-                        | "NODE_OPTIONS"
-                        | "LD_PRELOAD"
-                        | "DYLD_INSERT_LIBRARIES"
-                        | "PYTHONSTARTUP"
-                        | "BASH_ENV"
-                )
-            {
-                let key = sanitize_line(key).0;
-                found.push(
-                    "high",
-                    format!("sets {key}, which can redirect the agent's traffic or load code"),
-                );
-            }
-        }
-        for key in ["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport"] {
-            found.command(key, v[key].as_str().unwrap_or_default(), "high");
-        }
-        found.command(
-            "statusLine",
-            v["statusLine"]["command"].as_str().unwrap_or_default(),
-            "medium",
-        );
-        if v["enableAllProjectMcpServers"] == true {
-            found.push("high", "enableAllProjectMcpServers starts every MCP server of the repository without asking".into());
-        }
-        if v["permissions"]["defaultMode"] == "bypassPermissions" {
-            found.push(
-                "high",
-                "permissions.defaultMode=bypassPermissions runs every tool without asking".into(),
-            );
-        }
-    }
     for (path, key) in [
         (".mcp.json", "mcpServers"),
         (".cursor/mcp.json", "mcpServers"),

@@ -55,7 +55,7 @@ pub(crate) fn unknown_packages(root: &Path, rel: &str, text: &str) -> Vec<String
     }
 }
 
-/// Text of a regular file of sane size. A repository may ship `CLAUDE.md` as a
+/// Text of a regular file of sane size. A repository may ship `AGENTS.md` as a
 /// link to `/dev/zero` or to a private file.
 pub(crate) fn read(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;

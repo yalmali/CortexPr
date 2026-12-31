@@ -316,7 +316,7 @@ Reproduce: `bash scripts/perf.sh --sizes 1000,5000,25000 --runs 9 --code-files 2
 
 ## R19 features against their purpose (24 Dec 2026, Linux container, release build)
 
-Agent-side answers were observed in Claude Code 2.1.358 with a scripted fake model. No paid model was used, so nothing here shows an effect on solved tasks or on a bill.
+Agent-side answers were observed in a scripted harness with a fake model. No paid model was used, so nothing here shows an effect on solved tasks or on a bill.
 
 | Feature | Before (R18) | After (R19) |
 |---|---|---|

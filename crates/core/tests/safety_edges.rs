@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use cortex_core::hooks::run_claude_hook;
+use cortex_core::hooks::run_hook;
 use cortex_core::hygiene::format_report_compact;
 use cortex_core::mcp::call_tool;
 use cortex_core::model::RememberInput;
@@ -57,7 +57,7 @@ impl Env {
     /// The hooks around a shell command that `act` stands for.
     fn shell(&self, command: &str, act: impl FnOnce()) {
         let event = |name: &str| {
-            run_claude_hook(
+            run_hook(
                 &self.store,
                 name,
                 &json!({"session_id": "s", "cwd": self.root(), "tool_name": "Bash",

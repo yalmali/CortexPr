@@ -60,15 +60,6 @@ pub(crate) fn parts(entry: &Value) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-/// From the beginning, however long the session is.
-pub(crate) fn first_entries(path: &Path) -> impl Iterator<Item = Value> {
-    let file = fs::File::open(path).ok();
-    file.into_iter()
-        .flat_map(|f| BufReader::new(f).split(b'\n').map_while(|l| l.ok()))
-        .filter_map(|line| serde_json::from_slice::<Value>(&line).ok())
-        .filter(|v| v["isMeta"] != true)
-}
-
 /// What people and the agent wrote; tool calls and their output are left out.
 fn messages(path: &Path) -> impl Iterator<Item = Message> {
     entries(path).filter_map(|entry| {

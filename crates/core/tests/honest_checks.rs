@@ -3,7 +3,7 @@
 
 use std::fs;
 
-use cortex_core::hooks::run_claude_hook;
+use cortex_core::hooks::run_hook;
 use cortex_core::{CorePaths, Store};
 use serde_json::{Value, json};
 
@@ -38,7 +38,7 @@ fn claim(
 }
 
 fn ran(dir: &tempfile::TempDir, store: &Store, command: &str, out: &str) -> Option<Value> {
-    run_claude_hook(
+    run_hook(
         store,
         "post-tool-use",
         &json!({"session_id": "s1", "cwd": dir.path().join("proj"), "tool_name": "Bash",
@@ -148,7 +148,7 @@ fn the_hook_records_the_real_output_of_a_check() {
 #[test]
 fn a_failed_tool_call_is_recorded_as_a_failed_check() {
     let (d, store, p) = setup();
-    run_claude_hook(
+    run_hook(
         &store,
         "post-tool-use-failure",
         &json!({"session_id": "s1", "cwd": d.path().join("proj"), "tool_name": "Bash",

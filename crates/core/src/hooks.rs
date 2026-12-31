@@ -1,6 +1,6 @@
 //! Host hooks: Cortex as a harness helper.
 //!
-//! Claude Code runs `cortex hook user-prompt-submit` on every prompt and
+//! Supported hosts run `cortex hook user-prompt-submit` on every prompt and
 //! `cortex hook session-start` when a session starts, resumes, clears or
 //! compacts. Both read the host's JSON event on stdin and print a JSON answer
 //! whose `additionalContext` is added to the model's context.
@@ -31,7 +31,7 @@ use crate::skill_route::RouteHit;
 use crate::store::Store;
 use crate::util::{now_ms, truncate_words};
 
-/// Hard cap on what a hook adds to the context (Claude Code caps at 10k chars).
+/// Hard cap on what a hook adds to the context (hosts cap hook context).
 pub const HOOK_MAX_CHARS: usize = 1_800;
 
 /// One-line version of a long skill description: the first sentence, or the
@@ -303,7 +303,7 @@ fn code_names_note(store: &Store, input: &Value, prompt: &str) -> Result<Option<
     )))
 }
 
-/// Skill name loaded by a tool call: Claude Code's `Skill` tool, or the
+/// Skill name loaded by a tool call: a host's `Skill` tool, or the
 /// Cortex MCP `skill` tool with action=load.
 fn loaded_skill_name(store: &Store, input: &Value) -> Option<String> {
     let tool = input.get("tool_name").and_then(Value::as_str)?;
@@ -687,7 +687,7 @@ fn pre_compact_text(
 const RESUME_WARN_TOKENS: u64 = 50_000;
 
 /// One line for the user when continuing an old session means paying for the
-/// whole context again. Built only from what Claude Code reports; older
+/// whole context again. Built only from the fields the host reports; older
 /// versions send no such fields and get no message.
 fn resume_cost_warning(input: &Value) -> Option<String> {
     let source = input.get("source").and_then(Value::as_str)?;
@@ -795,8 +795,8 @@ fn session_start_context_labeled(
     Ok((Some(out), "brief"))
 }
 
-/// Claude Code hook answer carrying `additionalContext`.
-pub fn claude_hook_output(event: &str, context: &str) -> Value {
+/// Hook answer carrying `additionalContext`.
+pub fn hook_output(event: &str, context: &str) -> Value {
     json!({
         "hookSpecificOutput": {
             "hookEventName": event,
@@ -815,7 +815,7 @@ pub(crate) fn hook_cwd(input: &Value) -> Option<PathBuf> {
 
 /// Dispatch one hook event from its stdin JSON. Returns the JSON to print (a
 /// JSON string means plain text), or `None` to print nothing.
-pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Option<Value>> {
+pub fn run_hook(store: &Store, event: &str, input: &Value) -> Result<Option<Value>> {
     let started = std::time::Instant::now();
     let canonical = match event {
         "user-prompt-submit" | "UserPromptSubmit" => "user-prompt-submit",
@@ -858,10 +858,7 @@ pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Opti
                 (Some(a), Some(b)) => Some(format!("{a}{b}")),
                 (a, b) => a.or(b),
             };
-            Ok((
-                ctx.map(|c| claude_hook_output("UserPromptSubmit", &c)),
-                label,
-            ))
+            Ok((ctx.map(|c| hook_output("UserPromptSubmit", &c)), label))
         }
         "pre-tool-use" => {
             let saved = crate::tool_hooks::before_tool(store, input)?;
@@ -876,12 +873,12 @@ pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Opti
                 None => crate::edit_notes::post_tool_file_note(store, input)?,
             };
             let label = if note.is_some() { "note" } else { "none" };
-            Ok((note.map(|n| claude_hook_output("PostToolUse", &n)), label))
+            Ok((note.map(|n| hook_output("PostToolUse", &n)), label))
         }
         "post-tool-use-failure" => {
             let note = crate::tool_hooks::after_tool(store, input, true)?;
             let label = if note.is_some() { "note" } else { "none" };
-            let answer = note.map(|n| claude_hook_output("PostToolUseFailure", &n));
+            let answer = note.map(|n| hook_output("PostToolUseFailure", &n));
             Ok((answer, label))
         }
         "pre-compact" => {
@@ -891,7 +888,7 @@ pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Opti
             let state = session.and_then(|s| session_state_path(store, s));
             let text = pre_compact_text(store, &cwd, state.as_deref(), input)?;
             let label = if text.is_some() { "recovery" } else { "none" };
-            // Plain text, not JSON: Claude Code adds PreCompact stdout to the
+            // Plain text, not JSON: the host adds PreCompact stdout to the
             // instructions of the compaction summary.
             Ok((text.map(Value::String), label))
         }
@@ -932,13 +929,13 @@ pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Opti
                 &cwd,
                 goal.as_ref(),
                 !matches!(source, "resume" | "fork" | "compact"),
-                // Claude Code names the event itself and puts the branch and
+                // A host that names the event itself also puts the branch and
                 // the last commits into its own prompt.
                 input.get("hook_event_name").is_some(),
             )?;
             let mut answer = ctx
                 .map(|c| c + &answered)
-                .map(|c| claude_hook_output("SessionStart", &c));
+                .map(|c| hook_output("SessionStart", &c));
             if let Some(text) = warning {
                 answer.get_or_insert_with(|| json!({}))["systemMessage"] = json!(text);
                 label = "resume-cost";
@@ -971,42 +968,6 @@ pub fn run_claude_hook(store: &Store, event: &str, input: &Value) -> Result<Opti
     }
 }
 
-/// The hook entries Cortex adds to a Claude Code settings file.
-fn cortex_hook_entries(cortex_cmd: &str, include_read: bool) -> [(&'static str, Value); 6] {
-    let post_tools = if include_read {
-        "Skill|mcp__cortex__skill|mcp__cortex__code|Bash|Read|Edit|MultiEdit|Write"
-    } else {
-        "Skill|mcp__cortex__skill|mcp__cortex__code|Bash|Edit|MultiEdit|Write"
-    };
-    [
-        (
-            "PostToolUse",
-            json!({"matcher": post_tools, "hooks": [{"type": "command", "command": format!("{cortex_cmd} hook post-tool-use"), "timeout": 10}]}),
-        ),
-        (
-            "PostToolUseFailure",
-            json!({"matcher": "Bash", "hooks": [{"type": "command", "command": format!("{cortex_cmd} hook post-tool-use-failure"), "timeout": 10}]}),
-        ),
-        // Waits for the backup, so that it exists before the command runs.
-        (
-            "PreToolUse",
-            json!({"matcher": "Bash", "hooks": [{"type": "command", "command": format!("{cortex_cmd} hook pre-tool-use"), "timeout": 15}]}),
-        ),
-        (
-            "UserPromptSubmit",
-            json!({"hooks": [{"type": "command", "command": format!("{cortex_cmd} hook user-prompt-submit"), "timeout": 5}]}),
-        ),
-        (
-            "SessionStart",
-            json!({"matcher": "startup|resume|clear|compact|fork", "hooks": [{"type": "command", "command": format!("{cortex_cmd} hook session-start"), "timeout": 5}]}),
-        ),
-        (
-            "PreCompact",
-            json!({"hooks": [{"type": "command", "command": format!("{cortex_cmd} hook pre-compact"), "timeout": 5}]}),
-        ),
-    ]
-}
-
 /// The program of a `<program> hook <event>` command when it is named Cortex:
 /// `cortex`, `"/a b/cortex"`, `cortex.exe`. Events are not checked, so entries
 /// of older versions match; anything more than those three words does not.
@@ -1031,168 +992,12 @@ pub(crate) fn cortex_hook_program(command: &str) -> Option<&str> {
     (matches!(name.as_str(), "cortex" | "cortex.exe") && !program.contains(odd)).then_some(program)
 }
 
-fn is_cortex_hook(hook: &Value) -> bool {
-    hook.get("command")
-        .and_then(Value::as_str)
-        .is_some_and(|c| cortex_hook_program(c).is_some())
-}
-
-/// Take the Cortex hooks out of an event list. A group keeps the hooks the
-/// user put next to them; only a group left empty goes away.
-fn drop_cortex_hooks(groups: &mut Vec<Value>) {
-    groups.retain_mut(|group| {
-        let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
-            return true;
-        };
-        let before = hooks.len();
-        hooks.retain(|h| !is_cortex_hook(h));
-        hooks.len() == before || !hooks.is_empty()
-    });
-}
-
-/// Whether the Cortex hooks in a settings file are there and up to date.
+/// Whether the Cortex hooks in a host config are there and up to date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookState {
     Missing,
     Outdated,
     Current,
-}
-
-/// Compare a settings file with what `cortex hook install` would write.
-/// `file_notes` is the setting that needs the Read event.
-pub fn claude_hook_state(existing: &str, cortex_cmd: &str, file_notes: bool) -> Result<HookState> {
-    let root = parse_settings(existing)?;
-    let installed = root
-        .get("hooks")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|events| events.values())
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter_map(|group| group.get("hooks").and_then(Value::as_array))
-        .flatten()
-        .any(is_cortex_hook);
-    if !installed {
-        return Ok(HookState::Missing);
-    }
-    // An extra Read event does no harm; a missing one makes the setting mute.
-    let (_, changed_read) = merge_claude_hooks_inner(existing, cortex_cmd, true)?;
-    let (_, changed) = merge_claude_hooks_inner(existing, cortex_cmd, false)?;
-    Ok(if changed_read && (changed || file_notes) {
-        HookState::Outdated
-    } else {
-        HookState::Current
-    })
-}
-
-fn parse_settings(existing: &str) -> Result<Value> {
-    if existing.trim().is_empty() {
-        return Ok(json!({}));
-    }
-    let v: Value = serde_json::from_str(existing)
-        .map_err(|e| CortexError::InvalidInput(format!("settings file is not valid JSON: {e}")))?;
-    if !v.is_object() {
-        return Err(CortexError::InvalidInput(
-            "settings file is not a JSON object".into(),
-        ));
-    }
-    Ok(v)
-}
-
-/// Add (or refresh) Cortex hooks in a Claude Code settings JSON, keeping every
-/// other key and hook. Returns the new text and whether it changed.
-pub fn merge_claude_hooks(existing: &str, cortex_cmd: &str) -> Result<(String, bool)> {
-    merge_claude_hooks_inner(existing, cortex_cmd, false)
-}
-
-/// Like [`merge_claude_hooks`], optionally matching Read so `hooks.file_notes`
-/// can note a file when the agent reads it. Off keeps the installed file
-/// byte-for-byte the same as before.
-pub fn merge_claude_hooks_with_read(
-    existing: &str,
-    cortex_cmd: &str,
-    include_read: bool,
-) -> Result<(String, bool)> {
-    merge_claude_hooks_inner(existing, cortex_cmd, include_read)
-}
-
-fn merge_claude_hooks_inner(
-    existing: &str,
-    cortex_cmd: &str,
-    include_read: bool,
-) -> Result<(String, bool)> {
-    let mut root = parse_settings(existing)?;
-    let before = root.clone();
-    let hooks = root
-        .as_object_mut()
-        .expect("object")
-        .entry("hooks")
-        .or_insert_with(|| json!({}));
-    if !hooks.is_object() {
-        return Err(CortexError::InvalidInput(
-            "`hooks` in settings is not an object".into(),
-        ));
-    }
-    let hooks = hooks.as_object_mut().expect("object");
-    let entries = cortex_hook_entries(cortex_cmd, include_read);
-    for (event, entry) in &entries {
-        let list = hooks.entry(*event).or_insert_with(|| json!([]));
-        let Some(groups) = list.as_array_mut() else {
-            return Err(CortexError::InvalidInput(format!(
-                "`hooks.{event}` is not an array"
-            )));
-        };
-        // Already right: keep its place, so a second run changes no byte.
-        if groups.contains(entry) {
-            let place = groups.iter().position(|g| g == entry).unwrap_or(0);
-            let mut rest = groups.split_off(place + 1);
-            drop_cortex_hooks(&mut rest);
-            let current = groups.pop();
-            drop_cortex_hooks(groups);
-            groups.extend(current);
-            groups.append(&mut rest);
-            continue;
-        }
-        drop_cortex_hooks(groups);
-        groups.push(entry.clone());
-    }
-    // Events an older Cortex used and this one does not.
-    hooks.retain(|event, list| {
-        if entries.iter().any(|(e, _)| e == event) {
-            return true;
-        }
-        let Some(groups) = list.as_array_mut() else {
-            return true;
-        };
-        let before = groups.len();
-        drop_cortex_hooks(groups);
-        groups.len() == before || !groups.is_empty()
-    });
-    let changed = root != before;
-    Ok((serde_json::to_string_pretty(&root)? + "\n", changed))
-}
-
-/// Remove Cortex hooks (and event lists left empty) from a settings JSON.
-pub fn remove_claude_hooks(existing: &str) -> Result<(String, bool)> {
-    let mut root = parse_settings(existing)?;
-    let before = root.clone();
-    if let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) {
-        let events: Vec<String> = hooks.keys().cloned().collect();
-        for event in events {
-            if let Some(arr) = hooks.get_mut(&event).and_then(Value::as_array_mut) {
-                let before = arr.len();
-                drop_cortex_hooks(arr);
-                if arr.is_empty() && before > 0 {
-                    hooks.remove(&event);
-                }
-            }
-        }
-        if hooks.is_empty() {
-            root.as_object_mut().expect("object").remove("hooks");
-        }
-    }
-    let changed = root != before;
-    Ok((serde_json::to_string_pretty(&root)? + "\n", changed))
 }
 
 #[cfg(test)]
@@ -1201,95 +1006,11 @@ mod tests {
 
     #[test]
     fn compact_description_keeps_first_sentence() {
-        let d = "Comprehensive spreadsheet creation, editing, and analysis with formulas. When Claude needs to work with spreadsheets (.xlsx) for any of the following...";
+        let d = "Comprehensive spreadsheet creation, editing, and analysis with formulas. When an agent needs to work with spreadsheets (.xlsx) for any of the following...";
         assert_eq!(
             compact_description(d),
             "Comprehensive spreadsheet creation, editing, and analysis with formulas."
         );
-    }
-
-    #[test]
-    fn merge_and_remove_hooks_preserve_user_settings() {
-        let existing = r#"{"model":"opus","hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"my-own-hook"}]}]}}"#;
-        let (merged, changed) = merge_claude_hooks(existing, "cortex").unwrap();
-        assert!(changed);
-        let v: Value = serde_json::from_str(&merged).unwrap();
-        assert_eq!(v["model"], "opus");
-        assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 2);
-        assert_eq!(v["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
-        // Idempotent.
-        let (again, changed2) = merge_claude_hooks(&merged, "cortex").unwrap();
-        assert!(!changed2);
-        assert_eq!(again, merged);
-        let (removed, changed3) = remove_claude_hooks(&merged).unwrap();
-        assert!(changed3);
-        let v: Value = serde_json::from_str(&removed).unwrap();
-        assert_eq!(v["model"], "opus");
-        assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
-        assert!(v["hooks"].get("SessionStart").is_none());
-    }
-
-    #[test]
-    fn hooks_next_to_a_cortex_hook_stay() {
-        let existing = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
-            {"type":"command","command":"/old/cortex hook pre-tool-use"},
-            {"type":"command","command":"my-guard"}]}],
-            "Stop":[{"hooks":[{"type":"command","command":"cortex hook stop"}]}]}}"#;
-        let (merged, _) = merge_claude_hooks(existing, "cortex").unwrap();
-        let v: Value = serde_json::from_str(&merged).unwrap();
-        assert_eq!(
-            v["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
-            "my-guard"
-        );
-        assert_eq!(v["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
-        assert!(
-            v["hooks"].get("Stop").is_none(),
-            "old event entry is cleaned"
-        );
-        let (removed, _) = remove_claude_hooks(existing).unwrap();
-        assert!(removed.contains("my-guard") && !removed.contains("cortex hook"));
-    }
-
-    #[test]
-    fn installing_twice_changes_no_byte_for_any_install_path() {
-        for cmd in ["cortex", "\"/opt/my apps/cortex\"", r"C:\tools\cortex.exe"] {
-            let (first, _) = merge_claude_hooks("{}", cmd).unwrap();
-            assert_eq!(
-                claude_hook_state(&first, cmd, false).unwrap(),
-                HookState::Current
-            );
-            let (second, changed) = merge_claude_hooks(&first, cmd).unwrap();
-            assert!(!changed, "{cmd}");
-            assert_eq!(first, second);
-            let (removed, _) = remove_claude_hooks(&first).unwrap();
-            assert_eq!(removed.trim(), "{}", "{cmd}");
-        }
-        // A hook of the user added after ours does not make it look outdated.
-        let (first, _) = merge_claude_hooks("{}", "cortex").unwrap();
-        let mut v: Value = serde_json::from_str(&first).unwrap();
-        v["hooks"]["PreToolUse"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"hooks": []}));
-        assert_eq!(
-            claude_hook_state(&v.to_string(), "cortex", false).unwrap(),
-            HookState::Current
-        );
-        assert_eq!(
-            claude_hook_state(&v.to_string(), "/new/cortex", false).unwrap(),
-            HookState::Outdated
-        );
-        assert_eq!(
-            claude_hook_state("", "cortex", false).unwrap(),
-            HookState::Missing
-        );
-    }
-
-    #[test]
-    fn invalid_settings_are_refused() {
-        assert!(merge_claude_hooks("[1,2]", "cortex").is_err());
-        assert!(merge_claude_hooks("{not json", "cortex").is_err());
-        assert!(merge_claude_hooks(r#"{"hooks":[]}"#, "cortex").is_err());
     }
 
     #[cfg(unix)]
@@ -1327,39 +1048,5 @@ mod tests {
         );
         let top = changed_files(&root).unwrap();
         assert!(top.contains(&" lead.rs ".to_string()), "{top:?}");
-    }
-
-    #[test]
-    fn reader_hook_is_added_only_when_requested_and_state_accepts_both() {
-        let (plain, _) = merge_claude_hooks("{}", "cortex").unwrap();
-        let (with_read, _) = merge_claude_hooks_with_read("{}", "cortex", true).unwrap();
-        let plain_v: Value = serde_json::from_str(&plain).unwrap();
-        let read_v: Value = serde_json::from_str(&with_read).unwrap();
-        assert!(
-            !plain_v["hooks"]["PostToolUse"][0]["matcher"]
-                .as_str()
-                .unwrap()
-                .contains("Read")
-        );
-        assert!(
-            read_v["hooks"]["PostToolUse"][0]["matcher"]
-                .as_str()
-                .unwrap()
-                .contains("Read")
-        );
-        assert_eq!(
-            claude_hook_state(&with_read, "cortex", false).unwrap(),
-            HookState::Current
-        );
-        assert_eq!(
-            claude_hook_state(&plain, "cortex", true).unwrap(),
-            HookState::Outdated,
-            "the setting is on but Claude Code never reports reads"
-        );
-        let (again, changed) = merge_claude_hooks_with_read(&with_read, "cortex", true).unwrap();
-        assert!(!changed);
-        assert_eq!(again, with_read);
-        let (removed, _) = remove_claude_hooks(&with_read).unwrap();
-        assert_eq!(removed.trim(), "{}");
     }
 }

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use cortex_core::hooks::{run_claude_hook, session_start_context};
+use cortex_core::hooks::{run_hook, session_start_context};
 use cortex_core::mcp::call_tool;
 use cortex_core::model::RememberInput;
 use cortex_core::{CorePaths, Store};
@@ -93,7 +93,7 @@ fn newer_notes_do_not_push_decisions_out_of_the_brief() {
 fn a_long_check_line_is_weighed_by_its_test_run() {
     let e = Env::new();
     let command = "cargo test; cargo build";
-    run_claude_hook(
+    run_hook(
         &e.store,
         "post-tool-use",
         &json!({"session_id": "s", "cwd": e.root(), "tool_name": "Bash",
@@ -123,7 +123,7 @@ fn only_the_hook_can_say_that_it_saw_a_run() {
 fn a_formatter_that_rewrites_files_is_no_check() {
     let e = Env::new();
     for (command, seen) in [("cargo fmt", 0), ("cargo fmt --all --check", 1)] {
-        run_claude_hook(
+        run_hook(
             &e.store,
             "post-tool-use",
             &json!({"session_id": "s", "cwd": e.root(), "tool_name": "Bash",
@@ -147,7 +147,7 @@ fn a_file_removed_behind_a_wrapper_with_options_can_be_restored() {
     .into_iter()
     .enumerate()
     {
-        run_claude_hook(
+        run_hook(
             &e.store,
             "pre-tool-use",
             &json!({"session_id": "s", "cwd": e.root(), "tool_name": "Bash",
@@ -166,7 +166,7 @@ fn a_file_removed_behind_a_wrapper_with_options_can_be_restored() {
 fn an_unfinished_redirect_saves_nothing() {
     let e = Env::new();
     for command in ["echo hi >", "echo hi > &2"] {
-        run_claude_hook(
+        run_hook(
             &e.store,
             "pre-tool-use",
             &json!({"session_id": "s", "cwd": e.root(), "tool_name": "Bash",
@@ -196,7 +196,7 @@ fn changed_files_of_a_subfolder_project_are_named_from_the_project() {
     git(e.dir.path(), &["commit", "-q", "-m", "start"]);
     fs::write(e.root().join("src/a.rs"), "pub fn b() {}\n").unwrap();
     fs::write(e.dir.path().join("outside.txt"), "x").unwrap();
-    let out = run_claude_hook(
+    let out = run_hook(
         &e.store,
         "pre-compact",
         &json!({"session_id": "s", "cwd": e.root()}),
@@ -462,7 +462,7 @@ fn the_same_words_without_the_file_do_not_make_it_fresh() {
 #[test]
 fn an_edit_after_the_run_is_named_with_the_pass() {
     let e = Env::new();
-    run_claude_hook(
+    run_hook(
         &e.store,
         "post-tool-use",
         &json!({"session_id": "s", "cwd": e.root(), "tool_name": "Bash",

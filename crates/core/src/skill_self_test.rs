@@ -41,7 +41,7 @@ pub struct SkillSelfTest {
     pub alike: Vec<(String, String)>,
 }
 
-/// (prompt, meant for this skill) in the formats of Anthropic's skill-creator:
+/// (prompt, meant for this skill) in the common skill-creator formats:
 /// `{"evals": [{"prompt"}]}` and `[{"query", "should_trigger"}]`.
 fn prompts_in(v: &Value) -> Vec<(String, bool)> {
     let items = v.as_array().or_else(|| v["evals"].as_array());

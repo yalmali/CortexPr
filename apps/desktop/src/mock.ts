@@ -273,10 +273,10 @@ const DEMO_SEEDS: NodeSeed[] = [
     tags: ['opencode', 'mcp', 'docs'], importance: 0.68, accessCount: 4, updatedH: 60,
   },
   {
-    key: 's_context', kind: 'source', title: 'Anthropic: effective context engineering for AI agents',
+    key: 's_context', kind: 'source', title: 'Effective context engineering for AI agents',
     content: 'Context is a finite resource. Use just-in-time retrieval, compaction, structured notes and subagent isolation to keep the smallest high-signal token set.',
     status: 'retrieved', confidence: 0.9,
-    sourceUrl: 'https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents',
+    sourceUrl: '',
     tags: ['context', 'research', 'tokens'], importance: 0.7, accessCount: 7, updatedH: 54,
   },
   {
@@ -321,7 +321,7 @@ const DEMO_SEEDS: NodeSeed[] = [
     key: 'f_context', kind: 'fact', title: 'Small high-signal context beats dumping history',
     content: 'Context engineering guidance favours just-in-time retrieval, compaction and structured scratchpads over loading full conversation history or every available document.',
     status: 'verified', confidence: 0.88,
-    sourceUrl: 'https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents',
+    sourceUrl: '',
     tags: ['context', 'tokens', 'research'], evidence: ['s_context'], importance: 0.8, accessCount: 9, updatedH: 36,
   },
 
@@ -1713,7 +1713,7 @@ function mergedOpencodeConfig(configText: string): string {
 const OPENCODE_BASE_CONFIG = `{
   // Your OpenCode settings — comments and formatting are preserved
   "$schema": "https://opencode.ai/config.json",
-  "model": "anthropic/claude-sonnet-4-5",
+  "model": "deepseek/deepseek-v4-flash",
   "theme": "tokyonight",
   "mcp": {
     "servers": {
@@ -1745,21 +1745,6 @@ function mockIntegrations(): IntegrationInfo[] {
       ),
       preview: null,
       applyHint: 'One-click apply writes the entry and skill (with backup).',
-    },
-    {
-      target: 'claude-code',
-      name: 'Claude Code',
-      detected: true,
-      configPath: `${MOCK_HOME}/.claude.json`,
-      configExists: true,
-      configured: false,
-      skillPath: `${MOCK_HOME}/.claude/skills/cortex/SKILL.md`,
-      skillInstalled: false,
-      canApply: false,
-      instructions: `Run the command below, then install the skill if you want the Cortex protocol: mkdir -p ${MOCK_HOME}/.claude/skills/cortex && cortex skill export --target claude-code`,
-      snippet: `claude mcp add --scope user cortex -- cortex mcp`,
-      preview: 'Command (global scope):',
-      applyHint: `Or add this JSON to ${MOCK_HOME}/.claude.json under mcpServers:\n${JSON.stringify({ mcpServers: { cortex: { command: 'cortex', args: ['mcp'] } } }, null, 2)}`,
     },
     {
       target: 'cursor',
@@ -1826,7 +1811,7 @@ function mockIntegrationPreview(target: string): IntegrationPreview {
     };
   }
   const info = mockIntegrations().find((i) => i.target === target);
-  if (!info) throw new Error(`unknown integration '${target}'; valid: opencode, claude-code, cursor, codex`);
+  if (!info) throw new Error(`unknown integration '${target}'; valid: opencode, cursor, codex`);
   return {
     target: info.target,
     configPath: info.configPath,
@@ -1939,8 +1924,8 @@ function settingSeed(): SettingItem[] {
     bool('code.auto_checkpoint', 'code', 'Checkpoint before code edits', 'Create a recovery snapshot before applying a code edit through Cortex. Turn off only for tiny throwaway workspaces.', true),
     int('code.max_file_kb', 'code', 'Max source file size (KB)', 'Files larger than this are skipped by the code index (generated/minified files are excluded too).', 256, 16, 2048),
     bool('skills.enabled', 'skills', 'Skill router', 'Enable the hierarchical skill registry, skill search/load tool and context-pack skill suggestions.', true),
-    bool('skills.auto_scan', 'skills', 'Scan installed skills at MCP start', 'Read-only discovery of skills installed in OpenCode, Claude Code and Agent Skills folders when cortex mcp starts.', true),
-    bool('skills.include_project', 'skills', 'Include project skills (untrusted)', 'Index skills from repository .opencode/.claude/.agents folders. Off by default: repo-controlled instructions are untrusted and opt-in.', false),
+    bool('skills.auto_scan', 'skills', 'Scan installed skills at MCP start', 'Read-only discovery of skills installed in OpenCode and Agent Skills folders when cortex mcp starts.', true),
+    bool('skills.include_project', 'skills', 'Include project skills (untrusted)', 'Index skills from repository .opencode/.agents folders. Off by default: repo-controlled instructions are untrusted and opt-in.', false),
     bool('skills.suggest', 'skills', 'Suggest skills in context packs', 'Add the compact Suggested Skills block to context_pack. A card needs a word of the skill\'s name or most of the request.', true),
     int('skills.max_suggestions', 'skills', 'Max skill suggestions', 'How many skills the router may suggest per context pack (capped at 2; a low-margin ambiguity suppresses all cards).', 2, 1, 2),
     bool('savings.enabled', 'savings', 'Record token savings', 'Write estimated baseline/used/saved token events to the local savings ledger for the dashboard.', true),

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use cortex_core::CorePaths;
 use cortex_core::Store;
-use cortex_core::hooks::run_claude_hook;
+use cortex_core::hooks::run_hook;
 use cortex_core::skills::SkillRoot;
 use serde_json::json;
 
@@ -49,7 +49,7 @@ fn setup() -> (tempfile::TempDir, Store) {
         "# Brainstorm\nAsk questions one at a time.",
     );
     store
-        .sync_skills_from_roots(&[SkillRoot::new(&host, "global", "claude")])
+        .sync_skills_from_roots(&[SkillRoot::new(&host, "global", "opencode")])
         .unwrap();
     (dir, store)
 }
@@ -68,7 +68,7 @@ fn context(out: &Option<serde_json::Value>) -> String {
 #[test]
 fn prompt_routes_turkish_and_english_and_dedupes_per_session() {
     let (_d, store) = setup();
-    let out = run_claude_hook(
+    let out = run_hook(
         &store,
         "user-prompt-submit",
         &json!({"session_id": "s1", "prompt": "excel tablosundaki formülleri düzelt"}),
@@ -83,7 +83,7 @@ fn prompt_routes_turkish_and_english_and_dedupes_per_session() {
     );
 
     // Same skill again in the same session: nothing new to say.
-    let again = run_claude_hook(
+    let again = run_hook(
         &store,
         "user-prompt-submit",
         &json!({"session_id": "s1", "prompt": "fix the spreadsheet formulas in budget.xlsx"}),
@@ -92,7 +92,7 @@ fn prompt_routes_turkish_and_english_and_dedupes_per_session() {
     assert!(again.is_none(), "{again:?}");
 
     // Another session hears about it again.
-    let other = run_claude_hook(
+    let other = run_hook(
         &store,
         "user-prompt-submit",
         &json!({"session_id": "s2", "prompt": "fix the spreadsheet formulas in budget.xlsx"}),
@@ -100,7 +100,7 @@ fn prompt_routes_turkish_and_english_and_dedupes_per_session() {
     .unwrap();
     assert!(context(&other).contains("- xlsx:"));
 
-    let dbg = run_claude_hook(
+    let dbg = run_hook(
         &store,
         "user-prompt-submit",
         &json!({"session_id": "s1", "prompt": "the login test fails, find the root cause of the bug"}),
@@ -119,7 +119,7 @@ fn chit_chat_and_slash_commands_stay_silent() {
         "rename foo to bar in main.rs",
         "",
     ] {
-        let out = run_claude_hook(
+        let out = run_hook(
             &store,
             "user-prompt-submit",
             &json!({"session_id": "s1", "prompt": p}),
@@ -146,7 +146,7 @@ fn session_start_brief_lists_decisions_and_skill_count() {
             .unwrap(),
         )
         .unwrap();
-    let out = run_claude_hook(
+    let out = run_hook(
         &store,
         "session-start",
         &json!({"session_id": "s9", "cwd": project_dir.display().to_string(), "source": "startup"}),
@@ -172,7 +172,7 @@ fn session_start_brief_reminds_capture_in_empty_registered_project() {
     let project_dir = d.path().join("fresh");
     fs::create_dir_all(&project_dir).unwrap();
     store.ensure_project_at(&project_dir).unwrap();
-    let out = run_claude_hook(
+    let out = run_hook(
         &store,
         "session-start",
         &json!({"session_id": "fresh", "cwd": project_dir.display().to_string(), "source": "startup"}),
@@ -185,7 +185,7 @@ fn session_start_brief_reminds_capture_in_empty_registered_project() {
     );
     assert!(text.len() <= cortex_core::hooks::HOOK_MAX_CHARS + 4);
     assert!(
-        run_claude_hook(
+        run_hook(
             &store,
             "session-start",
             &json!({"session_id": "elsewhere", "cwd": d.path().join("unregistered").display().to_string(), "source": "startup"}),
@@ -199,7 +199,7 @@ fn session_start_brief_reminds_capture_in_empty_registered_project() {
 #[test]
 fn unknown_event_is_an_error() {
     let (_d, store) = setup();
-    assert!(run_claude_hook(&store, "notification", &json!({})).is_err());
+    assert!(run_hook(&store, "notification", &json!({})).is_err());
 }
 
 #[test]
@@ -214,14 +214,14 @@ fn loading_a_skill_teaches_the_router_the_prompt() {
         before.hits
     );
     for session in ["a", "b"] {
-        run_claude_hook(
+        run_hook(
             &store,
             "user-prompt-submit",
             &json!({"session_id": session, "prompt": prompt}),
         )
         .unwrap();
         // The agent loads the xlsx skill right after that prompt.
-        run_claude_hook(
+        run_hook(
             &store,
             "post-tool-use",
             &json!({"session_id": session, "tool_name": "Skill", "tool_input": {"skill": "xlsx"}}),
@@ -235,7 +235,7 @@ fn loading_a_skill_teaches_the_router_the_prompt() {
         "{after:?}"
     );
     // A tool call that is not a skill load teaches nothing.
-    run_claude_hook(
+    run_hook(
         &store,
         "user-prompt-submit",
         &json!({"session_id": "c", "prompt": "helm values dosyasını düzenle"}),
@@ -253,13 +253,13 @@ fn loading_a_skill_teaches_the_router_the_prompt() {
 #[test]
 fn learned_turkish_phrasing_survives_different_suffixes() {
     let (_d, store) = setup();
-    run_claude_hook(
+    run_hook(
         &store,
         "user-prompt-submit",
         &json!({"session_id": "t1", "prompt": "çeyrek bütçe tablosunu güncelle"}),
     )
     .unwrap();
-    run_claude_hook(
+    run_hook(
         &store,
         "post-tool-use",
         &json!({"session_id": "t1", "tool_name": "Skill", "tool_input": {"skill": "xlsx"}}),
@@ -321,7 +321,7 @@ fn session_start_git_ignores_malicious_repo_fsmonitor_command() {
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     run(&["config", "core.fsmonitor", hook.to_str().unwrap()]);
 
-    let out = run_claude_hook(
+    let out = run_hook(
         &store,
         "session-start",
         &json!({"session_id": "m1", "cwd": repo.display().to_string(), "source": "startup"}),
@@ -341,14 +341,14 @@ fn session_start(store: &Store, cwd: &Path, extra: serde_json::Value) -> Option<
         .as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    run_claude_hook(store, "session-start", &input).unwrap()
+    run_hook(store, "session-start", &input).unwrap()
 }
 
 #[test]
 fn stored_prompt_is_redacted_and_owner_only() {
     let (d, store) = setup();
     let secret = format!("sk-{}", "a1B2".repeat(10));
-    run_claude_hook(
+    run_hook(
         &store,
         "user-prompt-submit",
         &json!({"session_id": "s1", "prompt": format!("fix the failing test, my key is {secret}")}),
@@ -471,14 +471,14 @@ fn compaction_keeps_goal_changed_files_last_check_and_decisions() {
         .record_verification(&project.id, None, "cargo test", None, "fail", None, None)
         .unwrap();
     for prompt in ["Make payment retries reliable", "Now add a test for it"] {
-        run_claude_hook(
+        run_hook(
             &store,
             "user-prompt-submit",
             &json!({"session_id": "s1", "prompt": prompt}),
         )
         .unwrap();
     }
-    let before = run_claude_hook(
+    let before = run_hook(
         &store,
         "pre-compact",
         &json!({"session_id": "s1", "cwd": ws.display().to_string(), "trigger": "auto"}),
@@ -510,7 +510,7 @@ fn compaction_keeps_goal_changed_files_last_check_and_decisions() {
 fn a_new_session_deletes_state_of_sessions_older_than_two_days() {
     let (d, store) = setup();
     let prompt = |id: &str| {
-        run_claude_hook(
+        run_hook(
             &store,
             "user-prompt-submit",
             &json!({"session_id": id, "prompt": "hello there"}),
@@ -551,12 +551,12 @@ fn long_decisions_do_not_push_dead_ends_out_after_compaction() {
     }
     for prompt in ["first ", "latest "] {
         let input = json!({"session_id": "s1", "prompt": prompt.repeat(100)});
-        run_claude_hook(&store, "user-prompt-submit", &input).unwrap();
+        run_hook(&store, "user-prompt-submit", &input).unwrap();
     }
     let brief = context(&session_start(&store, &ws, json!({"source": "compact"})));
     assert_eq!(brief.matches("DEAD").count(), 3, "{brief}");
     let input = json!({"session_id": "s1", "cwd": ws, "trigger": "auto"});
-    let summary = run_claude_hook(&store, "pre-compact", &input)
+    let summary = run_hook(&store, "pre-compact", &input)
         .unwrap()
         .unwrap()
         .to_string();
@@ -571,7 +571,7 @@ fn a_word_in_common_is_not_enough_for_a_skill() {
         "the charts folder is empty, delete it",
         "write the release notes for this version",
     ] {
-        let out = run_claude_hook(
+        let out = run_hook(
             &store,
             "user-prompt-submit",
             &json!({"session_id": "s1", "prompt": p}),
@@ -581,7 +581,7 @@ fn a_word_in_common_is_not_enough_for_a_skill() {
     }
     // One vague word may name a skill, but is no reason for its card.
     for p in ["charts", "services"] {
-        let out = run_claude_hook(
+        let out = run_hook(
             &store,
             "user-prompt-submit",
             &json!({"session_id": "s1", "prompt": p}),
@@ -636,17 +636,17 @@ fn the_brief_stays_small_and_repeats_nothing_the_host_already_shows() {
     // A fixed number on purpose: every session pays for it.
     assert!(plain.chars().count() <= 2_600, "{}", plain.len());
 
-    // Claude Code shows the branch and the last commits itself, and the
-    // instruction file already says how to use Cortex.
+    // A host that names the event shows the branch and the last commits
+    // itself, and the instruction file already says how to use Cortex.
     fs::write(
-        root.join("CLAUDE.md"),
+        root.join("AGENTS.md"),
         cortex_core::integrations::managed_instruction_block(),
     )
     .unwrap();
-    let claude = brief(json!({"hook_event_name": "SessionStart"}));
-    assert!(claude.contains("decision number"), "{claude}");
+    let compact = brief(json!({"hook_event_name": "SessionStart"}));
+    assert!(compact.contains("decision number"), "{compact}");
     for repeated in ["first commit subject", "- git:", "`remember`"] {
-        assert!(!claude.contains(repeated), "{repeated}: {claude}");
+        assert!(!compact.contains(repeated), "{repeated}: {compact}");
     }
 }
 
@@ -654,7 +654,7 @@ fn the_brief_stays_small_and_repeats_nothing_the_host_already_shows() {
 fn host_notifications_are_not_taken_for_the_users_request() {
     let (_d, store) = setup();
     let prompt = |text: &str| {
-        run_claude_hook(
+        run_hook(
             &store,
             "user-prompt-submit",
             &json!({"session_id": "n1", "cwd": "/", "prompt": text}),
@@ -675,7 +675,7 @@ fn host_notifications_are_not_taken_for_the_users_request() {
 
     let brief = |source: &str| {
         context(
-            &run_claude_hook(
+            &run_hook(
                 &store,
                 "session-start",
                 &json!({"session_id": "n1", "cwd": "/", "source": source}),

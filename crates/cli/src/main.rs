@@ -25,10 +25,7 @@ use cortex_core::opencode_plugin::{
 };
 use cortex_core::redact::sanitize_line;
 use cortex_core::store::Store;
-use cortex_core::usage::{
-    PriceTable, UsageReport, default_claude_projects_dir, default_opencode_db_path,
-    read_claude_usage, read_opencode_usage,
-};
+use cortex_core::usage::{PriceTable, UsageReport, default_opencode_db_path, read_opencode_usage};
 use cortex_core::util::iso_from_ms;
 use serde_json::{Value, json};
 
@@ -61,12 +58,12 @@ enum Command {
         #[command(subcommand)]
         action: HookAction,
     },
-    /// Connect a host (--apply/--revoke) or preview setup for OpenCode, Claude Code, Cursor, Codex
+    /// Connect a host (--apply/--revoke) or preview setup for OpenCode, Cursor, Codex
     Integrate {
-        /// opencode | claude-code | cursor | codex | list
+        /// opencode | cursor | codex | list
         #[arg(default_value = "opencode")]
         target: String,
-        /// Write the host config + skill and the project AGENTS.md/CLAUDE.md reminder block (creates backups)
+        /// Write the host config + skill and the project AGENTS.md reminder block (creates backups)
         #[arg(long)]
         apply: bool,
         /// Remove the Cortex MCP entry, skill and project reminder block
@@ -206,7 +203,7 @@ enum Command {
         #[arg(long)]
         off: bool,
     },
-    /// Earlier sessions of Claude Code and OpenCode in this project
+    /// Earlier sessions of OpenCode in this project
     Sessions {
         /// Show this one step by step
         id: Option<String>,
@@ -313,9 +310,6 @@ enum Command {
         /// OpenCode SQLite database path (default: $OPENCODE_DB or ~/.local/share/opencode/opencode.db)
         #[arg(long)]
         opencode_db: Option<PathBuf>,
-        /// Read Claude Code session transcripts instead, as without OpenCode (default folder: $CLAUDE_CONFIG_DIR/projects or ~/.claude/projects)
-        #[arg(long, value_name = "DIR", num_args = 0..=1, conflicts_with = "opencode_db")]
-        claude: Option<Option<PathBuf>>,
         /// Override the built-in local price table (JSON)
         #[arg(long)]
         prices: Option<PathBuf>,
@@ -650,7 +644,7 @@ enum ModelAction {
 enum SkillAction {
     /// Print the bundled skill markdown
     Show,
-    /// Write the skill for a target: opencode, claude-code, or a custom --out path
+    /// Write the skill for a target: opencode, or a custom --out path
     Export {
         #[arg(long, default_value = "opencode")]
         target: String,
@@ -747,44 +741,33 @@ enum TaskAction {
 
 #[derive(Subcommand, Debug)]
 enum HookAction {
-    /// Claude Code UserPromptSubmit: name at most two matching skills (silent when unsure)
+    /// UserPromptSubmit: name at most two matching skills (silent when unsure)
     UserPromptSubmit,
-    /// Claude Code PreToolUse: save files a destructive shell command may lose
+    /// PreToolUse: save files a destructive shell command may lose
     PreToolUse,
-    /// Claude Code PostToolUse: record what checks really did, learn skill use, add short notes after edits
+    /// PostToolUse: record what checks really did, learn skill use, add short notes after edits
     PostToolUse,
-    /// Claude Code PostToolUseFailure: record a failed check
+    /// PostToolUseFailure: record a failed check
     PostToolUseFailure,
-    /// Claude Code SessionStart: short project brief (git + Cortex decisions/dead ends/tasks)
+    /// SessionStart: short project brief (git + Cortex decisions/dead ends/tasks)
     SessionStart,
-    /// Claude Code PreCompact: tell the compaction summary what must survive (goal, files, last check, decisions)
+    /// PreCompact: tell the compaction summary what must survive (goal, files, last check, decisions)
     PreCompact,
-    /// Add Cortex hooks to Claude Code settings or to Pi (preview unless --yes; keeps other hooks)
+    /// Install Cortex hooks for Pi (preview unless --yes; one extension file and an MCP entry)
     Install {
-        /// user (~/.claude/settings.json) or project (.claude/settings.local.json)
-        #[arg(long, default_value = "user")]
-        scope: String,
         #[arg(long)]
         yes: bool,
-        /// Install for the Pi coding agent instead: one extension file and an MCP entry
-        #[arg(long, conflicts_with = "scope")]
-        pi: bool,
     },
-    /// Remove Cortex hooks from Claude Code settings or from Pi (preview unless --yes)
+    /// Remove Cortex hooks from Pi (preview unless --yes)
     Uninstall {
-        #[arg(long, default_value = "user")]
-        scope: String,
         #[arg(long)]
         yes: bool,
-        /// Remove the Pi extension and MCP entry instead
-        #[arg(long, conflicts_with = "scope")]
-        pi: bool,
     },
 }
 
 #[derive(Subcommand, Debug)]
 enum SkillsAction {
-    /// Scan host skill folders (OpenCode, Claude Code, Agent Skills) into the registry
+    /// Scan host skill folders (OpenCode, Agent Skills) into the registry
     Scan {
         /// Re-read and hash every skill file even when mtime/size/ctime/inode are unchanged
         #[arg(long)]
@@ -1780,13 +1763,13 @@ fn run_hook_event(data_dir: Option<PathBuf>, event: &str) {
     let Ok(store) = open_store(data_dir) else {
         return;
     };
-    let mut answer = cortex_core::hooks::run_claude_hook(&store, event, &value);
+    let mut answer = cortex_core::hooks::run_hook(&store, event, &value);
     if let Some(news) = news {
         news.ask_beside();
         tell_model(&news, answer.as_mut().ok().and_then(Option::as_mut));
     }
     match answer {
-        // PreCompact output is plain text: Claude Code hands it to the summary.
+        // PreCompact output is plain text: the host hands it to the summary.
         Ok(Some(serde_json::Value::String(text))) => println!("{text}"),
         Ok(Some(out)) => println!("{out}"),
         Ok(None) => {}
@@ -1794,82 +1777,15 @@ fn run_hook_event(data_dir: Option<PathBuf>, event: &str) {
     }
 }
 
-/// `current`, `outdated`, `missing` or `unreadable` for one Claude Code file.
-fn claude_hook_state(path: &std::path::Path, file_notes: bool) -> &'static str {
-    use cortex_core::hooks::HookState;
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "missing",
-        Err(_) => return "unreadable",
-    };
-    match cortex_core::hooks::claude_hook_state(&text, &hook_command_prefix(), file_notes) {
-        Ok(HookState::Current) => "current",
-        Ok(HookState::Outdated) => "outdated",
-        Ok(HookState::Missing) => "missing",
-        Err(_) => "unreadable",
-    }
-}
-
 /// Where Cortex hooks can be installed, and their state there.
-fn hook_states(store: &Store, project: &Project) -> (&'static str, &'static str, &'static str) {
+fn hook_states() -> &'static str {
     use cortex_core::hooks::HookState;
-    let home = cortex_core::config::home_dir();
-    let file_notes = store.setting_bool("hooks.file_notes");
-    let user = claude_hook_state(&home.join(".claude").join("settings.json"), file_notes);
-    let project = project.root_path.as_deref().map_or("missing", |root| {
-        claude_hook_state(
-            &PathBuf::from(root)
-                .join(".claude")
-                .join("settings.local.json"),
-            file_notes,
-        )
-    });
     let paths = IntegrationPaths::from_env();
-    let pi = match cortex_core::pi::state(&cortex_core::pi::pi_dir(&paths.home), &paths) {
+    match cortex_core::pi::state(&cortex_core::pi::pi_dir(&paths.home), &paths) {
         Ok(HookState::Current) => "current",
         Ok(HookState::Outdated) => "outdated",
         Ok(HookState::Missing) => "missing",
         Err(_) => "unreadable",
-    };
-    (user, project, pi)
-}
-
-fn claude_settings_path(scope: &str, project_dir: Option<PathBuf>) -> AnyResult<PathBuf> {
-    match scope {
-        "user" => Ok(cortex_core::config::home_dir()
-            .join(".claude")
-            .join("settings.json")),
-        "project" => {
-            let dir = match project_dir {
-                Some(d) => d,
-                None => std::env::current_dir()?,
-            };
-            let claude = dir.join(".claude");
-            // A repository may ship `.claude` as a link to another folder.
-            cortex_core::integrations::refuse_symlink_target(&claude, "use")?;
-            Ok(claude.join("settings.local.json"))
-        }
-        other => bail!("unknown scope '{other}' (use user or project)"),
-    }
-}
-
-fn hook_command_prefix() -> String {
-    let exe = std::env::current_exe()
-        .ok()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "cortex".into());
-    // Hooks run in a shell, where a Windows path loses its backslashes.
-    let exe = if cfg!(windows) {
-        exe.replace('\\', "/")
-    } else {
-        exe
-    };
-    if exe.contains(['&', '$', '`', '(', ')', ';']) && !cfg!(windows) {
-        format!("'{exe}'")
-    } else if exe.contains([' ', '\'', '&', '(', ')', ';']) {
-        format!("\"{exe}\"")
-    } else {
-        exe
     }
 }
 
@@ -1919,89 +1835,13 @@ fn run_pi_install(install: bool, yes: bool) -> AnyResult<()> {
     Ok(())
 }
 
-fn run_hook_admin(
-    action: HookAction,
-    project_dir: Option<PathBuf>,
-    data_dir: Option<PathBuf>,
-) -> AnyResult<()> {
-    let (scope, yes, pi, install) = match action {
-        HookAction::Install { scope, yes, pi } => (scope, yes, pi, true),
-        HookAction::Uninstall { scope, yes, pi } => (scope, yes, pi, false),
+fn run_hook_admin(action: HookAction) -> AnyResult<()> {
+    let (yes, install) = match action {
+        HookAction::Install { yes } => (yes, true),
+        HookAction::Uninstall { yes } => (yes, false),
         _ => unreachable!(),
     };
-    if pi {
-        return run_pi_install(install, yes);
-    }
-    let path = claude_settings_path(&scope, project_dir)?;
-    cortex_core::integrations::refuse_symlink_target(&path, "edit")?;
-    let read_existing = || -> AnyResult<String> {
-        match std::fs::read_to_string(&path) {
-            Ok(t) => Ok(t),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
-        }
-    };
-    let existing = read_existing()?;
-    let include_read = install
-        && open_store(data_dir)
-            .map(|s| s.setting_bool("hooks.file_notes"))
-            .unwrap_or(false);
-    let merge = |existing: &str| -> AnyResult<(String, bool)> {
-        Ok(if install {
-            cortex_core::hooks::merge_claude_hooks_with_read(
-                existing,
-                &hook_command_prefix(),
-                include_read,
-            )?
-        } else {
-            cortex_core::hooks::remove_claude_hooks(existing)?
-        })
-    };
-    let (next, changed) = merge(&existing)?;
-    println!("Claude Code settings: {}", path.display());
-    if !changed {
-        println!("nothing to change");
-        return Ok(());
-    }
-    println!(
-        "{}",
-        cortex_core::integrations::make_diff_preview(&existing, &next, 60)
-    );
-    if !yes {
-        println!("dry run: re-run with --yes to write (a backup of the current file is kept)");
-        return Ok(());
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    cortex_core::integrations::refuse_symlink_target(&path, "edit")?;
-    let lock_dir = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("invalid Claude Code settings path"))?;
-    let _lock = cortex_core::integrations::acquire_lock(lock_dir)?;
-    cortex_core::integrations::refuse_symlink_target(&path, "edit")?;
-    // Re-read under the lock so concurrent edits are not clobbered.
-    let existing = read_existing()?;
-    let (next, changed) = merge(&existing)?;
-    if !changed {
-        println!("nothing to change");
-        return Ok(());
-    }
-    if !existing.is_empty() {
-        let bak = cortex_core::integrations::unique_backup_path(&path);
-        cortex_core::integrations::write_private_atomic(&bak, existing.as_bytes())?;
-        println!("backup: {}", bak.display());
-    }
-    cortex_core::integrations::write_private_atomic(&path, next.as_bytes())?;
-    println!(
-        "{}",
-        if install {
-            "hooks installed"
-        } else {
-            "hooks removed"
-        }
-    );
-    Ok(())
+    run_pi_install(install, yes)
 }
 
 fn run_skill(action: SkillAction) -> AnyResult<()> {
@@ -2013,15 +1853,9 @@ fn run_skill(action: SkillAction) -> AnyResult<()> {
             let dest = match (target.as_str(), out) {
                 (_, Some(path)) => path,
                 ("opencode", None) => IntegrationPaths::from_env().opencode_skill_path(),
-                ("claude-code" | "claude", None) => IntegrationPaths::from_env()
-                    .home
-                    .join(".claude")
-                    .join("skills")
-                    .join("cortex")
-                    .join("SKILL.md"),
-                (other, None) => bail!(
-                    "unknown skill target '{other}'; use opencode, claude-code or pass --out <path>"
-                ),
+                (other, None) => {
+                    bail!("unknown skill target '{other}'; use opencode or pass --out <path>")
+                }
             };
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -2072,7 +1906,7 @@ fn run(cli: Cli, opened: &mut Option<Store>) -> AnyResult<()> {
         }
     }
     if let Command::Hook { action } = cli.command {
-        return run_hook_admin(action, cli.project_dir.clone(), cli.data_dir.clone());
+        return run_hook_admin(action);
     }
     // Works without any data, so it also works when the data cannot be opened.
     if let Command::Skill { action } = cli.command {
@@ -2139,7 +1973,7 @@ fn run(cli: Cli, opened: &mut Option<Store>) -> AnyResult<()> {
                 println!("Next steps:");
                 println!("  cortex integrate opencode          # preview OpenCode connection");
                 println!(
-                    "  cortex integrate opencode --apply  # add MCP server + skill + AGENTS.md/CLAUDE.md blocks (backups)"
+                    "  cortex integrate opencode --apply  # add MCP server + skill + AGENTS.md blocks (backups)"
                 );
                 println!("  cortex status");
             }
@@ -2251,10 +2085,10 @@ fn run(cli: Cli, opened: &mut Option<Store>) -> AnyResult<()> {
             let stats = store.stats(&project.id)?;
             let ipaths = project_paths(&project);
             let integrations = integration_infos(&ipaths);
-            let (hooks_user, hooks_project, hooks_pi) = hook_states(store, &project);
+            let hooks_pi = hook_states();
             if json {
                 print_json(&json!({
-                    "hooks": { "user": hooks_user, "project": hooks_project, "pi": hooks_pi },
+                    "hooks": { "pi": hooks_pi },
                     "project": project,
                     "stats": stats,
                     "copiesBytes": store.copies_on_disk(),
@@ -2309,20 +2143,9 @@ fn run(cli: Cli, opened: &mut Option<Store>) -> AnyResult<()> {
                     store.setting_bool("extensions.enabled"),
                     store.setting_bool("savings.enabled"),
                 );
-                println!(
-                    "Hooks   : Claude Code user {hooks_user}, project {hooks_project}; Pi {hooks_pi}"
-                );
-                if [hooks_user, hooks_project].contains(&"outdated") {
-                    println!(
-                        "          update them with `cortex hook install --yes` (add --scope project for the project file)"
-                    );
-                } else if hooks_user == "missing" && hooks_project == "missing" {
-                    println!(
-                        "          without them Cortex can neither save files before a risky command nor record checks: `cortex hook install`"
-                    );
-                }
+                println!("Hooks   : Pi {hooks_pi}");
                 if hooks_pi == "outdated" {
-                    println!("          update Pi with `cortex hook install --pi --yes`");
+                    println!("          update Pi with `cortex hook install --yes`");
                 }
                 let open = integrations.iter().find(|i| i.target == "opencode");
                 if let Some(o) = open {
@@ -3691,23 +3514,13 @@ fn run(cli: Cli, opened: &mut Option<Store>) -> AnyResult<()> {
         }
         Command::Usage {
             opencode_db,
-            claude,
             prices,
             json,
             quiet,
         } => {
-            // Without a choice, the program that is used here.
-            let has_no_choice = claude.is_none() && opencode_db.is_none();
-            let has_open_code = default_opencode_db_path().is_some_and(|f| f.is_file());
-            let claude = match has_no_choice && !has_open_code {
-                true => default_claude_projects_dir().is_dir().then_some(None),
-                false => claude,
-            };
-            let from_claude = claude.is_some();
-            let source_path = match (claude, opencode_db) {
-                (Some(dir), _) => dir.unwrap_or_else(default_claude_projects_dir),
-                (None, Some(p)) => p,
-                (None, None) => default_opencode_db_path().ok_or_else(|| {
+            let source_path = match opencode_db {
+                Some(p) => p,
+                None => default_opencode_db_path().ok_or_else(|| {
                     anyhow::anyhow!(
                         "cannot determine OpenCode database path; pass --opencode-db <path>"
                     )
@@ -3717,12 +3530,8 @@ fn run(cli: Cli, opened: &mut Option<Store>) -> AnyResult<()> {
                 Some(p) => PriceTable::from_path(&p)?,
                 None => PriceTable::builtin()?,
             };
-            let read = if from_claude {
-                read_claude_usage
-            } else {
-                read_opencode_usage
-            };
-            let report = read(&source_path, cli.project_dir.as_deref(), &price_table)?;
+            let report =
+                read_opencode_usage(&source_path, cli.project_dir.as_deref(), &price_table)?;
             if json {
                 print_json(&serde_json::to_value(&report)?)?;
             } else {
@@ -4459,7 +4268,7 @@ fn run(cli: Cli, opened: &mut Option<Store>) -> AnyResult<()> {
                 .find(|i| i.target == "opencode")
                 .map(|i| i.configured && i.skill_installed)
                 .unwrap_or(false);
-            let (hooks_user, hooks_project, hooks_pi) = hook_states(store, &project);
+            let hooks_pi = hook_states();
             let health = store.project_health(&project.id)?;
             let encrypted = cortex_core::disk::is_encrypted(&store.paths().root);
             let desktop = desktop_doctor();
@@ -4480,9 +4289,8 @@ fn run(cli: Cli, opened: &mut Option<Store>) -> AnyResult<()> {
                     "desktop": desktop,
                     "integrations": integrations,
                     "hooks": {
-                        "user": hooks_user != "missing",
-                        "project": hooks_project != "missing",
-                        "states": { "user": hooks_user, "project": hooks_project, "pi": hooks_pi },
+                        "pi": hooks_pi != "missing",
+                        "states": { "pi": hooks_pi },
                     },
                     "healthIssues": &health.issues,
                     "issues": &health.issues,
@@ -4529,7 +4337,6 @@ fn run(cli: Cli, opened: &mut Option<Store>) -> AnyResult<()> {
                         i["configPath"].as_str().unwrap_or("-")
                     );
                 }
-                println!("  hooks (Claude)   : user={hooks_user}, project={hooks_project}");
                 println!("  hooks (Pi)       : {hooks_pi}");
                 if cfg!(target_os = "linux") {
                     println!(
@@ -4764,13 +4571,7 @@ fn group_digits(n: u64) -> String {
 }
 
 fn print_usage_report(report: &UsageReport, source_path: &std::path::Path, quiet: bool) {
-    // Claude Code writes token counts only, so there is no cost to compare.
-    let has_costs = report.source != "claude-code-transcripts";
-    let label = if has_costs {
-        "observed billed"
-    } else {
-        "observed tokens, list-price estimate"
-    };
+    let label = "observed billed";
     if quiet {
         let t = &report.totals;
         println!("Cortex usage ({label}): {}", source_path.display());
@@ -4846,7 +4647,7 @@ fn print_usage_report(report: &UsageReport, source_path: &std::path::Path, quiet
         group_digits(t.priced_messages),
         t.unpriced_messages
     );
-    if has_costs {
+    {
         let c = &report.cost_reconciliation;
         println!(
             "  cost reconcile  : {} compared | reported ${:.4} vs computed ${:.4} | delta ${:+.4} | {} priced missing cost | {} unpriced with reported cost",
@@ -5043,7 +4844,6 @@ fn print_sessions(project: &Project, id: Option<&str>, limit: usize, json: bool)
     use cortex_core::sessions::{Records, StepKind, session_steps, sessions};
     let root = cortex_core::checkpoint::project_root(project)?;
     let from = Records {
-        claude: cortex_core::usage::default_claude_projects_dir(),
         open_code: cortex_core::usage::default_opencode_db_path(),
     };
     let minute = |ms: i64| {
@@ -5056,7 +4856,7 @@ fn print_sessions(project: &Project, id: Option<&str>, limit: usize, json: bool)
             return print_json(&serde_json::to_value(&found)?);
         }
         if found.is_empty() {
-            println!("no session of Claude Code or OpenCode began in this folder");
+            println!("no session of OpenCode began in this folder");
         }
         for one in found {
             println!(

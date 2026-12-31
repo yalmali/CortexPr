@@ -271,9 +271,6 @@ impl ModelLink {
         };
         let key = match self.key()? {
             // Here a bearer is only taken for questions, not for the list.
-            Some(key) if host == "api.anthropic.com" && body.is_none() => {
-                format!("x-api-key: {key}\r\nanthropic-version: 2023-06-01\r\n")
-            }
             Some(key) => format!("Authorization: Bearer {key}\r\n"),
             None => String::new(),
         };

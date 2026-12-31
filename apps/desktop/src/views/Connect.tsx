@@ -53,7 +53,6 @@ const TOOLS = [
 
 const TARGET_STYLE: Record<string, { mark: string; from: string; to: string }> = {
   opencode: { mark: 'OC', from: '#8b5cf6', to: '#22d3ee' },
-  'claude-code': { mark: 'CC', from: '#f59e0b', to: '#f472b6' },
   cursor: { mark: 'Cu', from: '#3b82f6', to: '#22d3ee' },
   codex: { mark: 'Cx', from: '#10b981', to: '#34d399' },
 };

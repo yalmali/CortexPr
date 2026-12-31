@@ -25,7 +25,6 @@ pub struct State {
 fn records(shell: &Shell) -> Records {
     let from = &shell.here.pages.usage.sources;
     Records {
-        claude: from.claude.clone(),
         open_code: from.open_code.clone(),
     }
 }

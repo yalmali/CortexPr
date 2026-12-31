@@ -1,5 +1,5 @@
-//! Cortex in the Pi coding agent: one extension file that calls the same hook
-//! commands as Claude Code, and an MCP entry whose tools Pi loads on demand.
+//! Cortex in the Pi coding agent: one extension file that calls the hook
+//! commands, and an MCP entry whose tools Pi loads on demand.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use crate::integrations::{
 const EXTENSION: &str = include_str!("../../../plugins/pi/cortex.js");
 const PLACEHOLDER: &str = "\"__CORTEX_COMMAND__\"";
 /// First line of the extension: tells our file from one the user wrote.
-const MARK: &str = "// Installed by `cortex hook install --pi`.";
+const MARK: &str = "// Installed by `cortex hook install --yes`.";
 
 /// What an install or uninstall does to one file. `after: None` deletes it.
 pub struct FileChange {

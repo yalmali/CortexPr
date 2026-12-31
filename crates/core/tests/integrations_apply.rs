@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use cortex_core::integrations::{
-    INSTRUCTIONS_END, INSTRUCTIONS_START, IntegrationPaths, SKILL_MD, integration_apply,
-    integration_infos, integration_preview, integration_revoke, integration_revoke_opencode,
+    INSTRUCTIONS_END, INSTRUCTIONS_START, IntegrationPaths, integration_apply, integration_infos,
+    integration_preview, integration_revoke, integration_revoke_opencode,
     managed_instruction_block, merge_instruction_text, remove_instruction_text,
 };
 use serde_json::Value;
@@ -24,42 +24,6 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-/// `~/.claude.json` serves every project, so naming one there made the tools
-/// answer about that project in all the others.
-#[test]
-fn claude_code_entry_follows_the_open_folder() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut paths = test_paths(dir.path());
-    fs::create_dir_all(&paths.home).unwrap();
-    let ws = dir.path().join("ws");
-    fs::create_dir_all(&ws).unwrap();
-    paths.project_root = Some(ws);
-    let pinned = r#"{"mcpServers":{"cortex":{"command":"/nonexistent/cortex-integration-test","args":["mcp","--project-dir","/old"]}}}"#;
-    fs::write(paths.claude_config(), pinned).unwrap();
-    let info = |p: &IntegrationPaths| {
-        integration_infos(p)
-            .into_iter()
-            .find(|i| i.target == "claude-code")
-            .unwrap()
-    };
-    assert!(
-        !info(&paths).configured,
-        "an old pinned entry needs an update"
-    );
-    integration_apply(&paths, "claude-code").unwrap();
-    let entry = &read_json(&paths.claude_config())["mcpServers"]["cortex"];
-    assert_eq!(entry["args"], serde_json::json!(["mcp"]));
-    assert!(info(&paths).configured);
-    assert!(!info(&paths).snippet.contains("--project-dir"));
-
-    // Codex starts the server in the folder of the session as well.
-    integration_apply(&paths, "codex").unwrap();
-    let toml = fs::read_to_string(paths.codex_config()).unwrap();
-    assert!(!toml.contains("--project-dir"), "{toml}");
-}
-
-/// Cursor runs a server of the user-wide file once for all windows, so every
-/// project gets its own file.
 #[test]
 fn cursor_projects_keep_their_own_entry() {
     let dir = tempfile::tempdir().unwrap();
@@ -96,171 +60,10 @@ fn cursor_projects_keep_their_own_entry() {
 }
 
 #[test]
-fn claude_code_apply_idempotent_revoke_and_skill_handling() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut paths = test_paths(dir.path());
-    paths.cortex_home_env = Some(dir.path().join("cortex data").display().to_string());
-    fs::create_dir_all(&paths.home).unwrap();
-    let cfg_path = paths.claude_config();
-    let original = "{\n  \"numStartups\": 5,\n  \"mcpServers\": {\n    \"other\": { \"command\": \"other\", \"args\": [] }\n  }\n}\n";
-    fs::write(&cfg_path, original).unwrap();
-
-    let preview = integration_preview(&paths, "claude-code").unwrap();
-    assert!(preview.config_exists);
-    assert!(!preview.already_configured);
-    assert!(preview.backup_will_be_created);
-    assert!(
-        preview
-            .diff_preview
-            .as_deref()
-            .unwrap_or("")
-            .contains("\"cortex\"")
-    );
-    assert!(
-        preview
-            .diff_summary
-            .iter()
-            .any(|s| s.contains("Install cortex skill"))
-    );
-    assert!(preview.skill_path.is_some());
-
-    let outcome = integration_apply(&paths, "claude-code").unwrap();
-    assert!(outcome.applied);
-    assert!(outcome.changed);
-    assert_eq!(outcome.target, "claude-code");
-    let backup = outcome.backup_path.expect("backup path");
-    assert_eq!(fs::read_to_string(&backup).unwrap(), original);
-    #[cfg(unix)]
-    {
-        assert_eq!(mode(Path::new(&backup)), 0o600);
-        assert_eq!(mode(&cfg_path), 0o600);
-    }
-
-    let configured = read_json(&cfg_path);
-    assert_eq!(configured["numStartups"], 5);
-    assert_eq!(configured["mcpServers"]["other"]["command"], "other");
-    let entry = &configured["mcpServers"]["cortex"];
-    assert_eq!(entry["command"], "/nonexistent/cortex-integration-test");
-    assert_eq!(entry["args"], serde_json::json!(["mcp"]));
-    assert_eq!(
-        entry["env"]["CORTEX_HOME"],
-        paths.cortex_home_env.clone().unwrap()
-    );
-    let skill_path = paths.claude_skill_path();
-    assert_eq!(fs::read_to_string(&skill_path).unwrap(), SKILL_MD);
-    #[cfg(unix)]
-    assert_eq!(mode(&skill_path), 0o600);
-
-    let infos = integration_infos(&paths);
-    let info = infos.iter().find(|i| i.target == "claude-code").unwrap();
-    assert!(info.can_apply);
-    assert!(info.configured);
-    assert!(info.skill_installed);
-
-    let after_preview = integration_preview(&paths, "claude").unwrap();
-    assert!(after_preview.already_configured);
-    assert!(!after_preview.backup_will_be_created);
-
-    // Idempotent second apply: no rewrite, no new backup.
-    let before_second = fs::read_to_string(&cfg_path).unwrap();
-    let again = integration_apply(&paths, "claude-code").unwrap();
-    assert!(!again.changed);
-    assert!(again.backup_path.is_none());
-    assert!(again.message.contains("already connected"));
-    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before_second);
-
-    // A user-modified skill survives revoke and is reported.
-    fs::write(&skill_path, "my custom skill\n").unwrap();
-    let revoked = integration_revoke(&paths, "claude-code").unwrap();
-    assert!(revoked.changed);
-    assert!(revoked.backup_path.is_some());
-    let after_revoke = fs::read_to_string(&cfg_path).unwrap();
-    let parsed = read_json(&cfg_path);
-    assert!(parsed["mcpServers"].get("cortex").is_none());
-    assert_eq!(parsed["mcpServers"]["other"]["command"], "other");
-    assert_eq!(parsed["numStartups"], 5);
-    assert!(after_revoke.contains("\"other\""));
-    assert_eq!(
-        fs::read_to_string(&skill_path).unwrap(),
-        "my custom skill\n"
-    );
-    assert!(
-        revoked
-            .diff_summary
-            .iter()
-            .any(|s| s.contains("user-modified"))
-    );
-
-    // Second revoke is a no-op.
-    let before_noop = fs::read_to_string(&cfg_path).unwrap();
-    let noop = integration_revoke(&paths, "claude-code").unwrap();
-    assert!(!noop.changed);
-    assert!(noop.backup_path.is_none());
-    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before_noop);
-
-    // An unmodified skill is removed on revoke.
-    fs::write(&skill_path, SKILL_MD).unwrap();
-    let removed = integration_revoke(&paths, "claude-code").unwrap();
-    assert!(removed.changed);
-    assert!(!skill_path.exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn claude_symlink_config_and_skill_refused_untouched() {
-    use std::os::unix::fs::symlink;
-
+fn malformed_json_refused_untouched_for_cursor() {
     let dir = tempfile::tempdir().unwrap();
     let paths = test_paths(dir.path());
     fs::create_dir_all(&paths.home).unwrap();
-    let real = dir.path().join("real-config.json");
-    let original = "{\n  \"keep\": true\n}\n";
-    fs::write(&real, original).unwrap();
-    let link = paths.claude_config();
-    symlink(&real, &link).unwrap();
-
-    let err = integration_apply(&paths, "claude-code").unwrap_err();
-    assert!(err.to_string().contains("symlink"), "{err}");
-    assert_eq!(fs::read_to_string(&real).unwrap(), original);
-    assert!(!paths.claude_skill_path().exists());
-    let err = integration_revoke(&paths, "claude-code").unwrap_err();
-    assert!(err.to_string().contains("symlink"), "{err}");
-    assert_eq!(fs::read_to_string(&real).unwrap(), original);
-
-    // Symlinked skill path is refused and the config is not written.
-    let paths2 = test_paths(&dir.path().join("second"));
-    fs::create_dir_all(&paths2.home).unwrap();
-    let skill_dir = paths2.home.join(".claude").join("skills");
-    fs::create_dir_all(&skill_dir).unwrap();
-    let real_skill_dir = dir.path().join("real-skill-dir");
-    fs::create_dir_all(&real_skill_dir).unwrap();
-    symlink(
-        &real_skill_dir,
-        paths2.home.join(".claude").join("skills").join("cortex"),
-    )
-    .unwrap();
-    let err = integration_apply(&paths2, "claude-code").unwrap_err();
-    assert!(err.to_string().contains("symlink"), "{err}");
-    assert!(!paths2.claude_config().exists());
-}
-
-#[test]
-fn malformed_json_refused_untouched_for_claude_and_cursor() {
-    let dir = tempfile::tempdir().unwrap();
-    let paths = test_paths(dir.path());
-    fs::create_dir_all(&paths.home).unwrap();
-    let claude_cfg = paths.claude_config();
-    let malformed = "{\n  \"mcpServers\": {\n";
-    fs::write(&claude_cfg, malformed).unwrap();
-    let err = integration_apply(&paths, "claude-code").unwrap_err();
-    assert!(
-        err.to_string().contains("malformed JSONC"),
-        "unexpected error: {err}"
-    );
-    assert_eq!(fs::read_to_string(&claude_cfg).unwrap(), malformed);
-    assert!(!paths.claude_skill_path().exists());
-    assert!(integration_preview(&paths, "claude-code").is_err());
-
     let cursor_cfg = paths.cursor_config();
     fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
     fs::write(&cursor_cfg, "[1, 2, 3]\n").unwrap();
@@ -609,9 +412,6 @@ fn apply_and_revoke_write_project_instruction_files() {
     assert!(agents.contains("# Team rules"));
     assert!(agents.contains("Keep this."));
     assert!(agents.contains(INSTRUCTIONS_START));
-    let claude = fs::read_to_string(ws.join("CLAUDE.md")).unwrap();
-    assert!(claude.contains(INSTRUCTIONS_START));
-    assert!(claude.contains("record findings with `remember`"));
     let backups = fs::read_dir(&ws)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -621,7 +421,6 @@ fn apply_and_revoke_write_project_instruction_files() {
     #[cfg(unix)]
     {
         assert_eq!(mode(&ws.join("AGENTS.md")), 0o644);
-        assert_eq!(mode(&ws.join("CLAUDE.md")), 0o644);
     }
 
     // Idempotent second apply: no config or instruction rewrites.
@@ -638,7 +437,6 @@ fn apply_and_revoke_write_project_instruction_files() {
     let agents = fs::read_to_string(ws.join("AGENTS.md")).unwrap();
     assert!(agents.contains("# Team rules"));
     assert!(!agents.contains(INSTRUCTIONS_START));
-    assert!(!ws.join("CLAUDE.md").exists(), "block-only file is removed");
 }
 
 #[cfg(unix)]
@@ -703,8 +501,9 @@ fn preview_reports_instruction_changes_and_backups() {
     assert!(preview.already_configured);
     assert!(!preview.backup_will_be_created);
 
-    // Config unchanged, but missing CLAUDE.md is still pending work.
-    fs::remove_file(ws.join("CLAUDE.md")).unwrap();
+    // Config unchanged, but missing AGENTS.md is still pending work.
+    let current = fs::read_to_string(ws.join("AGENTS.md")).unwrap();
+    fs::remove_file(ws.join("AGENTS.md")).unwrap();
     let preview = integration_preview(&paths, "cursor").unwrap();
     assert!(
         !preview.already_configured,
@@ -718,12 +517,11 @@ fn preview_reports_instruction_changes_and_backups() {
             .any(|s| s.contains("Install Cortex instructions"))
     );
 
-    // Existing user content in AGENTS.md will be backed up by apply.
-    let current = fs::read_to_string(ws.join("AGENTS.md")).unwrap();
+    // Existing user content plus the current managed block is already configured.
     fs::write(ws.join("AGENTS.md"), format!("# Team rules\n\n{current}")).unwrap();
     let preview = integration_preview(&paths, "cursor").unwrap();
-    assert!(!preview.already_configured);
-    // The existing block already matches; only CLAUDE.md is missing -> no backup.
+    assert!(preview.already_configured);
+    assert!(!preview.backup_will_be_created);
     // Edit AGENTS.md's managed block body so apply must rewrite it with a backup.
     let stale = fs::read_to_string(ws.join("AGENTS.md"))
         .unwrap()
@@ -767,13 +565,13 @@ fn apply_rolls_back_config_and_skill_when_instruction_lock_fails() {
     let ws = dir.path().join("ws");
     fs::create_dir_all(&ws).unwrap();
     paths.project_root = Some(ws.clone());
-    let cfg = paths.claude_config();
+    let cfg = paths.cursor_config();
     fs::create_dir_all(cfg.parent().unwrap()).unwrap();
     let original = "{\n  \"numStartups\": 7,\n  \"mcpServers\": {\n    \"other\": { \"command\": \"other\", \"args\": [] }\n  }\n}\n";
     fs::write(&cfg, original).unwrap();
     // Fresh instruction lock simulates another integrate holding the lock.
     fs::write(ws.join(".cortex-instructions.lock"), "12345\n").unwrap();
-    let err = integration_apply(&paths, "claude-code").unwrap_err();
+    let err = integration_apply(&paths, "cursor").unwrap_err();
     assert!(
         err.to_string().contains("another cortex integrate"),
         "{err}"
@@ -783,12 +581,7 @@ fn apply_rolls_back_config_and_skill_when_instruction_lock_fails() {
         original,
         "config must be restored when instruction apply fails"
     );
-    assert!(
-        !paths.claude_skill_path().exists(),
-        "newly written skill must be removed on rollback"
-    );
     assert!(!ws.join("AGENTS.md").exists());
-    assert!(!ws.join("CLAUDE.md").exists());
 }
 
 #[test]

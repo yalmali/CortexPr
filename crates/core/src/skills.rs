@@ -431,7 +431,7 @@ impl SkillRoot {
     }
 }
 
-/// Host skill directories that OpenCode / Claude Code / Agent Skills discover.
+/// Host skill directories that OpenCode / Agent Skills discover.
 pub fn default_skill_roots(project_root: Option<&Path>) -> Vec<SkillRoot> {
     let mut roots = Vec::new();
     let config_root = if let Ok(dir) = std::env::var("OPENCODE_CONFIG_DIR") {
@@ -445,11 +445,6 @@ pub fn default_skill_roots(project_root: Option<&Path>) -> Vec<SkillRoot> {
     };
     roots.push(SkillRoot::new(config_root, "global", "opencode"));
     roots.push(SkillRoot::new(
-        home_dir().join(".claude").join("skills"),
-        "global",
-        "claude",
-    ));
-    roots.push(SkillRoot::new(
         home_dir().join(".agents").join("skills"),
         "global",
         "agents",
@@ -459,11 +454,6 @@ pub fn default_skill_roots(project_root: Option<&Path>) -> Vec<SkillRoot> {
             root.join(".opencode").join("skills"),
             "project",
             "opencode",
-        ));
-        roots.push(SkillRoot::new(
-            root.join(".claude").join("skills"),
-            "project",
-            "claude",
         ));
         roots.push(SkillRoot::new(
             root.join(".agents").join("skills"),
@@ -2143,9 +2133,7 @@ fn skill_host(skill: &SkillRecord) -> &'static str {
         return "vault";
     }
     let p = skill.source_path.replace('\\', "/");
-    if p.contains("/.claude/") {
-        "claude"
-    } else if p.contains("/.agents/") {
+    if p.contains("/.agents/") {
         "agents"
     } else if p.contains("/.opencode/") {
         "opencode"
@@ -2163,7 +2151,7 @@ where
         if !s.enabled || (managed_only && !s.managed) {
             continue;
         }
-        // Mirror host listing: duplicate names (e.g. Claude + agents copies)
+        // Mirror host listing: duplicate names across host folders
         // are shown once; managed copies win when present.
         match seen.get(&s.name.to_lowercase()) {
             Some(prev) if !(s.managed && !prev.managed) => {}
@@ -2428,7 +2416,7 @@ mod tests {
         let data = dir.path().join("data");
         let store = Store::open(&CorePaths::new(&data)).unwrap();
         let host_a = dir.path().join("host-opencode");
-        let host_b = dir.path().join("host-claude");
+        let host_b = dir.path().join("host-agents");
         write_skill(
             &host_a,
             "systematic-debugging",
@@ -2459,7 +2447,7 @@ mod tests {
         );
         let roots = vec![
             SkillRoot::new(&host_a, "global", "opencode"),
-            SkillRoot::new(&host_b, "global", "claude"),
+            SkillRoot::new(&host_b, "global", "agents"),
         ];
         let rep = store.sync_skills_from_roots(&roots).unwrap();
         assert_eq!(rep.added, 3, "{rep:?}");

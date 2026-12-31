@@ -398,7 +398,7 @@ fn code_tool_index_search_read_edit_and_context_snippets() {
 fn skill_router_tool_context_suggestions_and_vault_savings() {
     let f = fixture();
     let host_a = f._dir.path().join("host-opencode");
-    let host_b = f._dir.path().join("host-claude");
+    let host_b = f._dir.path().join("host-agents");
     let write_skill = |root: &std::path::Path, dir: &str, name: &str, desc: &str, body: &str| {
         let d = root.join(dir);
         fs::create_dir_all(&d).unwrap();
@@ -438,7 +438,7 @@ fn skill_router_tool_context_suggestions_and_vault_savings() {
         .store
         .sync_skills_from_roots(&[
             SkillRoot::new(&host_a, "global", "opencode"),
-            SkillRoot::new(&host_b, "global", "claude"),
+            SkillRoot::new(&host_b, "global", "agents"),
         ])
         .unwrap();
     assert_eq!(rep.added, 3, "{rep:?}");

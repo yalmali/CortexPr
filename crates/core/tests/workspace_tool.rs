@@ -1155,7 +1155,7 @@ fn apply_refuses_version_control_internals() {
 #[test]
 fn agent_config_needs_a_preview_token_and_a_wrong_token_is_always_refused() {
     let f = fixture();
-    let ops = [create_op(".claude/settings.json", "{}")];
+    let ops = [create_op(".cursor/mcp.json", "{}")];
     let err = f
         .store
         .workspace_apply(&f.pid, &ops, false, None)

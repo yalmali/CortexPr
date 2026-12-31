@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use cortex_core::hooks::run_claude_hook;
+use cortex_core::hooks::run_hook;
 use cortex_core::mcp::call_tool;
 use cortex_core::{CorePaths, Store};
 use serde_json::{Value, json};
@@ -236,7 +236,7 @@ fn compaction_keeps_the_list_of_files_and_old_messages_stay_searchable() {
         for (k, v) in extra.as_object().unwrap() {
             input[k] = v.clone();
         }
-        run_claude_hook(&e.store, event, &input).unwrap()
+        run_hook(&e.store, event, &input).unwrap()
     };
     let summary = hook("pre-compact", json!({"trigger": "auto"})).unwrap();
     let summary = summary.as_str().unwrap();
@@ -285,7 +285,7 @@ fn a_transcript_path_that_is_no_transcript_is_not_read() {
         if path.extension().is_some_and(|x| x == "jsonl") {
             std::os::unix::fs::symlink(&secret, &path).unwrap();
         }
-        run_claude_hook(&e.store, "session-start", &json!({"session_id": "s", "cwd": e.root, "source": "compact", "transcript_path": path})).unwrap();
+        run_hook(&e.store, "session-start", &json!({"session_id": "s", "cwd": e.root, "source": "compact", "transcript_path": path})).unwrap();
         let out = text(&e.call("search", json!({"query": "bank", "kind": "message"})));
         assert!(!out.contains("secret"), "{out}");
     }

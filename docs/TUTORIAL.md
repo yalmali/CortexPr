@@ -1,6 +1,6 @@
 # Ten minutes with Cortex
 
-You need Rust 1.92 or newer, a project under git, and one coding agent (Claude Code or OpenCode here).
+You need Rust 1.92 or newer, a project under git, and one coding agent (OpenCode here).
 
 ## 1. Install and connect
 
@@ -8,8 +8,8 @@ You need Rust 1.92 or newer, a project under git, and one coding agent (Claude C
 cargo install --path crates/cli --locked
 cd ~/projects/my-app
 cortex init
-cortex integrate opencode --apply      # or: cortex integrate claude-code --apply
-cortex hook install --yes              # Claude Code only: notes and undo by itself
+cortex integrate opencode --apply      # or: cortex integrate cursor --apply
+cortex hook install --yes              # Pi: notes and undo by itself
 ```
 
 `cortex doctor` says what is connected and what is missing.
@@ -48,7 +48,7 @@ From now on an agent can start this check by its name, and what is recorded is w
 
 ```bash
 cortex sessions          # what your agents did here, step by step
-cortex usage             # what OpenCode used, by day and model; `--claude` for Claude Code
+cortex usage             # what OpenCode used, by day and model
 cortex-app               # the same and more in a window
 ```
 

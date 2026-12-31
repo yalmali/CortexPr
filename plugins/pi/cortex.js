@@ -1,7 +1,7 @@
-// Installed by `cortex hook install --pi`. Local changes are replaced by the
-// next install; remove it with `cortex hook uninstall --pi --yes`.
+// Installed by `cortex hook install --yes`. Local changes are replaced by the
+// next install; remove it with `cortex hook uninstall --yes`.
 //
-// Hands Pi's events to the same `cortex hook` commands that Claude Code uses.
+// Hands Pi's events to the `cortex hook` commands.
 // Fails open: an error or a timeout only means that there is no note. It never
 // blocks or changes a tool call and starts no other program.
 
@@ -41,7 +41,7 @@ export function runHook(event, input, timeoutMs, command = CORTEX) {
   });
 }
 
-/// Pi's tool names and arguments in the shape of Claude Code's.
+/// Pi's tool names and arguments in the shape the hook protocol expects.
 export function toolInput(event) {
   const input = event.input ?? {};
   switch (event.toolName) {

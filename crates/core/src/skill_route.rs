@@ -161,7 +161,7 @@ fn is_stopword(t: &str) -> bool {
             | "best" | "practices" | "practice" | "patterns" | "pattern" | "expert" | "advanced"
             | "whenever" | "trigger" | "triggers" | "mention" | "mentions" | "task" | "tasks"
             | "relevant" | "appropriate" | "ensure" | "various" | "specific" | "based"
-            | "support" | "supports" | "tool" | "tools" | "toolkit" | "claude" | "agent"
+            | "support" | "supports" | "tool" | "tools" | "toolkit" | "agent"
             | "agents" | "ai"
             // Turkish function words (ASCII-folded)
             | "ve" | "ile" | "bir" | "bu" | "su" | "o" | "da" | "de" | "ki" | "mi" | "mu"

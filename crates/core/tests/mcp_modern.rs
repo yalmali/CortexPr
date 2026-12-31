@@ -38,7 +38,7 @@ impl Server {
     fn modern(&mut self, method: &str, mut params: Value) -> Value {
         params["_meta"] = json!({
             "io.modelcontextprotocol/protocolVersion": MODERN,
-            "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "2.1"},
+            "io.modelcontextprotocol/clientInfo": {"name": "test-host", "version": "2.1"},
             "io.modelcontextprotocol/clientCapabilities": {}
         });
         self.call(method, params)
@@ -59,7 +59,7 @@ fn discover_answers_with_versions_identity_and_instructions() {
     assert_eq!(result["cacheScope"], "private");
     let instructions = result["instructions"].as_str().unwrap();
     assert!(instructions.contains("context_pack"));
-    // Claude Code cuts server instructions at 2,048 characters.
+    // Some hosts cut server instructions at 2,048 characters.
     assert!(instructions.chars().count() <= 2_048);
 }
 

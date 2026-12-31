@@ -11,13 +11,12 @@ use crate::value::Read;
 use crate::words::{dollars, number, t, tf};
 
 /// Addresses that answer the requests of Cortex; any other can be typed.
-const PLACES: [(&str, &str); 9] = [
+const PLACES: [(&str, &str); 8] = [
     ("Ollama", "http://localhost:11434"),
     ("LM Studio", "http://localhost:1234"),
     ("llama.cpp", "http://localhost:8080"),
     ("OpenRouter", "https://openrouter.ai/api/v1"),
     ("OpenAI", "https://api.openai.com/v1"),
-    ("Anthropic", "https://api.anthropic.com/v1"),
     (
         "Google Gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",

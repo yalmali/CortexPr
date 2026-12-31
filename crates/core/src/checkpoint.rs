@@ -1826,14 +1826,7 @@ pub fn is_agent_config(rel: &str) -> bool {
     lower.split('/').any(|comp| {
         matches!(
             comp,
-            ".claude"
-                | ".codex"
-                | ".cursor"
-                | ".devcontainer"
-                | ".gemini"
-                | ".opencode"
-                | ".vscode"
-                | ".husky"
+            ".codex" | ".cursor" | ".devcontainer" | ".gemini" | ".opencode" | ".vscode" | ".husky"
         )
     }) || matches!(
         lower.rsplit('/').next().unwrap_or(""),

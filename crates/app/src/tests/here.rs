@@ -433,26 +433,50 @@ fn usage_is_summed_and_warns_near_the_limit() {
     let Some((mut hand, root)) = opened(Page::Overview) else {
         return;
     };
-    let records = root.join("records/shop");
-    std::fs::create_dir_all(&records).unwrap();
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session (id TEXT, parent_id TEXT, title TEXT, directory TEXT, time_updated INTEGER);
+         CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+         CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+         CREATE TABLE session_v2(
+            id TEXT PRIMARY KEY, directory TEXT, cost REAL,
+            tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+            tokens_cache_read INTEGER, tokens_cache_write INTEGER);
+         CREATE TABLE session_message(
+            id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_v2 VALUES ('ses_1', ?1, 0.0, 0, 0, 0, 0, 0)",
+        [root.to_string_lossy().to_string()],
+    )
+    .unwrap();
     let now = crate::when::now_ms();
-    let line = |id: usize| {
-        let time = cortex_core::util::iso_from_ms(now - id as i64 * 26 * 3_600_000);
-        let usage =
-            serde_json::json!({"input_tokens": 200_000 * (id % 5 + 1), "output_tokens": 9000});
-        let message =
-            serde_json::json!({"id": format!("m{id}"), "model": "claude-opus-5-6", "usage": usage});
-        serde_json::json!({"type": "assistant", "sessionId": "s", "cwd": root, "timestamp": time, "message": message})
-            .to_string()
-    };
-    let lines: Vec<String> = (0..20).map(line).collect();
-    std::fs::write(records.join("s.jsonl"), lines.join("\n")).unwrap();
+    for id in 0..20 {
+        let time = now - id as i64 * 26 * 3_600_000;
+        let data = serde_json::json!({
+            "model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"},
+            "tokens": {
+                "input": 200_000 * (id % 5 + 1),
+                "output": 9000,
+                "reasoning": 0,
+                "cache": {"read": 0, "write": 0}
+            },
+            "finish": "stop"
+        });
+        conn.execute(
+            "INSERT INTO session_message VALUES (?1, 'ses_1', 'assistant', ?2, ?3)",
+            rusqlite::params![format!("msg{id}"), time, data.to_string()],
+        )
+        .unwrap();
+    }
+    drop(conn);
     hand.shell.here.pages.usage.sources = crate::here::usage::Sources {
-        claude: root.join("records"),
-        open_code: None,
+        open_code: Some(db),
     };
     hand.shell.show(Page::Usage);
-    hand.sees("claude-opus-5-6");
+    hand.sees("deepseek-v4.1-flash");
     hand.sees("20 answers");
     hand.types("Monthly limit in US dollars", "much");
     hand.sees("A whole number from 0 to 1,000,000.");
@@ -485,33 +509,66 @@ fn an_earlier_session_is_told_step_by_step() {
     let Some((mut hand, root)) = opened(Page::Overview) else {
         return;
     };
-    let records = root.join("records/shop");
-    std::fs::create_dir_all(&records).unwrap();
-    let time = cortex_core::util::iso_from_ms(crate::when::now_ms());
-    let line = |kind: &str, content: serde_json::Value| {
-        let message = serde_json::json!({ "content": content });
-        serde_json::json!({"type": kind, "cwd": root, "timestamp": time, "message": message})
-            .to_string()
-    };
-    let lines = [
-        line("user", "Make the prices net".into()),
-        line(
-            "assistant",
-            serde_json::json!([
-                {"type": "text", "text": "I change one file."},
-                {"type": "tool_use", "id": "a", "name": "Edit", "input": {"file_path": "src/lib.rs"}},
-                {"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": "cargo test"}},
-            ]),
+    let db = root.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session (id TEXT, parent_id TEXT, title TEXT, directory TEXT, time_updated INTEGER);
+         CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+         CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+         CREATE TABLE session_v2(
+            id TEXT PRIMARY KEY, directory TEXT, cost REAL,
+            tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+            tokens_cache_read INTEGER, tokens_cache_write INTEGER);
+         CREATE TABLE session_message(
+            id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);",
+    )
+    .unwrap();
+    let time = crate::when::now_ms();
+    conn.execute(
+        "INSERT INTO session VALUES ('ses_1', NULL, 'Make the prices net', ?1, ?2)",
+        rusqlite::params![root.to_string_lossy().to_string(), time],
+    )
+    .unwrap();
+    let messages = [("m1", "user"), ("m2", "assistant")];
+    for (id, role) in messages {
+        conn.execute(
+            "INSERT INTO message VALUES (?1, 'ses_1', ?2, ?3)",
+            rusqlite::params![id, time, serde_json::json!({"role": role}).to_string()],
+        )
+        .unwrap();
+    }
+    let parts = [
+        (
+            "p1",
+            "m1",
+            serde_json::json!({"type": "text", "text": "Make the prices net"}),
         ),
-        line(
-            "user",
-            serde_json::json!([{"type": "tool_result", "tool_use_id": "b", "is_error": true}]),
+        (
+            "p2",
+            "m2",
+            serde_json::json!({"type": "text", "text": "I change one file."}),
+        ),
+        (
+            "p3",
+            "m2",
+            serde_json::json!({"type": "tool", "tool": "edit", "state": {"status": "completed", "input": {"filePath": "src/lib.rs"}}}),
+        ),
+        (
+            "p4",
+            "m2",
+            serde_json::json!({"type": "tool", "tool": "bash", "state": {"status": "error", "input": {"command": "cargo test"}}}),
         ),
     ];
-    std::fs::write(records.join("one.jsonl"), lines.join("\n")).unwrap();
+    for (id, message_id, data) in parts {
+        conn.execute(
+            "INSERT INTO part VALUES (?1, ?2, 'ses_1', ?3, ?4)",
+            rusqlite::params![id, message_id, time, data.to_string()],
+        )
+        .unwrap();
+    }
+    drop(conn);
     hand.shell.here.pages.usage.sources = crate::here::usage::Sources {
-        claude: root.join("records"),
-        open_code: None,
+        open_code: Some(db),
     };
     hand.shell.show(Page::Usage);
     hand.press("Make the prices net");

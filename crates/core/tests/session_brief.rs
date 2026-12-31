@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cortex_core::hooks::run_claude_hook;
+use cortex_core::hooks::run_hook;
 use cortex_core::{CorePaths, Store};
 use serde_json::json;
 
@@ -75,7 +75,7 @@ fn setup() -> Env {
 
 impl Env {
     fn start(&self, source: &str) -> String {
-        run_claude_hook(
+        run_hook(
             &self.store,
             "session-start",
             &json!({"session_id": "s", "cwd": self.root, "source": source}),
@@ -96,7 +96,7 @@ impl Env {
         } else {
             "post-tool-use-failure"
         };
-        run_claude_hook(
+        run_hook(
             &self.store,
             event,
             &json!({"session_id": "s", "cwd": self.root, "tool_name": "Bash",
@@ -342,7 +342,7 @@ fn links_to_devices_in_a_repository_are_not_read() {
     let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
     let root = dir.path().join("proj");
     fs::create_dir_all(&root).unwrap();
-    for name in ["CLAUDE.md", "AGENTS.md", ".npmrc", "Cargo.lock"] {
+    for name in ["AGENTS.md", ".npmrc", "Cargo.lock"] {
         std::os::unix::fs::symlink("/dev/zero", root.join(name)).unwrap();
     }
     let project = store.ensure_project_at(&root).unwrap();
@@ -358,7 +358,7 @@ fn links_to_devices_in_a_repository_are_not_read() {
         let mut input = input;
         input["session_id"] = json!("s");
         input["cwd"] = json!(root);
-        run_claude_hook(&store, event, &input).unwrap();
+        run_hook(&store, event, &input).unwrap();
     }
     store.hygiene_scan(&project.id).unwrap();
     assert!(started.elapsed().as_secs() < 3, "{:?}", started.elapsed());

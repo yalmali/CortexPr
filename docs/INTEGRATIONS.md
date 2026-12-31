@@ -1,13 +1,13 @@
 # Integrations
 
-Cortex speaks two universal languages: **MCP (stdio)** and **Agent Skills** (`SKILL.md`), plus managed capture-reminder blocks in the project's `AGENTS.md` and `CLAUDE.md` (written by `cortex integrate <host> --apply`). OpenCode is the primary target, and the CLI also supports `--apply`/`--revoke` for Claude Code, Cursor and Codex CLI (preview first with `cortex integrate <host>`); copy-ready commands/snippets remain available as the manual alternative.
+Cortex speaks two universal languages: **MCP (stdio)** and **Agent Skills** (`SKILL.md`), plus managed capture-reminder blocks in the project's `AGENTS.md` (written by `cortex integrate <host> --apply`). OpenCode is the primary target, and the CLI also supports `--apply`/`--revoke` for Cursor and Codex CLI (preview first with `cortex integrate <host>`); copy-ready commands/snippets remain available as the manual alternative.
 
 > **Version note:** sections above the "Phase 3 — MCP surface changes & Extension Hub" section describe v0.1 (7 tools, 24 Tauri commands, 49 tests). Phase 3 added the dynamic 11-tool catalog, Extension Hub and 79 tests; Phase 4 added `roll` (up to 12 tools), rolling context/CLI/GUI, schema v5, 104 tests and the security gate (13 adversarial security tests). Phase 5 adds the rolling Active Decisions register (`roll decide`, `compact decisions[]`), schema v6, persistent multi-project Brain Map tabs and 109 tests (15 security). Use the Phase 5 section at the end and `ARCHITECTURE.md` for current behaviour.
 
 ## How Cortex attaches to a host
 
 ```
-Host agent (OpenCode / Claude Code / Cursor / Codex / ...)
+Host agent (OpenCode / Cursor / Codex / ...)
    │  spawns stdio child (declared in host MCP config)
    ▼
 cortex mcp   ── auto-registers cwd as project (or CORTEX_PROJECT_DIR) ──▶ Cortex core
@@ -43,7 +43,7 @@ Design choices behind the low footprint: 14 compact tools (7 in the v0.1 baselin
 - Long-path canonicalisation strips `\\?\` / `\\?\UNC\` prefixes in UTF-16 units, so persisted project paths match ordinary Windows paths; re-opening a project remains stable.
 - Directory junctions and symlinks are refused as data roots, skill/config targets, archive members and workspace traversal points; checkpoints/hygiene never descend into them.
 - `cortex integrate opencode --apply --revoke` works from PowerShell; use `--plugin` for the pinned OpenCode plugin. New skills/plugin files are written LF so Git `core.autocrlf` checkouts keep the pinned SHA-256.
-- `cortex integrate codex` emits TOML-safe escaped strings, so Windows paths with backslashes and spaces can be pasted into `%USERPROFILE%\.codex\config.toml` without breaking TOML escapes. Claude Code commands/snippets use PowerShell quoting and `New-Item` on Windows.
+- `cortex integrate codex` emits TOML-safe escaped strings, so Windows paths with backslashes and spaces can be pasted into `%USERPROFILE%\.codex\config.toml` without breaking TOML escapes.
 - `cortex doctor` reports a Windows WebView2 note instead of Linux WebKitGTK/bwrap guidance on Windows; Windows mtime fast paths re-verify recent or same-tick edits for provenance staleness and code reindexing.
 - The optional OpenCode plugin (v0.4.0) normalizes Windows project paths (case-insensitive, slash/verbatim prefix) so project lookup succeeds regardless of drive-letter casing or separator style.
 - Extension-hub helpers (`curl`/`tar`/probe) run hidden (`CREATE_NO_WINDOW`) inside a Windows Job Object that kills the whole process tree on timeout or exit, matching Unix process-group cleanup.
@@ -60,7 +60,7 @@ cortex integrate opencode --revoke   # removes the cortex entry, skill and proje
 ```
 
 What `--apply` does:
-0. Writes the managed `<!-- cortex:instructions:start --> … <!-- cortex:instructions:end -->` capture-reminder block to the bound project's `AGENTS.md` and `CLAUDE.md` (creating them if missing; existing user content is preserved and backed up as `*.bak-cortex-*`; atomic 0644; symlinked, duplicate, reversed or dangling markers abort before any host config is touched; apply/revoke roll back config/skill/instructions on failure). `--revoke` removes the block (or deletes the file when it only held that block). Preview reports pending instruction changes, backups and marker/symlink errors.
+0. Writes the managed `<!-- cortex:instructions:start --> … <!-- cortex:instructions:end -->` capture-reminder block to the bound project's `AGENTS.md` (creating them if missing; existing user content is preserved and backed up as `*.bak-cortex-*`; atomic 0644; symlinked, duplicate, reversed or dangling markers abort before any host config is touched; apply/revoke roll back config/skill/instructions on failure). `--revoke` removes the block (or deletes the file when it only held that block). Preview reports pending instruction changes, backups and marker/symlink errors.
 1. Resolves the config path in this order: `$OPENCODE_CONFIG` → project-scoped `<repo>/.opencode/opencode.jsonc|json` or `<repo>/opencode.jsonc|json` (existing file wins; otherwise creates `<repo>/.opencode/opencode.jsonc` with the `$schema` line). Global `$OPENCODE_CONFIG_DIR/opencode.jsonc|json` → `$XDG_CONFIG_HOME/opencode/...` is used only when no project root is bound (e.g. GUI/legacy callers).
 2. Parses JSONC with a CST parser, refuses non-object roots, `mcp` or `mcp.servers` that are not objects.
 3. Sets `mcp.servers.cortex` to:
@@ -132,24 +132,9 @@ Cortex repeats one short instruction through every channel an agent actually rea
 
 - **MCP `initialize` instructions** (server-supplied, host support varies): start with `task`/`context_pack`, record durable findings with `remember` as you work, `capture != belief` (`capture:true` for unverified; verified needs evidence), never store secrets, checkpoint/verify, finish with `task action=finish`, saving only what the code and git do not show.
 - **Bundled skill** (`skills/cortex/SKILL.md`): says to write memories as you go, include `file_path`/evidence, and not wait to be asked.
-- **Project instruction block**: `cortex integrate <host> --apply` (CLI or GUI Connect, bound project) writes the same reminder into `AGENTS.md` and `CLAUDE.md` with idempotent managed markers, a backup when editing existing content, symlink/dangling-marker refusal and `--revoke` cleanup. Files are 0644 atomic; the block costs ~125 tokens.
-- **Claude Code hooks (R17, R18)**: run `cortex hook install --yes` again after an update. R17 added `PreCompact` and the `fork` event; R18 added `PreToolUse`, `PostToolUseFailure` and a wider `PostToolUse`. `cortex status` and `cortex doctor` name outdated entries.
-- **Claude Code hooks**: `cortex hook session-start` appends a one-line `remember` reminder to the project brief (existing `hook install` / `--scope project`).
+- **Project instruction block**: `cortex integrate <host> --apply` (CLI or GUI Connect, bound project) writes the same reminder into `AGENTS.md` with idempotent managed markers, a backup when editing existing content, symlink/dangling-marker refusal and `--revoke` cleanup. Files are 0644 atomic; the block costs ~125 tokens.
+- **Pi hooks (R17, R18)**: `cortex hook session-start` appends a one-line `remember` reminder to the project brief. R17 added `PreCompact` and the `fork` event; R18 added `PreToolUse`, `PostToolUseFailure` and a wider `PostToolUse`. Run `cortex hook install --yes` again after an update; `cortex status` and `cortex doctor` name outdated entries.
 - **OpenCode plugin v0.4.0**: the persistent instruction card (already re-asserted after compaction) always keeps the `Record findings with Cortex remember as you work (capture != belief); finish task.` line and latest checkpoint id while truncating long decisions to the 380-char budget; install with `cortex integrate opencode --apply --plugin`.
-
-## Claude Code
-
-`cortex integrate claude-code --apply` writes `mcpServers.cortex` to `~/.claude.json` (with a backup) and names no project: Claude Code starts the server in the folder it was opened in, and Cortex uses the repository around it. With the official CLI instead:
-```bash
-claude mcp add --scope user cortex -- cortex mcp
-# optional skill for Claude Code:
-cortex skill export --target claude-code   # writes ~/.claude/skills/cortex/SKILL.md
-```
-If you prefer JSON, add under `mcpServers` in `~/.claude.json` (or project `.mcp.json`):
-```json
-{ "mcpServers": { "cortex": { "command": "cortex", "args": ["mcp"] } } }
-```
-Set `CORTEX_PROJECT_DIR` in the server env if Claude Code launches MCP outside the project root.
 
 ## Cursor
 
@@ -174,9 +159,9 @@ Optional: mention in `AGENTS.md` that the agent should follow the Cortex protoco
 ## Pi coding agent (R18)
 
 ```bash
-cortex hook install --pi          # preview
-cortex hook install --pi --yes    # write (backup first)
-cortex hook uninstall --pi --yes
+cortex hook install               # preview
+cortex hook install --yes         # write (backup first)
+cortex hook uninstall --yes
 ```
 
 This writes `extensions/cortex.js` and an entry in `mcp.json` under `~/.pi/agent` (or `PI_CODING_AGENT_DIR`). The entry uses `exposure: deferred`, so Pi loads the tool descriptions only when they are needed. Checked with Pi 1.11.0 and a local mock model: brief, backup before `rm`, notes and `cortex undo`. Pi offers no place for the PreCompact text.
@@ -214,7 +199,7 @@ The chat of the Cortex server has a model of its own, chosen on its page under S
 
 ## Uninstall / cleanup
 
-1. **OpenCode / Claude Code / Cursor / Codex:** `cortex integrate <host> --revoke` (removes the host MCP entry, unmodified bundled skill where applicable, and the project `AGENTS.md`/`CLAUDE.md` managed block, with backups). Preview first with `cortex integrate <host>`.
+1. **OpenCode / Cursor / Codex:** `cortex integrate <host> --revoke` (removes the host MCP entry, unmodified bundled skill where applicable, and the project `AGENTS.md` managed block, with backups). Preview first with `cortex integrate <host>`.
 2. **Delete local data (optional):** remove the data dir (default `~/.local/share/cortex` on Linux; `$CORTEX_HOME` if set; macOS `~/Library/Application Support/cortex`; Windows `%APPDATA%\cortex`). This erases the database, embeddings, memories, checkpoint blobs and demo workspace.
 3. **Uninstall binaries:** `cargo uninstall cortex-cli`; delete the GUI binary/Tauri bundle.
 4. Nothing is left in your project folders; checkpoints never wrote into your repositories.
@@ -248,7 +233,7 @@ Built-in **DeskDive** integration:
 - **Integrate in OpenCode:** Cortex calls the installed binary `mcp --print-config` (falls back to an absolute local stdio entry) and merges `mcp.servers.deskdive` into the OpenCode JSONC config with a backup, lock and no-clobber rule. Restart OpenCode to pick up the new MCP server. **Remove integration** deletes only that entry (with backup).
 - **Platforms with pinned hashes in this build:** Linux x86_64, macOS arm64, Windows x86_64. Other platforms get manual instructions (`cargo install ...`), never an unverified download.
 - **Health notes from R25:** DeskDive's MCP surface is 6 tools (~3,266 o200k tokens, 75% in `desktop_act`); it exposes no MCP tool annotations and uses initialize-based handshake only. Treat its output as untrusted data. Upstream binaries are not code-signed/notarized; future releases need new pinned hashes. Crystal clear destructive clicks use DeskDive's local physical Confirm gate; Cortex never bypasses it.
-- **Custom extensions:** Settings → Extensions → **Add custom MCP** (or `cortex ext add --id ... --entry '<json>'`). Stored entries are validated (local command array or https remote URL) and never executed by Cortex; clicking **Integrate in OpenCode** only merges that entry into `mcp.servers.<id>` with backup. Removing a custom extension requires removing its integration first. Other hosts (Claude Code, Cursor, Codex) are not auto-written yet — copy the merged entry from the extension card.
+- **Custom extensions:** Settings → Extensions → **Add custom MCP** (or `cortex ext add --id ... --entry '<json>'`). Stored entries are validated (local command array or https remote URL) and never executed by Cortex; clicking **Integrate in OpenCode** only merges that entry into `mcp.servers.<id>` with backup. Removing a custom extension requires removing its integration first. Other hosts (Cursor, Codex) are not auto-written yet — copy the merged entry from the extension card.
 
 ---
 

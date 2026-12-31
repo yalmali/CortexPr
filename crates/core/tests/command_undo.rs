@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cortex_core::hooks::run_claude_hook;
+use cortex_core::hooks::run_hook;
 use cortex_core::{CorePaths, Store};
 use serde_json::json;
 
@@ -54,14 +54,14 @@ impl Env {
         let mut input = json!({"session_id": "s", "cwd": self.root, "tool_name": "Bash",
             "tool_use_id": id, "tool_input": {"command": command}});
         assert!(
-            run_claude_hook(&self.store, "pre-tool-use", &input)
+            run_hook(&self.store, "pre-tool-use", &input)
                 .unwrap()
                 .is_none(),
             "the hook must not decide about the command"
         );
         effect(&self.root);
         input["tool_response"] = json!({"stdout": "", "stderr": ""});
-        run_claude_hook(&self.store, "post-tool-use", &input)
+        run_hook(&self.store, "post-tool-use", &input)
             .unwrap()
             .map(|v| v.to_string())
             .unwrap_or_default()
@@ -244,8 +244,8 @@ fn a_background_command_stays_open_until_it_is_undone() {
     let e = setup();
     let input = json!({"session_id": "s", "cwd": e.root, "tool_name": "Bash", "tool_use_id": "bg",
         "tool_input": {"command": "rm -rf src", "run_in_background": true}, "tool_response": {"stdout": ""}});
-    run_claude_hook(&e.store, "pre-tool-use", &input).unwrap();
-    run_claude_hook(&e.store, "post-tool-use", &input).unwrap();
+    run_hook(&e.store, "pre-tool-use", &input).unwrap();
+    run_hook(&e.store, "post-tool-use", &input).unwrap();
     fs::remove_dir_all(e.root.join("src")).unwrap();
     let done = e.store.undo_command(&e.project, None, true).unwrap();
     assert_eq!(done.restored.len(), 2);
@@ -256,7 +256,7 @@ fn an_interrupted_command_can_still_be_undone() {
     let e = setup();
     let input = json!({"session_id": "s", "cwd": e.root, "tool_name": "Bash",
         "tool_use_id": "x", "tool_input": {"command": "rm -rf src"}});
-    run_claude_hook(&e.store, "pre-tool-use", &input).unwrap();
+    run_hook(&e.store, "pre-tool-use", &input).unwrap();
     fs::remove_dir_all(e.root.join("src")).unwrap();
     // No PostToolUse: the host was stopped.
     let done = e.store.undo_command(&e.project, None, true).unwrap();

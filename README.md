@@ -2,7 +2,7 @@
 
 > **Remember once. Show only what matters. Never build on a failed step.**
 >
-> Cortex is a local Rust core (MCP server + CLI + skill) and an optional native window with a 3D brain map that plug into OpenCode, Claude Code, Cursor, Codex and any MCP-capable agent — so you can keep code quality, reasoning, research quality and factual accuracy high while aiming to cut wasted tokens, repeated work and cost (savings are local estimates and require A/B validation).
+> Cortex is a local Rust core (MCP server + CLI + skill) and an optional native window with a 3D brain map that plug into OpenCode, Cursor, Codex and any MCP-capable agent — so you can keep code quality, reasoning, research quality and factual accuracy high while aiming to cut wasted tokens, repeated work and cost (savings are local estimates and require A/B validation).
 
 Cortex stores project knowledge in a local SQLite graph with offline embeddings, builds token-budgeted **context packs** for each task, enforces **truth by construction** (a `verified` claim needs evidence), snapshots the workspace with a **checkpoint** before risky edits and **auto-rolls back** failed steps, and keeps an eye on junk files and leaked secrets. No cloud account, no telemetry, no daemon to babysit.
 
@@ -53,7 +53,7 @@ AI coding agents forget what they learned yesterday, re-read the same files, con
 | Failed attempts compound | `checkpoint` snapshots the workspace into zstd-compressed, content-addressed blobs under the app data dir (nothing is written into your repo). `verify` records checks and, on `fail`/`error` with a `checkpoint_id`, **auto-restores** the checkpoint and removes files created after it. Rollback itself creates a recovery snapshot first, so it is reversible. |
 | Junk files & leaked secrets | `hygiene` scans for swap/temp/OS-metadata files, suspected secrets (dedicated entropy/context reporter grouped per file, test/fixture allowlist + `cortex:allow` inline suppression counted in `suppressedCount`, compact output capped), sensitive files that are not git-ignored and untracked files. MCP hygiene is scan-only; CLI `clean --yes` / GUI confirm deletes only high-confidence junk files and fails closed if `.git` is untrusted or git fails. Secrets are redacted before anything is stored. |
 | Token-heavy skills and tool catalogs | Up to 14 compact MCP tools: 7 core + `task` loop + guarded `workspace` + optional `code`, `skill`, `ext`, `roll` + always-available read-only `settings`; disabled modules are hidden from `tools/list` (full 14-tool payload = 12,791 bytes JSON ≈3,198 chars/4 tokens; default, `roll` off = 13 tools / 11,191 bytes; disabling code/skills/extensions/rolling gives 10 tools = 8,448 bytes ≈2,112 tokens). In OpenCode Code Mode the marginal per-request cost is a tiny namespace row (~2–9 tokens for the 7-tool v0.1 catalog per independent R17). |
-| Hundreds of skills crowding the host prefix | **Skill router & vault:** scans OpenCode / Claude Code / Agent Skills folders read-only, classifies skills into nested categories (`coding/backend`, `coding/security`, `research/web`, …), suggests compact cards inside `context_pack` by default (max 2 cards with an absolute + top1−top2 margin gate; set `skills.suggest=false` to disable), and loads bodies only when useful via the `skill` tool. Optional **Adopt to vault** moves skills out of the host prefix into `CORTEX_HOME/skills/` with reversible restore. |
+| Hundreds of skills crowding the host prefix | **Skill router & vault:** scans OpenCode / Agent Skills folders read-only, classifies skills into nested categories (`coding/backend`, `coding/security`, `research/web`, …), suggests compact cards inside `context_pack` by default (max 2 cards with an absolute + top1−top2 margin gate; set `skills.suggest=false` to disable), and loads bodies only when useful via the `skill` tool. Optional **Adopt to vault** moves skills out of the host prefix into `CORTEX_HOME/skills/` with reversible restore. |
 | Agents reading whole files | **Code brain:** tree-sitter index for Rust, TypeScript/TSX, JavaScript, Python and Go; `code search` returns symbol cards `[id] file:range (sha …)`, `code read` loads one block, `code edit` is hash-guarded with an automatic checkpoint. `context_pack` includes budgeted code snippets for focus files/task terms. On this repo in December 2026: 166 files → 3,198 symbols / 23,198 edges. |
 | Unclear token savings | **Savings ledger (P0-4):** three buckets never summed — `measured-in-process` (context packs: selected-items baseline, returned content + scaffolding overhead, same `chars/4-tr-script@v3` estimator both sides (chars/4 English/ASCII, chars/3 detected Turkish, script-aware weights for CJK/Indic/Arabic/Cyrillic)), `potential` (code search/read, roll, skill cards, hidden tools: what an agent would have read instead is a guess), `observed-billed` (only from host hooks/exports; absent = unknown). Signed net keeps negatives visible; pack row `naive_tokens_est` equals ledger baseline; no-op = 0; `cortex savings` and GUI Overview show buckets/labels + disclaimer. `context_pack(preview=true)` never logs. |
 | Tool sprawl and one-off integrations | **Extension hub + Settings:** feature toggles in GUI/CLI change real core/MCP behaviour; optional **DeskDive v0.4.0** install is pinned to the official GitHub release, verifies size + SHA-256, extracts privately and probes `--version`; **Integrate in OpenCode** then merges one `mcp.servers.deskdive` entry (backup, no-clobber, no shell script). Custom MCP entries can be registered the same way. |
@@ -74,7 +74,7 @@ AI coding agents forget what they learned yesterday, re-read the same files, con
 │  checkpoint / ...    MCP resources: cortex://protocol   content-addressed blobs     │
 │                              │                          truth ledger + snapshots   │
 │                              ▼                                                      │
-│         OpenCode / Claude Code / Cursor / Codex  ◄── MCP + skill + AGENTS.md       │
+│         OpenCode / Cursor / Codex  ◄── MCP + skill + AGENTS.md       │
 └────────────────────────────────────────────────────────────────────────────────────┘
                                      ▲
                                      │ same library + local SQLite (WAL, multi-process)
@@ -152,18 +152,17 @@ integration. The `opencodeConnected` field checks the server entry and skill
 on disk. To confirm a live connection, ask OpenCode to run `context_pack`
 with `preview=true` in a fresh session.
 
-**Other hosts:** `cortex integrate <claude-code|cursor|codex> --apply` writes their config/skill and project `AGENTS.md`/`CLAUDE.md` reminder block (`--revoke` removes them); run `cortex integrate <host>` to preview first, or `cortex integrate list` for copy-ready commands/snippets.
+**Other hosts:** `cortex integrate <cursor|codex> --apply` writes their config/skill and project `AGENTS.md` reminder block (`--revoke` removes them); run `cortex integrate <host>` to preview first, or `cortex integrate list` for copy-ready commands/snippets.
 
-### 3b. Harness helper for Claude Code: skill routing hooks
+### 3b. Harness helper for Pi: skill routing hooks
 
 Hosts list every installed skill's description in the system prompt, and with hundreds of skills the model still forgets to load them. Cortex can name the right skill per prompt instead:
 
 ```bash
-cortex skills scan                        # index ~/.claude/skills, ~/.agents/skills, OpenCode skills
+cortex skills scan                        # index ~/.agents/skills, OpenCode skills
 cortex skills route "excel tablosundaki formülleri düzelt" --explain   # try the router
-cortex hook install                       # preview the ~/.claude/settings.json change
-cortex hook install --yes                 # write it (backup first; other hooks kept)
-cortex hook install --scope project --yes # or only this repo (.claude/settings.local.json)
+cortex hook install                       # preview the Pi extension and MCP entry
+cortex hook install --yes                 # write them (backup first)
 cortex hook uninstall --yes               # remove only the Cortex hooks
 ```
 - **UserPromptSubmit** (`cortex hook user-prompt-submit`): names at most two installed skills with real evidence (BM25 over name, tags, description and body headings/"use when" lines, light stemming, a Turkish→English glossary and format aliases such as excel→xlsx). Silent when unsure, on slash commands and on chit-chat; a skill already named in the session is not repeated. When no card is certain, or runners-up are close, it adds a names-only shortlist (≤4 names in total, ~10 tokens each) and lets the model choose. Measured on 834 public skills and `evals/skill_routing.jsonl`: an expected skill among the cards for 46/50 prompts and among cards+shortlist for 49/50 with no wrong-only answers (the old `context_pack` gate: 19/50); 2 of 6 chit-chat prompts got a line; ~40 ms per hook run.
@@ -172,8 +171,7 @@ cortex hook uninstall --yes               # remove only the Cortex hooks
 - **PostToolUse** also learns skill use: when the agent loads a skill, the prompt that led to it is added to that skill's learned terms (usage-driven matching, like Tool2Vec), so the router gets better at the user's own phrasing. Turkish words also match by their first five letters, so other suffixes of a learned word still count.
 - **SessionStart** (`cortex hook session-start`, on startup/resume/clear/compact/fork): a ≤1.8 KB brief with git branch, changes and last commits plus recent Cortex dead ends, decisions and open tasks, so the first turns are not spent rediscovering the repo. A memory whose file changed is marked `STALE`. After a compaction the brief also repeats the goal of the session, the changed files and the last recorded check. When you resume a session of 50,000 tokens or more whose prompt cache has probably expired, one line tells you what continuing costs.
 - **PreCompact** (`cortex hook pre-compact`): asks the compaction summary to keep the goal, uncommitted files, last check, dead ends and decisions.
-- After an update, run `cortex hook install --yes` again: new events are only active once they are in your Claude Code settings. `cortex status` says when the installed hooks are outdated.
-- **Pi coding agent:** `cortex hook install --pi --yes` writes one extension file and an MCP entry for Pi (`uninstall --pi` removes them). Everything above works there except the PreCompact text, which Pi has no place for.
+- **Pi coding agent:** `cortex hook install --yes` writes one extension file and an MCP entry for Pi (`cortex hook uninstall --yes` removes them). Everything above works there except the PreCompact text, which Pi has no place for. After an update, run `cortex hook install --yes` again; `cortex status` says when the installed hooks are outdated.
 - Hooks fail open (any error prints nothing) and never register a project. `cortex skills adopt --yes` can then hide the skills from the host's own listing (saving their catalog tokens every session) while the router still names them with a Cortex `skill` load hint.
 - `cortex skills route-eval <file.jsonl> --verbose` scores the router on your own labelled prompts. MCP hosts without hooks can call `skill` with `action=route`.
 
@@ -261,7 +259,7 @@ It has chat with a model of your choice, either of a provider with your own key 
 
 It starts with the rights of your user. For the whole system run `sudo cortex-privd on` once on the server; `sudo cortex-privd off` takes that back. Then changes in `/etc` can be undone, too, and a change to SSH, the firewall or the network goes back by itself after five minutes unless you confirm that the server can still be reached. Other effects of a command, such as deleted files or removed packages, cannot be undone. The server then runs as a system user of its own, `cortex-server`, so that other programs of yours cannot use these rights; its data moves to `/var/lib/cortex-server`, and `off` brings it back. In the terminal its commands need `sudo` from then on (`sudo cortex-server status`), and a browser is signed in once with `sudo cortex-server link`.
 
-**Tasks from agent to agent.** Once a server is connected, the agents on your computer (OpenCode, Claude Code and others with Cortex) can give its agent work by themselves, through `task` with the action `server`: "find the invoice on the server and give it to me". They get the answer and the files back into the project, and can send files along or go on with an old task. You see each task on the page, with the computer that it came from. If it needs your approval, the agent tells you; the computer that gave a task cannot allow it, only the page or a terminal of the server can. Files sent along stay in `Cortex/inbox` of the home folder there until you delete them.
+**Tasks from agent to agent.** Once a server is connected, the agents on your computer (OpenCode, Cursor, Codex and others with Cortex) can give its agent work by themselves, through `task` with the action `server`: "find the invoice on the server and give it to me". They get the answer and the files back into the project, and can send files along or go on with an old task. You see each task on the page, with the computer that it came from. If it needs your approval, the agent tells you; the computer that gave a task cannot allow it, only the page or a terminal of the server can. Files sent along stay in `Cortex/inbox` of the home folder there until you delete them.
 
 **A desktop of the server, optional.** With the package `cortex-desk` the server shows a desktop in your browser, to use or only to look at: "Machine" in the window and on the page, `cortex server desk` in the terminal. It is a desktop of its own and not what is on the screen of the server, so it also works where no screen is connected. Selkies, which draws it, is fetched once after a question (48 MB) and checked. It listens on the server alone; a connected computer reaches it through the encrypted connection.
 
@@ -320,10 +318,9 @@ cortex sessions [ID]            # earlier agent sessions here, step by step
 cortex checks allow test "npm test"   # agents may start it by its name
 cortex everywhere MEMORY_ID     # this memory holds in every project (--off)
 cortex init                              # init DB + register current dir as project
-cortex integrate opencode [--apply|--revoke]  # preview / apply / revoke any supported host (opencode, claude-code, cursor, codex)
-cortex integrate list                    # status + per-target apply hints for all four hosts
-cortex hook install [--scope project] [--yes]  # Claude Code skill-routing + session-brief hooks
-cortex hook install --pi --yes           # the same helpers for the Pi coding agent
+cortex integrate opencode [--apply|--revoke]  # preview / apply / revoke any supported host (opencode, cursor, codex)
+cortex integrate list                    # status + per-target apply hints for all three hosts
+cortex hook install [--yes]              # Pi skill-routing + session-brief hooks
 cortex undo [ID] [--list] [--yes]        # revert one destructive shell command (preview by default)
 cortex lint                              # stale, unproven and duplicate memories
 cortex code reasons [PATH] [--save]      # WHY/NOTE/HACK/FIXME comments; --save proposes them for review
@@ -357,7 +354,7 @@ cortex workspace tree | grep "<pattern>" # ignore-aware bounded workspace inspec
 cortex workspace apply --op '{"action":"create","path":"notes.md","content":"..."}' --json  # preview + previewToken
 cortex workspace apply --op '{"action":"create","path":"notes.md","content":"..."}' --yes --token <token>
 cortex evidence <node-id> [--json]        # approved support/contradiction/pin trail (no status change)
-cortex integrate claude-code|cursor|codex [--apply|--revoke]  # preview default; comment-preserving merge, backup
+cortex integrate cursor|codex [--apply|--revoke]  # preview default; comment-preserving merge, backup
 cortex doctor                            # sqlite integrity, writable data dir, workspace, links, hooks and health issues
 cortex backup ~/cortex-backup.db         # verified, private SQLite copy; excludes blobs/ and managed skill files
 cortex skill show                        # print the bundled protocol skill
@@ -365,7 +362,6 @@ cortex eval                              # deterministic v1 frozen fixtures (exa
 cortex eval --agent-loop [--trials 3] [--bootstrap-resamples 10000] [--json]  # local agent-loop tool-call eval
 cortex demo                              # create/reuse the safe demo project for the GUI
 cortex diagnostics export [--out DIR]    # content-free local JSON bundle for development feedback
-cortex usage --claude                    # tokens and list-price estimate from Claude Code transcripts (read-only)
 cortex diagnostics show                  # all Cortex projects; host usage excluded unless --include-host-usage
 cortex remember --kind fact --title "..." --content "..." --capture  # store a pending capture (hidden until reviewed)
 cortex review list [--state pending|approved|rejected|all] [--kind fact] [--json]

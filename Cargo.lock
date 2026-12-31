@@ -1187,6 +1187,7 @@ dependencies = [
  "cortex-link",
  "cortex-server",
  "jiff",
+ "rusqlite",
  "rust-glass",
  "serde_json",
  "tempfile",

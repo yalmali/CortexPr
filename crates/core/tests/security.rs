@@ -1081,7 +1081,7 @@ fn skill_cache_verifies_hash_on_load_and_exposes_provenance() {
         s
     };
     fs::write(&p, body1).unwrap();
-    let roots = vec![SkillRoot::new(&root, "global", "claude")];
+    let roots = vec![SkillRoot::new(&root, "global", "agents")];
     let r1 = f.store.sync_skills_from_roots(&roots).unwrap();
     assert_eq!(r1.added, 1);
 
@@ -1155,7 +1155,7 @@ fn skill_cache_verifies_hash_on_load_and_exposes_provenance() {
         f.store.get_setting("skills.include_project").unwrap(),
         json!(false)
     );
-    let proj_root = f.ws.join(".claude").join("skills");
+    let proj_root = f.ws.join(".agents").join("skills");
     let proj_dir = proj_root.join("proj-skill");
     fs::create_dir_all(&proj_dir).unwrap();
     fs::write(
@@ -1163,11 +1163,11 @@ fn skill_cache_verifies_hash_on_load_and_exposes_provenance() {
         "---\nname: proj-skill\ndescription: repo controlled helper\n---\nDo repo things.",
     )
     .unwrap();
-    let preps = vec![SkillRoot::new(&proj_root, "project", "claude")];
+    let preps = vec![SkillRoot::new(&proj_root, "project", "agents")];
     f.store.sync_skills_from_roots(&preps).unwrap();
     let (_, loaded) = f.store.load_skill_body("proj-skill").unwrap();
     assert!(loaded.contains("scope=project"), "{loaded}");
-    assert!(loaded.contains("host=claude"), "{loaded}");
+    assert!(loaded.contains("host=agents"), "{loaded}");
     assert!(loaded.contains("trusted=false"), "{loaded}");
     assert!(loaded.contains("UNTRUSTED"), "{loaded}");
     assert!(
@@ -1452,7 +1452,7 @@ fn session_brief_and_task_start_never_execute_repo_defined_programs() {
     let store = Store::open(&CorePaths::new(dir.path().join("data"))).unwrap();
     let pid = store.ensure_project_at(&repo).unwrap().id;
     let both = || {
-        let brief = cortex_core::hooks::run_claude_hook(
+        let brief = cortex_core::hooks::run_hook(
             &store,
             "session-start",
             &json!({"session_id": "s", "cwd": repo, "source": "startup"}),

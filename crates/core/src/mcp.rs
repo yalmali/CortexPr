@@ -25,7 +25,7 @@ pub const MCP_PROTOCOL_DEFAULT: &str = "2025-11-25";
 /// older clients commonly use 2025-06-18 / 2025-03-26 / 2024-11-05.
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /// Revision without a handshake: every request carries its own metadata.
-/// Claude Code asks for it first, through `server/discover`.
+/// Some hosts ask for it first, through `server/discover`.
 const MODERN_PROTOCOL: &str = "2026-07-28";
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -2710,7 +2710,7 @@ pub fn call_tool(store: &Store, project_id: &str, name: &str, args: Option<Value
             | "finish"
     ) || matches!(name, "remember" | "link" | "verify");
     match result.map(|text| shorten(store, text)) {
-        // Text only: Claude Code shows the model `structuredContent` instead of
+        // Text only: some hosts show the model `structuredContent` instead of
         // the text when both are there, so a summary next to it hides the answer.
         Ok(text) => tool_result(text, incomplete_rollback),
         Err(CortexError::Conflict(conflict)) => tool_result_structured(
@@ -3754,7 +3754,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resp["result"]["isError"], false, "{resp}");
-        // Claude Code shows the model only `structuredContent` when there is
+        // Some hosts show the model only `structuredContent` when there is
         // one, so an answer that has it hides its own text.
         assert!(resp["result"].get("structuredContent").is_none());
         let text = resp["result"]["content"][0]["text"].as_str().unwrap();

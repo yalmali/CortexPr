@@ -1,8 +1,8 @@
 //! Zero-friction integration with host AI coding tools.
 //!
 //! OpenCode is the primary target and supports one-command apply (MCP server
-//! entry + bundled skill). Claude Code, Cursor and Codex get copy-ready
-//! commands/snippets without touching their configs.
+//! entry + bundled skill). Cursor and Codex get copy-ready commands/snippets
+//! or one-command apply.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,12 +22,12 @@ pub const SKILL_MD: &str = include_str!("../../../skills/cortex/SKILL.md");
 pub const CORTEX_SKILL_NAME: &str = "cortex";
 pub const MCP_SERVER_NAME: &str = "cortex";
 
-/// Managed project instruction block written to `AGENTS.md` and `CLAUDE.md`
+/// Managed project instruction block written to `AGENTS.md`
 /// by `cortex integrate <host> --apply`. Everything outside the markers stays
 /// untouched; re-applying replaces only the block (idempotent).
 pub const INSTRUCTIONS_START: &str = "<!-- cortex:instructions:start -->";
 pub const INSTRUCTIONS_END: &str = "<!-- cortex:instructions:end -->";
-pub const PROJECT_INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+pub const PROJECT_INSTRUCTION_FILES: [&str; 1] = ["AGENTS.md"];
 pub const INSTRUCTION_BLOCK_BODY: &str = "## Cortex project memory\n\nStart with one Cortex call: `task` action=start. Its answer already holds the context pack. End with one call: `task` action=finish with `items` (only what a later session cannot see in the code or git: rules the user gave, why a choice was made, dead ends; include `file_path`; leave out what you changed, none is fine) and, if you ran a check, its `name`, `command` and `result`; no separate `remember` or `verify` for the same thing. In long work record findings with `remember` as you go - do not wait to be asked. Never report a check you did not run. Capture is not belief: unverified candidates use `capture:true`; verified needs evidence; never store secrets. Take a `checkpoint` only before risky edits.";
 
 /// Whether an instruction file already carries the managed block.
@@ -342,20 +342,6 @@ impl IntegrationPaths {
             .join("SKILL.md")
     }
 
-    /// Claude Code user config (`~/.claude.json`).
-    pub fn claude_config(&self) -> PathBuf {
-        self.home.join(".claude.json")
-    }
-
-    /// Claude Code bundled skill path (`~/.claude/skills/cortex/SKILL.md`).
-    pub fn claude_skill_path(&self) -> PathBuf {
-        self.home
-            .join(".claude")
-            .join("skills")
-            .join(CORTEX_SKILL_NAME)
-            .join("SKILL.md")
-    }
-
     /// Cursor MCP config: the project's own file when a project is bound.
     /// Cursor runs a server from the user-wide file once for all its windows,
     /// so that server cannot know which project asks.
@@ -382,12 +368,12 @@ impl IntegrationPaths {
         self.home.join(".codex").join("config.toml")
     }
 
-    /// Command written into a host's config. Claude Code and Codex start the
-    /// server in the folder of the session, so one user-wide entry serves every
-    /// project; naming a project there would answer about it everywhere.
+    /// Command written into a host's config. Codex starts the server in the
+    /// folder of the session, so one user-wide entry serves every project;
+    /// naming a project there would answer about it everywhere.
     fn host_command_vector(&self, target: &str) -> Vec<String> {
         let mut vector = self.mcp_command_vector();
-        if matches!(target, "claude-code" | "codex") {
+        if target == "codex" {
             vector.truncate(2);
         }
         vector
@@ -411,17 +397,12 @@ impl IntegrationPaths {
             ),
             _ => format!(
                 "Cortex follows the folder {} is opened in (binary {})",
-                if target == "codex" {
-                    "Codex"
-                } else {
-                    "Claude Code"
-                },
-                self.command
+                "Codex", self.command
             ),
         })
     }
 
-    /// Standard stdio MCP entry used by Claude Code and Cursor:
+    /// Standard stdio MCP entry used by JSON-config hosts (Cursor):
     /// `{ command, args, env? }`.
     pub fn stdio_mcp_entry(&self, target: &str) -> serde_json::Value {
         let vector = self.host_command_vector(target);
@@ -1218,7 +1199,7 @@ fn jsonc_mcp_entry_value(
     Ok(Some(jsonc_to_value(&entry.value)))
 }
 
-/// True when applying `entry` would leave the config as it is. Claude Code's
+/// True when applying `entry` would leave the config as it is. A host's
 /// file grows to hundreds of kilobytes, so plain JSON is read by the fast parser.
 fn mcp_entry_is_current(text: &str, entry: &serde_json::Value) -> bool {
     let old = match serde_json::from_str::<serde_json::Value>(text) {
@@ -2439,7 +2420,7 @@ fn opencode_status(paths: &IntegrationPaths) -> (IntegrationInfo, Option<String>
         skill_path: Some(skill_path.display().to_string()),
         skill_installed,
         can_apply: true,
-        instructions: "Adds the local `cortex` MCP server (Code Mode friendly), the compact `cortex` skill, and managed capture-reminder blocks in the project's AGENTS.md/CLAUDE.md (when a project is bound). Creates backups before editing; comments and other settings are preserved.".into(),
+        instructions: "Adds the local `cortex` MCP server (Code Mode friendly), the compact `cortex` skill, and managed capture-reminder blocks in the project's AGENTS.md (when a project is bound). Creates backups before editing; comments and other settings are preserved.".into(),
         snippet,
         preview: None,
         apply_hint: Some("One-click apply writes the entry, skill and project instruction blocks (with backups).".into()),
@@ -2513,79 +2494,10 @@ pub fn make_diff_preview(before: &str, after: &str, max_lines: usize) -> String 
     }
 }
 
-fn shell_join(args: &[String]) -> String {
-    args.iter()
-        .map(|a| {
-            if a.chars()
-                .any(|c| c.is_whitespace() || "'\"$&;|<>()`\\*?~#!".contains(c))
-            {
-                format!("'{}'", a.replace('\'', "'\\''"))
-            } else {
-                a.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// TOML basic-string literal safe for Windows paths (backslashes, quotes).
 fn toml_basic_string(value: &str) -> String {
     serde_json::to_string(value)
         .unwrap_or_else(|_| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
-}
-
-/// PowerShell single-quoted literal (literal backslashes, doubled quotes).
-fn powershell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn build_claude_commands(paths: &IntegrationPaths) -> (String, String) {
-    let command = paths.command.as_str();
-    let command_vector = paths.host_command_vector("claude-code");
-    let cli_invocation = shell_join(&command_vector);
-    let env_prefix = paths
-        .cortex_home_env
-        .as_deref()
-        .map(|h| format!("CORTEX_HOME={} ", shell_join(&[h.to_string()])))
-        .unwrap_or_default();
-    let claude_skill = paths.claude_skill_path();
-    if cfg!(windows) {
-        let env_prefix = paths
-            .cortex_home_env
-            .as_deref()
-            .map(|h| format!("$env:CORTEX_HOME = {}; ", powershell_quote(h)))
-            .unwrap_or_default();
-        let invocation = command_vector
-            .iter()
-            .skip(1)
-            .map(|a| powershell_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let cmd = format!(
-            "{env_prefix}claude mcp add --scope user cortex -- {} {invocation}",
-            powershell_quote(command)
-        );
-        let dir = claude_skill
-            .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        let skill_cmd = format!(
-            "New-Item -ItemType Directory -Force -Path {} | Out-Null; cortex skill export --target claude-code",
-            powershell_quote(&dir)
-        );
-        (cmd, skill_cmd)
-    } else {
-        let claude_cmd =
-            format!("{env_prefix}claude mcp add --scope user cortex -- {cli_invocation}");
-        let claude_skill_cmd = format!(
-            "mkdir -p {} && cortex skill export --target claude-code",
-            shell_join(&[claude_skill
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()])
-        );
-        (claude_cmd, claude_skill_cmd)
-    }
 }
 
 fn json_mcp_snippet(paths: &IntegrationPaths, target: &str) -> String {
@@ -2598,17 +2510,6 @@ fn json_mcp_snippet(paths: &IntegrationPaths, target: &str) -> String {
 }
 
 fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
-    // Claude Code
-    let claude_cfg = paths.claude_config();
-    let claude_dir = paths.home.join(".claude");
-    let claude_skill = paths.claude_skill_path();
-    let claude_entry = paths.stdio_mcp_entry("claude-code");
-    let claude_configured = if claude_cfg.exists() {
-        read_optional(&claude_cfg).is_some_and(|t| mcp_entry_is_current(&t, &claude_entry))
-    } else {
-        false
-    };
-
     // Cursor
     let cursor_cfg = paths.cursor_config();
     let cursor_entry = paths.stdio_mcp_entry("cursor");
@@ -2627,32 +2528,8 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
 
     let cursor_snippet = json_mcp_snippet(paths, "cursor");
     let codex_snippet = render_codex_cortex_block(paths);
-    let (claude_cmd, claude_skill_cmd) = build_claude_commands(paths);
 
     vec![
-        IntegrationInfo {
-            target: "claude-code".into(),
-            name: "Claude Code".into(),
-            detected: claude_dir.exists() || claude_cfg.exists(),
-            config_path: claude_cfg.display().to_string(),
-            config_exists: claude_cfg.exists(),
-            configured: claude_configured,
-            skill_path: Some(claude_skill.display().to_string()),
-            skill_installed: claude_skill.exists(),
-            can_apply: true,
-            instructions: format!(
-                "One-click apply writes mcpServers.cortex to {}, installs the bundled skill at {}, and updates managed capture-reminder blocks in the project's AGENTS.md/CLAUDE.md (when a project is bound). Manual alternative: run the command below, then create the skill directory if desired: {claude_skill_cmd}",
-                claude_cfg.display(),
-                claude_skill.display()
-            ),
-            snippet: claude_cmd.clone(),
-            preview: Some("Command (global scope):".into()),
-            apply_hint: Some(format!(
-                "Or add this JSON to {} under mcpServers:\n{}",
-                claude_cfg.display(),
-                json_mcp_snippet(paths, "claude-code")
-            )),
-        },
         IntegrationInfo {
             target: "cursor".into(),
             name: "Cursor".into(),
@@ -2664,13 +2541,13 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
             skill_installed: false,
             can_apply: true,
             instructions: format!(
-                "One-click apply merges the `cortex` entry under mcpServers in {}, and updates managed capture-reminder blocks in the project's AGENTS.md/CLAUDE.md (when a project is bound). Every project has its own file, so each keeps its own memory.",
+                "One-click apply merges the `cortex` entry under mcpServers in {}, and updates managed capture-reminder blocks in the project's AGENTS.md (when a project is bound). Every project has its own file, so each keeps its own memory.",
                 cursor_cfg.display()
             ),
             snippet: cursor_snippet,
             preview: Some("MCP config:".into()),
             apply_hint: Some(format!(
-                "One-click apply writes mcpServers.cortex to {} with a backup and updates project AGENTS.md/CLAUDE.md reminder blocks.",
+                "One-click apply writes mcpServers.cortex to {} with a backup and updates project AGENTS.md reminder blocks.",
                 cursor_cfg.display()
             )),
         },
@@ -2685,13 +2562,13 @@ fn other_targets(paths: &IntegrationPaths) -> Vec<IntegrationInfo> {
             skill_installed: false,
             can_apply: true,
             instructions: format!(
-                "One-click apply merges [mcp_servers.cortex] into {} (Codex supports stdio MCP servers) and updates managed capture-reminder blocks in the project's AGENTS.md/CLAUDE.md (when a project is bound).",
+                "One-click apply merges [mcp_servers.cortex] into {} (Codex supports stdio MCP servers) and updates managed capture-reminder blocks in the project's AGENTS.md (when a project is bound).",
                 codex_cfg.display()
             ),
             snippet: codex_snippet,
             preview: Some("TOML config:".into()),
             apply_hint: Some(format!(
-                "One-click apply writes [mcp_servers.cortex] to {} with a backup and updates project AGENTS.md/CLAUDE.md reminder blocks.",
+                "One-click apply writes [mcp_servers.cortex] to {} with a backup and updates project AGENTS.md reminder blocks.",
                 codex_cfg.display()
             )),
         },
@@ -2873,9 +2750,9 @@ fn preflight_instruction_files(paths: &IntegrationPaths, removing: bool) -> Resu
     Ok(())
 }
 
-/// Write (or refresh) the managed block in the project's `AGENTS.md` and
-/// `CLAUDE.md` so every coding agent sees the capture reminder, even when its
-/// host does not surface MCP server instructions.
+/// Write (or refresh) the managed block in the project's `AGENTS.md` so every
+/// coding agent sees the capture reminder, even when its host does not surface
+/// MCP server instructions.
 fn apply_instruction_files(paths: &IntegrationPaths) -> Result<(bool, Vec<String>)> {
     let Some(root) = &paths.project_root else {
         return Ok((false, Vec::new()));
@@ -3100,7 +2977,6 @@ pub fn integration_preview(paths: &IntegrationPaths, target: &str) -> Result<Int
                 backup_will_be_created: (exists && changed) || instructions.backup_will_be_created,
             })
         }
-        "claude-code" => preview_json_host_target(paths, "claude-code", "Claude Code"),
         "cursor" => preview_json_host_target(paths, "cursor", "Cursor"),
         "codex" => preview_codex_target(paths),
         other => Err(CortexError::NotFound(format!("integration {other}"))),
@@ -3110,11 +2986,10 @@ pub fn integration_preview(paths: &IntegrationPaths, target: &str) -> Result<Int
 fn normalize_target(target: &str) -> Result<String> {
     match target.trim().to_ascii_lowercase().as_str() {
         "opencode" | "open-code" | "open_code" => Ok("opencode".into()),
-        "claude" | "claude-code" | "claude_code" => Ok("claude-code".into()),
         "cursor" => Ok("cursor".into()),
         "codex" | "codex-cli" => Ok("codex".into()),
         other => Err(CortexError::invalid(format!(
-            "unknown integration '{other}'; valid: opencode, claude-code, cursor, codex"
+            "unknown integration '{other}'; valid: opencode, cursor, codex"
         ))),
     }
 }
@@ -3464,18 +3339,6 @@ fn write_host_config_update(
     Ok(backup)
 }
 
-fn apply_bundled_skill_if_needed(skill_path: &Path) -> Result<bool> {
-    refuse_symlink_path(skill_path, "write")?;
-    let current = read_optional(skill_path)
-        .map(|s| s == SKILL_MD)
-        .unwrap_or(false);
-    if current {
-        return Ok(false);
-    }
-    write_private_atomic(skill_path, SKILL_MD.as_bytes())?;
-    Ok(true)
-}
-
 fn revoke_bundled_skill(skill_path: &Path) -> Result<(bool, bool)> {
     refuse_symlink_path(skill_path, "remove")?;
     if !skill_path.exists() {
@@ -3516,7 +3379,6 @@ fn preview_json_host_target(
     label: &str,
 ) -> Result<IntegrationPreview> {
     let config_path = match target {
-        "claude-code" => paths.claude_config(),
         "cursor" => paths.cursor_config(),
         _ => {
             return Err(CortexError::invalid(format!(
@@ -3540,16 +3402,6 @@ fn preview_json_host_target(
         false
     };
     let (after, changed) = host_json_merge(&before, label, &entry)?;
-    let skill_path = match target {
-        "claude-code" => Some(paths.claude_skill_path()),
-        _ => None,
-    };
-    let skill_installed = skill_path.as_ref().map(|p| p.exists()).unwrap_or(false);
-    let skill_current = skill_path
-        .as_ref()
-        .and_then(|p| read_optional(p))
-        .map(|s| s == SKILL_MD)
-        .unwrap_or(false);
     let mut diff_summary = Vec::new();
     diff_summary.extend(paths.binding_note(target));
     diff_summary.extend(integration_warnings(paths));
@@ -3574,18 +3426,6 @@ fn preview_json_host_target(
             config_path.display()
         ));
     }
-    if let Some(sp) = &skill_path {
-        if skill_current {
-            diff_summary.push(format!(
-                "cortex skill already up to date at {}",
-                sp.display()
-            ));
-        } else if skill_installed {
-            diff_summary.push(format!("Refresh cortex skill at {}", sp.display()));
-        } else {
-            diff_summary.push(format!("Install cortex skill at {}", sp.display()));
-        }
-    }
     let instructions = preview_instruction_files(paths)?;
     diff_summary.extend(instructions.notes);
     let diff_preview = if exists {
@@ -3593,18 +3433,14 @@ fn preview_json_host_target(
     } else {
         Some(format!("+ {}", after.replace('\n', "\n+ ")))
     };
-    let snippet = match target {
-        "claude-code" => build_claude_commands(paths).0,
-        _ => json_mcp_snippet(paths, target),
-    };
     Ok(IntegrationPreview {
         target: target.into(),
         config_path: config_path.display().to_string(),
         config_exists: exists,
         already_configured: exists && !changed && !instructions.changed,
-        skill_path: skill_path.as_ref().map(|p| p.display().to_string()),
-        skill_installed,
-        snippet,
+        skill_path: None,
+        skill_installed: false,
+        snippet: json_mcp_snippet(paths, target),
         diff_summary,
         resulting_config: None,
         diff_preview,
@@ -3683,7 +3519,6 @@ fn apply_json_host_target(
     label: &str,
 ) -> Result<ApplyOutcome> {
     let config_path = match target {
-        "claude-code" => paths.claude_config(),
         "cursor" => paths.cursor_config(),
         _ => {
             return Err(CortexError::invalid(format!(
@@ -3691,14 +3526,7 @@ fn apply_json_host_target(
             )));
         }
     };
-    let skill_path = match target {
-        "claude-code" => Some(paths.claude_skill_path()),
-        _ => None,
-    };
     refuse_symlink_path(&config_path, "edit")?;
-    if let Some(sp) = &skill_path {
-        refuse_symlink_path(sp, "write")?;
-    }
     let parent = config_path
         .parent()
         .ok_or_else(|| CortexError::Config("invalid config path".into()))?;
@@ -3723,17 +3551,10 @@ fn apply_json_host_target(
     let config_changed = merge_changed || !exists;
     let mut rollback = RollbackFiles::new();
     rollback.track(&config_path)?;
-    if let Some(sp) = &skill_path {
-        rollback.track(sp)?;
-    }
     rollback.track_instruction_files(paths)?;
     let backup_path =
         write_host_config_update(&config_path, &before, &after, exists, config_changed)?;
 
-    let mut skill_written = false;
-    if let Some(sp) = &skill_path {
-        skill_written = apply_bundled_skill_if_needed(sp)?;
-    }
     let (instructions_changed, instruction_notes) = apply_instruction_files(paths)?;
 
     let mut diff_summary = Vec::new();
@@ -3753,13 +3574,6 @@ fn apply_json_host_target(
             config_path.display()
         )
     });
-    if let Some(sp) = &skill_path {
-        diff_summary.push(if skill_written {
-            format!("Skill written to {}", sp.display())
-        } else {
-            format!("Skill already up to date at {}", sp.display())
-        });
-    }
     diff_summary.extend(instruction_notes);
     let self_test = run_mcp_self_test(paths);
     diff_summary.push(if self_test.ok {
@@ -3774,21 +3588,18 @@ fn apply_json_host_target(
             self_test.error.as_deref().unwrap_or("unknown error")
         )
     });
-    let any_change = config_changed || skill_written || instructions_changed;
-    let restart_hint = if target == "claude-code" {
-        "Restart Claude Code or start a new session to load the MCP server and skill."
-    } else {
-        "Restart Cursor or reload the MCP server to pick up the change."
-    };
+    let any_change = config_changed || instructions_changed;
     rollback.commit();
     Ok(ApplyOutcome {
         target: target.into(),
         applied: true,
         config_path: config_path.display().to_string(),
         backup_path: backup_path.map(|p| p.display().to_string()),
-        skill_path: skill_path.as_ref().map(|p| p.display().to_string()),
+        skill_path: None,
         message: if any_change {
-            format!("{label} connected to Cortex. {restart_hint}")
+            format!(
+                "{label} connected to Cortex. Restart Cursor or reload the MCP server to pick up the change."
+            )
         } else {
             format!("{label} is already connected to Cortex; no changes were needed.")
         },
@@ -3883,8 +3694,8 @@ fn apply_codex_host_target(paths: &IntegrationPaths) -> Result<ApplyOutcome> {
     })
 }
 
-/// Apply an integration. Auto-apply is implemented for OpenCode, Claude Code,
-/// Cursor and Codex: writes a timestamped backup when the config changes,
+/// Apply an integration. Auto-apply is implemented for OpenCode, Cursor and
+/// Codex: writes a timestamped backup when the config changes,
 /// updates only the Cortex entry/table while preserving comments and unrelated
 /// content, refuses symlink targets and installs the bundled skill where the
 /// host supports it.
@@ -3896,7 +3707,6 @@ pub fn integration_apply(paths: &IntegrationPaths, target: &str) -> Result<Apply
     let target_norm = normalize_target(target)?;
     preflight_instruction_files(paths, false)?;
     match target_norm.as_str() {
-        "claude-code" => return apply_json_host_target(paths, "claude-code", "Claude Code"),
         "cursor" => return apply_json_host_target(paths, "cursor", "Cursor"),
         "codex" => return apply_codex_host_target(paths),
         _ => {}
@@ -4110,7 +3920,6 @@ fn revoke_json_host_target(
     label: &str,
 ) -> Result<ApplyOutcome> {
     let config_path = match target {
-        "claude-code" => paths.claude_config(),
         "cursor" => paths.cursor_config(),
         _ => {
             return Err(CortexError::invalid(format!(
@@ -4118,10 +3927,7 @@ fn revoke_json_host_target(
             )));
         }
     };
-    let skill_path = match target {
-        "claude-code" => Some(paths.claude_skill_path()),
-        _ => None,
-    };
+    let skill_path: Option<PathBuf> = None;
     // An entry of an older version may still be in the user-wide file.
     let older =
         (target == "cursor" && paths.cursor_user_entry_left()).then(|| paths.cursor_user_config());
@@ -4276,7 +4082,6 @@ pub fn integration_revoke(paths: &IntegrationPaths, target: &str) -> Result<Appl
     preflight_instruction_files(paths, true)?;
     match target_norm.as_str() {
         "opencode" => integration_revoke_opencode(paths),
-        "claude-code" => revoke_json_host_target(paths, "claude-code", "Claude Code"),
         "cursor" => revoke_json_host_target(paths, "cursor", "Cursor"),
         "codex" => revoke_codex_host_target(paths),
         other => Err(CortexError::NotFound(format!("integration {other}"))),
@@ -4513,37 +4318,6 @@ mod tests {
             "unescaped backslash path leaked into TOML: {}",
             codex.snippet
         );
-    }
-
-    #[test]
-    fn claude_snippet_uses_powershell_syntax_on_windows() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut paths =
-            IntegrationPaths::custom(dir.path().join("config"), dir.path().join("home"));
-        paths.command = r"C:\Program Files\Cortex\cortex.exe".to_string();
-        paths.cortex_home_env = Some(r"C:\Users\İlke\AppData\Roaming\cortex".to_string());
-        paths.project_root = Some(PathBuf::from(r"C:\Users\İlke\My Repo"));
-        let infos = integration_infos(&paths);
-        let claude = infos.iter().find(|i| i.target == "claude-code").unwrap();
-        if cfg!(windows) {
-            assert!(
-                claude.snippet.starts_with(
-                    "$env:CORTEX_HOME = 'C:\\Users\\İlke\\AppData\\Roaming\\cortex'; claude mcp add"
-                ),
-                "{}",
-                claude.snippet
-            );
-            assert!(
-                claude
-                    .snippet
-                    .contains("'C:\\Program Files\\Cortex\\cortex.exe'")
-            );
-            assert!(claude.instructions.contains("New-Item"));
-            assert!(!claude.instructions.contains("mkdir -p"));
-        } else {
-            assert!(claude.snippet.contains("CORTEX_HOME="));
-            assert!(claude.instructions.contains("mkdir -p"));
-        }
     }
 
     #[cfg(unix)]
